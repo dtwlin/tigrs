@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to `tigrs` will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.2.0] - 2026-11-28
+
+### Changed
+- **Workspace Dependency Sync**: Upgraded workspace dependencies to their latest stable releases, including `gix` `0.91.0`, `gix-commitgraph` `0.43.0`, `notify` `9.0.0`, `parking_lot` `0.13.0`, `hashbrown` `0.17.2`, `toml` `1.2.3`, `toml_edit` `0.25.21`, and `two-face` `0.5.3+bat-0.27.0` (with native Catppuccin themes and expanded syntax support).
+- **Minimum Supported Rust Version**: Raised MSRV to Rust `1.95` (Rust 2024 Edition) with zero C dependencies.
+- **Hardened `gix 0.91` Integration**: Migrated repository discovery to the `discover_opts` open-options callback, `HeadOwned`, `Change::Rewrite` similarity scoring, and filtered `Source::EnvOverride` from `core_editor` so `$GIT_EDITOR` precedence stays explicit.
+- **Manifest & Theme Hygiene**: Aligned workspace package metadata inheritance, updated `THIRD_PARTY.md` license attributions, and mapped the removed `Visual Studio Dark+` theme to `DarkNeon` with backwards-compatible aliases.
+
+## [0.1.0] - 2026-09-27
+
+### Added
+- **Two-Tier Hybrid Git Engine (`tigrs-git`)**: In-process `gix` object graph traversal, tree/blob diffing (`imara-diff`), and blame combined with hardened, sandboxed Git CLI plumbing for index/worktree mutations and `reftable` repositories.
+- **Non-Blocking Streaming TUI (`tigrs-ui`)**: Damage-tracked terminal renderer (`HeadlessTerminal` + `ScreenGrid` cell diffing with DEC 2026 synchronized output), dual-pane horizontal/vertical split views, and curved Unicode box-drawing revision graph DAG (`CompactGraphRow`).
+- **Complete 14-View Ecosystem**: `MainView`, `DiffView` (unified & side-by-side), `StatusView`, `StageView`, `LogView`, `BlobView`, `BlameView`, `TreeView`, `RefsView`, `StashView`, `ReflogView`, `GrepView`, `PagerView`, and `HelpView`, plus the interactive `[o]` Options Panel and `[t]` UI Theme Picker.
+- **Interactive Staging & Worktree Operations**: File, hunk, and single/multi-line staging, unstaging, and discarding (`u`, `!`) preserving CRLF line endings and raw non-UTF-8 OS paths.
+- **Untrusted Repository RCE Sandboxing & Read-Only Mode (`[RO]`)**: Neutralization of repository-local `core.fsmonitor`, `core.hooksPath`, `core.editor`, `core.pager`, `diff.external`, `filter.*`, `textconv`, and path-traversal symlinks, plus one-key Read-Only lock (`--read-only` / `:ro`).
+- **TOML Configuration (`tigrs-core`)**: Configurable keybindings, view options, custom user commands with shell-quoted `%(commit)`/`%(file)`/`%(branch)` macros, and 6 built-in UI color schemes (`default`, `calm-dark`, `high-contrast`, `solarized-dark`, `light`, `mono`).
