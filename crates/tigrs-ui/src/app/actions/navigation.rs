@@ -163,12 +163,17 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                 .blame_view
                 .as_ref()
                 .and_then(BlameView::current_commit_id);
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine)
-                && let Ok(diff_data) = engine.compute_commit_diff_cached(commit_id)
-            {
-                app.views.diff_view = Some(app.create_diff_view(diff_data));
-                app.push_view(ViewKind::Diff);
-                app.views.maximized = false;
+            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
+                match engine.compute_commit_diff_cached(commit_id) {
+                    Ok(diff_data) => {
+                        app.views.diff_view = Some(app.create_diff_view(diff_data));
+                        app.push_view(ViewKind::Diff);
+                        app.views.maximized = false;
+                    }
+                    Err(err) => {
+                        app.status_message = Some(format!("Failed to compute diff: {err}"));
+                    }
+                }
             }
         }
         Some(ViewKind::Refs) => {

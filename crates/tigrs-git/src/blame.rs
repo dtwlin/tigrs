@@ -157,6 +157,7 @@ pub fn compute_blame_gix_cancellable(
 
     let mut commit_cache: HashMap<ObjectId, CommitMeta> = HashMap::new();
 
+    let shallow_commits = repo.shallow_commits().ok().flatten();
     let mut get_meta = |cid: ObjectId| -> CommitMeta {
         if let Some(m) = commit_cache.get(&cid) {
             return m.clone();
@@ -186,7 +187,17 @@ pub fn compute_blame_gix_cancellable(
                     |_| Arc::from(""),
                     |m| Arc::from(&*strip_control_chars(&m.summary().to_str_lossy())),
                 );
-                let parent = commit.parent_ids().next().map(gix::Id::detach);
+                // Defensive future-proofing: upstream `gix-blame` currently errors out on
+                // shallow boundaries (causing `compute_blame` to fall back to `git blame`),
+                // so strip parents here too in case `gix-blame` gains shallow support.
+                let is_shallow = shallow_commits
+                    .as_ref()
+                    .is_some_and(|commits| commits.binary_search(&cid).is_ok());
+                let parent = if is_shallow {
+                    None
+                } else {
+                    commit.parent_ids().next().map(gix::Id::detach)
+                };
                 (author_name, date_str, title, parent)
             }
             None => (

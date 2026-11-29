@@ -240,8 +240,13 @@ pub fn request_commit_diff(app: &mut AppState, commit_id: tigrs_git::ObjectId) {
     }
 
     app.pending_diff_target = None;
-    if let Ok(diff_data) = engine.compute_commit_diff_cached(commit_id) {
-        app.views.diff_view = Some(app.create_diff_view(diff_data));
+    match engine.compute_commit_diff_cached(commit_id) {
+        Ok(diff_data) => {
+            app.views.diff_view = Some(app.create_diff_view(diff_data));
+        }
+        Err(err) => {
+            app.status_message = Some(format!("Failed to compute diff: {err}"));
+        }
     }
 }
 
@@ -280,13 +285,19 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
             app.views.maximized = maximize;
             return;
         }
-        let diff = engine
-            .get_cached_diff(&commit_id)
-            .or_else(|| engine.compute_commit_diff_cached(commit_id).ok());
-        if let Some(diff_data) = diff {
-            app.views.diff_view = Some(app.create_diff_view(diff_data));
-            app.push_view(ViewKind::Diff);
-            app.views.maximized = maximize;
+        let diff = match engine.get_cached_diff(&commit_id) {
+            Some(cached) => Ok(cached),
+            None => engine.compute_commit_diff_cached(commit_id),
+        };
+        match diff {
+            Ok(diff_data) => {
+                app.views.diff_view = Some(app.create_diff_view(diff_data));
+                app.push_view(ViewKind::Diff);
+                app.views.maximized = maximize;
+            }
+            Err(err) => {
+                app.status_message = Some(format!("Failed to compute diff: {err}"));
+            }
         }
     }
 }

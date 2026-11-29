@@ -121,6 +121,7 @@ fn sample_diff() -> CommitDiff {
     };
 
     CommitDiff {
+        is_shallow: false,
         commit_id: make_oid(0x2a),
         parent_ids: vec![make_oid(0x1a)],
         author_name: Arc::from("Tigrs Developer"),
@@ -1906,6 +1907,7 @@ fn test_diff_view_syntax_highlighting_preserved_at_max_context() {
     let old_blob_oid = gix::ObjectId::from_bytes_or_panic(&[0x41; 20]);
 
     let diff = CommitDiff {
+        is_shallow: false,
         commit_id: gix::ObjectId::from_bytes_or_panic(&[0x99; 20]),
         parent_ids: vec![old_blob_oid],
         author_name: "Alice Developer".into(),
@@ -2056,6 +2058,7 @@ fn test_side_by_side_large_line_numbers_column_alignment() {
     // Context (Some, Some), unpaired Added (None, Some), unpaired Deleted (Some, None),
     // and Paired (Some, Some) modification rows.
     let diff = CommitDiff {
+        is_shallow: false,
         commit_id: make_oid(0x88),
         parent_ids: vec![make_oid(0x87)],
         author_name: Arc::from("Alice Developer"),
@@ -2365,6 +2368,7 @@ fn test_tier1_soft_line_wrapping_and_horizontal_overflow_markers() {
     let oid = make_oid(0x44);
     let long_line = "let very_long_identifier_name = compute_extremely_detailed_configuration_value_with_arguments(alpha, beta, gamma, delta);";
     let diff = CommitDiff {
+        is_shallow: false,
         commit_id: oid,
         parent_ids: vec![make_oid(0x33)],
         author_name: Arc::from("Alice Developer"),
@@ -2479,6 +2483,7 @@ fn test_tier1_moved_block_detection_and_highlighting() {
     ];
 
     let diff = CommitDiff {
+        is_shallow: false,
         commit_id: oid,
         parent_ids: vec![make_oid(0x54)],
         author_name: Arc::from("Alice Developer"),
@@ -2707,6 +2712,7 @@ fn test_continuous_diff_context_toggle_never_freezes_on_huge_files() {
         .into();
 
     let diff = CommitDiff {
+        is_shallow: false,
         commit_id: ObjectId::from_bytes_or_panic(&[0x66; 20]),
         parent_ids: vec![ObjectId::from_bytes_or_panic(&[0x65; 20])],
         author_name: "Alice Developer".into(),
@@ -2926,6 +2932,7 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
     // 4. Build a multi-file CommitDiff exercising P1, P3, P4, P6, P7, P9, P10, P11
     tigrs_git::mark_path_linguist_generated("api/schema.pb.go", true);
     let diff = CommitDiff {
+        is_shallow: false,
         commit_id: make_oid(0x42),
         parent_ids: vec![make_oid(0x41)],
         author_name: Arc::from("Alice Developer"),
@@ -3565,6 +3572,7 @@ fn test_multi_file_cpp_macro_syntax_highlighting_and_blank_line_bg() {
 
     let cpp_line_count = u32::try_from(cpp_lines.len()).unwrap();
     let diff = CommitDiff {
+        is_shallow: false,
         commit_id: make_oid(0x11),
         parent_ids: vec![],
         author_name: "Alice Developer".into(),

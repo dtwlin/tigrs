@@ -280,3 +280,168 @@ fn test_cli_pty_subcommands_status_refs_stash_reflog_grep() {
         );
     }
 }
+
+#[test]
+fn test_cli_pty_shallow_repo_log_and_show_first_commit() {
+    let base_dir = TempDir::new().expect("temp dir");
+    let upstream = base_dir.path().join("upstream");
+    let shallow = base_dir.path().join("shallow");
+    std::fs::create_dir_all(&upstream).unwrap();
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&upstream, &["init", "-b", "main"]);
+    run_git(&upstream, &["config", "user.name", "Alice Developer"]);
+    run_git(&upstream, &["config", "user.email", "alice@example.com"]);
+    std::fs::write(upstream.join("app.rs"), "fn main() {}\n").unwrap();
+    run_git(&upstream, &["add", "app.rs"]);
+    run_git(&upstream, &["commit", "-m", "initial upstream root"]);
+
+    std::fs::write(upstream.join("app.rs"), "fn main() { println!(\"v1\"); }\n").unwrap();
+    run_git(&upstream, &["add", "app.rs"]);
+    run_git(
+        &upstream,
+        &["commit", "-m", "shallow boundary commit title"],
+    );
+    let boundary_oid = run_git(&upstream, &["rev-parse", "HEAD"]);
+
+    let upstream_url = format!("file://{}", upstream.display());
+    run_git(
+        base_dir.path(),
+        &[
+            "clone",
+            "--depth=1",
+            &upstream_url,
+            shallow.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        shallow.join(".git/shallow").is_file(),
+        "shallow clone must create .git/shallow"
+    );
+
+    run_git(&shallow, &["config", "user.name", "Bob Maintainer"]);
+    run_git(&shallow, &["config", "user.email", "bob@example.com"]);
+    std::fs::write(shallow.join("app.rs"), "fn main() { println!(\"v2\"); }\n").unwrap();
+    run_git(&shallow, &["add", "app.rs"]);
+    run_git(&shallow, &["commit", "-m", "local follow-up patch"]);
+
+    let cases: &[(&[&str], &[u8], &str)] = &[
+        (&["log"], b"G", "shallow boundary commit title"),
+        (
+            &["show", boundary_oid.as_str()],
+            b"",
+            "shallow boundary commit title",
+        ),
+    ];
+
+    for &(subcmd, input_keys, expected_text) in cases {
+        let Some(mut pty) = open_pty() else {
+            eprintln!("Skipping PTY test: open_pty unavailable in this container environment");
+            return;
+        };
+
+        let slave_in = pty.slave.try_clone().unwrap();
+        let slave_out = pty.slave.try_clone().unwrap();
+        let slave_err = pty.slave;
+
+        let mut cmd = Command::new(TIGRS_BIN);
+        cmd.arg("-C").arg(&shallow);
+        cmd.args(subcmd);
+        cmd.env("TERM", "xterm-256color");
+        cmd.stdin(Stdio::from(slave_in));
+        cmd.stdout(Stdio::from(slave_out));
+        cmd.stderr(Stdio::from(slave_err));
+
+        let mut child = cmd.spawn().expect("spawn tigrs in PTY");
+
+        let captured = Arc::new(Mutex::new(String::new()));
+        let cap_clone = Arc::clone(&captured);
+        let mut reader = pty.master.try_clone().unwrap();
+
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                cap_clone
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&buf[..n]));
+            }
+        });
+
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) {
+            if captured.lock().unwrap().contains(ALT_SCREEN_ENTER) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        if !input_keys.is_empty() {
+            let _ = pty.master.write_all(input_keys);
+            let _ = pty.master.flush();
+        }
+        let wait_start = Instant::now();
+        while wait_start.elapsed() < Duration::from_secs(3) {
+            let raw = captured.lock().unwrap().clone();
+            if tigrs_core::ansi::strip_control_chars(&raw).contains(expected_text) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let _ = pty.master.write_all(b"Q");
+        let _ = pty.master.flush();
+
+        let exit_start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll child") {
+                break status;
+            }
+            if exit_start.elapsed() >= Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Subcommand {subcmd:?} did not exit within 5s after sending 'Q'");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        assert!(
+            status.success(),
+            "Subcommand {subcmd:?} exited with non-zero status: {status:?}"
+        );
+
+        let raw_screen = captured.lock().unwrap().clone();
+        let final_screen = tigrs_core::ansi::strip_control_chars(&raw_screen);
+        assert!(
+            final_screen.contains(expected_text),
+            "Subcommand {subcmd:?} failed to render shallow boundary commit text '{expected_text}'"
+        );
+        assert!(
+            final_screen.contains("grafted"),
+            "Subcommand {subcmd:?} should label shallow boundary commit as grafted"
+        );
+        assert!(
+            final_screen.contains("shallow boundary commit; parent history not available locally"),
+            "Subcommand {subcmd:?} should render the shallow boundary notice"
+        );
+    }
+}

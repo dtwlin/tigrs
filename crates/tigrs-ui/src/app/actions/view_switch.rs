@@ -236,15 +236,20 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             }
         }
 
-        if let (Some(target_id), Some(ref mut log)) =
-            (target_commit_id, app.views.log_view.as_mut())
-        {
-            log.jump_to_commit(&target_id, visible_height);
-        }
-
         if app.views.log_view.is_some() {
             app.push_view(ViewKind::Log);
             app.views.maximized = true;
+        }
+
+        if let (Some(target_id), Some(ref mut log)) =
+            (target_commit_id, app.views.log_view.as_mut())
+        {
+            let log_visible_height =
+                app.last_terminal_size
+                    .map_or(visible_height, |(_, height)| {
+                        (height as usize).saturating_sub(crate::app::layout::VIEW_CHROME_ROWS)
+                    });
+            log.jump_to_commit(&target_id, log_visible_height);
         }
     }
     Flow::Continue

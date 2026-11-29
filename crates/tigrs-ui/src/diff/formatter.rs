@@ -215,6 +215,7 @@ mod tests {
 
     fn sample_diff() -> CommitDiff {
         CommitDiff {
+            is_shallow: false,
             commit_id: ObjectId::empty_tree(gix::hash::Kind::Sha1),
             parent_ids: vec![],
             author_name: Arc::from("Test"),

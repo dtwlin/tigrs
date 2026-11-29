@@ -67,6 +67,7 @@ fn build_unicode_commits() -> Vec<CommitSummary> {
 
 fn build_sample_diff() -> CommitDiff {
     CommitDiff {
+        is_shallow: false,
         commit_id: make_oid(100),
         parent_ids: vec![make_oid(99)],
         author_name: Arc::from("Linus Torvalds"),

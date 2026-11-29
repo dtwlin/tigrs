@@ -516,8 +516,11 @@ impl AppState {
         let commit_id = diff_arc.commit_id;
         let render_key = self.current_diff_render_key();
 
-        if !commit_id.is_null()
-            && commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind())
+        let cacheable_commit = !diff_arc.is_shallow
+            && !commit_id.is_null()
+            && commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind());
+
+        if cacheable_commit
             && let Some((cached_doc, is_ext)) = self
                 .diff_document_cache
                 .borrow_mut()
@@ -531,7 +534,7 @@ impl AppState {
         });
         let doc_arc = Arc::new(doc);
 
-        if !commit_id.is_null() && commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind()) {
+        if cacheable_commit {
             self.diff_document_cache.borrow_mut().insert(
                 commit_id,
                 render_key,
@@ -575,6 +578,7 @@ impl AppState {
             let commit_id = diff_view.commit_id();
             let render_key = self.current_diff_render_key();
             let is_commit_diff = diff_view.status_item().is_none()
+                && !diff_view.diff_arc().is_shallow
                 && !commit_id.is_null()
                 && commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind());
 
@@ -2115,6 +2119,7 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
         DiffRequestTarget::Commit(commit_id) => {
             if let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view)
                 && view.status_item().is_none()
+                && !view.diff_arc().is_shallow
                 && !commit_id.is_null()
                 && *commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind())
             {
@@ -2154,28 +2159,34 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
         app.views.diff_view = Some(view);
         return true;
     }
-    if let Ok(diff_data) = resp.result {
-        let view = match resp.target {
-            DiffRequestTarget::StatusItem(item) => {
-                let v = app.create_status_diff_view(Arc::clone(&diff_data), item.clone());
-                app.status_item_diff_cache.insert(
-                    (item, resp.generation, app.current_diff_render_key()),
-                    v.clone(),
-                );
-                v
-            }
-            DiffRequestTarget::Changes(kind) => {
-                let v = app.create_diff_view(Arc::clone(&diff_data));
-                app.changes_diff_cache
-                    .insert((kind, resp.generation), (diff_data, v.clone()));
-                v
-            }
-            DiffRequestTarget::Commit(_) => app.create_diff_view(Arc::clone(&diff_data)),
-        };
-        app.views.diff_view = Some(view);
-        return true;
+    match resp.result {
+        Ok(diff_data) => {
+            let view = match resp.target {
+                DiffRequestTarget::StatusItem(item) => {
+                    let v = app.create_status_diff_view(Arc::clone(&diff_data), item.clone());
+                    app.status_item_diff_cache.insert(
+                        (item, resp.generation, app.current_diff_render_key()),
+                        v.clone(),
+                    );
+                    v
+                }
+                DiffRequestTarget::Changes(kind) => {
+                    let v = app.create_diff_view(Arc::clone(&diff_data));
+                    app.changes_diff_cache
+                        .insert((kind, resp.generation), (diff_data, v.clone()));
+                    v
+                }
+                DiffRequestTarget::Commit(_) => app.create_diff_view(Arc::clone(&diff_data)),
+            };
+            app.views.diff_view = Some(view);
+            true
+        }
+        Err(tigrs_core::TigError::Cancelled) => false,
+        Err(err) => {
+            app.status_message = Some(format!("Failed to compute diff: {err}"));
+            true
+        }
     }
-    false
 }
 
 fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {

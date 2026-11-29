@@ -493,6 +493,7 @@ mod tests {
 
     fn base_diff(files: Vec<FileDiff>) -> CommitDiff {
         CommitDiff {
+            is_shallow: false,
             commit_id: oid(1),
             parent_ids: vec![],
             author_name: Arc::from("A"),

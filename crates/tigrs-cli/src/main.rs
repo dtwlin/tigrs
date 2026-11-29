@@ -500,8 +500,10 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
                     let ref_names = refs_by_commit.get(&c.id).map(Vec::as_slice);
                     if let Ok(diff) = engine.compute_commit_diff_cached(c.id) {
                         log_view.append_commit_diff(&diff, ref_names);
-                        loaded += 1;
+                    } else {
+                        log_view.append_commit_placeholder(c.id, ref_names);
                     }
+                    loaded += 1;
                 }
                 if loaded >= 20 {
                     break;

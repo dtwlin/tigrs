@@ -556,8 +556,13 @@ fn append_commit_header_rows(
     line_to_file: &mut Vec<Option<u32>>,
     line_to_hunk: &mut Vec<Option<HunkLocation>>,
 ) {
+    let commit_header = if diff.is_shallow {
+        format!("commit {} (grafted)", diff.commit_id)
+    } else {
+        format!("commit {}", diff.commit_id)
+    };
     push_unified_row(
-        RowCell::new(LineMarker::None, format!("commit {}", diff.commit_id), None),
+        RowCell::new(LineMarker::None, commit_header, None),
         None,
         None,
         DiffLineType::CommitHeader,
@@ -723,6 +728,11 @@ fn append_commit_header_rows(
     );
 }
 
+/// Summary notice rendered in `LogView` and `DiffView` when a commit sits on a
+/// shallow clone boundary and its parent history is absent locally.
+pub const SHALLOW_BOUNDARY_NOTICE: &str =
+    " (shallow boundary commit; parent history not available locally)";
+
 fn append_diffstat_rows(
     diff: &CommitDiff,
     rows: &mut Vec<RowPair>,
@@ -740,8 +750,13 @@ fn append_diffstat_rows(
     );
 
     if diff.files.is_empty() {
+        let summary = if diff.is_shallow {
+            SHALLOW_BOUNDARY_NOTICE.to_string()
+        } else {
+            " 0 files changed".to_string()
+        };
         push_unified_row(
-            RowCell::new(LineMarker::None, " 0 files changed".to_string(), None),
+            RowCell::new(LineMarker::None, summary, None),
             None,
             None,
             DiffLineType::StatSummary,

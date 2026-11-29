@@ -236,11 +236,24 @@ impl LogView {
             for idx in &mut self.commit_indices[commit_pos + 1..] {
                 *idx = (*idx as isize + delta).max(0) as usize;
             }
-            if start_idx < self.nav.cursor() {
+            if end_idx <= self.nav.cursor() {
                 self.nav.cursor = (self.nav.cursor as isize + delta).max(0) as usize;
-            }
-            if start_idx < self.nav.scroll_offset() {
+                // Keep the selected commit anchored at its current viewport row even
+                // when `scroll_offset` started at 0 before placeholders above it expanded.
+                self.nav.scroll_offset = (self.nav.scroll_offset as isize + delta)
+                    .max(0)
+                    .min(self.nav.cursor as isize)
+                    as usize;
+            } else if end_idx <= self.nav.scroll_offset() {
                 self.nav.scroll_offset = (self.nav.scroll_offset as isize + delta).max(0) as usize;
+            } else if !self.lines.is_empty() {
+                let max_idx = self.lines.len() - 1;
+                if self.nav.cursor > max_idx {
+                    self.nav.cursor = max_idx;
+                }
+                if self.nav.scroll_offset > self.nav.cursor {
+                    self.nav.scroll_offset = self.nav.cursor;
+                }
             }
         }
         true
@@ -260,12 +273,20 @@ impl LogView {
         let mut lines = Vec::new();
 
         // 1. Commit Header: `commit <oid> (<ref_names>)`
-        let refs_str = match ref_names {
-            Some(names) if !names.is_empty() => {
-                let joined = names.join(", ");
+        let refs_str = {
+            let mut decorations: Vec<&str> = Vec::new();
+            if diff.is_shallow {
+                decorations.push("grafted");
+            }
+            if let Some(names) = ref_names {
+                decorations.extend(names.iter().map(String::as_str));
+            }
+            if decorations.is_empty() {
+                String::new()
+            } else {
+                let joined = decorations.join(", ");
                 format!(" ({})", tigrs_core::ansi::strip_control_chars(&joined))
             }
-            _ => String::new(),
         };
         let commit_text = format!("commit {commit_id}{refs_str}");
         lines.push(LogLine {
@@ -386,8 +407,22 @@ impl LogView {
             }
         }
 
-        // 8. Diffstat summary changes (if files are present)
-        if !diff.files.is_empty() {
+        // 8. Diffstat summary changes (if files are present) or shallow boundary note
+        if diff.is_shallow && diff.files.is_empty() {
+            lines.push(LogLine {
+                commit_id,
+                kind: LogLineKind::Empty,
+                file_path: None,
+                raw_text: String::new(),
+            });
+            let note = crate::diff::SHALLOW_BOUNDARY_NOTICE.to_string();
+            lines.push(LogLine {
+                commit_id,
+                kind: LogLineKind::DiffStatSummary(note.clone()),
+                file_path: None,
+                raw_text: note,
+            });
+        } else if !diff.files.is_empty() {
             // Blank line between commit message and diffstat
             lines.push(LogLine {
                 commit_id,
@@ -553,13 +588,21 @@ impl LogView {
         self.nav.scroll_line_up(n, visible_height);
     }
 
-    /// Jumps cursor to the commit header with object ID matching `id`.
+    /// Jumps cursor to the commit header with object ID matching `id`, aligning
+    /// the commit header near the top of the viewport so its message and diffstat
+    /// are immediately visible.
     pub fn jump_to_commit(&mut self, id: &ObjectId, visible_height: usize) -> bool {
         for &idx in &self.commit_indices {
             if let Some(line) = self.lines.get(idx)
                 && line.commit_id == *id
             {
-                self.set_cursor(idx, visible_height);
+                self.nav.cursor = idx;
+                self.nav.scroll_offset = if visible_height > 0 {
+                    idx.min(self.lines.len().saturating_sub(visible_height))
+                } else {
+                    idx
+                };
+                self.nav.adjust_scroll(visible_height);
                 return true;
             }
         }
@@ -931,6 +974,7 @@ mod tests {
         let oid = ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
         let parent = ObjectId::from_hex(b"0000000000000000000000000000000000000000").unwrap();
         CommitDiff {
+            is_shallow: false,
             commit_id: oid,
             parent_ids: vec![parent],
             author_name: Arc::from("Alice Developer"),
@@ -1188,5 +1232,119 @@ mod tests {
                 "Expected trailer line {expected_trailer:?} to be classified as LogLineKind::Trailer"
             );
         }
+    }
+
+    #[test]
+    fn test_log_view_shallow_commit_grafted_header_and_top_aligned_jump() {
+        let mut view = LogView::new("main");
+        let top_diff = sample_commit_diff();
+        view.append_commit_diff(&top_diff, Some(&["main".to_string()]));
+
+        let shallow_oid = ObjectId::from_bytes_or_panic(&[0x77; 20]);
+        let shallow_diff = CommitDiff {
+            is_shallow: true,
+            commit_id: shallow_oid,
+            parent_ids: Vec::new(),
+            author_name: Arc::from("Bob Maintainer"),
+            author_email: Arc::from("bob@example.com"),
+            author_date: "Tue Jan 2 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Bob Maintainer"),
+            committer_email: Arc::from("bob@example.com"),
+            committer_date: "Tue Jan 2 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("shallow boundary commit subject"),
+            body: Some(
+                "Detailed shallow commit body.\n\nSigned-off-by: Bob Maintainer <bob@example.com>"
+                    .to_string(),
+            ),
+            files: Vec::new(),
+            stats: DiffSummaryStats::default(),
+        };
+        view.append_commit_diff(&shallow_diff, Some(&["v1.0".to_string()]));
+
+        assert!(view.jump_to_commit(&shallow_oid, 10));
+        let shallow_start = view.commit_indices()[1];
+        assert_eq!(view.cursor(), shallow_start);
+        assert!(
+            view.scroll_offset() <= shallow_start && view.scroll_offset() + 10 >= shallow_start + 5,
+            "Jumping to shallow commit must bring its header and body into the viewport (start={shallow_start}, scroll={})",
+            view.scroll_offset()
+        );
+
+        let mut buf = Vec::new();
+        view.render(&mut buf, 100, 14).unwrap();
+        let raw_rendered = String::from_utf8_lossy(&buf);
+        let rendered = tigrs_core::ansi::strip_control_chars(&raw_rendered);
+        assert!(
+            rendered.contains("(grafted, v1.0)"),
+            "Missing grafted header:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Author: Bob Maintainer"),
+            "Missing author:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("shallow boundary commit subject"),
+            "Missing subject:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("shallow boundary commit; parent history not available locally"),
+            "Missing shallow notice:\n{rendered}"
+        );
+    }
+
+    #[test]
+    fn test_log_view_fill_commit_diff_keeps_jumped_commit_anchored_from_scroll_zero() {
+        let mut view = LogView::new("main");
+        let oid_a = ObjectId::from_bytes_or_panic(&[0x11; 20]);
+        let oid_b = ObjectId::from_bytes_or_panic(&[0x22; 20]);
+        let oid_c = ObjectId::from_bytes_or_panic(&[0x33; 20]);
+        let shallow_oid = ObjectId::from_bytes_or_panic(&[0x44; 20]);
+
+        // Seed 3 placeholders above the target shallow commit so total lines initially
+        // fit inside a 24-row viewport (`scroll_offset == 0` after `jump_to_commit`).
+        view.append_commit_placeholder(oid_a, None);
+        view.append_commit_placeholder(oid_b, None);
+        view.append_commit_placeholder(oid_c, None);
+
+        let shallow_diff = CommitDiff {
+            is_shallow: true,
+            commit_id: shallow_oid,
+            parent_ids: Vec::new(),
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Tue Jan 2 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Tue Jan 2 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("anchored shallow commit"),
+            body: Some("Body paragraph.".to_string()),
+            files: Vec::new(),
+            stats: DiffSummaryStats::default(),
+        };
+        view.append_commit_diff(&shallow_diff, None);
+
+        let visible_height = 24;
+        assert!(view.jump_to_commit(&shallow_oid, visible_height));
+        assert_eq!(view.scroll_offset(), 0);
+        let initial_visual_row = view.cursor() - view.scroll_offset();
+
+        // Simulate async `log_task` expanding placeholders above the cursor.
+        for oid in [oid_c, oid_b, oid_a] {
+            let mut full = sample_commit_diff();
+            full.commit_id = oid;
+            view.fill_commit_diff(&full, None);
+        }
+
+        let new_shallow_start = view.commit_indices()[3];
+        assert_eq!(view.cursor(), new_shallow_start);
+        assert_eq!(
+            view.cursor() - view.scroll_offset(),
+            initial_visual_row,
+            "Expanding commits above cursor must keep jumped-to commit anchored in viewport"
+        );
+        assert!(
+            view.scroll_offset() <= new_shallow_start
+                && new_shallow_start < view.scroll_offset() + visible_height
+        );
     }
 }

@@ -419,6 +419,7 @@ mod tests {
         let oid1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
 
         let diff = Arc::new(CommitDiff {
+            is_shallow: false,
             commit_id: oid1,
             parent_ids: Vec::new(),
             author_name: Arc::from("Alice"),

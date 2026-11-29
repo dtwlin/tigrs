@@ -65,6 +65,7 @@ fn view_with(n: usize) -> MainView {
 fn test_diff() -> CommitDiff {
     let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
     CommitDiff {
+        is_shallow: false,
         commit_id: sha1,
         parent_ids: vec![],
         author_name: Arc::from("Alice"),
@@ -2859,6 +2860,7 @@ fn test_split_view_async_debounced_diff_sync() {
 #[test]
 fn test_changes_diff_cache_and_cumulative_highlight_budget() {
     let mut diff = tigrs_git::CommitDiff {
+        is_shallow: false,
         commit_id: tigrs_git::ObjectId::from_bytes_or_panic(&[0; 20]),
         parent_ids: Vec::new(),
         author_name: "Tester".into(),

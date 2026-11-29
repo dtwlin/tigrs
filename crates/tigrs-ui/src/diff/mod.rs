@@ -16,7 +16,7 @@ pub use document::{DiffDocument, DiffLineType, HunkLocation, LineMarker, RowCell
 pub use expand::{ExpandedItem, ExpandedLine, expand_file_items, expand_file_lines};
 pub use formatter::run_external_formatter;
 pub use layout::{
-    BlobLineProvider, build_diff_document, build_diff_document_with_state,
+    BlobLineProvider, SHALLOW_BOUNDARY_NOTICE, build_diff_document, build_diff_document_with_state,
     classify_commit_body_lines, detect_moved_blocks, expand_tabs, is_commit_trailer,
 };
 pub use paint::{DiffViewport, paint_diff, style_for_type, write_style};

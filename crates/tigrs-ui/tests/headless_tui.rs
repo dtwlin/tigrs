@@ -52,6 +52,7 @@ fn sample_commits(count: usize) -> Vec<CommitSummary> {
 
 fn sample_commit_diff() -> CommitDiff {
     CommitDiff {
+        is_shallow: false,
         commit_id: make_oid(0x1a),
         parent_ids: vec![],
         author_name: Arc::from("Linus Torvalds"),
@@ -2057,6 +2058,7 @@ fn test_headless_help_view_navigation() {
 #[test]
 fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
     let multi_diff = CommitDiff {
+        is_shallow: false,
         commit_id: make_oid(0x22),
         parent_ids: vec![],
         author_name: Arc::from("Author"),
@@ -2531,6 +2533,7 @@ fn test_headless_edit_refusals() {
 
     // 2. In Diff view on deleted file -> "File has been deleted."
     let commit_diff = tigrs_git::CommitDiff {
+        is_shallow: false,
         commit_id: newer,
         parent_ids: vec![],
         author_name: Arc::from(""),
@@ -3102,4 +3105,205 @@ fn test_headless_log_view_shows_summary_changes_and_diff_enter() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('m')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
+}
+
+#[test]
+fn test_headless_shallow_repo_first_commit_log_and_diff_views() {
+    let base_dir = tempfile::tempdir().unwrap();
+    let upstream = base_dir.path().join("upstream");
+    let shallow = base_dir.path().join("shallow");
+    std::fs::create_dir_all(&upstream).unwrap();
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run_git(&upstream, &["init", "-b", "main"]);
+    run_git(&upstream, &["config", "user.name", "Alice Developer"]);
+    run_git(&upstream, &["config", "user.email", "alice@example.com"]);
+
+    std::fs::write(upstream.join("kernel.c"), "int init(void) { return 0; }\n").unwrap();
+    run_git(&upstream, &["add", "kernel.c"]);
+    run_git(&upstream, &["commit", "-m", "upstream root commit"]);
+
+    std::fs::write(upstream.join("kernel.c"), "int init(void) { return 1; }\n").unwrap();
+    run_git(&upstream, &["add", "kernel.c"]);
+    run_git(
+        &upstream,
+        &[
+            "commit",
+            "-m",
+            "upstream grafted boundary commit\n\nPreserve full log view on shallow clone.\n\nSigned-off-by: Alice Developer <alice@example.com>",
+        ],
+    );
+    run_git(&upstream, &["tag", "v0.9-test"]);
+    let boundary_hex = run_git(&upstream, &["rev-parse", "HEAD"]);
+    let boundary_oid = ObjectId::from_hex(boundary_hex.as_bytes()).unwrap();
+
+    let upstream_url = format!("file://{}", upstream.display());
+    run_git(
+        base_dir.path(),
+        &[
+            "clone",
+            "--depth=1",
+            &upstream_url,
+            shallow.to_str().unwrap(),
+        ],
+    );
+
+    run_git(&shallow, &["config", "user.name", "Bob Maintainer"]);
+    run_git(&shallow, &["config", "user.email", "bob@example.com"]);
+    std::fs::write(shallow.join("kernel.c"), "int init(void) { return 2; }\n").unwrap();
+    run_git(&shallow, &["add", "kernel.c"]);
+    run_git(&shallow, &["commit", "-m", "local patch on shallow clone"]);
+
+    let engine = GitEngine::open(Some(&shallow)).expect("open shallow engine");
+    let (_, token) = tigrs_core::cancel::CancellationToken::new();
+    let mut commits = Vec::new();
+    for batch in engine.stream_commits(None, Some(10), token).unwrap() {
+        commits.extend(batch.unwrap());
+    }
+    assert_eq!(commits.len(), 2);
+    assert_eq!(commits[1].id, boundary_oid);
+
+    let mut main = MainView::new("main".to_string());
+    main.append_commits(commits);
+    main.set_finished();
+
+    let mut app = AppState {
+        engine: Some(engine),
+        views: tigrs_ui::app::ViewManager {
+            main_view: Some(main),
+            view_stack: vec![ViewKind::Main],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    // Move to the first (oldest/shallow) commit in MainView
+    assert_eq!(
+        tigrs_ui::handle_event_with_dimensions(&key(KeyCode::Char('j')), &mut app, 100, 24),
+        Flow::Continue
+    );
+    assert_eq!(
+        app.views
+            .main_view
+            .as_ref()
+            .unwrap()
+            .selected_commit()
+            .map(|c| c.id),
+        Some(boundary_oid)
+    );
+
+    // 1. Open LogView ('l') on the shallow boundary commit and verify its full metadata is visible
+    assert_eq!(
+        tigrs_ui::handle_event_with_dimensions(&key(KeyCode::Char('l')), &mut app, 100, 24),
+        Flow::Continue
+    );
+    assert_eq!(app.active_view(), Some(ViewKind::Log));
+    assert_eq!(
+        app.views.log_view.as_ref().unwrap().selected_commit_id(),
+        Some(boundary_oid)
+    );
+
+    let mut term = HeadlessTerminal::new(100, 24);
+    render_active(&app, &mut term, 100, 24).expect("render log view on shallow commit");
+    let log_screen: String = (0..24)
+        .map(|y| term.line_text_raw(y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        log_screen.contains(&format!("commit {boundary_oid} (grafted")),
+        "LogView must show grafted commit header for shallow boundary commit:\n{log_screen}"
+    );
+    assert!(
+        log_screen.contains("Author: Alice Developer <alice@example.com>"),
+        "LogView must show full Author line (not bare placeholder):\n{log_screen}"
+    );
+    assert!(
+        log_screen.contains("upstream grafted boundary commit"),
+        "LogView must show commit subject:\n{log_screen}"
+    );
+    assert!(
+        log_screen.contains("Preserve full log view on shallow clone."),
+        "LogView must show commit body:\n{log_screen}"
+    );
+    assert!(
+        log_screen.contains("Signed-off-by: Alice Developer <alice@example.com>"),
+        "LogView must show commit trailers:\n{log_screen}"
+    );
+    assert!(
+        log_screen.contains("shallow boundary commit; parent history not available locally"),
+        "LogView must explain why diffstat is omitted on shallow boundary commit:\n{log_screen}"
+    );
+
+    // 2. Press 'Enter' from LogView to open DiffView on the shallow boundary commit
+    assert_eq!(
+        tigrs_ui::handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 100, 24),
+        Flow::Continue
+    );
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    let mut diff_term = HeadlessTerminal::new(100, 40);
+    render_active(&app, &mut diff_term, 100, 40).expect("render diff view on shallow commit");
+    let diff_screen: String = (0..40)
+        .map(|y| diff_term.line_text_raw(y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        diff_screen.contains(&format!("commit {boundary_oid} (grafted)")),
+        "DiffView must show grafted header:\n{diff_screen}"
+    );
+    assert!(
+        diff_screen.contains("upstream grafted boundary commit"),
+        "DiffView must show commit subject:\n{diff_screen}"
+    );
+    assert!(
+        diff_screen.contains("shallow boundary commit; parent history not available locally"),
+        "DiffView must show shallow boundary notice:\n{diff_screen}"
+    );
+
+    // 3. Return to MainView, open split DiffView via Enter, and then switch to maximized LogView via 'l'
+    app.views.diff_view = None;
+    app.views.log_view = None;
+    app.views.view_stack = vec![ViewKind::Main];
+    assert_eq!(
+        tigrs_ui::handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 100, 24),
+        Flow::Continue
+    );
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    assert!(!app.views.maximized);
+    assert_eq!(
+        app.views.diff_view.as_ref().map(DiffView::commit_id),
+        Some(boundary_oid)
+    );
+    assert_eq!(
+        tigrs_ui::handle_event_with_dimensions(&key(KeyCode::Char('l')), &mut app, 100, 24),
+        Flow::Continue
+    );
+    assert_eq!(app.active_view(), Some(ViewKind::Log));
+    assert!(app.views.maximized);
+    let mut split_log_term = HeadlessTerminal::new(100, 24);
+    render_active(&app, &mut split_log_term, 100, 24).expect("render log from split view");
+    let split_log_screen: String = (0..24)
+        .map(|y| split_log_term.line_text_raw(y))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        split_log_screen.contains("upstream grafted boundary commit"),
+        "LogView opened from split view must align target commit in maximized viewport:\n{split_log_screen}"
+    );
 }

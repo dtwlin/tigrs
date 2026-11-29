@@ -518,6 +518,7 @@ mod tests {
     fn test_resolve_edit_target_diff_view_deleted_file() {
         let mut app = AppState::default();
         let commit_diff = tigrs_git::CommitDiff {
+            is_shallow: false,
             commit_id: ObjectId::null(gix::hash::Kind::Sha1),
             parent_ids: vec![],
             author_name: Arc::from(""),

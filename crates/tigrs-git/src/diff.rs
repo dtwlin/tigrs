@@ -149,6 +149,9 @@ pub struct CommitDiff {
     pub files: Vec<FileDiff>,
     /// Aggregated diff statistics.
     pub stats: DiffSummaryStats,
+    /// True when this commit is a shallow boundary ("grafted") commit whose
+    /// parent history is unavailable locally.
+    pub is_shallow: bool,
 }
 
 /// Counts lines in a blob using Git's tokenization: a trailing newline does not
@@ -454,6 +457,15 @@ pub fn parse_commit_title_and_body(raw_message: &[u8]) -> (Arc<str>, Option<Stri
     (title, body)
 }
 
+/// Returns `true` when `commit_id` is listed as a shallow boundary ("grafted")
+/// commit in the repository's `shallow` file.
+pub(crate) fn is_shallow_boundary_commit(repo: &gix::Repository, commit_id: ObjectId) -> bool {
+    repo.shallow_commits()
+        .ok()
+        .flatten()
+        .is_some_and(|commits| commits.binary_search(&commit_id).is_ok())
+}
+
 /// Computes the full commit diff for the given `commit_id`.
 pub fn compute_commit_diff(repo: &gix::Repository, commit_id: ObjectId) -> Result<CommitDiff> {
     compute_commit_diff_cancellable(repo, commit_id, &tigrs_core::CancellationToken::none())
@@ -496,15 +508,52 @@ pub fn compute_commit_diff_cancellable(
         |t| t.format_or_unix(gix::date::time::format::DEFAULT),
     );
 
+    let build_shallow_diff = || {
+        Ok(CommitDiff {
+            commit_id,
+            parent_ids: Vec::new(),
+            author_name: Arc::clone(&author_name),
+            author_email: Arc::clone(&author_email),
+            author_date: author_date.clone(),
+            committer_name: Arc::clone(&committer_name),
+            committer_email: Arc::clone(&committer_email),
+            committer_date: committer_date.clone(),
+            title: Arc::clone(&title),
+            body: body.clone(),
+            files: Vec::new(),
+            stats: DiffSummaryStats::default(),
+            is_shallow: true,
+        })
+    };
+
     let parent_ids: Vec<ObjectId> = commit.parent_ids().map(gix::Id::detach).collect();
+
+    // Shallow boundary ("grafted") commits list parent hashes in their raw header
+    // whose objects were intentionally omitted by a shallow clone. Diffing their
+    // full tree against the empty tree would misattribute the entire repository
+    // snapshot to the boundary commit and can exhaust memory on large repos.
+    // Note: `git clone --depth=1` on a 1-commit repository also records that true
+    // root commit in `.git/shallow`; checking `!parent_ids.is_empty()` ensures
+    // genuine root commits still compute their initial diff normally.
+    if !parent_ids.is_empty() && is_shallow_boundary_commit(repo, commit_id) {
+        return build_shallow_diff();
+    }
 
     // In Git / tig, diff is computed against the first parent, or empty tree for root commits.
     let old_tree = match parent_ids.first() {
-        Some(first_parent) => repo
-            .find_commit(*first_parent)
-            .map_err(|e| TigError::Git(format!("Parent commit {first_parent} not found: {e}")))?
-            .tree()
-            .map_err(|e| TigError::Git(format!("Failed to read parent tree: {e}")))?,
+        Some(first_parent) => match repo.find_commit(*first_parent) {
+            Ok(parent_commit) => parent_commit
+                .tree()
+                .map_err(|e| TigError::Git(format!("Failed to read parent tree: {e}")))?,
+            Err(e) if repo.is_shallow().unwrap_or(false) && e.is_not_found() => {
+                return build_shallow_diff();
+            }
+            Err(e) => {
+                return Err(TigError::Git(format!(
+                    "Parent commit {first_parent} not found: {e}"
+                )));
+            }
+        },
         None => repo.empty_tree(),
     };
     let new_tree = commit
@@ -903,6 +952,7 @@ pub fn compute_commit_diff_cancellable(
         body,
         files,
         stats,
+        is_shallow: false,
     })
 }
 
@@ -1373,5 +1423,210 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         crate::stage::apply_patch(path, &patch_append, false, false)
             .expect("forward apply generated patch");
         assert_eq!(fs::read(&file).unwrap(), b"line1\nline2\nline3\n");
+    }
+
+    #[test]
+    fn test_compute_commit_diff_shallow_boundary_commit() {
+        let base_dir = TempDir::new().unwrap();
+        let upstream = base_dir.path().join("upstream");
+        let shallow = base_dir.path().join("shallow");
+        fs::create_dir_all(&upstream).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. Build an upstream repository with 3 commits so a --depth=1 clone
+        //    produces a genuine shallow boundary commit whose parent is absent.
+        git(&upstream, &["init", "-b", "main"]);
+        git(&upstream, &["config", "user.name", "Alice Developer"]);
+        git(&upstream, &["config", "user.email", "alice@example.com"]);
+
+        fs::write(upstream.join("base.txt"), "line 1\nline 2\n").unwrap();
+        git(&upstream, &["add", "base.txt"]);
+        git(&upstream, &["commit", "-m", "initial upstream commit"]);
+
+        fs::write(upstream.join("extra.txt"), "extra line\n").unwrap();
+        git(&upstream, &["add", "extra.txt"]);
+        git(&upstream, &["commit", "-m", "second upstream commit"]);
+
+        fs::write(upstream.join("base.txt"), "line 1\nline 2 updated\n").unwrap();
+        git(&upstream, &["add", "base.txt"]);
+        git(
+            &upstream,
+            &[
+                "commit",
+                "-m",
+                "third upstream commit\n\nDetailed upstream rationale.\n\nSigned-off-by: Alice Developer <alice@example.com>",
+            ],
+        );
+        let boundary_hex = git(&upstream, &["rev-parse", "HEAD"]);
+        let boundary_oid = gix::ObjectId::from_hex(boundary_hex.as_bytes()).unwrap();
+
+        // 2. Shallow-clone via file:// so git writes .git/shallow and omits parent commits.
+        let upstream_url = format!("file://{}", upstream.display());
+        git(
+            base_dir.path(),
+            &[
+                "clone",
+                "--depth=1",
+                &upstream_url,
+                shallow.to_str().unwrap(),
+            ],
+        );
+        assert!(
+            shallow.join(".git/shallow").is_file(),
+            "shallow clone must create .git/shallow"
+        );
+
+        // 3. Add a local commit on top of the shallow boundary commit.
+        git(&shallow, &["config", "user.name", "Bob Maintainer"]);
+        git(&shallow, &["config", "user.email", "bob@example.com"]);
+        fs::write(
+            shallow.join("base.txt"),
+            "line 1\nline 2 updated\nlocal patch\n",
+        )
+        .unwrap();
+        git(&shallow, &["add", "base.txt"]);
+        git(&shallow, &["commit", "-m", "apply local patch"]);
+        let head_hex = git(&shallow, &["rev-parse", "HEAD"]);
+        let head_oid = gix::ObjectId::from_hex(head_hex.as_bytes()).unwrap();
+
+        // 4. Open through tigrs's discovery + diff + blame pipeline.
+        let (repo, _info) =
+            crate::discovery::discover_repository(Some(&shallow)).expect("discover shallow repo");
+
+        let boundary_diff = compute_commit_diff(&repo, boundary_oid)
+            .expect("shallow boundary commit diff must succeed");
+        assert!(boundary_diff.is_shallow);
+        assert!(boundary_diff.parent_ids.is_empty());
+        assert!(boundary_diff.files.is_empty());
+        assert_eq!(boundary_diff.title.as_ref(), "third upstream commit");
+        assert_eq!(boundary_diff.author_name.as_ref(), "Alice Developer");
+        assert_eq!(boundary_diff.author_email.as_ref(), "alice@example.com");
+        let body = boundary_diff.body.as_deref().unwrap_or("");
+        assert!(body.contains("Detailed upstream rationale."));
+        assert!(body.contains("Signed-off-by: Alice Developer <alice@example.com>"));
+
+        let head_diff =
+            compute_commit_diff(&repo, head_oid).expect("child commit diff must succeed");
+        assert!(!head_diff.is_shallow);
+        assert_eq!(head_diff.parent_ids, vec![boundary_oid]);
+        assert_eq!(head_diff.files.len(), 1);
+        assert_eq!(head_diff.files[0].path, "base.txt");
+        assert_eq!(head_diff.stats.insertions, 1);
+
+        // 5. Blame on the shallow clone must strip the missing parent at the shallow boundary.
+        let blame = crate::blame::compute_blame(&repo, Some(&shallow), head_oid, "base.txt")
+            .expect("blame on shallow clone");
+        assert_eq!(blame.lines.len(), 3);
+        assert_eq!(blame.lines[0].commit_id, boundary_oid);
+        assert_eq!(
+            blame.lines[0].parent_commit_id, None,
+            "shallow boundary blame lines must not expose missing parent OID"
+        );
+        assert_eq!(blame.lines[2].commit_id, head_oid);
+        assert_eq!(blame.lines[2].parent_commit_id, Some(boundary_oid));
+
+        // 6. GitEngine must not pin shallow diffs permanently: unshallowing the repo
+        //    must expose the real parent and diff without restarting the engine.
+        let mut engine = crate::GitEngine::open(Some(&shallow)).expect("open shallow engine");
+        let cached_boundary = engine
+            .compute_commit_diff_cached(boundary_oid)
+            .expect("cached shallow boundary diff");
+        assert!(cached_boundary.is_shallow);
+        assert!(cached_boundary.files.is_empty());
+        assert!(
+            engine.get_cached_diff(&boundary_oid).is_none(),
+            "shallow boundary diff must not be pinned in the immutable commit diff cache"
+        );
+
+        git(&shallow, &["fetch", "--unshallow"]);
+        assert!(
+            !shallow.join(".git/shallow").exists(),
+            "git fetch --unshallow must remove .git/shallow"
+        );
+        let _ = engine.purge_worktree_caches();
+        let unshallowed = engine
+            .compute_commit_diff_cached(boundary_oid)
+            .expect("commit diff after unshallow");
+        assert!(!unshallowed.is_shallow);
+        assert_eq!(unshallowed.parent_ids.len(), 1);
+        assert_eq!(unshallowed.files.len(), 1);
+        assert_eq!(unshallowed.files[0].path, "base.txt");
+    }
+
+    #[test]
+    fn test_compute_commit_diff_single_commit_shallow_clone_preserves_root_diff() {
+        let base_dir = TempDir::new().unwrap();
+        let upstream = base_dir.path().join("upstream");
+        let shallow = base_dir.path().join("shallow");
+        fs::create_dir_all(&upstream).unwrap();
+
+        let git = |dir: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&upstream, &["init", "-b", "main"]);
+        git(&upstream, &["config", "user.name", "Alice Developer"]);
+        git(&upstream, &["config", "user.email", "alice@example.com"]);
+        fs::write(upstream.join("root.txt"), "hello root\nsecond line\n").unwrap();
+        git(&upstream, &["add", "root.txt"]);
+        git(&upstream, &["commit", "-m", "only root commit"]);
+        let root_hex = git(&upstream, &["rev-parse", "HEAD"]);
+        let root_oid = gix::ObjectId::from_hex(root_hex.as_bytes()).unwrap();
+
+        let upstream_url = format!("file://{}", upstream.display());
+        git(
+            base_dir.path(),
+            &[
+                "clone",
+                "--depth=1",
+                &upstream_url,
+                shallow.to_str().unwrap(),
+            ],
+        );
+        // Git writes `.git/shallow` even for a 1-commit `--depth=1` clone.
+        assert!(shallow.join(".git/shallow").is_file());
+
+        let (repo, _info) =
+            crate::discovery::discover_repository(Some(&shallow)).expect("discover repo");
+        let diff = compute_commit_diff(&repo, root_oid).expect("root commit diff must succeed");
+        assert!(
+            !diff.is_shallow,
+            "genuine 0-parent root commit must not be marked shallow even if listed in .git/shallow"
+        );
+        assert!(diff.parent_ids.is_empty());
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "root.txt");
+        assert_eq!(diff.stats.insertions, 2);
     }
 }

@@ -552,7 +552,12 @@ impl GitEngine {
         }
 
         let diff = crate::diff::compute_commit_diff_cancellable(&self.repo, commit_id, cancel)?;
-        self.cache.insert_diff(commit_id, Arc::new(diff.clone()));
+        // Shallow boundary diffs depend on `.git/shallow` and become stale if the
+        // repository is deepened or unshallowed while open; avoid pinning them in
+        // the immutable commit-diff cache (they are cheap metadata-only structs).
+        if !diff.is_shallow {
+            self.cache.insert_diff(commit_id, Arc::new(diff.clone()));
+        }
         Ok(diff)
     }
 
@@ -578,7 +583,9 @@ impl GitEngine {
         let diff = Arc::new(crate::diff::compute_commit_diff_cancellable(
             &self.repo, commit_id, cancel,
         )?);
-        self.cache.insert_diff(commit_id, diff.clone());
+        if !diff.is_shallow {
+            self.cache.insert_diff(commit_id, diff.clone());
+        }
         Ok(diff)
     }
 

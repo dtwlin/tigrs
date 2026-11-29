@@ -1058,6 +1058,7 @@ fn wrap_status_diff(title: String, files: Vec<FileDiff>) -> CommitDiff {
             deletions,
         },
         files,
+        is_shallow: false,
     }
 }
 

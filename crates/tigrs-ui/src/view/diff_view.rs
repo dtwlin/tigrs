@@ -186,7 +186,9 @@ impl DiffView {
         };
         let cached_blobs =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        if !options.diff_formatter.trim().is_empty()
+        let skip_external_formatter = diff.is_shallow && diff.files.is_empty();
+        if !skip_external_formatter
+            && !options.diff_formatter.trim().is_empty()
             && let Ok(document) = crate::diff::formatter::run_external_formatter(
                 &diff,
                 &options.diff_formatter,
@@ -264,7 +266,9 @@ impl DiffView {
         folded_files: &std::collections::BTreeSet<usize>,
         hunk_extra_context: &std::collections::BTreeMap<(usize, usize), usize>,
     ) -> (DiffDocument, bool) {
+        let skip_external_formatter = diff.is_shallow && diff.files.is_empty();
         if !options.read_only
+            && !skip_external_formatter
             && !options.diff_formatter.trim().is_empty()
             && let Ok(doc) = crate::diff::formatter::run_external_formatter(
                 diff,
@@ -1402,6 +1406,7 @@ mod tests {
     fn make_test_diff() -> CommitDiff {
         let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
         CommitDiff {
+            is_shallow: false,
             commit_id: sha1,
             parent_ids: vec![],
             author_name: Arc::from("Alice"),
@@ -1641,6 +1646,7 @@ mod tests {
     fn diff_with_lines(hunk_lines: Vec<HunkLine>) -> CommitDiff {
         let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
         CommitDiff {
+            is_shallow: false,
             commit_id: sha1,
             parent_ids: vec![],
             author_name: Arc::from("Alice"),
@@ -1922,6 +1928,7 @@ mod tests {
 
         // 1. Merge commit with 0 files changed
         let empty_merge_diff = CommitDiff {
+            is_shallow: false,
             commit_id: sha1,
             parent_ids: vec![sha1, sha2],
             author_name: Arc::from("Author"),
@@ -1948,6 +1955,7 @@ mod tests {
 
         // 2. Diff with Rename, Copy, Deleted with mode, and Binary file
         let complex_diff = CommitDiff {
+            is_shallow: false,
             commit_id: sha1,
             parent_ids: vec![sha2],
             author_name: Arc::from("Author"),
@@ -2088,5 +2096,53 @@ mod tests {
         // 4. Zero dimensions render
         let mut zero_buf = Vec::new();
         assert!(complex_view.render(&mut zero_buf, 0, 0).is_ok());
+    }
+
+    #[test]
+    fn test_diff_view_shallow_commit_skips_external_formatter() {
+        let shallow_oid = ObjectId::from_bytes_or_panic(&[0x55; 20]);
+        let shallow_diff = CommitDiff {
+            is_shallow: true,
+            commit_id: shallow_oid,
+            parent_ids: Vec::new(),
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Tue Jan 2 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Tue Jan 2 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("shallow boundary commit"),
+            body: Some("Metadata must remain visible with external formatter configured.".into()),
+            files: Vec::new(),
+            stats: DiffSummaryStats::default(),
+        };
+        let opts = crate::options::ViewOptions {
+            diff_formatter: "cat".to_string(),
+            ..Default::default()
+        };
+
+        let view = DiffView::new_with_options(shallow_diff.clone(), &opts, None);
+        assert!(!view.is_external_formatter());
+        assert!(view.line_count() > 0);
+
+        let mut buf = Vec::new();
+        view.render_with_options(&mut buf, 100, 30, &opts).unwrap();
+        let raw_rendered = String::from_utf8_lossy(&buf);
+        let rendered = tigrs_core::ansi::strip_control_chars(&raw_rendered);
+        assert!(
+            rendered.contains(&format!("commit {shallow_oid} (grafted)")),
+            "Missing grafted header:\n{rendered}"
+        );
+        assert!(
+            rendered.contains(crate::diff::SHALLOW_BOUNDARY_NOTICE.trim()),
+            "Missing shallow boundary notice:\n{rendered}"
+        );
+
+        let cancel = tigrs_core::cancel::CancellationToken::none();
+        let async_view =
+            DiffView::new_cancellable_with_caps(shallow_diff, None, &opts, None, None, &cancel)
+                .expect("cancellable shallow diff view");
+        assert!(!async_view.is_external_formatter());
+        assert!(async_view.line_count() > 0);
     }
 }
