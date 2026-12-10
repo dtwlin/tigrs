@@ -109,9 +109,8 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
         return Err(TigError::Git(format!("git grep failed: {stderr}")));
     }
 
-    let stdout = String::from_utf8_lossy(&raw_stdout);
-    let matches = parse_git_grep_output(&stdout);
-    crate::path_security::verify_grep_match_paths_in_worktree(dir, &matches)?;
+    let (matches, unique_raw_paths) = parse_git_grep_output_bytes(&raw_stdout);
+    crate::path_security::verify_grep_raw_paths_in_worktree(dir, &unique_raw_paths)?;
     Ok(matches)
 }
 
@@ -129,6 +128,93 @@ fn sanitize_grep_field(raw: &str, max_bytes: Option<usize>) -> String {
     } else {
         clean.into_owned()
     }
+}
+
+fn parse_git_grep_output_bytes(raw_stdout: &[u8]) -> (Vec<GrepMatch>, Vec<&[u8]>) {
+    let mut matches = Vec::new();
+    let mut seen_paths: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+    let mut unique_raw_paths: Vec<&[u8]> = Vec::new();
+
+    if raw_stdout.contains(&0) {
+        let mut rest = raw_stdout;
+        while !rest.is_empty() && matches.len() < MAX_GREP_MATCHES {
+            let Some(nul1) = memchr::memchr(0, rest) else {
+                break;
+            };
+            let raw_path = &rest[..nul1];
+            let after_path = &rest[nul1 + 1..];
+            let Some(nul2) = memchr::memchr(0, after_path) else {
+                break;
+            };
+            let raw_line_num = &after_path[..nul2];
+            let after_num = &after_path[nul2 + 1..];
+            let (raw_content, next_rest) = match memchr::memchr(b'\n', after_num) {
+                Some(nl) => (&after_num[..nl], &after_num[nl + 1..]),
+                None => (after_num, &[][..]),
+            };
+            rest = next_rest;
+            let raw_content = raw_content.strip_suffix(b"\r").unwrap_or(raw_content);
+            if let Ok(line_num_str) = std::str::from_utf8(raw_line_num)
+                && let Ok(line_num) = line_num_str.parse::<usize>()
+                && !raw_path.is_empty()
+            {
+                if seen_paths.insert(raw_path) {
+                    unique_raw_paths.push(raw_path);
+                }
+                let path_lossy = String::from_utf8_lossy(raw_path);
+                let content_bounded = if raw_content.len() > MAX_GREP_LINE_BYTES + 4 {
+                    &raw_content[..MAX_GREP_LINE_BYTES + 4]
+                } else {
+                    raw_content
+                };
+                let content_lossy = String::from_utf8_lossy(content_bounded);
+                matches.push(GrepMatch {
+                    path: sanitize_grep_field(&path_lossy, None),
+                    line_num,
+                    content: sanitize_grep_field(&content_lossy, Some(MAX_GREP_LINE_BYTES)),
+                });
+            }
+        }
+        return (matches, unique_raw_paths);
+    }
+
+    for line in raw_stdout.split(|&b| b == b'\n') {
+        if matches.len() >= MAX_GREP_MATCHES {
+            break;
+        }
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some(c1) = memchr::memchr(b':', line) else {
+            continue;
+        };
+        let raw_path = &line[..c1];
+        let after_c1 = &line[c1 + 1..];
+        let Some(c2) = memchr::memchr(b':', after_c1) else {
+            continue;
+        };
+        let raw_line_num = &after_c1[..c2];
+        let raw_content = &after_c1[c2 + 1..];
+        if let Ok(line_num_str) = std::str::from_utf8(raw_line_num)
+            && let Ok(line_num) = line_num_str.parse::<usize>()
+            && !raw_path.is_empty()
+        {
+            if seen_paths.insert(raw_path) {
+                unique_raw_paths.push(raw_path);
+            }
+            let path_lossy = String::from_utf8_lossy(raw_path);
+            let content_bounded = if raw_content.len() > MAX_GREP_LINE_BYTES {
+                &raw_content[..MAX_GREP_LINE_BYTES]
+            } else {
+                raw_content
+            };
+            let content_lossy = String::from_utf8_lossy(content_bounded);
+            matches.push(GrepMatch {
+                path: sanitize_grep_field(&path_lossy, None),
+                line_num,
+                content: sanitize_grep_field(&content_lossy, Some(MAX_GREP_LINE_BYTES)),
+            });
+        }
+    }
+    (matches, unique_raw_paths)
 }
 
 /// Parses `git grep -n -z` (or colon-delimited `git grep -n`) output into sanitized

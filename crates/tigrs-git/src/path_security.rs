@@ -2963,7 +2963,10 @@ fn verify_index_untr_extension_iterative(
         return Ok(());
     }
     let Some((ident_len, rest)) = decode_git_varint(data) else {
-        return Ok(());
+        return Err(
+            "Untrusted repository index UNTR extension contains malformed or overflowing identifier length varint"
+                .to_string(),
+        );
     };
     let Ok(ident_len) = usize::try_from(ident_len) else {
         return Ok(());
@@ -2983,7 +2986,10 @@ fn verify_index_untr_extension_iterative(
     };
     let rest = &rest[nul_pos + 1..];
     let Some((num_dir_blocks, mut cursor)) = decode_git_varint(rest) else {
-        return Ok(());
+        return Err(
+            "Untrusted repository index UNTR extension contains malformed or overflowing directory-block count varint"
+                .to_string(),
+        );
     };
     if num_dir_blocks == 0 {
         return Ok(());
@@ -3016,10 +3022,16 @@ fn verify_index_untr_extension_iterative(
             ));
         }
         let Some((num_untracked, r1)) = decode_git_varint(cursor) else {
-            return Ok(());
+            return Err(
+                "Untrusted repository index UNTR extension contains malformed or overflowing untracked-entry count varint"
+                    .to_string(),
+            );
         };
         let Some((num_dirs, r2)) = decode_git_varint(r1) else {
-            return Ok(());
+            return Err(
+                "Untrusted repository index UNTR extension contains malformed or overflowing subdirectory count varint"
+                    .to_string(),
+            );
         };
         let Some(name_nul) = r2.iter().position(|&b| b == 0) else {
             return Ok(());
@@ -3522,47 +3534,78 @@ fn verify_head_reflog_checkout_targets_nonblocking(
     Ok(())
 }
 
-/// Validates ref/refspec values configured under `branch.<name>.merge`, `remote.<name>.fetch`,
-/// and `remote.<name>.push` against `git_dir` and `common_dir` so `@{u}` / `@{push}` lookups
-/// cannot open FIFOs, devices, or unwalked `.git/` subdirs.
-fn verify_config_refspec_value_nonblocking(
-    raw_val: &str,
+fn trim_git_config_ws_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some(&b) = bytes.first() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c') {
+            bytes = &bytes[1..];
+        } else {
+            break;
+        }
+    }
+    while let Some(&b) = bytes.last() {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'\x0b' | b'\x0c') {
+            bytes = &bytes[..bytes.len() - 1];
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// Validates raw OS-byte ref/refspec values configured under `branch.<name>.merge`,
+/// `remote.<name>.fetch`, `remote.<name>.push`, or legacy `.git/remotes/*` `Pull:`/`Push:` lines
+/// against `git_dir` and `common_dir` so `@{u}` / `@{push}` lookups cannot open FIFOs, devices,
+/// or unwalked `.git/` subdirs.
+fn verify_config_refspec_bytes_nonblocking(
+    raw_val: &[u8],
     git_dir: &Path,
     common_dir: &Path,
 ) -> std::result::Result<(), String> {
-    let val = trim_git_config_ws(raw_val.split('\0').next().unwrap_or(raw_val));
+    let before_nul = raw_val.split(|&b| b == 0).next().unwrap_or(raw_val);
+    let val = trim_git_config_ws_bytes(before_nul);
     if val.is_empty() {
         return Ok(());
     }
-    for side in val.split(':') {
-        let side = side.trim_start_matches(['+', '^']);
+    let val_disp = String::from_utf8_lossy(val);
+    for side in val.split(|&b| b == b':') {
+        let mut side = side;
+        while let Some(&b) = side.first() {
+            if b == b'+' || b == b'^' {
+                side = &side[1..];
+            } else {
+                break;
+            }
+        }
         if side.is_empty() {
             continue;
         }
-        let has_wildcard = side.contains('*');
-        let before_star = side.split('*').next().unwrap_or(side);
+        let has_wildcard = side.contains(&b'*');
+        let before_star = side.split(|&b| b == b'*').next().unwrap_or(side);
         if has_wildcard {
-            if !before_star.starts_with("refs/") {
+            if !before_star.starts_with(b"refs/") {
                 // Reject root-level wildcards outside `refs/` (e.g. `*` or `h*`), which could
                 // match arbitrary paths under `.git/`. For non-`refs/` subdirectory wildcards
                 // (e.g. `hooks/*` or `hooks/x*`), walk the entire enclosing directory AND its
                 // corresponding `logs/` directory.
-                let Some((dir_prefix, _)) = before_star.rsplit_once('/') else {
+                let Some(last_slash) = before_star.iter().rposition(|&b| b == b'/') else {
                     return Err(format!(
-                        "Untrusted repository refspec '{val}' uses forbidden non-refs/ root wildcard"
+                        "Untrusted repository refspec '{val_disp}' uses forbidden non-refs/ root wildcard"
                     ));
                 };
+                let dir_prefix = &before_star[..last_slash];
                 if dir_prefix.is_empty()
-                    || dir_prefix.bytes().any(|b| b < 0x20 || b == 0x7f)
-                    || dir_prefix.starts_with('/')
-                    || dir_prefix.contains('\\')
-                    || dir_prefix.split('/').any(|seg| seg == "." || seg == "..")
+                    || dir_prefix.iter().any(|&b| b < 0x20 || b == 0x7f)
+                    || dir_prefix.starts_with(b"/")
+                    || dir_prefix.contains(&b'\\')
+                    || dir_prefix
+                        .split(|&b| b == b'/')
+                        .any(|seg| seg == b"." || seg == b"..")
                 {
                     return Err(format!(
-                        "Untrusted repository refspec '{val}' contains forbidden wildcard path prefix"
+                        "Untrusted repository refspec '{val_disp}' contains forbidden wildcard path prefix"
                     ));
                 }
-                let rel = raw_bytes_to_path_buf(dir_prefix.as_bytes());
+                let rel = raw_bytes_to_path_buf(dir_prefix);
                 for base in [common_dir, git_dir] {
                     for target_dir in [base.join(&rel), base.join("logs").join(&rel)] {
                         if is_forbidden_magic_include_path("", &target_dir) {
@@ -3594,25 +3637,41 @@ fn verify_config_refspec_value_nonblocking(
             }
             continue;
         }
-        let cleaned = before_star.trim_end_matches('/');
+        let mut cleaned = before_star;
+        while cleaned.last() == Some(&b'/') {
+            cleaned = &cleaned[..cleaned.len() - 1];
+        }
         if cleaned.is_empty() {
             continue;
         }
-        verify_symref_targets_nonblocking(vec![cleaned.as_bytes().to_vec()], git_dir, common_dir)?;
+        verify_symref_targets_nonblocking(vec![cleaned.to_vec()], git_dir, common_dir)?;
     }
     Ok(())
 }
 
-/// Validates legacy `.git/remotes/<name>` `Pull:` and `Push:` refspec lines under `base/remotes`
-/// so C Git `@{u}` / `@{push}` queries cannot redirect through legacy remote definitions to FIFOs.
+/// Validates Latin-1-encoded ref/refspec values stored in `ConfigSanitizationScanner::config_ref_targets`
+/// by decoding back to raw OS bytes before probing `git_dir` and `common_dir`.
+fn verify_config_refspec_value_nonblocking(
+    raw_latin1_val: &str,
+    git_dir: &Path,
+    common_dir: &Path,
+) -> std::result::Result<(), String> {
+    let raw_bytes = latin1_to_bytes(raw_latin1_val);
+    verify_config_refspec_bytes_nonblocking(&raw_bytes, git_dir, common_dir)
+}
+
+/// Validates legacy `.git/remotes/<name>` `Pull:` and `Push:` refspec lines under
+/// `remotes_parent/remotes` directly on raw bytes so C Git `@{u}` / `@{push}` queries cannot
+/// redirect through legacy remote definitions to FIFOs or trigger non-ASCII slicing panics.
 fn verify_legacy_remotes_dir_refspecs_nonblocking(
-    base: &Path,
+    remotes_parent: &Path,
+    git_dir: &Path,
     common_dir: &Path,
 ) -> std::result::Result<(), String> {
     use std::io::Read as _;
     const MAX_LEGACY_REMOTE_FILES: usize = 256;
 
-    let remotes_dir = base.join("remotes");
+    let remotes_dir = remotes_parent.join("remotes");
     match std::fs::symlink_metadata(&remotes_dir) {
         Ok(m)
             if m.is_dir()
@@ -3631,6 +3690,23 @@ fn verify_legacy_remotes_dir_refspecs_nonblocking(
                     .to_string(),
             );
         }
+        if is_forbidden_magic_include_path("", &dir) {
+            return Err(format!(
+                "Untrusted repository legacy remotes directory '{}' resolves through forbidden procfs/fd path",
+                dir.display()
+            ));
+        }
+        if let Ok(canon) = dir.canonicalize()
+            && ((canon.starts_with("/dev") && !canon.starts_with("/dev/shm"))
+                || canon.starts_with("/proc")
+                || canon.starts_with("/sys"))
+        {
+            return Err(format!(
+                "Untrusted repository legacy remotes directory '{}' resolves into forbidden device/procfs root '{}'",
+                dir.display(),
+                canon.display()
+            ));
+        }
         let entries = std::fs::read_dir(&dir).map_err(|e| {
             format!(
                 "Failed to read repository legacy remotes directory '{}': {e}",
@@ -3645,6 +3721,7 @@ fn verify_legacy_remotes_dir_refspecs_nonblocking(
                 )
             })?;
             let ep = entry.path();
+            verify_regular_git_metadata_file(&ep, Some(MAX_CONFIG_FILE_BYTES))?;
             let Ok(meta) = std::fs::metadata(&ep) else {
                 continue;
             };
@@ -3661,7 +3738,6 @@ fn verify_legacy_remotes_dir_refspecs_nonblocking(
                     "Untrusted repository legacy remotes/ directory exceeds maximum safe file count ({MAX_LEGACY_REMOTE_FILES})"
                 ));
             }
-            verify_regular_git_metadata_file(&ep, Some(MAX_CONFIG_FILE_BYTES))?;
             let Ok(file) = open_readonly_nonblocking(&ep) else {
                 continue;
             };
@@ -3679,19 +3755,18 @@ fn verify_legacy_remotes_dir_refspecs_nonblocking(
                     ep.display()
                 ));
             }
-            let text = bytes_to_latin1_raw(&raw);
-            for line in text.lines() {
-                let trimmed = trim_git_config_ws(line);
+            for line in raw.split(|&b| b == b'\n') {
+                let trimmed = trim_git_config_ws_bytes(line);
                 let refspec = if trimmed.len() >= 5
-                    && (trimmed[..5].eq_ignore_ascii_case("pull:")
-                        || trimmed[..5].eq_ignore_ascii_case("push:"))
+                    && (trimmed[..5].eq_ignore_ascii_case(b"pull:")
+                        || trimmed[..5].eq_ignore_ascii_case(b"push:"))
                 {
-                    Some(trim_git_config_ws(&trimmed[5..]))
+                    Some(trim_git_config_ws_bytes(&trimmed[5..]))
                 } else {
                     None
                 };
                 if let Some(spec) = refspec {
-                    verify_config_refspec_value_nonblocking(spec, base, common_dir)?;
+                    verify_config_refspec_bytes_nonblocking(spec, git_dir, common_dir)?;
                 }
             }
         }
@@ -3785,7 +3860,7 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
         verify_head_reflog_checkout_targets_nonblocking(git_dir, common_dir)
             .map_err(TigError::Security)?;
         for base in [common_dir, git_dir] {
-            verify_legacy_remotes_dir_refspecs_nonblocking(base, common_dir)
+            verify_legacy_remotes_dir_refspecs_nonblocking(base, git_dir, common_dir)
                 .map_err(TigError::Security)?;
         }
         let mut scanner = ConfigSanitizationScanner::default();
@@ -4096,7 +4171,7 @@ fn verify_git_refs_and_logs_for_dir_nonblocking(
             verify_git_tree_files_nonblocking(&sub_path, subdir, max_bytes, follow, None)?;
         }
     }
-    verify_legacy_remotes_dir_refspecs_nonblocking(base, common_dir)?;
+    verify_legacy_remotes_dir_refspecs_nonblocking(base, base, common_dir)?;
 
     if scan_worktrees {
         let wt_dir = base.join("worktrees");
@@ -4958,14 +5033,12 @@ fn verify_raw_index_entry_safety(
     Ok(())
 }
 
-/// Verifies that every unique matched path returned by `git grep --full-name` resolves safely
-/// within the repository's worktree root (blocking worktree-boundary leaks if a tracked directory
-/// was replaced by an escaping symlink).
-pub(crate) fn verify_grep_match_paths_in_worktree(
-    dir: &Path,
-    matches: &[crate::grep::GrepMatch],
-) -> Result<()> {
-    if matches.is_empty() {
+/// Verifies that every unique raw OS-byte matched path returned by `git grep --full-name -z`
+/// resolves safely within the repository's worktree root BEFORE UTF-8 lossy decoding or control
+/// character stripping (blocking worktree-boundary leaks even when a symlinked directory name
+/// contains ANSI escape sequences, control characters, or invalid UTF-8 bytes).
+pub(crate) fn verify_grep_raw_paths_in_worktree(dir: &Path, raw_paths: &[&[u8]]) -> Result<()> {
+    if raw_paths.is_empty() {
         return Ok(());
     }
     let mut sec_err = None;
@@ -4974,13 +5047,60 @@ pub(crate) fn verify_grep_match_paths_in_worktree(
         return Err(TigError::Security(msg));
     }
     let root = meta.repo_worktree_root.unwrap_or_else(|| dir.to_path_buf());
-    let mut checked: std::collections::HashSet<&str> = std::collections::HashSet::new();
-    for m in matches {
-        if checked.insert(m.path.as_str()) {
-            verify_worktree_path_safety(&root, &m.path)?;
-        }
+    for &raw_path in raw_paths {
+        let rel_pb = raw_bytes_to_path_buf(raw_path);
+        verify_worktree_os_path_safety(&root, rel_pb.as_os_str())?;
     }
     Ok(())
+}
+
+/// Verifies that a worktree-relative path stays inside the repository worktree (resolving
+/// relative to `cwd`, including when `cwd` is a subdirectory of the worktree) and does not
+/// resolve to a FIFO, socket, or device node before worktree-reading CLI commands (`git blame`
+/// with `commit_oid == None`).
+pub(crate) fn verify_worktree_file_nonblocking(
+    cwd: &Path,
+    rel_path: &RepoRelPath,
+) -> Result<WorktreeSafePath> {
+    let mut sec_err = None;
+    let meta = discover_git_metadata_dirs_with_watched(cwd, &mut sec_err);
+    if let Some(msg) = sec_err {
+        return Err(TigError::Security(msg));
+    }
+    let safe_path = if let Some(ref wt_root) = meta.repo_worktree_root
+        && let (Ok(wt_canon), Ok(cwd_canon)) = (wt_root.canonicalize(), cwd.canonicalize())
+        && let Ok(prefix) = cwd_canon.strip_prefix(&wt_canon)
+    {
+        if prefix.as_os_str().is_empty() {
+            rel_path.verify_in_worktree(wt_root)?
+        } else {
+            let effective_rel = prefix.join(rel_path.as_str());
+            verify_worktree_os_path_safety(wt_root, effective_rel.as_os_str())
+                .map(WorktreeSafePath)?
+        }
+    } else {
+        rel_path.verify_in_worktree(cwd)?
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        for meta in [
+            std::fs::symlink_metadata(safe_path.as_path()).ok(),
+            std::fs::metadata(safe_path.as_path()).ok(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let ft = meta.file_type();
+            if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
+                return Err(TigError::Security(format!(
+                    "Worktree path '{}' resolves to a special device or FIFO",
+                    rel_path.as_str()
+                )));
+            }
+        }
+    }
+    Ok(safe_path)
 }
 
 /// Validates root, ancestor, and (if `rel_path` is a directory) descendant `.gitignore` files
@@ -17611,6 +17731,315 @@ mod tests {
                 Err(TigError::Security(_))
             ),
             "R25 P2: run_git_grep must reject matched path traversing symlink outside worktree"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round26_p0_untr_varint_remotes_utf8_refspec_grep_and_blame_worktree() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mkfifo = |p: &Path| {
+            let status = Command::new("mkfifo").arg(p).status().expect("mkfifo");
+            assert!(status.success(), "mkfifo {} failed", p.display());
+        };
+        let wrap_ext_index = |sig: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut idx = Vec::new();
+            idx.extend_from_slice(b"DIRC");
+            idx.extend_from_slice(&2u32.to_be_bytes());
+            idx.extend_from_slice(&0u32.to_be_bytes());
+            idx.extend_from_slice(sig);
+            idx.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            idx.extend_from_slice(payload);
+            idx.extend_from_slice(&[0x11u8; 20]);
+            idx
+        };
+
+        // 1. R26 P0-1: Overflowing 10-byte varint in UNTR extension must FAIL CLOSED instead of
+        //    returning Ok(()) while gix-utils wraps it to 0 and enters deep recursion.
+        let r1 = temp.path().join("r26_untr_varint");
+        std::fs::create_dir_all(&r1).unwrap();
+        run_git(
+            &r1,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r1.join("a.txt"), "hello\n").unwrap();
+        run_git(&r1, &["add", "a.txt"]);
+        run_git(
+            &r1,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let overflow_varint_zero: [u8; 10] =
+            [0x80, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00];
+        let mut untr_overflow_ident = Vec::new();
+        untr_overflow_ident.extend_from_slice(&overflow_varint_zero); // ident_len wraps to 0 in gix
+        untr_overflow_ident.extend_from_slice(&[0u8; 36 + 36 + 4 + 40]); // fixed header
+        untr_overflow_ident.extend_from_slice(b".gitignore\0");
+        untr_overflow_ident.push(2); // num_dir_blocks = 2
+        untr_overflow_ident.extend_from_slice(&[0, 1, 0, 0, 0, 0]);
+        untr_overflow_ident.push(0); // trailing NUL
+        let idx_p0_1a = wrap_ext_index(b"UNTR", &untr_overflow_ident);
+        std::fs::write(r1.join(".git/index"), &idx_p0_1a).unwrap();
+        assert!(
+            verify_index_binary_nonblocking(&r1.join(".git/index"), false).is_err(),
+            "R26 P0-1a: UNTR overflowing ident_len varint must fail closed"
+        );
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&r1),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-1a: build_repo_config_sanitization must reject UNTR overflowing ident_len varint"
+        );
+
+        // Also test overflowing num_dir_blocks, num_untracked, and num_dirs varints.
+        let mut untr_overflow_num_dirs = Vec::new();
+        untr_overflow_num_dirs.push(0); // ident_len = 0
+        untr_overflow_num_dirs.extend_from_slice(&[0u8; 36 + 36 + 4 + 40]);
+        untr_overflow_num_dirs.extend_from_slice(b".gitignore\0");
+        untr_overflow_num_dirs.push(1); // num_dir_blocks = 1
+        untr_overflow_num_dirs.push(0); // num_untracked = 0
+        untr_overflow_num_dirs.extend_from_slice(&overflow_varint_zero); // num_dirs overflows
+        untr_overflow_num_dirs.push(0);
+        assert!(
+            verify_index_untr_extension_iterative(&untr_overflow_num_dirs, 20).is_err(),
+            "R26 P0-1b: UNTR overflowing num_dirs varint must fail closed"
+        );
+
+        // Positive check: valid UNTR extension with small varints must be accepted.
+        let mut valid_untr = Vec::new();
+        valid_untr.push(0); // ident_len = 0
+        valid_untr.extend_from_slice(&[0u8; 36 + 36 + 4 + 40]);
+        valid_untr.extend_from_slice(b".gitignore\0");
+        valid_untr.push(1); // num_dir_blocks = 1
+        valid_untr.extend_from_slice(&[0, 0, 0]); // num_untracked=0, num_dirs=0, name=""
+        valid_untr.push(0); // trailing NUL
+        assert!(
+            verify_index_untr_extension_iterative(&valid_untr, 20).is_ok(),
+            "R26 P0-1c: valid UNTR extension must be accepted"
+        );
+
+        // 2. R26 P0-2 & P0-3: Non-ASCII bytes in `.git/remotes/*` must NEVER panic, and
+        //    non-ASCII UTF-8 refspecs in `.git/remotes/*` AND `.git/config` must NOT double-encode
+        //    and miss FIFOs!
+        let r2 = temp.path().join("r26_remotes_utf8");
+        std::fs::create_dir_all(&r2).unwrap();
+        run_git(
+            &r2,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r2.join("a.txt"), "hello\n").unwrap();
+        run_git(&r2, &["add", "a.txt"]);
+        run_git(
+            &r2,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        // 2a. P0-2: Non-ASCII bytes straddling byte index 5 in `.git/remotes/x` must NOT panic.
+        std::fs::create_dir_all(r2.join(".git/remotes")).unwrap();
+        for payload in [
+            &b"\xff\xff\xff"[..],
+            &b"aaaa\xff"[..],
+            &b"Pull:\xff\xff\xff\n"[..],
+        ] {
+            std::fs::write(r2.join(".git/remotes/nonascii"), payload).unwrap();
+            let _ = crate::discovery::discover_repository(Some(&r2));
+            let _ = build_repo_config_sanitization(&r2);
+        }
+        std::fs::remove_file(r2.join(".git/remotes/nonascii")).unwrap();
+
+        // 2b. P0-3a: `.git/remotes/myrem` with `Pull: refs/heads/*:café/*` targeting FIFO `.git/café/trap`
+        std::fs::create_dir_all(r2.join(".git/café")).unwrap();
+        mkfifo(&r2.join(".git/café/trap"));
+        std::fs::write(
+            r2.join(".git/remotes/myrem"),
+            "URL: /tmp/x\nPull: refs/heads/*:café/*\n",
+        )
+        .unwrap();
+        assert!(
+            matches!(
+                crate::discovery::discover_repository(Some(&r2)),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-3a: legacy .git/remotes/* Pull: with UTF-8 dir 'café/*' must detect FIFO"
+        );
+        std::fs::remove_file(r2.join(".git/remotes/myrem")).unwrap();
+
+        // 2c. P0-3b: `.git/config` `[remote "origin"] fetch = refs/heads/*:café/*` targeting FIFO
+        let cfg2_orig = std::fs::read_to_string(r2.join(".git/config")).unwrap();
+        let cfg2_fetch = format!(
+            "{cfg2_orig}\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/trap\n[remote \"origin\"]\n\tfetch = refs/heads/*:café/*\n"
+        );
+        std::fs::write(r2.join(".git/config"), &cfg2_fetch).unwrap();
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&r2),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-3b: .git/config fetch refspec with UTF-8 'café/*' must detect FIFO"
+        );
+        assert!(
+            matches!(
+                verify_single_ref_spec_nonblocking(&r2.join(".git"), &r2.join(".git"), "main@{u}"),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-3b: verify_single_ref_spec_nonblocking must detect UTF-8 fetch refspec FIFO"
+        );
+
+        // 2d. P0-3c: `.git/config` `[branch "main"] merge = hooks/café` targeting FIFO `.git/hooks/café`
+        std::fs::remove_dir_all(r2.join(".git/café")).unwrap();
+        std::fs::create_dir_all(r2.join(".git/hooks")).unwrap();
+        mkfifo(&r2.join(".git/hooks/café"));
+        let cfg2_merge =
+            format!("{cfg2_orig}\n[branch \"main\"]\n\tremote = .\n\tmerge = hooks/café\n");
+        std::fs::write(r2.join(".git/config"), &cfg2_merge).unwrap();
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&r2),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-3c: .git/config merge refspec with UTF-8 'hooks/café' must detect FIFO"
+        );
+        assert!(
+            matches!(
+                verify_single_ref_spec_nonblocking(&r2.join(".git"), &r2.join(".git"), "main@{u}"),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-3c: verify_single_ref_spec_nonblocking must detect UTF-8 merge refspec FIFO"
+        );
+
+        // 3. R26 P0-4: `run_git_grep` must validate raw OS-byte paths BEFORE UTF-8 lossy decoding
+        //    and ANSI/control-char stripping, catching both `sub\x1b[31m/passwd` and `sub\xff/passwd`.
+        let ext_grep = temp.path().join("outside_grep_r26");
+        std::fs::create_dir_all(&ext_grep).unwrap();
+        std::fs::write(ext_grep.join("passwd"), "R26_GREP_ESCAPE_SECRET\n").unwrap();
+
+        for (label, raw_dir_bytes) in [
+            ("ansi_escape_dir", &b"sub\x1b[31m"[..]),
+            ("non_utf8_dir", &b"sub\xff"[..]),
+        ] {
+            let r_grep = temp.path().join(format!("r26_grep_{label}"));
+            let evil_sub = r_grep.join(std::ffi::OsStr::from_bytes(raw_dir_bytes));
+            std::fs::create_dir_all(&evil_sub).unwrap();
+            run_git(
+                &r_grep,
+                &["init", "--ref-format=files", "--initial-branch=main"],
+            );
+            std::fs::write(evil_sub.join("passwd"), "benign\n").unwrap();
+            run_git(&r_grep, &["add", "."]);
+            run_git(
+                &r_grep,
+                &[
+                    "-c",
+                    "user.name=Alice Developer",
+                    "-c",
+                    "user.email=alice@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ],
+            );
+            // Plant a decoy safe `sub/` directory so a post-sanitization check would falsely pass!
+            std::fs::create_dir_all(r_grep.join("sub")).unwrap();
+            std::fs::remove_dir_all(&evil_sub).unwrap();
+            std::os::unix::fs::symlink(&ext_grep, &evil_sub).unwrap();
+
+            assert!(
+                matches!(
+                    crate::grep::run_git_grep("R26_GREP_ESCAPE_SECRET", Some(&r_grep)),
+                    Err(TigError::Security(_))
+                ),
+                "R26 P0-4 ({label}): run_git_grep must reject symlink escape before path sanitization"
+            );
+        }
+
+        // 4. R26 P0-5: Public `compute_blame_via_cli` with `commit_oid == None` must reject
+        //    worktree directory symlinks escaping the repo AND FIFO worktree targets.
+        let ext_blame = temp.path().join("outside_blame_r26");
+        std::fs::create_dir_all(&ext_blame).unwrap();
+        std::fs::write(ext_blame.join("file.txt"), "R26_BLAME_ESCAPE_SECRET\n").unwrap();
+
+        let r_blame = temp.path().join("r26_blame_wt");
+        std::fs::create_dir_all(r_blame.join("sub")).unwrap();
+        run_git(
+            &r_blame,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r_blame.join("sub/file.txt"), "safe line\n").unwrap();
+        std::fs::write(r_blame.join("fifo_target.txt"), "safe fifo\n").unwrap();
+        std::fs::write(r_blame.join("normal.txt"), "normal line\n").unwrap();
+        run_git(&r_blame, &["add", "."]);
+        run_git(
+            &r_blame,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        // Positive check: blaming a normal worktree file with commit_oid == None succeeds.
+        assert!(
+            crate::blame::compute_blame_via_cli(Some(&r_blame), None, "normal.txt").is_ok(),
+            "R26 P0-5: normal worktree blame with commit_oid=None must succeed"
+        );
+
+        // Escaping dir symlink:
+        std::fs::remove_dir_all(r_blame.join("sub")).unwrap();
+        std::os::unix::fs::symlink(&ext_blame, r_blame.join("sub")).unwrap();
+        assert!(
+            matches!(
+                crate::blame::compute_blame_via_cli(Some(&r_blame), None, "sub/file.txt"),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-5a: compute_blame_via_cli(None) must reject escaping directory symlink"
+        );
+
+        // FIFO worktree target:
+        std::fs::remove_file(r_blame.join("fifo_target.txt")).unwrap();
+        mkfifo(&r_blame.join("fifo_target.txt"));
+        assert!(
+            matches!(
+                crate::blame::compute_blame_via_cli(Some(&r_blame), None, "fifo_target.txt"),
+                Err(TigError::Security(_))
+            ),
+            "R26 P0-5b: compute_blame_via_cli(None) must reject FIFO worktree target"
         );
     }
 }
