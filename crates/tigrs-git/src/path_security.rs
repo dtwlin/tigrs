@@ -3487,6 +3487,7 @@ fn verify_head_reflog_checkout_targets_nonblocking(
         dirs.push(common_dir.to_path_buf());
     }
     let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let sep_finder = memchr::memmem::Finder::new(SEP);
     for base in expand_with_precomposed_paths(&dirs) {
         let log_head = base.join("logs/HEAD");
         verify_regular_git_metadata_file(&log_head, Some(64 * 1024 * 1024))?;
@@ -3511,22 +3512,44 @@ fn verify_head_reflog_checkout_targets_nonblocking(
             // Inspect EVERY `\t` offset on the line so both `gix` (first `\t`) and C Git
             // (first `\t` after `<email> <ts> <tz>`, even when committer name/email contains `\t`)
             // have their `checkout: moving from <ref> to ...` target validated.
-            for (tab_pos, &b) in line.iter().enumerate() {
-                if b != b'\t' {
+            //
+            // Maintain a monotonically advancing `next_sep` index so each byte of `line` is
+            // scanned at most once by `sep_finder`, guaranteeing strict O(N) time even if a
+            // crafted 64 MiB line repeats `\tcheckout: moving from ` without ` to `.
+            let mut next_sep: Option<usize> = None;
+            for tab_pos in memchr::memchr_iter(b'\t', line) {
+                let msg = &line[tab_pos + 1..];
+                if !msg.starts_with(PREFIX) {
                     continue;
                 }
-                let msg = &line[tab_pos + 1..];
-                if let Some(after) = msg.strip_prefix(PREFIX)
-                    && let Some(end) = after.windows(SEP.len()).position(|w| w == SEP)
-                {
-                    let from_ref = &after[..end];
-                    if !from_ref.is_empty() && seen.insert(from_ref.to_vec()) {
-                        verify_symref_targets_nonblocking(
-                            vec![from_ref.to_vec()],
-                            git_dir,
-                            common_dir,
-                        )?;
-                    }
+                let after_start = tab_pos + 1 + PREFIX.len();
+                let sep_pos = match next_sep {
+                    Some(pos) if pos >= after_start => pos,
+                    _ => match sep_finder.find(&line[after_start..]) {
+                        Some(rel) => {
+                            let abs = after_start + rel;
+                            next_sep = Some(abs);
+                            abs
+                        }
+                        None => break,
+                    },
+                };
+                let from_ref = &line[after_start..sep_pos];
+                if from_ref.is_empty() {
+                    continue;
+                }
+                if from_ref.iter().any(|&b| b < 0x20 || b == 0x7f) {
+                    return Err(
+                        "Untrusted repository reflog checkout target contains forbidden control characters"
+                            .to_string(),
+                    );
+                }
+                if seen.insert(from_ref.to_vec()) {
+                    verify_symref_targets_nonblocking(
+                        vec![from_ref.to_vec()],
+                        git_dir,
+                        common_dir,
+                    )?;
                 }
             }
         }
@@ -18040,6 +18063,104 @@ mod tests {
                 Err(TigError::Security(_))
             ),
             "R26 P0-5b: compute_blame_via_cli(None) must reject FIFO worktree target"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round26_p1_reflog_multi_tab_linear_time() {
+        use std::process::Command;
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("r26_p1_reflog");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mkfifo = |p: &Path| {
+            let status = Command::new("mkfifo").arg(p).status().expect("mkfifo");
+            assert!(status.success(), "mkfifo {} failed", p.display());
+        };
+        run_git(
+            &repo,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(repo.join("a.txt"), "hi\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+
+        let git_dir = repo.join(".git");
+        let log_head = git_dir.join("logs/HEAD");
+
+        // 1. 4 MiB line repeating `\tcheckout: moving from ` 180,000 times with NO ` to `
+        //    must finish in O(N) time (< 1s, not hours).
+        let mut dos_no_sep = Vec::with_capacity(180_000 * 23 + 128);
+        dos_no_sep.extend_from_slice(
+            b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 Alice <alice@example.com> 1700000000 +0000",
+        );
+        for _ in 0..180_000 {
+            dos_no_sep.extend_from_slice(b"\tcheckout: moving from ");
+        }
+        dos_no_sep.push(b'\n');
+        std::fs::write(&log_head, &dos_no_sep).unwrap();
+        let t0 = std::time::Instant::now();
+        verify_head_reflog_checkout_targets_nonblocking(&git_dir, &git_dir).unwrap();
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "R26 P1-1a: 4 MiB repeated-tab reflog line without ' to ' must be O(N), took {:?}",
+            t0.elapsed()
+        );
+
+        // 2. 4 MiB line repeating `\tcheckout: moving from ` 180,000 times WITH trailing ` to main`
+        //    must fail closed cleanly in O(N) time without quadratic allocation.
+        let mut dos_trailing_sep = dos_no_sep;
+        dos_trailing_sep.pop(); // remove '\n'
+        dos_trailing_sep.extend_from_slice(b" to main\n");
+        std::fs::write(&log_head, &dos_trailing_sep).unwrap();
+        let t1 = std::time::Instant::now();
+        assert!(
+            verify_head_reflog_checkout_targets_nonblocking(&git_dir, &git_dir).is_err(),
+            "R26 P1-1b: repeated-tab reflog line with trailing ' to main' must fail closed"
+        );
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(1),
+            "R26 P1-1b: 4 MiB repeated-tab reflog line with trailing ' to ' must be O(N), took {:?}",
+            t1.elapsed()
+        );
+
+        // 3. Multi-tab line with two distinct `checkout: moving from <ref> to ...` segments must
+        //    still validate the second segment and catch a FIFO target.
+        std::fs::create_dir_all(git_dir.join("hooks")).unwrap();
+        mkfifo(&git_dir.join("hooks/r26_p1_fifo"));
+        std::fs::write(
+            &log_head,
+            b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 Alice\tcheckout: moving from safe to other <alice@example.com> 1700000000 +0000\tcheckout: moving from hooks/r26_p1_fifo to main\n",
+        )
+        .unwrap();
+        assert!(
+            verify_head_reflog_checkout_targets_nonblocking(&git_dir, &git_dir).is_err(),
+            "R26 P1-1c: second checkout segment on multi-tab reflog line must still catch FIFO"
         );
     }
 }
