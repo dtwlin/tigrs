@@ -731,6 +731,7 @@ pub fn compute_status_item_diff_cancellable(
             let mut cmd = crate::path_security::safe_git_command(work_dir);
             cmd.args([
                 "diff",
+                "-U3",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -771,6 +772,7 @@ pub fn compute_status_item_diff_cancellable(
             let mut cmd = crate::path_security::safe_git_command(work_dir);
             cmd.args([
                 "diff",
+                "-U3",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -990,6 +992,7 @@ pub fn compute_status_section_diff_cancellable(
             let staged = section == StatusSection::Staged;
             let mut args = vec![
                 "diff",
+                "-U3",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -1459,8 +1462,23 @@ fn parse_hunk_header(line: &str) -> Option<DiffHunk> {
     let old_part = parts.next()?;
     let new_part = parts.next()?.strip_prefix('+')?;
 
-    let (old_start, old_len) = parse_range(old_part)?;
-    let (new_start, new_len) = parse_range(new_part)?;
+    let (raw_old_start, old_len) = parse_range(old_part)?;
+    let (raw_new_start, new_len) = parse_range(new_part)?;
+    // Git anchors non-zero empty ranges (`len == 0`) to the line before the
+    // insertion/deletion point (`-5,0` after line 5). `patch::range` decrements
+    // `start` for `len == 0` to match `gix`'s convention, so convert non-zero
+    // anchors once here to prevent double-decrementing (`-5,0` -> `-4,0`),
+    // while keeping whole-file `0,0` unchanged for `stage.rs` add/delete checks.
+    let old_start = if old_len == 0 && raw_old_start > 0 {
+        raw_old_start.saturating_add(1)
+    } else {
+        raw_old_start
+    };
+    let new_start = if new_len == 0 && raw_new_start > 0 {
+        raw_new_start.saturating_add(1)
+    } else {
+        raw_new_start
+    };
 
     Some(DiffHunk {
         old_start,
@@ -2009,5 +2027,114 @@ index 1234567..0000000
                 .any(|i| i.path == "tracked_a.txt" && i.status_code == 'M'),
             "Expected tracked_a.txt in unstaged items, got: {unstaged_mm:?}"
         );
+    }
+
+    #[test]
+    fn test_parse_empty_range_hunk_roundtrips_without_double_decrement() {
+        // Pure insertion after line 5 (`@@ -5,0 +6 @@`) and pure deletion of line 6 (`@@ -6 +5,0 @@`)
+        let ins_diff = "\
+diff --git a/lines.txt b/lines.txt
+index 1111111..2222222 100644
+--- a/lines.txt
++++ b/lines.txt
+@@ -5,0 +6 @@
++inserted_after_5
+";
+        let files = parse_unified_diff(ins_diff, "lines.txt", &FileChangeStatus::Modified);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].hunks.len(), 1);
+        let ins_patch = crate::stage::synthesize_hunk_patch("lines.txt", &files[0].hunks[0]);
+        assert!(
+            ins_patch.contains("@@ -5,0 +6 @@"),
+            "parsed empty-range insertion hunk must not double-decrement `-5,0` to `-4,0`, got:\n{ins_patch}"
+        );
+
+        let del_diff = "\
+diff --git a/lines.txt b/lines.txt
+index 2222222..1111111 100644
+--- a/lines.txt
++++ b/lines.txt
+@@ -6 +5,0 @@
+-deleted_line_6
+";
+        let del_files = parse_unified_diff(del_diff, "lines.txt", &FileChangeStatus::Modified);
+        let del_patch = crate::stage::synthesize_hunk_patch("lines.txt", &del_files[0].hunks[0]);
+        assert!(
+            del_patch.contains("@@ -6 +5,0 @@"),
+            "parsed empty-range deletion hunk must not double-decrement `+5,0` to `+4,0`, got:\n{del_patch}"
+        );
+
+        // Whole-file addition (`@@ -0,0 +1,2 @@`) and deletion (`@@ -1,2 +0,0 @@`) must stay `0,0`.
+        let add_diff = "\
+diff --git a/new.txt b/new.txt
+new file mode 100644
+--- /dev/null
++++ b/new.txt
+@@ -0,0 +1,2 @@
++one
++two
+";
+        let add_files = parse_unified_diff(add_diff, "new.txt", &FileChangeStatus::Added);
+        let add_patch = crate::stage::synthesize_hunk_patch("new.txt", &add_files[0].hunks[0]);
+        assert!(
+            add_patch.contains("@@ -0,0 +1,2 @@") && add_patch.contains("--- /dev/null"),
+            "new file hunk must preserve -0,0 and /dev/null, got:\n{add_patch}"
+        );
+    }
+
+    #[test]
+    fn test_status_diff_pins_u3_context_despite_diff_context_zero() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        // Simulate a user having `diff.context = 0` configured.
+        run(&["config", "diff.context", "0"]);
+
+        let mut base = String::new();
+        let mut modified = String::new();
+        for i in 1..=12 {
+            use std::fmt::Write as _;
+            let _ = writeln!(base, "line {i}");
+            if i == 6 {
+                let _ = writeln!(modified, "line 6 modified");
+            } else {
+                let _ = writeln!(modified, "line {i}");
+            }
+        }
+        std::fs::write(path.join("sample.txt"), &base).unwrap();
+        run(&["add", "sample.txt"]);
+        run(&["commit", "-m", "initial"]);
+
+        std::fs::write(path.join("sample.txt"), &modified).unwrap();
+
+        let item = StatusItem::new('M', StatusSection::Unstaged, "sample.txt", None);
+        let cancel = tigrs_core::CancellationToken::none();
+        let diff =
+            compute_status_item_diff_cancellable(path, &item, &cancel).expect("load unstaged diff");
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].hunks.len(), 1);
+        assert_eq!(
+            diff.files[0].hunks[0].old_len, 7,
+            "subprocess git diff must pin -U3 context (3 above + 1 changed + 3 below = 7)"
+        );
+
+        let sec_diff =
+            compute_status_section_diff_cancellable(path, StatusSection::Unstaged, &[], &cancel)
+                .expect("load section diff");
+        assert_eq!(sec_diff.files[0].hunks[0].old_len, 7);
     }
 }

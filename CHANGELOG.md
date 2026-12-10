@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - **CLI & Piped Mode (`tigrs-cli`)**: Handle `BrokenPipe` cleanly in `tigrs version`, avoid entering piped mode when an explicit subcommand such as `tigrs log` is invoked with redirected stdin, route piped stdin to `PagerView` with lossy UTF-8 decoding and oversized-line draining instead of silent truncation, apply `performance.memory_profile` to `GitEngine` at startup, and return a non-zero exit code when the background revwalk reports an error.
 - **Diff Cancellation (`tigrs-git`)**: Propagate `TigError::Cancelled` instead of swallowing `Interrupted` during unified hunk collection or mapping tree-diff cancellation to `TigError::Git`, preventing partial/0-hunk diffs from being cached.
+- **Status Diff & Hunk Patching (`tigrs-git`)**: Pin `-U3` on subprocess `git diff` commands and normalize non-zero empty-range hunk anchors once during parsing so hunk patching cannot double-decrement (`-5,0` → `-4,0`).
 
 ## [0.2.0] - 2026-11-28
 
