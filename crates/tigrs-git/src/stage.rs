@@ -35,17 +35,21 @@ pub fn stage_file_os(
         None
     };
 
+    // Build the hardened command FIRST so `ConfigSanitizationScanner` runs all non-blocking
+    // FIFO/device/procfs guards before any in-process `gix` open or subprocess spawn.
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+
     // Never pass a submodule / embedded-gitlink directory to `git add`, because Git's
     // `ce_match_stat_basic` -> `is_submodule_modified()` unconditionally spawns child
     // `git status` inside the submodule even when `diff.ignoreSubmodules=all` is set.
     // Stage valid gitlink HEAD updates directly via `git update-index --cacheinfo`.
     let target_full = work_dir.join(clean_path.as_path());
-    if clean_old.is_none()
-        && target_full
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_dir())
+    if target_full
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
         && target_full.join(".git").symlink_metadata().is_ok()
     {
+        crate::path_security::verify_nested_git_nonblocking(&target_full)?;
         let sub_repo = gix::open_opts(
             &target_full,
             crate::discovery::isolated_hardened_open_options(),
@@ -62,7 +66,6 @@ pub fn stage_file_os(
                 clean_path.as_path().display()
             ))
         })?;
-        let mut cmd = crate::path_security::safe_git_command(work_dir)?;
         cmd.args([
             "update-index",
             "--add",
@@ -78,10 +81,42 @@ pub fn stage_file_os(
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(TigError::Git(format!("git update-index failed: {stderr}")));
         }
+        if let Some(ref old) = clean_old
+            && work_dir.join(old.as_path()).symlink_metadata().is_err()
+        {
+            let mut rm_cmd = crate::path_security::safe_git_command(work_dir)?;
+            rm_cmd
+                .args(["update-index", "--force-remove", "--"])
+                .arg(old.as_os_str());
+            let rm_out = rm_cmd.output().map_err(|err| {
+                TigError::Git(format!(
+                    "Failed to execute git update-index --force-remove: {err}"
+                ))
+            })?;
+            if !rm_out.status.success() {
+                let stderr = String::from_utf8_lossy(&rm_out.stderr);
+                return Err(TigError::Git(format!(
+                    "git update-index --force-remove failed: {stderr}"
+                )));
+            }
+        }
         return Ok(());
     }
 
-    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    if let Some(ref old) = clean_old {
+        let old_full = work_dir.join(old.as_path());
+        if old_full
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_dir())
+            && old_full.join(".git").symlink_metadata().is_ok()
+        {
+            return Err(TigError::Security(format!(
+                "Refusing to pass nested repository '{}' as rename source to git add",
+                old.as_path().display()
+            )));
+        }
+    }
+
     cmd.args(["add", "-A", "--"]).arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {
         cmd.arg(old.as_os_str());

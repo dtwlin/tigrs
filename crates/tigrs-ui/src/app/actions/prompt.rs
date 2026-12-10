@@ -33,7 +33,10 @@ pub fn handle_run_command_action(app: &mut AppState, cmd: &Arc<RunCommand>) -> F
     let ctx = app.macro_context();
     if MacroContext::has_prompt_token(&cmd.command) {
         let labels = MacroContext::extract_prompt_labels(&cmd.command);
-        let first_label = labels.first().cloned().unwrap_or_default();
+        let first_label = labels
+            .first()
+            .map(|l| tigrs_core::strip_control_chars(l).into_owned())
+            .unwrap_or_default();
         app.prompt = Some(PromptState::new(PromptKind::InteractiveMacro {
             label: if first_label.is_empty() {
                 ": ".to_string()
