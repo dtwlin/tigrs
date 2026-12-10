@@ -363,9 +363,17 @@ pub(crate) fn scan_status_gix(
     // every tree object in `HEAD^{tree}` (~220 MB RSS and ~180 ms on a Linux kernel worktree).
     let is_clean_index = index_matches_head_tree(&index, head_tree_id);
 
+    let map_status_err = |context: &str, err: String| -> TigError {
+        if err.contains("Security error:") {
+            TigError::Security(err)
+        } else {
+            TigError::Git(format!("{context}: {err}"))
+        }
+    };
+
     let platform = repo
         .status(gix::progress::Discard)
-        .map_err(|err| TigError::Git(format!("Failed to initialize gix status: {err}")))?
+        .map_err(|err| map_status_err("Failed to initialize gix status", err.to_string()))?
         .index(gix::worktree::IndexPersistedOrInMemory::Persisted(index))
         .index_worktree_submodules(gix::status::Submodule::Given {
             ignore: gix::submodule::config::Ignore::Dirty,
@@ -383,14 +391,15 @@ pub(crate) fn scan_status_gix(
         let iter = platform
             .into_index_worktree_iter(Vec::<gix::bstr::BString>::new())
             .map_err(|err| {
-                TigError::Git(format!(
-                    "Failed to run gix status into_index_worktree_iter: {err}"
-                ))
+                map_status_err(
+                    "Failed to run gix status into_index_worktree_iter",
+                    err.to_string(),
+                )
             })?;
         for item in iter {
             cancel.check_cancelled()?;
             let item =
-                item.map_err(|err| TigError::Git(format!("Error reading status item: {err}")))?;
+                item.map_err(|err| map_status_err("Error reading status item", err.to_string()))?;
             record_index_worktree_item(&item, &mut unstaged, &mut untracked, &mut unmerged);
         }
         return Ok((staged, unstaged, untracked, unmerged));
@@ -398,12 +407,12 @@ pub(crate) fn scan_status_gix(
 
     let iter = platform
         .into_iter(Vec::<gix::bstr::BString>::new())
-        .map_err(|err| TigError::Git(format!("Failed to run gix status into_iter: {err}")))?;
+        .map_err(|err| map_status_err("Failed to run gix status into_iter", err.to_string()))?;
 
     for item in iter {
         cancel.check_cancelled()?;
         let item =
-            item.map_err(|err| TigError::Git(format!("Error reading status item: {err}")))?;
+            item.map_err(|err| map_status_err("Error reading status item", err.to_string()))?;
         match item {
             gix::status::Item::TreeIndex(change) => {
                 let (status_code, old_path) = match &change {
