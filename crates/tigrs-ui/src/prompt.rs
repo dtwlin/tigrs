@@ -765,13 +765,15 @@ impl PromptState {
             return PromptResult::None;
         }
 
-        // Handle confirmation prompts separately: only Y/N/Enter/Esc
+        // Handle confirmation prompts separately: only Y/N/Enter/Esc (never Ctrl/Alt chords)
         if matches!(self.kind, PromptKind::Confirm { .. }) {
+            let no_ctrl_alt = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
             return match key.code {
-                KeyCode::Char('y' | 'Y') => PromptResult::Confirm(true),
-                KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => {
-                    PromptResult::Confirm(false)
-                }
+                KeyCode::Char('y' | 'Y') if no_ctrl_alt => PromptResult::Confirm(true),
+                KeyCode::Char('n' | 'N') if no_ctrl_alt => PromptResult::Confirm(false),
+                KeyCode::Enter | KeyCode::Esc => PromptResult::Confirm(false),
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     PromptResult::Confirm(false)
                 }
@@ -1375,5 +1377,32 @@ mod tests {
         } else {
             panic!("expected OptionMenu");
         }
+    }
+
+    #[test]
+    fn test_confirm_prompt_ignores_ctrl_and_alt_y_n() {
+        let cmd = crate::keymap::RunCommand {
+            flags: crate::keymap::RunFlags::CONFIRM,
+            command: "echo hi".to_string(),
+        };
+        let mut prompt = PromptState::new(PromptKind::Confirm {
+            message: "Run?".to_string(),
+            expanded_command: "echo hi".to_string(),
+            run_command: std::sync::Arc::new(cmd),
+        });
+        let mut hist = HistoryManager::new(10);
+
+        let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
+        let alt_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
+        let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
+        assert_eq!(prompt.handle_key(&ctrl_y, &mut hist), PromptResult::None);
+        assert_eq!(prompt.handle_key(&alt_y, &mut hist), PromptResult::None);
+        assert_eq!(prompt.handle_key(&ctrl_n, &mut hist), PromptResult::None);
+
+        let plain_y = key(KeyCode::Char('y'));
+        assert_eq!(
+            prompt.handle_key(&plain_y, &mut hist),
+            PromptResult::Confirm(true)
+        );
     }
 }

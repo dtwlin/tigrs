@@ -28,6 +28,36 @@ pub struct DiffViewLine {
 
 type CachedBlobMap = std::collections::HashMap<ObjectId, std::sync::Arc<[std::sync::Arc<str>]>>;
 
+/// Tracks whether `DiffView::folded_files` still reflects the automatic defaults for
+/// a given `diff_collapse_generated` setting or has been explicitly customized by the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FoldPolicy {
+    /// Automatic generated-file folding computed with `collapse_generated`.
+    Auto { collapse_generated: bool },
+    /// Explicitly modified by user fold/unfold actions (`za`, `zM`, `zR`, `Enter`).
+    Custom { collapse_generated: bool },
+}
+
+impl FoldPolicy {
+    const fn collapse_generated(self) -> bool {
+        match self {
+            Self::Auto { collapse_generated } | Self::Custom { collapse_generated } => {
+                collapse_generated
+            }
+        }
+    }
+
+    const fn is_custom(self) -> bool {
+        matches!(self, Self::Custom { .. })
+    }
+
+    fn mark_custom(&mut self) {
+        *self = Self::Custom {
+            collapse_generated: self.collapse_generated(),
+        };
+    }
+}
+
 /// Full-screen scrollable diff view displaying commit metadata and patch.
 #[derive(Debug, Clone)]
 pub struct DiffView {
@@ -47,6 +77,8 @@ pub struct DiffView {
     is_external_formatter: bool,
     /// Set of 0-based file indices that are currently folded/collapsed (`za`, `zM`, `zR`).
     folded_files: std::collections::BTreeSet<usize>,
+    /// Whether `folded_files` reflects defaults or explicit user customization.
+    fold_policy: FoldPolicy,
     /// Per-hunk extra context line overrides keyed by `(file_idx, hunk_idx)` (`+`/`=`/`_`).
     hunk_extra_context: std::collections::BTreeMap<(usize, usize), usize>,
     /// Cached blob lines read via `blob_provider` so narrow-terminal unified fallback
@@ -140,6 +172,9 @@ impl DiffView {
             status_item,
             is_external_formatter,
             folded_files,
+            fold_policy: FoldPolicy::Auto {
+                collapse_generated: options.diff_collapse_generated,
+            },
             hunk_extra_context: std::collections::BTreeMap::new(),
             cached_blobs: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
@@ -148,11 +183,18 @@ impl DiffView {
         }
     }
 
-    /// Returns true if any per-file folds or per-hunk context expansions are active.
+    /// Returns true if the user has customized per-file folds or per-hunk context expansions.
     #[inline]
     #[must_use]
     pub fn has_custom_fold_or_hunk_state(&self) -> bool {
-        !self.folded_files.is_empty() || !self.hunk_extra_context.is_empty()
+        self.fold_policy.is_custom() || !self.hunk_extra_context.is_empty()
+    }
+
+    /// Returns the `diff_collapse_generated` value last synchronized with this view's folds.
+    #[inline]
+    #[must_use]
+    pub fn last_collapse_generated(&self) -> bool {
+        self.fold_policy.collapse_generated()
     }
 
     /// Returns a reference to the shared `Arc<CommitDiff>`.
@@ -211,6 +253,9 @@ impl DiffView {
                 status_item,
                 is_external_formatter: true,
                 folded_files: std::collections::BTreeSet::new(),
+                fold_policy: FoldPolicy::Auto {
+                    collapse_generated: options.diff_collapse_generated,
+                },
                 hunk_extra_context: std::collections::BTreeMap::new(),
                 cached_blobs,
                 show_file_details: false,
@@ -240,6 +285,9 @@ impl DiffView {
             status_item,
             is_external_formatter: false,
             folded_files,
+            fold_policy: FoldPolicy::Auto {
+                collapse_generated: options.diff_collapse_generated,
+            },
             hunk_extra_context: std::collections::BTreeMap::new(),
             cached_blobs,
             show_file_details: false,
@@ -336,15 +384,22 @@ impl DiffView {
             status_item,
             is_external_formatter,
             folded_files,
+            fold_policy: FoldPolicy::Auto {
+                collapse_generated: options.diff_collapse_generated,
+            },
             hunk_extra_context: std::collections::BTreeMap::new(),
             cached_blobs,
             show_file_details: false,
         }
     }
 
-    /// Synchronizes `folded_files` with default generated-file folds for `options`.
+    /// Synchronizes `folded_files` with default generated-file folds for `options`,
+    /// resetting `fold_policy` back to automatic defaults.
     pub fn sync_default_folds(&mut self, options: &ViewOptions) {
         self.folded_files = crate::diff::layout::default_folded_files(&self.diff, options);
+        self.fold_policy = FoldPolicy::Auto {
+            collapse_generated: options.diff_collapse_generated,
+        };
     }
 
     /// Replaces the current `DiffDocument` with a prebuilt `new_document`, preserving
@@ -377,6 +432,16 @@ impl DiffView {
         blob_provider: Option<crate::diff::BlobLineProvider>,
     ) {
         let caps = TerminalCapabilities::detect();
+        self.refresh_with_caps(options, &caps, blob_provider);
+    }
+
+    /// Refreshes the diff document using explicit terminal capabilities `caps`.
+    pub fn refresh_with_caps(
+        &mut self,
+        options: &ViewOptions,
+        caps: &TerminalCapabilities,
+        blob_provider: Option<crate::diff::BlobLineProvider>,
+    ) {
         let cached_blobs = std::sync::Arc::clone(&self.cached_blobs);
         let caching_provider =
             |oid: ObjectId| Self::lookup_or_cache_blob(&cached_blobs, blob_provider?, oid);
@@ -385,7 +450,7 @@ impl DiffView {
         let (new_document, is_external_formatter) = Self::build_documents_with_state(
             &self.diff,
             options,
-            &caps,
+            caps,
             provider_ref,
             &self.folded_files,
             &self.hunk_extra_context,
@@ -496,6 +561,7 @@ impl DiffView {
             self.folded_files.insert(f_idx);
             true
         };
+        self.fold_policy.mark_custom();
         self.refresh(options, blob_provider);
         if let Some(&header_row) = self.document.file_indices.get(f_idx) {
             // If we just folded the file while cursor was inside its body, snap cursor to its header
@@ -526,6 +592,7 @@ impl DiffView {
             .flatten()
             .map(|i| i as usize);
         self.folded_files = (0..self.diff.files.len()).collect();
+        self.fold_policy.mark_custom();
         self.refresh(options, blob_provider);
         if let Some(f_idx) = cur_f
             && let Some(&header_row) = self.document.file_indices.get(f_idx)
@@ -547,6 +614,7 @@ impl DiffView {
         visible_height: usize,
     ) -> String {
         self.folded_files.clear();
+        self.fold_policy.mark_custom();
         self.refresh(options, blob_provider);
         self.adjust_scroll(visible_height);
         format!("Unfolded all {} files", self.diff.files.len())
@@ -643,6 +711,7 @@ impl DiffView {
                     .flatten()? as usize;
                 let path = self.diff.files.get(f_idx)?.path.clone();
                 if self.folded_files.remove(&f_idx) {
+                    self.fold_policy.mark_custom();
                     self.refresh(options, blob_provider);
                 }
                 if let Some(&target_row) = self.document.file_indices.get(f_idx) {

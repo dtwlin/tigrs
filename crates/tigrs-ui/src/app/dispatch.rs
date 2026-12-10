@@ -26,8 +26,7 @@ pub fn open_blame(
     };
 
     if let Some(cached) = engine.get_cached_blame(commit_id, path) {
-        let mut bv = BlameView::from_result((*cached).clone());
-        bv.refresh_highlighting(&app.options);
+        let mut bv = BlameView::from_result_with_options((*cached).clone(), &app.options);
         bv.set_cursor(cursor, visible_height);
         app.views.blame_view = Some(bv);
         app.push_view(ViewKind::Blame);
@@ -37,8 +36,7 @@ pub fn open_blame(
     if app.blame_task.has_sender() {
         match engine.read_blob_at_commit_path(commit_id, path) {
             Ok(blob) => {
-                let mut bv = BlameView::from_blob(commit_id, blob);
-                bv.refresh_highlighting(&app.options);
+                let mut bv = BlameView::from_blob_with_options(commit_id, &blob, &app.options);
                 bv.set_cursor(cursor, visible_height);
                 app.views.blame_view = Some(bv);
                 app.push_view(ViewKind::Blame);
@@ -78,8 +76,7 @@ pub fn open_blame(
 
     match engine.blame_file(commit_id, path) {
         Ok(res) => {
-            let mut bv = BlameView::from_result(res);
-            bv.refresh_highlighting(&app.options);
+            let mut bv = BlameView::from_result_with_options(res, &app.options);
             bv.set_cursor(cursor, visible_height);
             app.views.blame_view = Some(bv);
             app.push_view(ViewKind::Blame);

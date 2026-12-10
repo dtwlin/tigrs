@@ -5855,7 +5855,7 @@ fn test_create_diff_view_honors_diff_collapse_generated_false() {
     app.options.diff_collapse_generated = false;
     let view = app.create_diff_view(diff);
     assert!(
-        !view.has_custom_fold_or_hunk_state(),
+        !view.is_file_folded(1) && !view.has_custom_fold_or_hunk_state(),
         "from_arc_and_document must honor diff_collapse_generated=false instead of hardcoding ViewOptions::default()"
     );
 }
@@ -5940,5 +5940,195 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
             .highlight_pass_count(),
         0,
         "on_blame_result must perform 0 highlighting passes when syntax_highlighting=false"
+    );
+}
+
+#[test]
+fn test_reset_all_preserves_cli_read_only_override_and_capabilities() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let st = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git init");
+    assert!(st.success());
+
+    let engine = GitEngine::open(Some(dir.path())).expect("open engine");
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    app.caps = crate::TerminalCapabilities {
+        supports_unicode_box: false,
+        ..Default::default()
+    };
+    app.cli_read_only_override = Some(true);
+    app.options.read_only = true;
+    app.sync_read_only_state();
+    assert!(app.is_read_only());
+    assert!(app.engine.as_ref().unwrap().is_read_only());
+
+    app.apply_menu_action(crate::options::MenuAction::ResetAll);
+    assert!(
+        app.is_read_only(),
+        "MenuAction::ResetAll must never disarm --read-only CLI override"
+    );
+    assert!(
+        app.engine.as_ref().unwrap().is_read_only(),
+        "GitEngine read-only flag must remain locked after ResetAll"
+    );
+    assert_eq!(
+        app.options.line_graphics,
+        crate::options::LineGraphics::Ascii,
+        "ResetAll must re-apply terminal capability clamps"
+    );
+}
+
+#[test]
+fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and_updates_debounce()
+{
+    let sha1 = ObjectId::from_bytes_or_panic(&[0x44; 20]);
+    let diff = tigrs_git::CommitDiff {
+        is_shallow: false,
+        commit_id: sha1,
+        parent_ids: vec![],
+        author_name: Arc::from("Alice Developer"),
+        author_email: Arc::from("alice@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Alice Developer"),
+        committer_email: Arc::from("alice@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("Generated fold lifecycle"),
+        body: None,
+        files: vec![
+            tigrs_git::FileDiff {
+                path: ".gitattributes".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                old_id: None,
+                new_id: Some(sha1),
+                old_mode: None,
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 1,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    func_context: None,
+                    lines: vec![tigrs_git::HunkLine {
+                        kind: tigrs_git::DiffLineKind::Add,
+                        content: "gen.pb.rs linguist-generated=true".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                }],
+            },
+            tigrs_git::FileDiff {
+                path: "gen.pb.rs".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                old_id: None,
+                new_id: Some(sha1),
+                old_mode: None,
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 1,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    func_context: None,
+                    lines: vec![tigrs_git::HunkLine {
+                        kind: tigrs_git::DiffLineKind::Add,
+                        content: "pub const GEN: u32 = 1;".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                }],
+            },
+        ],
+        stats: tigrs_git::DiffSummaryStats {
+            files_changed: 2,
+            insertions: 2,
+            deletions: 0,
+        },
+    };
+
+    let mut app = AppState::with_engine_and_config(None, None);
+    app.options.diff_collapse_generated = true;
+    let dv = app.create_diff_view(diff.clone());
+    assert!(dv.is_file_folded(1), "gen.pb.rs should start folded");
+    assert!(!dv.has_custom_fold_or_hunk_state());
+    app.views.diff_view = Some(dv);
+    app.push_view(ViewKind::Diff);
+
+    // 1. Toggling diff_collapse_generated true -> false must unfold gen.pb.rs.
+    app.options.diff_collapse_generated = false;
+    app.refresh_diff_view();
+    assert!(
+        !app.views.diff_view.as_ref().unwrap().is_file_folded(1),
+        "toggling diff_collapse_generated false must unfold generated file"
+    );
+
+    // 2. Toggle back true -> folds again; then manually unfold (`zR`), then toggle an
+    //    unrelated option (`word_diff`) -> manual unfold must NOT be undone!
+    app.options.diff_collapse_generated = true;
+    app.refresh_diff_view();
+    assert!(app.views.diff_view.as_ref().unwrap().is_file_folded(1));
+    let opts = app.options.clone();
+    app.views
+        .diff_view
+        .as_mut()
+        .unwrap()
+        .unfold_all_files(&opts, None, 20);
+    assert!(!app.views.diff_view.as_ref().unwrap().is_file_folded(1));
+    app.options.word_diff = !app.options.word_diff;
+    app.refresh_diff_view();
+    assert!(
+        !app.views.diff_view.as_ref().unwrap().is_file_folded(1),
+        "unrelated diff option toggle must preserve user's manual unfold"
+    );
+
+    // 3. Armed pending_diff_target must have its req_id updated by refresh_diff_view()
+    //    AND changes_warmup_cancel must be cancelled.
+    let warmup_tok = app.cancels.reset_changes_warmup();
+    let old_req = app.diff_task.active_request_id;
+    app.pending_diff_target = Some((
+        DiffRequestTarget::Commit(sha1),
+        std::time::Instant::now() + std::time::Duration::from_secs(1),
+        old_req,
+    ));
+    app.refresh_diff_view();
+    assert!(warmup_tok.is_cancelled());
+    let (_, _, updated_req) = app.pending_diff_target.as_ref().unwrap();
+    assert_eq!(
+        *updated_req, app.diff_task.active_request_id,
+        "refresh_diff_view must update pending_diff_target req_id to match active_request_id"
+    );
+
+    // 4. on_diff_result must NOT insert a Changes response with a stale render_key into changes_diff_cache.
+    let stale_opts = ViewOptions {
+        word_diff: !app.options.word_diff,
+        ..app.options.clone()
+    };
+    let stale_key = crate::diff::DiffRenderKey::from_options(&stale_opts, app.caps.color_profile);
+    let stale_view = DiffView::new_with_options(diff.clone(), &stale_opts, None);
+    let _ = on_diff_result(
+        &mut app,
+        DiffWorkerResponse {
+            request_id: 9999,
+            target: DiffRequestTarget::Changes(crate::view::ChangesKind::Unstaged),
+            generation: 0,
+            render_key: Some(stale_key),
+            result: Ok(Arc::new(diff)),
+            precomputed_view: Some(stale_view),
+            is_prefetch: true,
+        },
+    );
+    assert!(
+        !app.changes_diff_cache
+            .contains_key(&(crate::view::ChangesKind::Unstaged, 0)),
+        "stale render_key Changes response must never poison changes_diff_cache"
     );
 }

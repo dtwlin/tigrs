@@ -343,6 +343,12 @@ impl AppState {
         use crate::options::MenuAction;
 
         let (msg, effect) = self.options.apply_menu_action(action);
+        if matches!(action, MenuAction::ResetAll) {
+            self.options = std::mem::take(&mut self.options).with_capabilities(&self.caps);
+            if let Some(ro_override) = self.cli_read_only_override {
+                self.options.read_only = ro_override;
+            }
+        }
         self.sync_read_only_state();
         if matches!(action, MenuAction::ResetAll) {
             self.apply_changes_rows();
@@ -564,12 +570,20 @@ impl AppState {
         self.changes_diff_cache.clear();
         self.diff_task.cancel_in_flight();
         self.cancels.cancel_prefetch();
+        self.cancels.changes_warmup_cancel.cancel();
+        if let Some((_, _, ref mut req_id)) = self.pending_diff_target {
+            *req_id = self.diff_task.active_request_id;
+        }
         if let Some(mut diff_view) = self.views.diff_view.take() {
             let fallback_path = diff_view.worktree_fallback_path();
+            if diff_view.last_collapse_generated() != self.options.diff_collapse_generated {
+                diff_view.sync_default_folds(&self.options);
+            }
             if diff_view.has_custom_fold_or_hunk_state() {
                 let options = self.options.clone();
+                let caps = self.caps.clone();
                 self.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-                    diff_view.refresh(&options, provider);
+                    diff_view.refresh_with_caps(&options, &caps, provider);
                 });
                 self.views.diff_view = Some(diff_view);
                 return;
@@ -1242,6 +1256,14 @@ fn process_ui_event(
             }
         };
         let res = guard.execute_command(shell_cmd);
+        if res.is_ok() && run_cmd.flags.contains(RunFlags::EXIT) {
+            // Disarm before dropping so we don't flash back into the alt-screen
+            // or run a synchronous status scan right before exiting.
+            guard.disarm();
+            drop(guard);
+            cancel_source.cancel();
+            return Flow::Quit;
+        }
         let _ = guard.reclaim();
         drop(guard);
         after_handover(tty, signals, (width, height));
@@ -1273,10 +1295,6 @@ fn process_ui_event(
                 if !status.success() {
                     app.status_message = Some(format!("Command exited with {status}"));
                 }
-                if run_cmd.flags.contains(RunFlags::EXIT) {
-                    cancel_source.cancel();
-                    return Flow::Quit;
-                }
             }
             Err(err) => {
                 app.status_message = Some(format!("Command error: {err}"));
@@ -1298,8 +1316,7 @@ fn process_ui_event(
             }
         };
 
-        let mut cmd = std::process::Command::new("sh");
-        cmd.arg("-c").arg(&inv.command_line);
+        let mut cmd = commands::build_shell_command(&inv.command_line);
         if let Some(ref eng) = app.engine {
             let work_dir = eng.work_dir();
             cmd.current_dir(work_dir);
@@ -1410,8 +1427,7 @@ fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
             if let (Some((commit_id, path, cursor)), Some(eng)) = (blame_info, &app.engine)
                 && let Ok(res) = eng.blame_file(commit_id, &path)
             {
-                let mut bv = BlameView::from_result(res);
-                bv.refresh_highlighting(&app.options);
+                let mut bv = BlameView::from_result_with_options(res, &app.options);
                 bv.set_cursor(cursor, visible);
                 app.views.blame_view = Some(bv);
             }
@@ -2162,6 +2178,7 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
         return false;
     }
 
+    let current_key = app.current_diff_render_key();
     match &resp.target {
         DiffRequestTarget::Commit(commit_id) => {
             if let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view)
@@ -2179,7 +2196,9 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
             }
         }
         DiffRequestTarget::Changes(kind) => {
-            if let (Ok(diff_data), Some(view)) = (&resp.result, &resp.precomputed_view) {
+            if let (Ok(diff_data), Some(view)) = (&resp.result, &resp.precomputed_view)
+                && resp.render_key.as_ref() == Some(&current_key)
+            {
                 app.changes_diff_cache.insert(
                     (*kind, resp.generation),
                     (Arc::clone(diff_data), view.clone()),
@@ -2202,7 +2221,6 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
     {
         return false;
     }
-    let current_key = app.current_diff_render_key();
     if let Some(view) = resp.precomputed_view
         && resp.render_key.as_ref() == Some(&current_key)
     {
@@ -2580,6 +2598,11 @@ fn handle_event_impl(
                     }
                     PromptResult::SaveConfig { path, minimal } => {
                         app.save_config_to_toml(path.as_deref(), minimal);
+                        if let Some(ref mut p) = app.prompt
+                            && let crate::prompt::PromptKind::OptionMenu(ref mut menu) = p.kind
+                        {
+                            menu.config_file_path.clone_from(&app.config_file_path);
+                        }
                         return Flow::Continue;
                     }
                     PromptResult::Submit(text) => {

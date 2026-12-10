@@ -53,74 +53,50 @@ pub struct BlameView {
 }
 
 impl BlameView {
-    /// Creates a `BlameView` directly from a finished `BlameResult`.
+    /// Creates a `BlameView` directly from a finished `BlameResult` using default display options.
     pub fn from_result(result: BlameResult) -> Self {
-        let total = result.lines.len();
-        let (highlighter, highlighted_lines) = if result.is_binary || total == 0 {
-            (None, Vec::new())
-        } else if total > MAX_HIGHLIGHT_LINES {
-            (
-                None,
-                result.lines.iter().map(|l| l.content.clone()).collect(),
-            )
-        } else {
-            let mut inc = IncrementalHighlighter::new(&result.path);
-            let initial_count = total.min(128);
-            let mut hl = Vec::with_capacity(total);
-            for line in &result.lines[..initial_count] {
-                hl.push(inc.highlight_next(&line.content));
-            }
-            let hl_opt = if initial_count < total {
-                Some(inc)
-            } else {
-                None
-            };
-            (hl_opt, hl)
-        };
+        Self::from_result_with_options(result, &crate::options::ViewOptions::default())
+    }
 
-        Self {
+    /// Creates a `BlameView` directly from a finished `BlameResult`, highlighting once using `options`.
+    pub fn from_result_with_options(
+        result: BlameResult,
+        options: &crate::options::ViewOptions,
+    ) -> Self {
+        let mut view = Self {
             commit_oid: result.commit_id,
             path: tigrs_core::ansi::strip_control_chars(&result.path).into_owned(),
             lines: result.lines,
-            highlighter: Mutex::new(highlighter),
-            highlighted_lines: Mutex::new(highlighted_lines),
+            highlighter: Mutex::new(None),
+            highlighted_lines: Mutex::new(Vec::new()),
             nav: ViewportCursor::new(),
             is_loading: false,
             is_binary: result.is_binary,
             status_message: None,
             history: Vec::new(),
             #[cfg(test)]
-            highlight_passes: std::sync::atomic::AtomicUsize::new(usize::from(
-                !result.is_binary && total > 0 && total <= MAX_HIGHLIGHT_LINES,
-            )),
-        }
+            highlight_passes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        view.refresh_highlighting(options);
+        view
     }
 
     /// Creates an immediate placeholder `BlameView` from file `BlobContent`
-    /// while background blame computes.
+    /// while background blame computes, using default display options.
+    #[allow(clippy::needless_pass_by_value)]
     pub fn from_blob(commit_oid: ObjectId, blob: BlobContent) -> Self {
-        let is_binary = blob.is_binary;
-        let raw_path = blob.path;
-        let path = tigrs_core::ansi::strip_control_chars(&raw_path).into_owned();
-        let total = blob.lines.len();
-        let (highlighter, highlighted_lines) =
-            if is_binary || total == 0 || total > MAX_HIGHLIGHT_LINES {
-                (None, Vec::new())
-            } else {
-                let mut inc = IncrementalHighlighter::new(&path);
-                let initial_count = total.min(128);
-                let mut hl = Vec::with_capacity(total);
-                for idx in 0..initial_count {
-                    hl.push(inc.highlight_next(&blob.lines[idx]));
-                }
-                let hl_opt = if initial_count < total {
-                    Some(inc)
-                } else {
-                    None
-                };
-                (hl_opt, hl)
-            };
+        Self::from_blob_with_options(commit_oid, &blob, &crate::options::ViewOptions::default())
+    }
 
+    /// Creates an immediate placeholder `BlameView` from file `BlobContent`,
+    /// highlighting once using `options`.
+    pub fn from_blob_with_options(
+        commit_oid: ObjectId,
+        blob: &BlobContent,
+        options: &crate::options::ViewOptions,
+    ) -> Self {
+        let is_binary = blob.is_binary;
+        let path = tigrs_core::ansi::strip_control_chars(&blob.path).into_owned();
         let placeholder_lines: Vec<BlameLine> = blob
             .lines
             .iter()
@@ -140,22 +116,22 @@ impl BlameView {
             })
             .collect();
 
-        Self {
+        let mut view = Self {
             commit_oid,
             path,
             lines: placeholder_lines,
-            highlighter: Mutex::new(highlighter),
-            highlighted_lines: Mutex::new(highlighted_lines),
+            highlighter: Mutex::new(None),
+            highlighted_lines: Mutex::new(Vec::new()),
             nav: ViewportCursor::new(),
             is_loading: true,
             is_binary,
             status_message: None,
             history: Vec::new(),
             #[cfg(test)]
-            highlight_passes: std::sync::atomic::AtomicUsize::new(usize::from(
-                !is_binary && total > 0 && total <= MAX_HIGHLIGHT_LINES,
-            )),
-        }
+            highlight_passes: std::sync::atomic::AtomicUsize::new(0),
+        };
+        view.refresh_highlighting(options);
+        view
     }
 
     /// Applies computed blame results to the view using default display options.
