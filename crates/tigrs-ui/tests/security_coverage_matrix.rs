@@ -1888,8 +1888,8 @@ fn child_config_rejects_relative_or_missing_home_and_xdg() {
         loaded.view.diff_formatter
     );
     assert!(
-        !loaded.general.read_only && !loaded.security.trust_external_hooks,
-        "worktree .config/tigrs/config.toml must never enable hooks or load untrusted config"
+        !loaded.general.read_only,
+        "worktree .config/tigrs/config.toml must never load untrusted config"
     );
 }
 

@@ -1322,7 +1322,7 @@ mod tests {
         for theme_id in themes {
             let canonical = theme_id.as_str();
             assert_eq!(
-                UiThemeId::from_config_str(canonical),
+                canonical.parse::<UiThemeId>().unwrap(),
                 theme_id,
                 "Built-in theme '{canonical}' must parse back to {theme_id:?}"
             );
@@ -1339,35 +1339,32 @@ mod tests {
 
     #[test]
     fn test_color_scheme_aliases_and_light_dark_classification() {
-        assert_eq!(UiThemeId::from_config_str("Dracula"), UiThemeId::Dracula);
+        assert_eq!("Dracula".parse::<UiThemeId>().unwrap(), UiThemeId::Dracula);
         assert_eq!(
-            UiThemeId::from_config_str("catppuccin"),
+            "catppuccin".parse::<UiThemeId>().unwrap(),
             UiThemeId::CatppuccinMocha
         );
         assert_eq!(
-            UiThemeId::from_config_str("latte"),
+            "latte".parse::<UiThemeId>().unwrap(),
             UiThemeId::CatppuccinLatte
         );
         assert_eq!(
-            UiThemeId::from_config_str("solarized"),
+            "solarized".parse::<UiThemeId>().unwrap(),
             UiThemeId::SolarizedDark
         );
         assert_eq!(
-            UiThemeId::from_config_str("gruvbox"),
+            "gruvbox".parse::<UiThemeId>().unwrap(),
             UiThemeId::GruvboxDark
         );
         assert_eq!(
-            UiThemeId::from_config_str("tokyonight"),
+            "tokyonight".parse::<UiThemeId>().unwrap(),
             UiThemeId::TokyoNight
         );
         assert_eq!(
-            UiThemeId::from_config_str("github-dark"),
+            "github-dark".parse::<UiThemeId>().unwrap(),
             UiThemeId::GithubDark
         );
-        assert_eq!(
-            UiThemeId::from_config_str("nonexistent-theme"),
-            UiThemeId::Default
-        );
+        assert!("nonexistent-theme".parse::<UiThemeId>().is_err());
 
         // Light themes
         for light in [

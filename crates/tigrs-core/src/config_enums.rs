@@ -97,12 +97,6 @@ macro_rules! config_enum {
                     .unwrap_or(0);
                 Self::ALL[(idx + Self::ALL.len() - 1) % Self::ALL.len()]
             }
-
-            /// Parses a value from a configuration string, falling back to `Self::default()` on unrecognized input.
-            #[must_use]
-            pub fn from_config_str(s: &str) -> Self {
-                s.parse().unwrap_or_default()
-            }
         }
 
         impl fmt::Display for $name {
@@ -273,7 +267,7 @@ config_enum! {
     pub enum DateFormat {
         /// Human-friendly relative date (e.g. `"2d ago"`, `"3h ago"`).
         #[default]
-        Relative = "relative", "default", "yes", "true", "on", "1";
+        Relative = "relative", "default", "relative-compact", "yes", "true", "on", "1";
         /// Short ISO date (`"YYYY-MM-DD"`).
         Short = "short";
         /// Full ISO timestamp (`"YYYY-MM-DD HH:MM"`).
@@ -302,12 +296,317 @@ config_enum! {
     /// Commit graph display mode.
     pub enum GraphDisplay {
         /// Automatically show graph when log order allows.
-        #[default]
         Auto = "auto", "default", "yes", "true", "on", "1", "v1";
-        /// Extended v2 graph algorithm.
+        /// Extended v2 graph algorithm (default).
+        #[default]
         V2 = "v2";
         /// Disable graph drawing.
         No = "no", "false", "off", "0";
+    }
+}
+
+config_enum! {
+    /// Search case-sensitivity mode (`[general] ignore_case`).
+    pub enum IgnoreCaseMode {
+        /// Case-sensitive search (default).
+        #[default]
+        No = "no", "false", "off", "0";
+        /// Always ignore case during search.
+        Yes = "yes", "true", "on", "1";
+        /// Smart case: ignore case unless the pattern contains an uppercase character.
+        SmartCase = "smart-case", "smart_case", "smart", "auto";
+    }
+}
+
+config_enum! {
+    /// Split view orientation (`[general] vertical_split`).
+    pub enum VerticalSplitMode {
+        /// Automatically choose split orientation based on terminal dimensions (default).
+        #[default]
+        Auto = "auto", "default";
+        /// Horizontal split (stacked top/bottom).
+        Horizontal = "horizontal", "no", "false", "off", "0";
+        /// Vertical split (side-by-side left/right).
+        Vertical = "vertical", "yes", "true", "on", "1";
+    }
+}
+
+/// Parses either a percentage string (`"1%"..="100%"`) or a positive `u16` cell count.
+fn parse_percent_or_u16(
+    raw: &str,
+    type_name: &'static str,
+    expected: &'static [&'static str],
+) -> std::result::Result<std::result::Result<u8, u16>, ParseConfigEnumError> {
+    let trimmed = raw.trim();
+    if let Some(pct_str) = trimmed.strip_suffix('%')
+        && let Ok(pct) = pct_str.trim().parse::<u8>()
+        && (1..=100).contains(&pct)
+    {
+        return Ok(Ok(pct));
+    }
+    if let Ok(n) = trimmed.parse::<u16>()
+        && n >= 1
+    {
+        return Ok(Err(n));
+    }
+    Err(ParseConfigEnumError {
+        type_name,
+        value: trimmed.to_string(),
+        expected,
+    })
+}
+
+/// Split pane size expressed as either a viewport percentage (`"67%"`) or an absolute cell count (`12`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SplitSize {
+    /// Percentage of parent viewport dimension (`1..=100`).
+    Percent(u8),
+    /// Fixed number of terminal rows or columns (`>= 1`).
+    Cells(u16),
+}
+
+impl Default for SplitSize {
+    fn default() -> Self {
+        Self::Percent(50)
+    }
+}
+
+impl SplitSize {
+    const EXPECTED: &'static [&'static str] = &["<1..=100>%", "<positive integer>"];
+}
+
+impl fmt::Display for SplitSize {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Percent(p) => write!(f, "{p}%"),
+            Self::Cells(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl std::str::FromStr for SplitSize {
+    type Err = ParseConfigEnumError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match parse_percent_or_u16(s, "SplitSize", Self::EXPECTED)? {
+            Ok(pct) => Ok(Self::Percent(pct)),
+            Err(cells) => Ok(Self::Cells(cells)),
+        }
+    }
+}
+
+impl Serialize for SplitSize {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Percent(p) => serializer.serialize_str(&format!("{p}%")),
+            Self::Cells(n) => serializer.serialize_i64(i64::from(*n)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for SplitSize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = SplitSize;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a percentage string (e.g. \"67%\") or positive integer")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                v.parse().map_err(de::Error::custom)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                let n = u16::try_from(v)
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| de::Error::custom(format!("invalid SplitSize '{v}'")))?;
+                Ok(SplitSize::Cells(n))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                let n = u16::try_from(v)
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or_else(|| de::Error::custom(format!("invalid SplitSize '{v}'")))?;
+                Ok(SplitSize::Cells(n))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Horizontal scroll step expressed as either a viewport percentage (`"50%"`) or a column count (`4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HorizontalScrollStep {
+    /// Percentage of viewport width (`1..=100`).
+    Percent(u8),
+    /// Fixed number of columns (`>= 1`).
+    Columns(u16),
+}
+
+impl Default for HorizontalScrollStep {
+    fn default() -> Self {
+        Self::Percent(50)
+    }
+}
+
+impl HorizontalScrollStep {
+    const EXPECTED: &'static [&'static str] = &["<1..=100>%", "<positive integer>"];
+}
+
+impl fmt::Display for HorizontalScrollStep {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Percent(p) => write!(f, "{p}%"),
+            Self::Columns(n) => write!(f, "{n}"),
+        }
+    }
+}
+
+impl std::str::FromStr for HorizontalScrollStep {
+    type Err = ParseConfigEnumError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        match parse_percent_or_u16(s, "HorizontalScrollStep", Self::EXPECTED)? {
+            Ok(pct) => Ok(Self::Percent(pct)),
+            Err(cols) => Ok(Self::Columns(cols)),
+        }
+    }
+}
+
+impl Serialize for HorizontalScrollStep {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Percent(p) => serializer.serialize_str(&format!("{p}%")),
+            Self::Columns(n) => serializer.serialize_i64(i64::from(*n)),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for HorizontalScrollStep {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = HorizontalScrollStep;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a percentage string (e.g. \"50%\") or positive integer")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                v.parse().map_err(de::Error::custom)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                let n = u16::try_from(v).ok().filter(|&n| n >= 1).ok_or_else(|| {
+                    de::Error::custom(format!("invalid HorizontalScrollStep '{v}'"))
+                })?;
+                Ok(HorizontalScrollStep::Columns(n))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                let n = u16::try_from(v).ok().filter(|&n| n >= 1).ok_or_else(|| {
+                    de::Error::custom(format!("invalid HorizontalScrollStep '{v}'"))
+                })?;
+                Ok(HorizontalScrollStep::Columns(n))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Number of context lines shown around diff hunks (`[view] diff_context`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DiffContextLines {
+    /// Fixed number of context lines around each hunk (default: `3`).
+    Lines(usize),
+    /// Expand full-file context around hunks (`"full"`).
+    Full,
+}
+
+impl Default for DiffContextLines {
+    fn default() -> Self {
+        Self::Lines(3)
+    }
+}
+
+impl DiffContextLines {
+    const EXPECTED: &'static [&'static str] = &["<non-negative integer>", "full"];
+}
+
+impl fmt::Display for DiffContextLines {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lines(n) => write!(f, "{n}"),
+            Self::Full => f.write_str("full"),
+        }
+    }
+}
+
+impl std::str::FromStr for DiffContextLines {
+    type Err = ParseConfigEnumError;
+
+    fn from_str(s: &str) -> std::result::Result<Self, Self::Err> {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("full") {
+            return Ok(Self::Full);
+        }
+        if let Ok(n) = trimmed.parse::<usize>() {
+            return Ok(Self::Lines(n));
+        }
+        Err(ParseConfigEnumError {
+            type_name: "DiffContextLines",
+            value: trimmed.to_string(),
+            expected: Self::EXPECTED,
+        })
+    }
+}
+
+impl Serialize for DiffContextLines {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            Self::Lines(n) => serializer.serialize_i64(i64::try_from(*n).unwrap_or(i64::MAX)),
+            Self::Full => serializer.serialize_str("full"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DiffContextLines {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        struct Visitor;
+
+        impl de::Visitor<'_> for Visitor {
+            type Value = DiffContextLines;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-negative integer or \"full\"")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
+                v.parse().map_err(de::Error::custom)
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                let n = usize::try_from(v)
+                    .map_err(|_| de::Error::custom(format!("invalid DiffContextLines '{v}'")))?;
+                Ok(DiffContextLines::Lines(n))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                let n = usize::try_from(v)
+                    .map_err(|_| de::Error::custom(format!("invalid DiffContextLines '{v}'")))?;
+                Ok(DiffContextLines::Lines(n))
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
     }
 }
 
@@ -720,5 +1019,48 @@ mod tests {
     fn test_serde_rejects_unknown_value() {
         let err = toml::from_str::<DiffPresentation>("\"plaid\"").unwrap_err();
         assert!(err.to_string().contains("plaid"), "{err}");
+    }
+
+    #[test]
+    fn test_typed_scalar_and_mode_config_values() {
+        #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+        struct Sample {
+            ignore_case: IgnoreCaseMode,
+            vertical_split: VerticalSplitMode,
+            split_h: SplitSize,
+            split_w: SplitSize,
+            hscroll: HorizontalScrollStep,
+            diff_ctx_num: DiffContextLines,
+            diff_ctx_full: DiffContextLines,
+        }
+
+        let input = r#"
+ignore_case = "auto"
+vertical_split = true
+split_h = "67%"
+split_w = 40
+hscroll = 4
+diff_ctx_num = 5
+diff_ctx_full = "full"
+"#;
+        let parsed: Sample = toml::from_str(input).unwrap();
+        assert_eq!(parsed.ignore_case, IgnoreCaseMode::SmartCase);
+        assert_eq!(parsed.vertical_split, VerticalSplitMode::Vertical);
+        assert_eq!(parsed.split_h, SplitSize::Percent(67));
+        assert_eq!(parsed.split_w, SplitSize::Cells(40));
+        assert_eq!(parsed.hscroll, HorizontalScrollStep::Columns(4));
+        assert_eq!(parsed.diff_ctx_num, DiffContextLines::Lines(5));
+        assert_eq!(parsed.diff_ctx_full, DiffContextLines::Full);
+
+        let serialized = toml::to_string(&parsed).unwrap();
+        let reparsed: Sample = toml::from_str(&serialized).unwrap();
+        assert_eq!(reparsed, parsed);
+
+        assert!("0%".parse::<SplitSize>().is_err());
+        assert!("101%".parse::<SplitSize>().is_err());
+        assert!("0".parse::<SplitSize>().is_err());
+        assert!("0%".parse::<HorizontalScrollStep>().is_err());
+        assert!("-1".parse::<DiffContextLines>().is_err());
+        assert!("bogus".parse::<DiffContextLines>().is_err());
     }
 }

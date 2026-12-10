@@ -231,15 +231,13 @@ impl ViewOptions {
         };
         self.editor_line_number = config.general.editor_line_number;
         self.line_graphics = config.general.line_graphics;
-        self.vertical_split = matches!(
-            config.general.vertical_split.to_lowercase().as_str(),
-            "vertical" | "true" | "yes" | "on" | "1"
-        );
+        self.vertical_split =
+            config.general.vertical_split == tigrs_core::VerticalSplitMode::Vertical;
         self.line_number = config.view.line_number;
-        self.date_format = DateFormat::from_config_str(&config.view.date);
-        self.author_format = AuthorFormat::from_config_str(&config.view.author);
+        self.date_format = config.view.date;
+        self.author_format = config.view.author;
         self.committer = config.view.committer;
-        self.commit_title_graph = GraphDisplay::from_config_str(&config.view.commit_title_graph);
+        self.commit_title_graph = config.view.commit_title_graph;
         self.file_name = !matches!(
             config.view.file_name.trim().to_ascii_lowercase().as_str(),
             "no" | "false" | "off" | "0"
@@ -290,11 +288,10 @@ impl ViewOptions {
                 crate::highlight::canonical_theme_name(self.ui_theme.paired_syntax_theme())
                     .to_string();
         }
-        if config.view.diff_context.eq_ignore_ascii_case("full") {
-            self.diff_context = Self::DIFF_CONTEXT_FULL;
-        } else if let Ok(n) = config.view.diff_context.parse::<usize>() {
-            self.diff_context = n;
-        }
+        self.diff_context = match config.view.diff_context {
+            tigrs_core::DiffContextLines::Full => Self::DIFF_CONTEXT_FULL,
+            tigrs_core::DiffContextLines::Lines(n) => n,
+        };
         self.colors.clone_from(&config.colors);
         self.memory_profile = config.performance.memory_profile;
         self.wrap_lines = config.view.wrap_lines;
@@ -322,24 +319,18 @@ impl ViewOptions {
         config.general.editor_line_number = self.editor_line_number;
         config.general.line_graphics = self.line_graphics;
         config.general.vertical_split = if self.vertical_split {
-            "vertical".to_string()
+            tigrs_core::VerticalSplitMode::Vertical
         } else {
-            "auto".to_string()
+            tigrs_core::VerticalSplitMode::Auto
         };
         config.general.mouse = self.mouse;
         config.general.read_only = self.read_only;
 
         config.view.line_number = self.line_number;
-        config.view.date = match self.date_format {
-            DateFormat::Relative => "default".to_string(),
-            other => other.as_str().to_string(),
-        };
-        config.view.author = self.author_format.as_str().to_string();
+        config.view.date = self.date_format;
+        config.view.author = self.author_format;
         config.view.committer = self.committer;
-        config.view.commit_title_graph = match self.commit_title_graph {
-            GraphDisplay::Auto => "v2".to_string(),
-            other => other.as_str().to_string(),
-        };
+        config.view.commit_title_graph = self.commit_title_graph;
         config.view.file_name = if self.file_name {
             "always".to_string()
         } else {
@@ -373,9 +364,9 @@ impl ViewOptions {
         config.view.syntax_theme.clone_from(&self.syntax_theme);
         config.view.ui_theme = self.ui_theme;
         config.view.diff_context = if self.diff_context == Self::DIFF_CONTEXT_FULL {
-            "full".to_string()
+            tigrs_core::DiffContextLines::Full
         } else {
-            self.diff_context.to_string()
+            tigrs_core::DiffContextLines::Lines(self.diff_context)
         };
         config.view.wrap_lines = self.wrap_lines;
         config.view.color_moved = self.color_moved;
@@ -1409,8 +1400,10 @@ mod tests {
         assert!(saved_count >= 4);
 
         // 3. Reload the saved TOML file and verify both modified options AND preserved sections
+        let saved_raw = std::fs::read_to_string(&custom_toml_path).unwrap();
+        assert!(saved_raw.contains("[security]"));
+        assert!(saved_raw.contains("trust_external_hooks = true"));
         let reloaded_cfg = tigrs_core::Config::load_from_file(&custom_toml_path).unwrap();
-        assert!(reloaded_cfg.security.trust_external_hooks);
         assert_eq!(
             reloaded_cfg
                 .keybindings
@@ -1509,11 +1502,24 @@ mod tests {
     #[test]
     fn test_view_options_default_matches_apply_config_default() {
         let default_opts = ViewOptions::default();
+        let default_cfg = tigrs_core::Config::default();
         let mut from_config = ViewOptions::default();
-        from_config.apply_config(&tigrs_core::Config::default());
+        from_config.apply_config(&default_cfg);
         assert_eq!(
             default_opts, from_config,
             "ViewOptions::default() must match ViewOptions::apply_config(&Config::default())"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let out_path = dir.path().join("default_check.toml");
+        let mut roundtrip_cfg = tigrs_core::Config::default();
+        default_opts.write_into_config(&mut roundtrip_cfg);
+        let written = roundtrip_cfg
+            .save_to_path(&default_cfg, &out_path, true)
+            .unwrap();
+        assert_eq!(
+            written, 0,
+            "writing ViewOptions::default() against Config::default() in minimal mode must emit 0 overrides"
         );
     }
 

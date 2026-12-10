@@ -31,13 +31,14 @@ pub use cgroup::{
     MemoryPressureLevel, MemoryUsage, evaluate_memory_pressure, read_cgroup_memory_usage,
 };
 pub use config::{
-    ColorSpec, Config, GeneralConfig, MainSubjectRuleConfig, PerformanceConfig, SecuritySettings,
-    ViewConfig, expand_tilde,
+    ColorSpec, Config, GeneralConfig, MainSubjectRuleConfig, PerformanceConfig, ViewConfig,
+    expand_tilde,
 };
 pub use config_enums::{
-    AuthorFormat, CommitOrder, DateFormat, DiffHintsMode, DiffIndicator, DiffLayout,
-    DiffPresentation, GraphDisplay, IgnoreSpace, LineGraphics, MainAuthorColor, MainSpotlight,
-    MemoryProfile, ParseConfigEnumError, UiThemeId, WordDiffPairing,
+    AuthorFormat, CommitOrder, DateFormat, DiffContextLines, DiffHintsMode, DiffIndicator,
+    DiffLayout, DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace,
+    LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, ParseConfigEnumError, SplitSize,
+    UiThemeId, VerticalSplitMode, WordDiffPairing,
 };
 pub use error::{Result, TigError};
 pub use history::{DEFAULT_HISTORY_SIZE, HistoryManager};

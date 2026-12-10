@@ -16,8 +16,10 @@ use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 pub use crate::config_enums::{
-    CommitOrder, DiffHintsMode, DiffIndicator, DiffLayout, DiffPresentation, IgnoreSpace,
-    LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, UiThemeId, WordDiffPairing,
+    AuthorFormat, CommitOrder, DateFormat, DiffContextLines, DiffHintsMode, DiffIndicator,
+    DiffLayout, DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace,
+    LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, SplitSize, UiThemeId,
+    VerticalSplitMode, WordDiffPairing,
 };
 
 /// Custom regex subject-highlighting rule (`[[main.subject-rules]]`).
@@ -49,8 +51,6 @@ pub struct Config {
     pub view: ViewConfig,
     /// Performance and memory-for-speed caching settings.
     pub performance: PerformanceConfig,
-    /// Security rules for untrusted repositories.
-    pub security: SecuritySettings,
     /// Keybindings mapping `scope.key` to an action string.
     pub keybindings: IndexMap<String, String>,
     /// Color customizations mapping area names to color definitions.
@@ -75,22 +75,6 @@ pub struct PerformanceConfig {
     pub memory_profile: MemoryProfile,
 }
 
-/// Case-sensitivity setting supporting boolean (`true`/`false`) or string (`"auto"`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(untagged)]
-pub enum IgnoreCaseOption {
-    /// Explicit boolean flag.
-    Bool(bool),
-    /// String mode such as `"auto"` or `"smart"`.
-    String(String),
-}
-
-impl Default for IgnoreCaseOption {
-    fn default() -> Self {
-        Self::Bool(false)
-    }
-}
-
 /// General editor and terminal configuration.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,108 +82,47 @@ impl Default for IgnoreCaseOption {
 pub struct GeneralConfig {
     /// Spaces per tab indentation.
     pub tab_size: usize,
-    /// Search case sensitivity: `true`, `false`, or `"auto"` (smart case).
-    pub ignore_case: IgnoreCaseOption,
+    /// Search case sensitivity: `no`/`false`, `yes`/`true`, or `smart-case`/`auto`.
+    pub ignore_case: IgnoreCaseMode,
     /// Mouse click and scroll support.
     pub mouse: bool,
-    /// Line wrapping in diff, blob, and blame views.
-    pub wrap_lines: bool,
     /// Wrap-around search when reaching buffer boundaries.
     pub wrap_search: bool,
     /// Line graphics drawing mode.
     pub line_graphics: LineGraphics,
     /// Horizontal scroll step (columns or percentage).
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_horizontal_scroll"
-    )]
-    pub horizontal_scroll: String,
-    /// Split view orientation: "auto", "horizontal", or "vertical" (or boolean `true`/`false`).
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_vertical_split"
-    )]
-    pub vertical_split: String,
+    pub horizontal_scroll: HorizontalScrollStep,
+    /// Split view orientation: `"auto"`, `"horizontal"`, or `"vertical"` (or boolean `true`/`false`).
+    pub vertical_split: VerticalSplitMode,
     /// Percentage or line height allocated to split child views.
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_split_view_height"
-    )]
-    pub split_view_height: String,
+    pub split_view_height: SplitSize,
     /// Percentage or column width allocated to vertical split child views.
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_split_view_width"
-    )]
-    pub split_view_width: String,
-    /// Focus child view automatically upon opening.
-    pub focus_child: bool,
+    pub split_view_width: SplitSize,
     /// Pass line numbers to `$EDITOR`.
     pub editor_line_number: bool,
     /// Maximum history entries retained across sessions.
     pub history_size: usize,
-    /// Auto-refresh mode: "auto", "manual", or "periodic".
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_refresh_mode"
-    )]
-    pub refresh_mode: String,
-    /// Interval in seconds for periodic refresh.
-    pub refresh_interval: u64,
     /// Prevent any repository state mutations (`false` by default; enable with `--read-only`).
-    #[serde(default = "default_read_only")]
     pub read_only: bool,
-}
-
-const fn default_read_only() -> bool {
-    false
-}
-
-fn default_horizontal_scroll() -> String {
-    "50%".to_string()
-}
-
-fn default_vertical_split() -> String {
-    "auto".to_string()
-}
-
-fn default_split_view_height() -> String {
-    "67%".to_string()
-}
-
-fn default_split_view_width() -> String {
-    "50%".to_string()
-}
-
-fn default_refresh_mode() -> String {
-    "auto".to_string()
 }
 
 impl Default for GeneralConfig {
     fn default() -> Self {
         Self {
             tab_size: 8,
-            ignore_case: IgnoreCaseOption::Bool(false),
+            ignore_case: IgnoreCaseMode::default(),
             mouse: false,
-            wrap_lines: false,
             wrap_search: true,
             line_graphics: LineGraphics::default(),
-            horizontal_scroll: default_horizontal_scroll(),
-            vertical_split: default_vertical_split(),
-            split_view_height: default_split_view_height(),
-            split_view_width: default_split_view_width(),
-            focus_child: true,
+            horizontal_scroll: HorizontalScrollStep::Percent(50),
+            vertical_split: VerticalSplitMode::default(),
+            split_view_height: SplitSize::Percent(67),
+            split_view_width: SplitSize::Percent(50),
             editor_line_number: true,
-            history_size: 500,
-            refresh_mode: default_refresh_mode(),
-            refresh_interval: 10,
+            history_size: crate::history::DEFAULT_HISTORY_SIZE,
             read_only: false,
         }
     }
-}
-
-fn default_diff_context() -> String {
-    "3".to_string()
 }
 
 fn deserialize_string_or_scalar<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
@@ -235,13 +158,6 @@ where
     deserializer.deserialize_any(StringOrScalarVisitor)
 }
 
-fn deserialize_diff_context<'de, D>(deserializer: D) -> std::result::Result<String, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_string_or_scalar(deserializer)
-}
-
 /// View-specific display preferences.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -260,20 +176,14 @@ pub struct ViewConfig {
     pub show_changes: bool,
     /// Show untracked files in status view.
     pub show_untracked: bool,
-    /// Expand untracked files inside untracked directories in the status view.
-    pub status_show_untracked_files: bool,
     /// Show untracked directory entries in the status view.
     pub status_show_untracked_dirs: bool,
     /// Diff presentation style.
     pub diff_presentation: DiffPresentation,
     /// Diff layout mode.
     pub diff_layout: DiffLayout,
-    /// Number of diff context lines ("3", "0".."N", or "full").
-    #[serde(
-        deserialize_with = "deserialize_diff_context",
-        default = "default_diff_context"
-    )]
-    pub diff_context: String,
+    /// Number of diff context lines (`3`, `0..N`, or `"full"`).
+    pub diff_context: DiffContextLines,
     /// Word diff intra-line highlighting enabled.
     pub word_diff: bool,
     /// Word diff line pairing algorithm.
@@ -289,27 +199,15 @@ pub struct ViewConfig {
     /// Syntax highlighting color theme name (e.g. "Dracula", "Nord", "Monokai Extended").
     pub syntax_theme: String,
     /// UI view color theme across Adaptive, Dark, Light, and High-Contrast families.
-    pub ui_theme: crate::config_enums::UiThemeId,
-    /// Date column format ("default", "relative", "relative-compact", "short", "custom", "no").
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_date_format"
-    )]
-    pub date: String,
-    /// Author column format ("full", "abbreviated", "email", "email-user", "no").
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_author_format"
-    )]
-    pub author: String,
+    pub ui_theme: UiThemeId,
+    /// Date column format (`relative`, `short`, `iso`, `no`).
+    pub date: DateFormat,
+    /// Author column format (`full`, `abbreviated`, `email`, `no`).
+    pub author: AuthorFormat,
     /// Show committer column in main view.
     pub committer: bool,
-    /// Commit graph rendering mode ("v2", "v1", "no").
-    #[serde(
-        deserialize_with = "deserialize_string_or_scalar",
-        default = "default_commit_title_graph"
-    )]
-    pub commit_title_graph: String,
+    /// Commit graph rendering mode (`auto`, `v2`, `no`).
+    pub commit_title_graph: GraphDisplay,
     /// File name display mode ("always", "auto", "no").
     #[serde(
         deserialize_with = "deserialize_string_or_scalar",
@@ -364,18 +262,6 @@ pub struct ViewConfig {
     pub main_dim_merges: bool,
 }
 
-fn default_date_format() -> String {
-    "default".to_string()
-}
-
-fn default_author_format() -> String {
-    "full".to_string()
-}
-
-fn default_commit_title_graph() -> String {
-    "v2".to_string()
-}
-
 fn default_file_name_mode() -> String {
     "always".to_string()
 }
@@ -393,11 +279,10 @@ impl Default for ViewConfig {
             ignore_space: IgnoreSpace::default(),
             show_changes: true,
             show_untracked: true,
-            status_show_untracked_files: true,
             status_show_untracked_dirs: true,
             diff_presentation: DiffPresentation::default(),
             diff_layout: DiffLayout::default(),
-            diff_context: "3".to_string(),
+            diff_context: DiffContextLines::default(),
             word_diff: true,
             word_diff_pairing: WordDiffPairing::default(),
             side_by_side_min_width: 80,
@@ -405,11 +290,11 @@ impl Default for ViewConfig {
             diff_context_full_max_lines: 50_000,
             syntax_highlighting: true,
             syntax_theme: "Dracula".to_string(),
-            ui_theme: crate::config_enums::UiThemeId::default(),
-            date: default_date_format(),
-            author: default_author_format(),
+            ui_theme: UiThemeId::default(),
+            date: DateFormat::default(),
+            author: AuthorFormat::default(),
             committer: false,
-            commit_title_graph: default_commit_title_graph(),
+            commit_title_graph: GraphDisplay::default(),
             file_name: default_file_name_mode(),
             file_size: default_file_size_mode(),
             commit_title_refs: true,
@@ -433,16 +318,6 @@ impl Default for ViewConfig {
             main_dim_merges: false,
         }
     }
-}
-
-/// Security policies for untrusted repositories.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SecuritySettings {
-    /// Allow untrusted repositories to invoke hooks (disabled by default).
-    pub trust_external_hooks: bool,
-    /// Allow untrusted repositories to spawn fsmonitor binaries (disabled by default).
-    pub fsmonitor_allowed: bool,
 }
 
 /// Expands a leading `~` to `$HOME`.
@@ -492,8 +367,6 @@ struct ConfigRaw {
     view: ViewConfig,
     #[serde(default)]
     performance: PerformanceConfig,
-    #[serde(default)]
-    security: SecuritySettings,
     #[serde(default)]
     keybindings: IndexMap<String, toml::Value>,
     #[serde(default)]
@@ -689,7 +562,6 @@ impl Config {
             general: raw.general,
             view: raw.view,
             performance: raw.performance,
-            security: raw.security,
             keybindings,
             colors,
             author_colors,
@@ -867,7 +739,7 @@ mod tests {
         assert_eq!(config.general.tab_size, 8);
         assert!(!config.general.mouse);
         assert!(config.general.wrap_search);
-        assert_eq!(config.general.split_view_height, "67%");
+        assert_eq!(config.general.split_view_height, SplitSize::Percent(67));
         assert_eq!(config.view.commit_order, CommitOrder::Default);
         assert!(config.view.show_changes);
 
@@ -945,12 +817,20 @@ bg = "default"
     fn test_default_config_fallback() {
         let config = Config::parse_toml("").expect("parse empty toml");
         assert_eq!(config.general.tab_size, 8);
-        assert_eq!(config.general.vertical_split, "auto");
-        assert_eq!(config.general.split_view_height, "67%");
+        assert_eq!(config.general.vertical_split, VerticalSplitMode::Auto);
+        assert_eq!(config.general.split_view_height, SplitSize::Percent(67));
+        assert_eq!(config.general.split_view_width, SplitSize::Percent(50));
+        assert_eq!(
+            config.general.horizontal_scroll,
+            HorizontalScrollStep::Percent(50)
+        );
+        assert_eq!(config.general.ignore_case, IgnoreCaseMode::No);
         assert_eq!(config.view.commit_order, CommitOrder::Default);
+        assert_eq!(config.view.date, DateFormat::Relative);
+        assert_eq!(config.view.author, AuthorFormat::Full);
+        assert_eq!(config.view.commit_title_graph, GraphDisplay::V2);
+        assert_eq!(config.view.diff_context, DiffContextLines::Lines(3));
         assert!(config.view.show_changes);
-        assert!(!config.security.trust_external_hooks);
-        assert!(!config.security.fsmonitor_allowed);
         assert!(config.keybindings.is_empty());
         assert!(config.colors.is_empty());
     }
@@ -980,15 +860,24 @@ bg = "default"
     }
 
     #[test]
-    fn test_security_settings_override() {
-        let toml_str = r"
+    fn test_legacy_unknown_keys_and_security_table_ignored_safely() {
+        let toml_str = r#"
+[general]
+wrap_lines = true
+focus_child = false
+refresh_mode = "periodic"
+refresh_interval = 5
+
+[view]
+status_show_untracked_files = false
+
 [security]
 trust_external_hooks = true
 fsmonitor_allowed = true
-";
-        let config = Config::parse_toml(toml_str).expect("parse security");
-        assert!(config.security.trust_external_hooks);
-        assert!(config.security.fsmonitor_allowed);
+"#;
+        let config = Config::parse_toml(toml_str).expect("legacy keys must be ignored safely");
+        assert_eq!(config.general.tab_size, 8);
+        assert!(!config.view.wrap_lines);
     }
 
     #[test]
@@ -1010,10 +899,10 @@ tab_size = "eight"
         let err_msg = res.unwrap_err().to_string();
         assert!(err_msg.contains("Configuration error:"));
 
-        // Non-boolean for trust_external_hooks
+        // Invalid value for typed enum field
         let toml_str2 = r#"
-[security]
-trust_external_hooks = "yes"
+[general]
+vertical_split = "diagonal"
 "#;
         let res2 = Config::parse_toml(toml_str2);
         assert!(res2.is_err());
@@ -1043,17 +932,14 @@ general = "flat string"
     }
 
     #[test]
-    fn test_config_value_default_and_security_defaults() {
-        assert_eq!(IgnoreCaseOption::default(), IgnoreCaseOption::Bool(false));
+    fn test_config_ignore_case_mode_defaults_and_variants() {
+        assert_eq!(IgnoreCaseMode::default(), IgnoreCaseMode::No);
 
-        let toml_str = r"
-[security]
-trust_external_hooks = true
-fsmonitor_allowed = false
-";
-        let config = Config::parse_toml(toml_str).expect("security must parse");
-        assert!(config.security.trust_external_hooks);
-        assert!(!config.security.fsmonitor_allowed);
+        let cfg_bool = Config::parse_toml("[general]\nignore_case = true\n").unwrap();
+        assert_eq!(cfg_bool.general.ignore_case, IgnoreCaseMode::Yes);
+
+        let cfg_smart = Config::parse_toml("[general]\nignore_case = \"auto\"\n").unwrap();
+        assert_eq!(cfg_smart.general.ignore_case, IgnoreCaseMode::SmartCase);
     }
 
     #[test]
@@ -1105,27 +991,32 @@ vertical_split = true
 horizontal_scroll = 4
 split_view_height = 12
 split_view_width = 60
-refresh_mode = "periodic"
-refresh_interval = 5
 
 [view]
 diff_context = 5
 ignore_space = true
 commit_order = "topo"
+date = "short"
+author = "email-user"
+commit_title_graph = "auto"
 
 [keybindings.main]
 G = "move-last-line"
 "#;
         let cfg = Config::parse_toml(toml_input).expect("parse flexible scalar TOML into Config");
-        assert_eq!(cfg.general.vertical_split, "true");
-        assert_eq!(cfg.general.horizontal_scroll, "4");
-        assert_eq!(cfg.general.split_view_height, "12");
-        assert_eq!(cfg.general.split_view_width, "60");
-        assert_eq!(cfg.general.refresh_mode, "periodic");
-        assert_eq!(cfg.general.refresh_interval, 5);
-        assert_eq!(cfg.view.diff_context, "5");
+        assert_eq!(cfg.general.vertical_split, VerticalSplitMode::Vertical);
+        assert_eq!(
+            cfg.general.horizontal_scroll,
+            HorizontalScrollStep::Columns(4)
+        );
+        assert_eq!(cfg.general.split_view_height, SplitSize::Cells(12));
+        assert_eq!(cfg.general.split_view_width, SplitSize::Cells(60));
+        assert_eq!(cfg.view.diff_context, DiffContextLines::Lines(5));
         assert_eq!(cfg.view.ignore_space, IgnoreSpace::All);
         assert_eq!(cfg.view.commit_order, CommitOrder::Topo);
+        assert_eq!(cfg.view.date, DateFormat::Short);
+        assert_eq!(cfg.view.author, AuthorFormat::Email);
+        assert_eq!(cfg.view.commit_title_graph, GraphDisplay::Auto);
         assert_eq!(
             cfg.keybindings.get("main.G").map(String::as_str),
             Some("move-last-line")
