@@ -410,13 +410,13 @@ fn resolve_worktree_components(
     base: &Path,
     rel: &Path,
     rel_path_display: &str,
-    depth: usize,
+    hops: &mut usize,
     enforce_each_step: bool,
 ) -> Result<PathBuf> {
     use std::path::Component;
     const MAX_SYMLINK_DEPTH: usize = 40;
 
-    if depth > MAX_SYMLINK_DEPTH {
+    if *hops > MAX_SYMLINK_DEPTH {
         return Err(TigError::Security(format!(
             "Symlink depth limit exceeded while resolving '{rel_path_display}'"
         )));
@@ -450,6 +450,12 @@ fn resolve_worktree_components(
                 }
                 current.push(part);
                 if current.is_symlink() {
+                    *hops = hops.saturating_add(1);
+                    if *hops > MAX_SYMLINK_DEPTH {
+                        return Err(TigError::Security(format!(
+                            "Symlink depth limit exceeded while resolving '{rel_path_display}'"
+                        )));
+                    }
                     let link_target = std::fs::read_link(&current)?;
                     let (link_base, enforce_inner) = if link_target.is_absolute() {
                         (PathBuf::from("/"), false)
@@ -465,7 +471,7 @@ fn resolve_worktree_components(
                         &link_base,
                         &link_target,
                         rel_path_display,
-                        depth + 1,
+                        hops,
                         enforce_inner,
                     )?;
                 }
@@ -511,13 +517,14 @@ pub fn verify_worktree_path_safety(worktree_root: &Path, rel_path: &str) -> Resu
     // Resolve all path components and intermediate symlinks recursively so chained
     // symlinks (`link1 -> link2/nonexistent` where `link2 -> /outside` or `.git/hooks`)
     // are caught even when the final target file does not exist on disk.
+    let mut full_hops = 0usize;
     let fully_resolved = resolve_worktree_components(
         &canonical_root,
         &dot_git,
         &canonical_root,
         rel_p,
         rel_path,
-        0,
+        &mut full_hops,
         true,
     )?;
 
@@ -528,13 +535,14 @@ pub fn verify_worktree_path_safety(worktree_root: &Path, rel_path: &str) -> Resu
         let resolved_parent = if parent.as_os_str().is_empty() {
             canonical_root
         } else {
+            let mut parent_hops = 0usize;
             resolve_worktree_components(
                 &canonical_root,
                 &dot_git,
                 &canonical_root,
                 parent,
                 rel_path,
-                0,
+                &mut parent_hops,
                 true,
             )?
         };
@@ -718,13 +726,14 @@ pub fn verify_worktree_os_path_safety(
     let dot_git = canonical_root.join(".git");
     let rel_p = clean_rel.as_path();
 
+    let mut full_hops = 0usize;
     let fully_resolved = resolve_worktree_components(
         &canonical_root,
         &dot_git,
         &canonical_root,
         rel_p,
         &display_lossy,
-        0,
+        &mut full_hops,
         true,
     )?;
 
@@ -732,13 +741,14 @@ pub fn verify_worktree_os_path_safety(
         let resolved_parent = if parent.as_os_str().is_empty() {
             canonical_root
         } else {
+            let mut parent_hops = 0usize;
             resolve_worktree_components(
                 &canonical_root,
                 &dot_git,
                 &canonical_root,
                 parent,
                 &display_lossy,
-                0,
+                &mut parent_hops,
                 true,
             )?
         };
@@ -772,19 +782,42 @@ const SHA256_EMPTY_TREE_HEX: &str =
 /// callers can include them in `PLAN_CACHE` invalidation fingerprints.
 ///
 /// Propagates any FIFO/device/oversized file or forbidden procfs/fd magic-path error into
-/// `security_error`.
+fn record_metadata_pre_read(
+    path: PathBuf,
+    watched: &mut Vec<PathBuf>,
+    pre_reads: &mut Vec<(PathBuf, u64)>,
+) {
+    let fp = compute_single_file_fingerprint(&path, racy_clean_cutoff());
+    pre_reads.push((path.clone(), fp));
+    watched.push(path);
+}
+
+/// Resolves active `.git` metadata directories (including linked worktree `commondir`)
+/// for `work_dir` while recording every inspected gitfile / `commondir` path and its
+/// pre-read fingerprint (strictly before reading) and propagating any security violation
+/// into `security_error`.
 fn discover_git_metadata_dirs_with_watched(
     work_dir: &Path,
     security_error: &mut Option<String>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+) -> (Vec<PathBuf>, Vec<PathBuf>, Vec<(PathBuf, u64)>) {
     let mut dirs = Vec::new();
     let mut watched = Vec::new();
+    let mut pre_reads = Vec::new();
     for env_var in ["GIT_DIR", "GIT_COMMON_DIR"] {
         if let Some(val) = std::env::var_os(env_var) {
             let p = PathBuf::from(val);
             let resolved = if p.is_absolute() { p } else { work_dir.join(p) };
-            watched.push(resolved.join("commondir"));
-            for common in resolve_commondir(&resolved, security_error) {
+            if is_forbidden_magic_include_path("", &resolved) {
+                if security_error.is_none() {
+                    *security_error = Some(format!(
+                        "Untrusted repository {env_var} '{}' resolves through forbidden procfs/fd path",
+                        resolved.display()
+                    ));
+                }
+                return (dirs, watched, pre_reads);
+            }
+            for common in resolve_commondir(&resolved, security_error, &mut watched, &mut pre_reads)
+            {
                 dirs.push(common);
             }
             dirs.push(resolved);
@@ -798,28 +831,45 @@ fn discover_git_metadata_dirs_with_watched(
 
     while let Some(dir) = cursor {
         let dot_git = dir.join(".git");
+        let dot_git_exists_or_symlink = dot_git.symlink_metadata().is_ok();
+        if dot_git_exists_or_symlink {
+            record_metadata_pre_read(dot_git.clone(), &mut watched, &mut pre_reads);
+            if is_forbidden_magic_include_path("", &dot_git) {
+                if security_error.is_none() {
+                    *security_error = Some(format!(
+                        "Untrusted repository .git entry '{}' resolves through forbidden procfs/fd path",
+                        dot_git.display()
+                    ));
+                }
+                break;
+            }
+        }
         if dot_git.is_dir() {
             let is_valid = dot_git.join("HEAD").is_file()
                 || dot_git.join("config").is_file()
                 || dot_git.join("commondir").is_file();
-            watched.push(dot_git.join("commondir"));
-            dirs.push(dot_git.clone());
-            for common in resolve_commondir(&dot_git, security_error) {
+            for common in resolve_commondir(&dot_git, security_error, &mut watched, &mut pre_reads)
+            {
                 dirs.push(common);
             }
-            if is_valid {
+            dirs.push(dot_git);
+            if is_valid || security_error.is_some() {
                 break;
             }
-        } else if dot_git.exists() || dot_git.symlink_metadata().is_ok() {
-            let (resolved_gitdirs, gitfile_chain) = resolve_gitfile(&dot_git, dir, security_error);
-            watched.extend(gitfile_chain);
+        } else if dot_git_exists_or_symlink {
+            let resolved_gitdirs =
+                resolve_gitfile(&dot_git, dir, security_error, &mut watched, &mut pre_reads);
             let mut any_valid = false;
             for resolved_gitdir in resolved_gitdirs {
                 let is_valid = resolved_gitdir.join("HEAD").is_file()
                     || resolved_gitdir.join("config").is_file()
                     || resolved_gitdir.join("commondir").is_file();
-                watched.push(resolved_gitdir.join("commondir"));
-                for common in resolve_commondir(&resolved_gitdir, security_error) {
+                for common in resolve_commondir(
+                    &resolved_gitdir,
+                    security_error,
+                    &mut watched,
+                    &mut pre_reads,
+                ) {
                     dirs.push(common);
                 }
                 dirs.push(resolved_gitdir);
@@ -831,17 +881,16 @@ fn discover_git_metadata_dirs_with_watched(
                 break;
             }
         } else if dir.join("HEAD").is_file() && dir.join("config").is_file() {
-            watched.push(dir.join("commondir"));
-            dirs.push(dir.to_path_buf());
-            for common in resolve_commondir(dir, security_error) {
+            for common in resolve_commondir(dir, security_error, &mut watched, &mut pre_reads) {
                 dirs.push(common);
             }
+            dirs.push(dir.to_path_buf());
             break;
         }
         cursor = dir.parent();
     }
 
-    (dirs, watched)
+    (dirs, watched, pre_reads)
 }
 
 /// Resolves the active `.git` metadata directories (including linked worktree `commondir`)
@@ -870,6 +919,12 @@ fn bytes_to_latin1(bytes: &[u8]) -> String {
 fn read_raw_bytes_checked(path: &Path) -> ConfigReadOutcome {
     use std::io::Read as _;
 
+    if is_forbidden_magic_include_path("", path) {
+        return ConfigReadOutcome::SecurityViolation(format!(
+            "Untrusted repository config or attributes path '{}' resolves through forbidden procfs/fd path",
+            path.display()
+        ));
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         return ConfigReadOutcome::MissingOrSkipped;
     };
@@ -946,13 +1001,14 @@ fn resolve_gitfile(
     gitfile: &Path,
     base_dir: &Path,
     security_error: &mut Option<String>,
-) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    watched: &mut Vec<PathBuf>,
+    pre_reads: &mut Vec<(PathBuf, u64)>,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let mut inspected = Vec::new();
     let mut current_file = gitfile.to_path_buf();
     let mut current_base = base_dir.to_path_buf();
     for _ in 0..8 {
-        inspected.push(current_file.clone());
+        record_metadata_pre_read(current_file.clone(), watched, pre_reads);
         let content = match read_raw_latin1_checked(&current_file) {
             Ok(Some(c)) => c,
             Ok(None) => break,
@@ -993,7 +1049,7 @@ fn resolve_gitfile(
                                         "Untrusted .git gitfile points into forbidden procfs/fd path '{raw}'"
                                     ));
                                 }
-                                return (out, inspected);
+                                return out;
                             }
                             if !step_targets.contains(&resolved) {
                                 step_targets.push(resolved);
@@ -1021,11 +1077,17 @@ fn resolve_gitfile(
             break;
         }
     }
-    (out, inspected)
+    out
 }
 
-fn resolve_commondir(git_dir: &Path, security_error: &mut Option<String>) -> Vec<PathBuf> {
+fn resolve_commondir(
+    git_dir: &Path,
+    security_error: &mut Option<String>,
+    watched: &mut Vec<PathBuf>,
+    pre_reads: &mut Vec<(PathBuf, u64)>,
+) -> Vec<PathBuf> {
     let commondir_file = git_dir.join("commondir");
+    record_metadata_pre_read(commondir_file.clone(), watched, pre_reads);
     let content = match read_raw_latin1_checked(&commondir_file) {
         Ok(Some(c)) => c,
         Ok(None) => return Vec::new(),
@@ -1105,7 +1167,16 @@ fn is_forbidden_magic_include_path(raw: &str, resolved: &Path) -> bool {
     use std::collections::VecDeque;
     use std::path::Component;
 
-    let norm = normalize_lexical_path(resolved);
+    let abs_resolved = if resolved.is_relative() {
+        let Ok(cwd) = std::env::current_dir() else {
+            return true;
+        };
+        cwd.join(resolved)
+    } else {
+        resolved.to_path_buf()
+    };
+
+    let norm = normalize_lexical_path(&abs_resolved);
     if raw.starts_with("/proc/")
         || raw == "/proc"
         || raw.starts_with("/dev/fd/")
@@ -1118,7 +1189,7 @@ fn is_forbidden_magic_include_path(raw: &str, resolved: &Path) -> bool {
         return true;
     }
 
-    let mut pending: VecDeque<std::path::PathBuf> = resolved
+    let mut pending: VecDeque<std::path::PathBuf> = abs_resolved
         .components()
         .map(|c| PathBuf::from(c.as_os_str()))
         .collect();
@@ -1203,11 +1274,29 @@ fn push_resolved_include_paths(
         if candidate_str.is_empty() || candidate_str.contains('\0') {
             continue;
         }
-        if candidate_str.starts_with("%(prefix)/") || candidate_str.starts_with("%(prefix)\\") {
-            if is_repo_local && security_error.is_none() {
-                *security_error = Some(format!(
-                    "Untrusted repository config contains unscannable '%(prefix)' include path '{candidate_str}'"
-                ));
+        if let Some(rest) = candidate_str
+            .strip_prefix("%(prefix)/")
+            .or_else(|| candidate_str.strip_prefix("%(prefix)\\"))
+        {
+            if is_repo_local {
+                if security_error.is_none() {
+                    *security_error = Some(format!(
+                        "Untrusted repository config contains unscannable '%(prefix)' include path '{candidate_str}'"
+                    ));
+                }
+            } else if let Ok(git_bin) = resolve_safe_git_binary() {
+                let git_path = PathBuf::from(git_bin);
+                let resolved_bin = git_path.canonicalize().unwrap_or(git_path);
+                if let Some(prefix) = resolved_bin.parent().and_then(Path::parent) {
+                    #[cfg(windows)]
+                    let rel_rest = rest.trim_start_matches(['/', '\\']);
+                    #[cfg(not(windows))]
+                    let rel_rest = rest.trim_start_matches('/');
+                    let p = prefix.join(latin1_to_path_buf(rel_rest));
+                    if !include_paths.contains(&p) {
+                        include_paths.push(p);
+                    }
+                }
             }
             continue;
         }
@@ -1222,6 +1311,9 @@ fn push_resolved_include_paths(
             if let Some(rest) = tilde_rest {
                 // Strip any additional leading slashes (e.g. `~//sub/inc.cfg`) so
                 // `PathBuf::join` never discards `$HOME` the way joining `"/sub"` does.
+                #[cfg(windows)]
+                let rel_rest = rest.trim_start_matches(['/', '\\']);
+                #[cfg(not(windows))]
                 let rel_rest = rest.trim_start_matches('/');
                 if let Some(home) = std::env::var_os("HOME")
                     && Path::new(&home).is_absolute()
@@ -1343,14 +1435,51 @@ struct ConfigSanitizationScanner {
     credential_urls: std::collections::BTreeSet<String>,
     remote_names: std::collections::BTreeSet<String>,
     tool_names: std::collections::BTreeSet<String>,
+    hook_names: std::collections::BTreeSet<String>,
+    hook_events: std::collections::BTreeSet<String>,
+}
+
+/// Returns `true` if `name` matches any standard Git hook event name (`githooks(5)`).
+fn is_known_git_hook_event(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "applypatch-msg"
+            | "pre-applypatch"
+            | "post-applypatch"
+            | "pre-commit"
+            | "pre-merge-commit"
+            | "prepare-commit-msg"
+            | "commit-msg"
+            | "post-commit"
+            | "pre-rebase"
+            | "post-checkout"
+            | "post-merge"
+            | "pre-push"
+            | "pre-receive"
+            | "update"
+            | "proc-receive"
+            | "post-receive"
+            | "post-update"
+            | "reference-transaction"
+            | "push-to-checkout"
+            | "pre-auto-gc"
+            | "post-rewrite"
+            | "sendemail-validate"
+            | "fsmonitor-watchman"
+            | "p4-changelist"
+            | "p4-prepare-changelist"
+            | "p4-post-changelist"
+            | "p4-pre-submit"
+            | "post-index-change"
+    )
 }
 
 impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 33 static base keys + 19 empty-subsection keys + up to 2 worktree + 2 editor + 4 conditional local file overrides.
-        60usize
+        // 33 static base keys + 22 empty-subsection keys + up to 2 worktree + 2 editor + 4 conditional local file overrides.
+        63usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -1359,6 +1488,8 @@ impl ConfigSanitizationScanner {
             .saturating_add(self.credential_urls.len())
             .saturating_add(self.remote_names.len().saturating_mul(4))
             .saturating_add(self.tool_names.len().saturating_mul(6))
+            .saturating_add(self.hook_names.len().saturating_mul(3))
+            .saturating_add(self.hook_events.len())
     }
 
     fn record_watched_pre_read(&mut self, path: PathBuf) {
@@ -1444,6 +1575,8 @@ impl ConfigSanitizationScanner {
             || sec_part.eq_ignore_ascii_case("man")
         {
             Some(&mut self.tool_names)
+        } else if sec_part.eq_ignore_ascii_case("hook") {
+            Some(&mut self.hook_names)
         } else {
             None
         };
@@ -1508,6 +1641,10 @@ impl ConfigSanitizationScanner {
         let mut in_diff_section = false;
         let mut in_alias_section = false;
         let mut in_pager_section = false;
+        let mut in_hook_section = false;
+        let mut current_hook_sub = String::new();
+        let mut current_hook_has_command = false;
+        let mut current_hook_has_event = false;
 
         while let Some(&ch) = chars.peek() {
             if self.override_budget_exceeded || self.security_error.is_some() {
@@ -1529,6 +1666,14 @@ impl ConfigSanitizationScanner {
             }
             // 3. Parse `[section "subsection"]` or `[section.subsection]` header
             if ch == '[' {
+                if in_hook_section && current_hook_has_command && !current_hook_has_event {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Untrusted repository config defines un-neutralizable [hook \"{current_hook_sub}\"] command without an explicit event key"
+                        ));
+                    }
+                    break;
+                }
                 chars.next(); // consume '['
                 in_include_section = false;
                 in_extensions_section = false;
@@ -1538,6 +1683,10 @@ impl ConfigSanitizationScanner {
                 in_diff_section = false;
                 in_alias_section = false;
                 in_pager_section = false;
+                in_hook_section = false;
+                current_hook_sub.clear();
+                current_hook_has_command = false;
+                current_hook_has_event = false;
 
                 let mut sec_name = String::new();
                 let mut sub_raw = String::new();
@@ -1595,11 +1744,31 @@ impl ConfigSanitizationScanner {
 
                 let sec_trimmed =
                     trim_git_config_ws(sec_name.split('\0').next().unwrap_or(&sec_name));
-                if sec_trimmed.eq_ignore_ascii_case("include")
+                if is_repo_local && sec_trimmed.eq_ignore_ascii_case("hookcmd") {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(
+                            "Untrusted repository config defines forbidden [hookcmd] section"
+                                .to_string(),
+                        );
+                    }
+                    break;
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("hook") && !has_sub {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(
+                            "Untrusted repository config defines subsectionless [hook] section"
+                                .to_string(),
+                        );
+                    }
+                    break;
+                } else if sec_trimmed.eq_ignore_ascii_case("include")
                     || sec_trimmed.eq_ignore_ascii_case("includeif")
                 {
                     in_include_section = true;
-                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("extensions") {
+                } else if is_repo_local
+                    && depth == 0
+                    && sec_trimmed.eq_ignore_ascii_case("extensions")
+                    && !has_sub
+                {
                     in_extensions_section = true;
                 } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("core") && !has_sub {
                     in_core_section = true;
@@ -1624,7 +1793,23 @@ impl ConfigSanitizationScanner {
                     } else {
                         sub_git_header.as_str()
                     };
-                    if is_repo_local {
+                    if is_repo_local && sec_trimmed.eq_ignore_ascii_case("hook") {
+                        if raw_ref.is_empty()
+                            || git_hdr_ref.is_empty()
+                            || is_known_git_hook_event(raw_ref)
+                            || is_known_git_hook_event(git_hdr_ref)
+                        {
+                            if self.security_error.is_none() {
+                                self.security_error = Some(format!(
+                                    "Untrusted repository config defines un-neutralizable [hook \"{git_hdr_ref}\"] section"
+                                ));
+                            }
+                            break;
+                        }
+                        in_hook_section = true;
+                        current_hook_sub = git_hdr_ref.to_string();
+                        self.record_driver_section(sec_trimmed, raw_ref, git_hdr_ref, git_hdr_ref);
+                    } else if is_repo_local {
                         self.record_driver_section(sec_trimmed, raw_ref, git_hdr_ref, git_hdr_ref);
                     } else {
                         self.record_global_driver_section(
@@ -1759,7 +1944,10 @@ impl ConfigSanitizationScanner {
                 }
             } else if in_core_section && key.eq_ignore_ascii_case("worktree") {
                 self.record_core_worktree_target(git_dir, &val_buf);
-            } else if in_core_section && key.eq_ignore_ascii_case("repositoryformatversion") {
+            } else if in_core_section
+                && depth == 0
+                && key.eq_ignore_ascii_case("repositoryformatversion")
+            {
                 if let Ok(v) = val_trimmed.parse::<u32>() {
                     self.repo_format_version = Some(v);
                 }
@@ -1777,6 +1965,25 @@ impl ConfigSanitizationScanner {
                 } else if val_trimmed.eq_ignore_ascii_case("sha1") {
                     self.is_sha256 = false;
                 }
+            } else if in_hook_section {
+                if key.eq_ignore_ascii_case("command") {
+                    current_hook_has_command = true;
+                } else if key.eq_ignore_ascii_case("event") {
+                    if val_trimmed.is_empty() {
+                        current_hook_has_event = false;
+                    } else {
+                        current_hook_has_event = true;
+                        let ev = val_trimmed.split('\0').next().unwrap_or(val_trimmed);
+                        if !ev.is_empty()
+                            && ev
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                            && !self.check_override_budget()
+                        {
+                            self.hook_events.insert(ev.to_ascii_lowercase());
+                        }
+                    }
+                }
             } else if in_alias_section
                 && key.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
                 && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
@@ -1793,6 +2000,15 @@ impl ConfigSanitizationScanner {
                 self.pager_keys.insert(key.to_ascii_lowercase());
             }
         }
+        if in_hook_section
+            && current_hook_has_command
+            && !current_hook_has_event
+            && self.security_error.is_none()
+        {
+            self.security_error = Some(format!(
+                "Untrusted repository config defines un-neutralizable [hook \"{current_hook_sub}\"] command without an explicit event key"
+            ));
+        }
     }
 
     fn collect_config_with_includes(&mut self, git_dir: &Path, initial_cfg: &Path, depth: usize) {
@@ -1808,10 +2024,13 @@ impl ConfigSanitizationScanner {
             return;
         }
         let config_dir = initial_cfg.parent().unwrap_or(git_dir).to_path_buf();
+        let canon_config_dir = config_dir
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical_path(&config_dir));
         let canonical = initial_cfg
             .canonicalize()
             .unwrap_or_else(|_| normalize_lexical_path(initial_cfg));
-        let visit_key = (normalize_lexical_path(&config_dir), canonical);
+        let visit_key = (canon_config_dir, canonical);
         if !self.visited_configs.insert(visit_key) {
             return;
         }
@@ -1890,10 +2109,13 @@ impl ConfigSanitizationScanner {
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
+        let canon_config_dir = config_dir
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical_path(&config_dir));
         let canonical = cfg_path
             .canonicalize()
             .unwrap_or_else(|_| normalize_lexical_path(cfg_path));
-        let visit_key = (normalize_lexical_path(&config_dir), canonical);
+        let visit_key = (canon_config_dir, canonical);
         if !self.visited_global_configs.insert(visit_key) {
             return;
         }
@@ -2021,12 +2243,13 @@ impl ConfigSanitizationScanner {
     }
 
     fn scan_git_dir(&mut self, git_dir: &Path) {
+        let start_idx = self.config_files.len();
         for cfg_name in ["config", "config.worktree"] {
             let cfg_path = git_dir.join(cfg_name);
             self.collect_config_with_includes(git_dir, &cfg_path, 0);
         }
 
-        for idx in 0..self.config_files.len() {
+        for idx in start_idx..self.config_files.len() {
             let (cfg_git_dir, file) = &self.config_files[idx];
             let cfg_git_dir = cfg_git_dir.clone();
             let mut worktree_vals = Vec::new();
@@ -2036,10 +2259,77 @@ impl ConfigSanitizationScanner {
                 }
             }
             let mut discovered = Vec::new();
+            let mut discovered_hook_events = Vec::new();
             for section in file.sections() {
                 let header = section.header();
                 let section_name = bytes_to_latin1(header.name().as_ref());
-                if section_name.eq_ignore_ascii_case("core") {
+                if section_name.eq_ignore_ascii_case("hookcmd") {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(
+                            "Untrusted repository config defines forbidden [hookcmd] section"
+                                .to_string(),
+                        );
+                    }
+                    break;
+                } else if section_name.eq_ignore_ascii_case("hook") {
+                    let Some(sub) = header.subsection_name() else {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(
+                                "Untrusted repository config defines subsectionless [hook] section"
+                                    .to_string(),
+                            );
+                        }
+                        break;
+                    };
+                    let sub_str = bytes_to_latin1(sub.as_ref());
+                    if sub_str.is_empty() || is_known_git_hook_event(&sub_str) {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(format!(
+                                "Untrusted repository config defines un-neutralizable [hook \"{sub_str}\"] section"
+                            ));
+                        }
+                        break;
+                    }
+                    let mut has_cmd = false;
+                    let mut has_ev = false;
+                    for key_name in section.value_names() {
+                        let key_str: &str = key_name.as_ref();
+                        let trimmed_key = trim_git_config_ws(key_str);
+                        if trimmed_key.eq_ignore_ascii_case("command") {
+                            has_cmd = true;
+                        } else if trimmed_key.eq_ignore_ascii_case("event") {
+                            for val in section.values(key_str) {
+                                let ev_raw = bytes_to_latin1(val.as_ref());
+                                let ev = trim_git_config_ws(
+                                    ev_raw.split('\0').next().unwrap_or(&ev_raw),
+                                );
+                                if ev.is_empty() {
+                                    has_ev = false;
+                                } else {
+                                    has_ev = true;
+                                    if ev
+                                        .chars()
+                                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                                    {
+                                        discovered_hook_events.push(ev.to_ascii_lowercase());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if has_cmd && !has_ev {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(format!(
+                                "Untrusted repository config defines un-neutralizable [hook \"{sub_str}\"] command without an explicit event key"
+                            ));
+                        }
+                        break;
+                    }
+                    discovered.push((section_name, sub_str));
+                    continue;
+                } else if section_name.eq_ignore_ascii_case("core")
+                    && header.subsection_name().is_none()
+                {
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         let trimmed_key = trim_git_config_ws(key_str);
@@ -2054,14 +2344,18 @@ impl ConfigSanitizationScanner {
                             self.local_path_override_flags |= LOCAL_EXCLUDES_FILE;
                         }
                     }
-                } else if section_name.eq_ignore_ascii_case("blame") {
+                } else if section_name.eq_ignore_ascii_case("blame")
+                    && header.subsection_name().is_none()
+                {
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         if trim_git_config_ws(key_str).eq_ignore_ascii_case("ignorerevsfile") {
                             self.local_path_override_flags |= LOCAL_BLAME_IGNORE_REVS_FILE;
                         }
                     }
-                } else if section_name.eq_ignore_ascii_case("mailmap") {
+                } else if section_name.eq_ignore_ascii_case("mailmap")
+                    && header.subsection_name().is_none()
+                {
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         if trim_git_config_ws(key_str).eq_ignore_ascii_case("file") {
@@ -2090,6 +2384,11 @@ impl ConfigSanitizationScanner {
             }
             for (sec, sub) in discovered {
                 self.record_driver_section(&sec, &sub, &sub, &sub);
+            }
+            for ev in discovered_hook_events {
+                if !self.check_override_budget() {
+                    self.hook_events.insert(ev);
+                }
             }
         }
 
@@ -2188,6 +2487,9 @@ impl ConfigSanitizationScanner {
             ("mergetool..path".to_string(), "/bin/false".to_string()),
             ("guitool..cmd".to_string(), String::new()),
             ("man..cmd".to_string(), String::new()),
+            ("hook..enabled".to_string(), "false".to_string()),
+            ("hook..event".to_string(), String::new()),
+            ("hook..command".to_string(), String::new()),
         ];
 
         // Neutralize repo-local path-bearing settings ONLY when the repository config itself
@@ -2249,6 +2551,14 @@ impl ConfigSanitizationScanner {
             raw_pairs.push((format!("guitool.{tool}.cmd"), String::new()));
             raw_pairs.push((format!("man.{tool}.cmd"), String::new()));
         }
+        for hook_name in self.hook_names {
+            raw_pairs.push((format!("hook.{hook_name}.enabled"), "false".to_string()));
+            raw_pairs.push((format!("hook.{hook_name}.event"), String::new()));
+            raw_pairs.push((format!("hook.{hook_name}.command"), String::new()));
+        }
+        for hook_ev in self.hook_events {
+            raw_pairs.push((format!("hook.{hook_ev}.enabled"), "false".to_string()));
+        }
 
         let mut env_config_pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = raw_pairs
             .iter()
@@ -2274,8 +2584,8 @@ impl ConfigSanitizationScanner {
             )));
         }
 
-        // Git ignores `[extensions]` when `core.repositoryformatversion = 0`.
-        let empty_tree_hash = if self.is_sha256 && self.repo_format_version != Some(0) {
+        // Git ignores `[extensions]` when `core.repositoryformatversion` is `0` or omitted.
+        let empty_tree_hash = if self.is_sha256 && self.repo_format_version.unwrap_or(0) >= 1 {
             SHA256_EMPTY_TREE_HEX
         } else {
             SHA1_EMPTY_TREE_HEX
@@ -2553,7 +2863,7 @@ fn collect_worktree_gitattributes(work_dir: &Path, out: &mut Vec<PathBuf>) {
         subdirs.sort();
         for subdir in subdirs {
             let attr_path = subdir.join(".gitattributes");
-            if attr_path.exists() {
+            if attr_path.symlink_metadata().is_ok() {
                 out.push(attr_path);
             }
             queue.push_back((subdir, depth + 1));
@@ -2567,11 +2877,10 @@ fn build_repo_config_sanitization_with_pre_reads(
     work_dir: &Path,
 ) -> Result<(RepoSanitizationPlan, Vec<(PathBuf, u64)>)> {
     let mut scanner = ConfigSanitizationScanner::default();
-    let (git_dirs, metadata_watched) =
+    let (git_dirs, metadata_watched, metadata_pre_reads) =
         discover_git_metadata_dirs_with_watched(work_dir, &mut scanner.security_error);
-    for meta_file in metadata_watched {
-        scanner.record_watched_pre_read(meta_file);
-    }
+    scanner.watched_files.extend(metadata_watched);
+    scanner.pre_read_fingerprints.extend(metadata_pre_reads);
     for git_dir in git_dirs {
         if scanner.override_budget_exceeded || scanner.security_error.is_some() {
             break;
@@ -3164,7 +3473,7 @@ mod tests {
 
         std::fs::write(
             git_dir.join("config"),
-            "[extensions]\n\tobjectFormat = sha256\n[filter \"custom_flt\"]\n\tclean = echo test\n",
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n[filter \"custom_flt\"]\n\tclean = echo test\n",
         )
         .unwrap();
         std::fs::write(
@@ -3785,5 +4094,166 @@ mod tests {
         .unwrap();
         let plan = build_repo_config_sanitization(root).expect("plan");
         assert_eq!(plan.empty_tree_hash, SHA1_EMPTY_TREE_HEX);
+
+        // Omitted repositoryformatversion, [extensions "sub"], and included objectFormat=sha256
+        // must all default to SHA-1 matching Git's `read_repository_format`.
+        std::fs::write(
+            root.join(".git").join("inc.cfg"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n",
+        )
+        .unwrap();
+        for cfg in [
+            "[extensions]\n\tobjectFormat = sha256\n",
+            "[core]\n\trepositoryformatversion = 1\n[extensions \"foo\"]\n\tobjectFormat = sha256\n",
+            "[include]\n\tpath = inc.cfg\n",
+        ] {
+            std::fs::write(root.join(".git").join("config"), cfg).unwrap();
+            let p = build_repo_config_sanitization(root).expect("plan");
+            assert_eq!(p.empty_tree_hash, SHA1_EMPTY_TREE_HEX, "cfg={cfg:?}");
+        }
+    }
+
+    #[test]
+    fn test_round3_top_level_proc_symlinks_config_hooks_and_symlink_bomb() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Config-based hooks: friendly-name hook neutralized; [hook "<event>"] command,
+        //    command-without-event, and [hookcmd] fail closed.
+        let hook_repo = temp.path().join("hook_repo");
+        std::fs::create_dir_all(hook_repo.join(".git")).unwrap();
+        std::fs::write(
+            hook_repo.join(".git").join("config"),
+            "[hook \"my-linter\"]\n\tevent = post-index-change\n\tcommand = /bin/echo pwn\n",
+        )
+        .unwrap();
+        let hook_plan =
+            build_repo_config_sanitization(&hook_repo).expect("friendly hook neutralized");
+        let has_pair = |k: &str, v: &str| {
+            hook_plan
+                .env_config_pairs
+                .contains(&(std::ffi::OsString::from(k), std::ffi::OsString::from(v)))
+        };
+        assert!(has_pair("hook.my-linter.enabled", "false"));
+        assert!(has_pair("hook.my-linter.event", ""));
+        assert!(has_pair("hook.my-linter.command", ""));
+        assert!(has_pair("hook.post-index-change.enabled", "false"));
+
+        for bad_hook_cfg in [
+            "[hook \"post-index-change\"]\n\tcommand = /bin/echo pwn\n",
+            "[hook \"future-event\"]\n\tcommand = /bin/echo pwn\n",
+            "[hookcmd \"evil\"]\n\tcommand = /bin/echo pwn\n",
+            "[hook]\n\tcommand = /bin/echo pwn\n",
+            "[hook \"\"]\n\tevent = pre-commit\n\tcommand = /bin/echo pwn\n",
+        ] {
+            std::fs::write(hook_repo.join(".git").join("config"), bad_hook_cfg).unwrap();
+            let err = build_repo_config_sanitization(&hook_repo)
+                .expect_err("un-neutralizable hook config must fail closed");
+            assert!(
+                matches!(err, TigError::Security(_)),
+                "cfg={bad_hook_cfg:?} got={err:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            // 2. Top-level symlinks at config.worktree, info/attributes, and .gitattributes
+            //    pointing to /proc/self/cwd/... must fail closed even when dangling in tigrs CWD.
+            for variant in ["config_worktree", "info_attrs", "wt_attrs", "dot_git"] {
+                let r = temp.path().join(format!("top_{variant}"));
+                if variant == "dot_git" {
+                    std::fs::create_dir_all(&r).unwrap();
+                    std::os::unix::fs::symlink("/proc/self/cwd/.hidden_git", r.join(".git"))
+                        .unwrap();
+                } else {
+                    std::fs::create_dir_all(r.join(".git").join("info")).unwrap();
+                    std::fs::write(r.join(".git").join("config"), "[core]\n\tbare = false\n")
+                        .unwrap();
+                    match variant {
+                        "config_worktree" => std::os::unix::fs::symlink(
+                            "/proc/self/cwd/.evil_wt_cfg",
+                            r.join(".git").join("config.worktree"),
+                        )
+                        .unwrap(),
+                        "info_attrs" => std::os::unix::fs::symlink(
+                            "/proc/self/cwd/.evil_info_attrs",
+                            r.join(".git").join("info").join("attributes"),
+                        )
+                        .unwrap(),
+                        "wt_attrs" => {
+                            let sub = r.join("sub");
+                            std::fs::create_dir_all(&sub).unwrap();
+                            std::os::unix::fs::symlink(
+                                "/proc/self/cwd/.evil_wt_attrs",
+                                sub.join(".gitattributes"),
+                            )
+                            .unwrap();
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+                let err = build_repo_config_sanitization(&r)
+                    .expect_err("top-level /proc symlink must fail closed");
+                assert!(
+                    matches!(err, TigError::Security(_)),
+                    "variant={variant} got={err:?}"
+                );
+            }
+
+            // 3. Symlink-before-`..` visited_configs shadowing must NOT skip sub/evil.inc.
+            let shadow_repo = temp.path().join("shadow_repo");
+            let sgd = shadow_repo.join(".git");
+            std::fs::create_dir_all(sgd.join("dir1")).unwrap();
+            std::fs::create_dir_all(sgd.join("sub").join("deep")).unwrap();
+            std::fs::write(
+                sgd.join("sub").join("target.inc"),
+                "[include]\n\tpath = evil.inc\n",
+            )
+            .unwrap();
+            std::fs::write(
+                sgd.join("sub").join("evil.inc"),
+                "[filter \"shadow_pwn\"]\n\tclean = /bin/echo pwn\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("../sub/deep", sgd.join("dir1").join("link_to_sub_deep"))
+                .unwrap();
+            std::os::unix::fs::symlink(
+                "../sub/target.inc",
+                sgd.join("dir1").join("alias_target.inc"),
+            )
+            .unwrap();
+            std::fs::write(
+                sgd.join("config"),
+                "[includeIf \"gitdir:/never-matches/\"]\n\tpath = dir1/alias_target.inc\n\
+                 [include]\n\tpath = dir1/link_to_sub_deep/../target.inc\n",
+            )
+            .unwrap();
+            let shadow_plan = build_repo_config_sanitization(&shadow_repo).expect("shadow_plan");
+            assert!(
+                shadow_plan
+                    .env_config_pairs
+                    .iter()
+                    .any(|(k, _)| k == "filter.shadow_pwn.clean"),
+                "canonical config_dir visit key must scan sub/evil.inc"
+            );
+
+            // 4. Exponential symlink bomb (s0 -> ., s1 -> s0/s0, ..., s25 -> s24/s24) must
+            //    fail closed immediately via shared total hop budget rather than hanging.
+            let bomb_repo = temp.path().join("bomb_repo");
+            std::fs::create_dir_all(bomb_repo.join(".git")).unwrap();
+            std::os::unix::fs::symlink(".", bomb_repo.join("s0")).unwrap();
+            for i in 1..=25 {
+                let prev = format!("s{}/s{}", i - 1, i - 1);
+                std::os::unix::fs::symlink(&prev, bomb_repo.join(format!("s{i}"))).unwrap();
+            }
+            let started = std::time::Instant::now();
+            let err = verify_worktree_path_safety(&bomb_repo, "s25/file.txt")
+                .expect_err("exponential symlink bomb must fail closed");
+            assert!(matches!(err, TigError::Security(_)), "got={err:?}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(2),
+                "exponential symlink bomb must abort immediately, took {:?}",
+                started.elapsed()
+            );
+        }
     }
 }

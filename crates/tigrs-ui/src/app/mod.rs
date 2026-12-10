@@ -330,10 +330,15 @@ impl AppState {
         self.views.view_stack.contains(&kind) || self.views.split_base == Some(kind)
     }
 
-    /// Cancels in-flight diff and speculative prefetch tasks before resetting history views.
+    /// Cancels in-flight history-bound diff and speculative prefetch tasks before resetting history views.
     fn cancel_in_flight_diff_and_prefetch(&mut self) {
-        self.pending_diff_target = None;
-        self.diff_task.cancel_in_flight();
+        if matches!(
+            self.split_views(),
+            Some((ViewKind::Main | ViewKind::Log, ViewKind::Diff))
+        ) {
+            self.pending_diff_target = None;
+            self.diff_task.cancel_in_flight();
+        }
         self.pending_speculative_prefetch = None;
         self.cancels.cancel_prefetch();
     }
@@ -346,8 +351,12 @@ impl AppState {
         };
         let mut spec = self.active_revwalk_spec.clone().unwrap_or_default();
         spec.order = self.options.commit_order;
-        let Ok(resolved_spec) = engine.resolve_spec_tips(spec) else {
-            return;
+        let resolved_spec = match engine.resolve_spec_tips(spec) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                self.status_message = Some(format!("History reload failed: {err}"));
+                return;
+            }
         };
 
         self.cancel_in_flight_diff_and_prefetch();
@@ -373,7 +382,13 @@ impl AppState {
             }
         }
 
-        dispatch::sync_split_diff_if_open(self);
+        match self.split_views() {
+            Some((ViewKind::Main, ViewKind::Diff)) => dispatch::sync_split_diff_if_open(self),
+            Some((ViewKind::Log, ViewKind::Diff)) => {
+                dispatch::sync_split_commit_diff_if_open(self, ViewKind::Log);
+            }
+            _ => {}
+        }
     }
 
     /// Rebuilds the live `LogView` using `resolved_spec`, streaming asynchronously through
@@ -423,11 +438,14 @@ impl AppState {
                     let mut total = 0usize;
                     let mut first_batch = true;
                     let mut batch = Vec::with_capacity(16);
-                    for chunk_res in stream {
+                    'walk: for chunk_res in stream {
                         let Ok(commits) = chunk_res else { return };
                         for c in commits {
-                            if token.is_cancelled() || total >= MAX_LOG_VIEW_WINDOW {
+                            if token.is_cancelled() {
                                 return;
+                            }
+                            if total >= MAX_LOG_VIEW_WINDOW {
+                                break 'walk;
                             }
                             let ref_names = refs_by_commit.get(&c.id).cloned();
                             if let Ok(diff) = eng.compute_commit_diff_cancellable(c.id, &token) {
@@ -1916,42 +1934,48 @@ pub fn run_app_with_state(
 
             let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
             spec.order = app.options.commit_order;
-            if let Ok(resolved_spec) = engine.resolve_spec_tips(spec) {
-                if let Some(ref mut main) = app.views.main_view {
-                    main.clear_for_reload();
-                    pending_split_sync_after_reload = true;
-                    let (reload_cancel_src, reload_token) = CancellationToken::new();
-                    app.history_reload_cancel = Some(reload_cancel_src);
-                    let (tx, rx) = bounded::<Vec<CommitSummary>>(64);
-                    active_commit_rx = rx;
-                    is_streaming = true;
-                    let worker_engine = engine.clone();
-                    let worker_spec = resolved_spec.clone();
-                    tigrs_core::global_compute_pool().spawn(move || {
-                        let Ok(stream) = worker_engine.stream_commits_spec(
-                            worker_spec,
-                            None,
-                            reload_token.clone(),
-                        ) else {
-                            return;
-                        };
-                        for batch_res in stream {
-                            let Ok(batch) = batch_res else { break };
-                            if !tigrs_core::send_or_yield(&tx, batch, &reload_token) {
-                                break;
+            match engine.resolve_spec_tips(spec) {
+                Ok(resolved_spec) => {
+                    if let Some(ref mut main) = app.views.main_view {
+                        main.clear_for_reload();
+                        pending_split_sync_after_reload = true;
+                        let (reload_cancel_src, reload_token) = CancellationToken::new();
+                        app.history_reload_cancel = Some(reload_cancel_src);
+                        let (tx, rx) = bounded::<Vec<CommitSummary>>(64);
+                        active_commit_rx = rx;
+                        is_streaming = true;
+                        let worker_engine = engine.clone();
+                        let worker_spec = resolved_spec.clone();
+                        tigrs_core::global_compute_pool().spawn(move || {
+                            let Ok(stream) = worker_engine.stream_commits_spec(
+                                worker_spec,
+                                None,
+                                reload_token.clone(),
+                            ) else {
+                                return;
+                            };
+                            for batch_res in stream {
+                                let Ok(batch) = batch_res else { break };
+                                if !tigrs_core::send_or_yield(&tx, batch, &reload_token) {
+                                    break;
+                                }
                             }
-                        }
-                    });
-                }
-                if app.views.log_view.is_some() {
-                    if app.is_view_on_stack(ViewKind::Log) {
-                        app.rebuild_log_view_from_order(&engine, &resolved_spec);
-                    } else {
-                        app.views.log_view = None;
-                        app.ensure_view_stack();
+                        });
                     }
+                    if app.views.log_view.is_some() {
+                        if app.is_view_on_stack(ViewKind::Log) {
+                            app.rebuild_log_view_from_order(&engine, &resolved_spec);
+                        } else {
+                            app.views.log_view = None;
+                            app.ensure_view_stack();
+                        }
+                    }
+                    needs_render = true;
                 }
-                needs_render = true;
+                Err(err) => {
+                    app.status_message = Some(format!("History reload failed: {err}"));
+                    needs_render = true;
+                }
             }
         }
 
@@ -2342,7 +2366,9 @@ pub fn run_app_with_state(
                 }
                 if pending_split_sync_after_reload {
                     pending_split_sync_after_reload = false;
-                    dispatch::sync_split_diff_if_open(&mut app);
+                    if app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
+                        dispatch::sync_split_diff_if_open(&mut app);
+                    }
                 }
             } else {
                 active_commit_rx = crossbeam_channel::never();
@@ -2353,7 +2379,9 @@ pub fn run_app_with_state(
                     }
                     if pending_split_sync_after_reload {
                         pending_split_sync_after_reload = false;
-                        dispatch::sync_split_diff_if_open(&mut app);
+                        if app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
+                            dispatch::sync_split_diff_if_open(&mut app);
+                        }
                     }
                     if app.is_view_visible(ViewKind::Main) {
                         needs_render = true;
@@ -2597,13 +2625,9 @@ fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
             log.fill_commit_diff(&diff, refs.as_deref());
         }
         let now_non_empty = !log.is_empty();
-        if was_empty
-            && now_non_empty
-            && app
-                .split_views()
-                .is_some_and(|(p, s)| p == ViewKind::Log && s == ViewKind::Diff)
+        if was_empty && now_non_empty && app.split_views() == Some((ViewKind::Log, ViewKind::Diff))
         {
-            dispatch::sync_split_diff_if_open(app);
+            dispatch::sync_split_commit_diff_if_open(app, ViewKind::Log);
         }
         if app.is_view_visible(ViewKind::Log) {
             return true;

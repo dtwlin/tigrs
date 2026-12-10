@@ -16,7 +16,7 @@
 //! | T1 | Repository-local `.tigrc` command bindings (the upstream C `tig` class of bug) | `tigrs` only ever reads `$XDG_CONFIG_HOME/tigrs/config.toml`; no repository-relative or `$HOME/.tigrc` source exists | [`test_repository_local_tigrc_is_never_loaded`] |
 //! | T2 | `git blame` running `diff.<drv>.textconv` / `filter.<drv>.smudge` | `blame.rs` passes `--no-textconv` on top of `safe_git_command` | [`test_blame_never_runs_repository_textconv_or_filter_drivers`] |
 //! | T3 | `:grep` flag injection and textconv execution | `run_git_grep` passes `--no-textconv`, `-e <pattern>`, and a trailing `--` | [`test_grep_is_not_flag_injectable_and_sanitizes_output`] |
-//! | T4 | Command-executing Git configuration keys | `ConfigSanitizationScanner::into_plan` emits `-c key=<neutral>` overrides | [`test_command_executing_config_keys_are_neutralized_exhaustively`] |
+//! | T4 | Command-executing Git configuration keys | `ConfigSanitizationScanner::into_plan` emits `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<N>` overrides | [`test_command_executing_config_keys_are_neutralized_exhaustively`] |
 //! | T5 | Terminal escape / OSC-52 / BiDi injection through repository metadata | `tigrs_core::ansi::strip_control_chars` on every engine-produced string | [`test_terminal_escape_injection_is_stripped_across_engine_surfaces`] |
 //! | T6 | External diff formatter inheriting a hostile Git environment | `run_external_formatter` applies `apply_untrusted_repo_env` | [`test_external_formatter_child_runs_with_hardened_git_env`] |
 //! | T7 | `:!cmd` / `:+cmd` / editor handover inheriting a hostile Git environment | all shell spawn sites apply `apply_untrusted_repo_env` | [`test_shell_handover_sites_apply_untrusted_repo_env`] |
@@ -1369,7 +1369,7 @@ fn test_bom_and_crlf_attribute_bindings_are_still_discovered() {
 
     // Behavioural confirmation: the worktree binding does not resolve, while
     // the `$GIT_DIR/info/attributes` binding still does (and is therefore
-    // neutralized by the `-c` overrides asserted above).
+    // neutralized by the `GIT_CONFIG_COUNT` overrides asserted above).
     fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
     let out = tigrs_git::safe_git_command(&repo)
         .expect("safe_git_command")

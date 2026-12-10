@@ -6286,8 +6286,13 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         Some(first_oid),
         "reloaded LogView in reverse order must start at first_commit"
     );
+    assert_eq!(
+        log_app.views.diff_view.as_ref().unwrap().commit_id(),
+        first_oid,
+        "split DiffView paired with LogView must sync to LogView's new selected commit"
+    );
 
-    // MenuAction::ResetAll must reload history back to default order.
+    // MenuAction::ResetAll must reload history back to default order and re-sync split DiffView.
     log_app.apply_menu_action(crate::options::MenuAction::ResetAll);
     assert_eq!(
         log_app
@@ -6298,5 +6303,46 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
             .selected_commit_id(),
         Some(head_oid),
         "MenuAction::ResetAll must reload LogView back to default commit-order"
+    );
+    assert_eq!(
+        log_app.views.diff_view.as_ref().unwrap().commit_id(),
+        head_oid,
+        "split DiffView paired with LogView must re-sync to HEAD after ResetAll"
+    );
+
+    // Unrelated split `(Status, Diff)` with background `MainView` must NOT be clobbered
+    // when changing `commit-order`.
+    std::fs::write(dir.path().join("dirty.txt"), "untracked\n").unwrap();
+    let (_cancel_src, cancel_tok) = CancellationToken::new();
+    let report = app
+        .engine
+        .as_ref()
+        .unwrap()
+        .load_status(&cancel_tok)
+        .unwrap();
+    let status_item = report.untracked.first().cloned().unwrap();
+    let status_diff = app
+        .engine
+        .as_ref()
+        .unwrap()
+        .compute_status_item_diff(&status_item)
+        .unwrap();
+    let mut status_view = crate::view::StatusView::new(report);
+    status_view.set_cursor(0, 24);
+    app.views.status_view = Some(status_view);
+    app.views.diff_view = Some(app.create_status_diff_view(status_diff, status_item.clone()));
+    app.views.view_stack = vec![ViewKind::Main, ViewKind::Status, ViewKind::Diff];
+    app.views.split_base = Some(ViewKind::Status);
+    app.views.maximized = false;
+
+    let _ = execute_parsed_command(
+        &mut app,
+        ParsedCommand::parse("set commit-order = date"),
+        24,
+    );
+    assert_eq!(
+        app.views.diff_view.as_ref().and_then(|d| d.status_item()),
+        Some(&status_item),
+        "background MainView reload must never clobber an active (Status, Diff) split"
     );
 }

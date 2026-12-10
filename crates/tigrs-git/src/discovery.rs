@@ -69,9 +69,11 @@ fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> 
 /// can introduce external commands or worktree path differentials between `gix` and the
 /// `git` CLI.
 pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, RepoInfo)> {
+    let cwd = std::env::current_dir()?;
     let start_path = match path {
-        Some(p) => p.to_path_buf(),
-        None => std::env::current_dir()?,
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => cwd.join(p),
+        None => cwd.clone(),
     };
 
     let repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
@@ -82,11 +84,21 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
     .map_err(|_err| TigError::RepoNotFound(start_path.clone()))?
     .into();
 
-    let git_dir = repo.git_dir().to_path_buf();
-    let common_dir = repo.common_dir().to_path_buf();
+    let raw_git_dir = repo.git_dir();
+    let git_dir = if raw_git_dir.is_absolute() {
+        raw_git_dir.to_path_buf()
+    } else {
+        cwd.join(raw_git_dir)
+    };
+    let raw_common_dir = repo.common_dir();
+    let common_dir = if raw_common_dir.is_absolute() {
+        raw_common_dir.to_path_buf()
+    } else {
+        cwd.join(raw_common_dir)
+    };
     let work_dir = repo
         .workdir()
-        .map(|wd| wd.canonicalize().unwrap_or_else(|_| wd.to_path_buf()));
+        .map(|wd| wd.canonicalize().unwrap_or_else(|_| cwd.join(wd)));
     let is_bare = repo.is_bare();
 
     verify_untrusted_core_worktree(&git_dir, &common_dir, work_dir.as_deref())?;
@@ -113,7 +125,20 @@ fn resolve_path_even_if_missing(path: &Path) -> Result<std::path::PathBuf> {
     use std::collections::VecDeque;
     use std::path::{Component, PathBuf};
 
-    let mut pending: VecDeque<PathBuf> = path
+    let abs_path = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| {
+                TigError::Security(format!(
+                    "Failed to determine current directory while resolving '{}': {e}",
+                    path.display()
+                ))
+            })?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut pending: VecDeque<PathBuf> = abs_path
         .components()
         .map(|c| PathBuf::from(c.as_os_str()))
         .collect();
@@ -416,5 +441,19 @@ mod tests {
                 .expect_err("dangling symlink worktree escape must be rejected");
             assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
         }
+
+        // 6. Relative path resolution: `[core] worktree = ..` with a relative `git_dir`
+        //    resolves against the canonical absolute repo root instead of collapsing to "".
+        let valid_wt_rel = resolve_path_even_if_missing(Path::new(".")).expect("resolve '.'");
+        assert!(valid_wt_rel.is_absolute(), "relative '.' must absolutize");
+        std::fs::write(
+            repo_root.join(".git").join("config"),
+            "[core]\n\tworktree = ..\n",
+        )
+        .unwrap();
+        let (_, info) = discover_repository(Some(&repo_root))
+            .expect("valid core.worktree = .. pointing at repo root must succeed");
+        assert!(info.git_dir.is_absolute());
+        assert!(info.common_dir.is_absolute());
     }
 }
