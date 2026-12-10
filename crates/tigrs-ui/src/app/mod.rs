@@ -139,8 +139,6 @@ pub struct AppState {
     pub editor_line_number_disabled: bool,
     /// Value of `core.editor` cached from git config at startup.
     pub core_editor: Option<String>,
-    /// Security trust policy governing repository-local execution boundaries.
-    pub security: tigrs_core::SecurityConfig,
     /// Snapshot of `ViewOptions` as last loaded or saved to `config.toml` (for `●` unsaved indicators).
     pub saved_options_baseline: ViewOptions,
     /// Active target `config.toml` path for saving configuration (`None` falls back to `Config::default_config_path()`).
@@ -217,22 +215,11 @@ impl AppState {
         false
     }
 
-    /// Returns `true` if and only if BOTH the working tree directory AND every active
-    /// Git metadata directory (`git_dir`, `.git` gitfile targets, `commondir`, `GIT_DIR`,
-    /// and `GIT_COMMON_DIR`) satisfy the user's `security` policy.
+    /// Returns `false`: every repository is treated as untrusted for repository-local
+    /// config execution (no path allowlist exists).
     #[must_use]
-    pub fn is_current_repo_trusted(&self, work_dir: &std::path::Path) -> bool {
-        if !self.security.is_repo_trusted(work_dir) {
-            return false;
-        }
-        if let Some(ref eng) = self.engine
-            && (!self.security.is_repo_trusted(eng.work_dir())
-                || !self.security.is_repo_trusted(&eng.info().git_dir))
-        {
-            return false;
-        }
-        let meta_dirs = tigrs_git::discover_git_metadata_dirs(work_dir);
-        !meta_dirs.is_empty() && meta_dirs.iter().all(|d| self.security.is_repo_trusted(d))
+    pub fn is_current_repo_trusted(&self, _work_dir: &std::path::Path) -> bool {
+        false
     }
 
     /// Returns an immutable reference to the owned [`ViewManager`] component.
@@ -943,7 +930,6 @@ impl AppState {
         let mut options = ViewOptions::default();
         let mut keymap = KeymapEngine::default();
         let mut keymap_warnings = Vec::new();
-        let security = tigrs_core::SecurityConfig;
         let cli_read_only_override = config.and_then(|c| c.cli_read_only_override);
         if let Some(cfg) = config {
             options.apply_config(cfg);
@@ -982,7 +968,6 @@ impl AppState {
             status_message,
             options,
             diff_document_cache,
-            security,
             saved_options_baseline,
             config_file_path,
             loaded_config,

@@ -764,8 +764,10 @@ fn test_backtick_macro_interpolation_blocks_command_substitution() {
         marker.display(),
         marker.display()
     );
-    let mut map = std::collections::HashMap::new();
-    map.insert("branch", evil_branch.as_str());
+    let ctx = tigrs_core::MacroContext {
+        branch: Some(evil_branch.clone()),
+        ..Default::default()
+    };
 
     let templates_and_expected = [
         // 1. Unquoted backtick + inner Unquoted
@@ -801,7 +803,7 @@ fn test_backtick_macro_interpolation_blocks_command_substitution() {
     ];
 
     for (tpl, expected) in templates_and_expected {
-        let cmd = tigrs_core::quote::interpolate_command(tpl, &map).unwrap();
+        let cmd = ctx.expand(tpl, |_| None).unwrap();
         assert!(
             tigrs_core::quote::verify_shell_safety(&cmd).is_ok(),
             "verify_shell_safety failed for template {tpl}: {cmd}"

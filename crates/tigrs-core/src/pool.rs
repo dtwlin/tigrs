@@ -47,6 +47,11 @@ pub fn send_or_yield<T>(
                     return false;
                 }
                 msg = returned;
+                #[cfg(feature = "loom")]
+                {
+                    loom::thread::yield_now();
+                }
+                #[cfg(not(feature = "loom"))]
                 match rayon::yield_now() {
                     Some(rayon::Yield::Executed) => {}
                     Some(rayon::Yield::Idle) | None => {

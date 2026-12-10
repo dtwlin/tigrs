@@ -1,51 +1,70 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
-//! Concurrency, permutation, and multi-threaded stress testing for cancellation tokens,
-//! generation counters, and task pools.
+//! Concurrency, permutation, and multi-threaded stress testing for cancellation tokens
+//! and `send_or_yield` backpressure.
 //!
-//! When compiled with `--features loom`, runs deterministic Loom model checking.
+//! When compiled with `--features loom`, runs deterministic Loom model checking over
+//! `CancellationSource::cancel`, `CancellationSource::reset`, and `send_or_yield`.
 //! When compiled under standard `cargo test`, runs multi-threaded OS thread stress tests.
 
 #[cfg(feature = "loom")]
 #[test]
-fn test_loom_cancellation_permutations() {
+fn test_loom_cancellation_reset_permutations() {
     loom::model(|| {
-        let (source, token) = tigrs_core::CancellationToken::new();
+        let (mut source, old_token) = tigrs_core::CancellationToken::new();
 
-        let t1 = loom::thread::spawn(move || {
+        let t_old = loom::thread::spawn(move || {
+            let _ = old_token.is_cancelled();
+            old_token
+        });
+
+        let new_token = source.reset();
+        let old_after = t_old.join().unwrap();
+        assert!(
+            old_after.is_cancelled(),
+            "old token must remain permanently cancelled after source.reset()"
+        );
+        assert!(
+            !new_token.is_cancelled(),
+            "fresh token from source.reset() must start uncancelled"
+        );
+
+        let t_cancel = loom::thread::spawn(move || {
             source.cancel();
         });
-
-        let t2 = loom::thread::spawn(move || {
-            let _ = token.is_cancelled();
+        let t_new = loom::thread::spawn(move || {
+            let _ = new_token.is_cancelled();
+            new_token
         });
 
-        t1.join().unwrap();
-        t2.join().unwrap();
+        t_cancel.join().unwrap();
+        let new_after = t_new.join().unwrap();
+        assert!(new_after.is_cancelled());
     });
 }
 
 #[cfg(feature = "loom")]
 #[test]
-fn test_loom_generation_counter_permutations() {
+fn test_loom_send_or_yield_concurrent_cancellation() {
     loom::model(|| {
-        let counter = tigrs_core::GenerationCounter::new();
-        let c1 = counter.clone();
-        let c2 = counter.clone();
+        let (source, token) = tigrs_core::CancellationToken::new();
+        let (tx, _rx) = crossbeam_channel::bounded::<usize>(1);
+        // Pre-fill the bounded channel so `send_or_yield` enters the full-channel path
+        // and must observe cancellation from the concurrent thread to return `false`.
+        tx.try_send(0).unwrap();
 
-        let t1 = loom::thread::spawn(move || {
-            c1.bump();
+        let t_cancel = loom::thread::spawn(move || {
+            source.cancel();
         });
+        let t_send = loom::thread::spawn(move || tigrs_core::send_or_yield(&tx, 1, &token));
 
-        let t2 = loom::thread::spawn(move || {
-            c2.bump();
-        });
-
-        t1.join().unwrap();
-        t2.join().unwrap();
-
-        assert_eq!(counter.current(), 2);
+        t_cancel.join().unwrap();
+        let sent = t_send.join().unwrap();
+        assert!(
+            !sent,
+            "send_or_yield on a full channel must abort and return false once cancelled"
+        );
     });
 }
 
@@ -54,12 +73,12 @@ mod os_concurrency_stress {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::thread;
-    use tigrs_core::{CancellationToken, ComputePool, GenerationCounter, send_or_yield};
+    use tigrs_core::{CancellationToken, global_compute_pool, send_or_yield};
 
     #[test]
-    fn test_multithreaded_cancellation_visibility_and_drop() {
+    fn test_multithreaded_cancellation_visibility_and_reset() {
         for _ in 0..50 {
-            let (source, token) = CancellationToken::new();
+            let (mut source, token) = CancellationToken::new();
             let observed_cancel = Arc::new(AtomicUsize::new(0));
 
             let mut readers = Vec::with_capacity(8);
@@ -75,47 +94,21 @@ mod os_concurrency_stress {
             }
 
             thread::yield_now();
-            source.cancel();
+            let fresh_token = source.reset();
+            assert!(!fresh_token.is_cancelled());
 
             for r in readers {
                 r.join().expect("reader thread should not panic");
             }
             assert_eq!(observed_cancel.load(Ordering::SeqCst), 8);
+            assert!(token.is_cancelled());
+            assert!(!fresh_token.is_cancelled());
         }
-    }
-
-    #[test]
-    fn test_multithreaded_generation_counter_strict_monotonicity() {
-        let counter = GenerationCounter::new();
-        let num_threads = 8;
-        let increments_per_thread = 1_000;
-        let mut handles = Vec::with_capacity(num_threads);
-
-        for _ in 0..num_threads {
-            let c = counter.clone();
-            handles.push(thread::spawn(move || {
-                let mut prev = 0;
-                for _ in 0..increments_per_thread {
-                    let next = c.bump();
-                    assert!(next > prev, "GenerationCounter must strictly increase");
-                    prev = next;
-                }
-            }));
-        }
-
-        for h in handles {
-            h.join().expect("thread should not panic");
-        }
-
-        assert_eq!(
-            counter.current(),
-            (num_threads * increments_per_thread) as u64
-        );
     }
 
     #[test]
     fn test_compute_pool_rapid_cancellation_and_send_or_yield_backpressure() {
-        let pool = ComputePool::new(4).expect("pool creation must succeed");
+        let pool = global_compute_pool();
         let completed = Arc::new(AtomicUsize::new(0));
         let aborted = Arc::new(AtomicUsize::new(0));
 

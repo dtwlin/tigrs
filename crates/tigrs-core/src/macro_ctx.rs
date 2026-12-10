@@ -8,7 +8,7 @@
 //! vulnerabilities when interpolating repository-controlled strings into shell pipelines.
 
 use crate::error::{Result, TigError};
-use crate::quote::{MacroLookup, QuoteState, append_quoted_in_context, find_matching_close_paren};
+use crate::quote::{ShellLexer, append_quoted_in_context, find_matching_close_paren};
 use std::borrow::Cow;
 
 /// Contextual variables available for macro expansion during command execution.
@@ -56,14 +56,9 @@ pub struct MacroContext {
     pub repo_remote: Option<String>,
 }
 
-impl MacroLookup for MacroContext {
-    fn lookup(&self, key: &str) -> Option<Cow<'_, str>> {
-        self.get_var_cow(key)
-    }
-}
-
 impl MacroContext {
     /// Creates a new empty [`MacroContext`].
+    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -186,11 +181,11 @@ impl MacroContext {
     {
         let mut result = String::with_capacity(template.len() + 64);
         let mut rest = template;
-        let mut quote_state = QuoteState::Unquoted;
+        let mut lexer = ShellLexer::new();
 
         while let Some(start_idx) = rest.find("%(") {
             let prefix = &rest[..start_idx];
-            quote_state.advance(prefix);
+            lexer.advance(prefix);
             result.push_str(prefix);
             let after_start = &rest[start_idx + 2..];
 
@@ -201,14 +196,14 @@ impl MacroContext {
                     let prompt_val = prompt_resolver("").ok_or_else(|| {
                         TigError::Command("Command cancelled by user".to_string())
                     })?;
-                    append_quoted_in_context(&mut result, &prompt_val, quote_state);
+                    append_quoted_in_context(&mut result, &prompt_val, lexer.state());
                 } else if let Some(prompt_msg) = key.strip_prefix("prompt ") {
                     let prompt_val = prompt_resolver(prompt_msg.trim()).ok_or_else(|| {
                         TigError::Command("Command cancelled by user".to_string())
                     })?;
-                    append_quoted_in_context(&mut result, &prompt_val, quote_state);
+                    append_quoted_in_context(&mut result, &prompt_val, lexer.state());
                 } else if let Some(val) = self.get_var_cow(key) {
-                    append_quoted_in_context(&mut result, &val, quote_state);
+                    append_quoted_in_context(&mut result, &val, lexer.state());
                 } else {
                     return Err(TigError::Command(format!(
                         "Unknown or unavailable macro '%({key})' in command: '{template}'"
@@ -316,14 +311,15 @@ mod tests {
 
     #[test]
     fn test_macro_context_direct_interpolation() {
-        use crate::quote::interpolate_command;
         let mut ctx = MacroContext::new();
         ctx.commit = Some("abc1234".to_string());
         ctx.file = Some("src/lib.rs".to_string());
         ctx.lineno = Some(42);
 
         let cmd = "git show %(commit):%(file) --line %(lineno)";
-        let interpolated = interpolate_command(cmd, &ctx).expect("direct MacroContext lookup");
+        let interpolated = ctx
+            .expand(cmd, |_| None)
+            .expect("direct MacroContext expand");
         assert_eq!(interpolated, "git show 'abc1234':'src/lib.rs' --line '42'");
     }
 

@@ -9,15 +9,12 @@
 //! - Truncation invariant: `visible_width(&truncate_visible_width(s, w)) <= w`.
 //! - `Config::parse_toml` resilience: arbitrary malformed TOML inputs never panic or loop.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
-use tigrs_core::Config;
 use tigrs_core::ansi::{
     filter_sgr_only, strip_control_chars, truncate_visible_width, visible_width,
 };
-use tigrs_core::quote::{
-    interpolate_command, shell_quote, verify_shell_argument_safety, verify_shell_safety,
-};
+use tigrs_core::quote::{shell_quote, verify_shell_safety};
+use tigrs_core::{Config, MacroContext};
 
 /// Fast deterministic pseudo-random number generator (Xorshift64).
 struct SimpleRng {
@@ -80,21 +77,20 @@ fn test_fuzz_shell_quoting_and_safety_invariant() {
         // Invariant 1: verify_shell_safety never panics on arbitrary input
         let _ = verify_shell_safety(&raw);
 
-        // Invariant 2: verify_shell_argument_safety never panics
-        let _ = verify_shell_argument_safety(&raw);
-
-        // Invariant 3: ANY string quoted by shell_quote MUST pass verify_shell_safety!
+        // Invariant 2: ANY string quoted by shell_quote MUST pass verify_shell_safety!
         let quoted = shell_quote(&raw);
         assert!(
             verify_shell_safety(&quoted).is_ok(),
             "shell_quote output failed verify_shell_safety: raw={raw:?}, quoted={quoted:?}"
         );
 
-        // Invariant 4: interpolate_command never panics on arbitrary templates
-        let mut dict = HashMap::new();
-        dict.insert("commit", raw.as_str());
-        dict.insert("repo", quoted.as_str());
-        let _ = interpolate_command(&raw, &dict);
+        // Invariant 3: MacroContext::expand never panics on arbitrary templates
+        let ctx = MacroContext {
+            commit: Some(raw.clone()),
+            branch: Some(quoted),
+            ..Default::default()
+        };
+        let _ = ctx.expand(&raw, |_| Some(raw.clone()));
     }
 }
 

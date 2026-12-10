@@ -1024,11 +1024,9 @@ G = "move-last-line"
     }
 
     #[test]
-    fn test_read_only_default_and_security_no_allowlist() {
+    fn test_read_only_default() {
         let cfg = Config::default();
         assert!(!cfg.general.read_only);
-        let sec_cfg = crate::SecurityConfig::new();
-        assert!(!sec_cfg.is_repo_trusted(std::path::Path::new("/tmp/repo-alpha")));
     }
 
     #[test]
