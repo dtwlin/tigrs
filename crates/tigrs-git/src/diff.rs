@@ -240,6 +240,61 @@ fn find_func_context(
     result
 }
 
+/// Returns `true` when `oid` refers to a blob whose declared object header
+/// exceeds `max_bytes`, avoiding zlib inflation of oversized blobs.
+fn blob_header_exceeds_limit(
+    repo: &gix::Repository,
+    oid: Option<ObjectId>,
+    max_bytes: usize,
+) -> bool {
+    oid.and_then(|id| repo.find_header(id).ok())
+        .is_some_and(|h| h.kind() == gix::object::Kind::Blob && h.size() > max_bytes as u64)
+}
+
+/// Builds a whole-file add or delete hunk for a single blob, checking the
+/// object header size before inflating the payload.
+fn whole_blob_hunks_checked(
+    repo: &gix::Repository,
+    oid: Option<ObjectId>,
+    is_add: bool,
+) -> (bool, Vec<DiffHunk>, usize) {
+    let Some(id) = oid else {
+        return (false, Vec::new(), 0);
+    };
+    if blob_header_exceeds_limit(repo, Some(id), MAX_DIFF_BLOB_BYTES) {
+        return (true, Vec::new(), 0);
+    }
+    let Ok(obj) = repo.find_object(id) else {
+        return (false, Vec::new(), 0);
+    };
+    if obj.data.len() > MAX_DIFF_BLOB_BYTES || crate::tree::is_binary_data(&obj.data) {
+        return (true, Vec::new(), 0);
+    }
+    let (hunks, count) = whole_file_hunk(&obj.data, is_add);
+    (false, hunks, count)
+}
+
+/// Builds a single-line submodule add or delete hunk.
+fn submodule_single_side_hunk(oid: ObjectId, is_add: bool) -> DiffHunk {
+    let kind = if is_add {
+        DiffLineKind::Add
+    } else {
+        DiffLineKind::Remove
+    };
+    DiffHunk {
+        old_start: u32::from(!is_add),
+        old_len: u32::from(!is_add),
+        new_start: u32::from(is_add),
+        new_len: u32::from(is_add),
+        func_context: None,
+        lines: vec![HunkLine {
+            kind,
+            content: format!("Subproject commit {oid}"),
+            no_newline_at_eof: false,
+        }],
+    }
+}
+
 /// Builds the single hunk representing an entire blob being added or removed.
 ///
 /// Used for type changes, where Git renders the old object as a full deletion
@@ -630,7 +685,9 @@ pub fn compute_commit_diff_cancellable(
                 id,
                 ..
             } => {
-                let st = if previous_entry_mode == entry_mode {
+                let st = if (previous_entry_mode.value() & 0o170_000)
+                    == (entry_mode.value() & 0o170_000)
+                {
                     FileChangeStatus::Modified
                 } else {
                     FileChangeStatus::TypeChanged
@@ -685,8 +742,92 @@ pub fn compute_commit_diff_cancellable(
         // pair can be synthesized from the original blob contents.
         let mut type_change_buffers: Option<(Vec<u8>, Vec<u8>)> = None;
 
+        let is_type_change = match (old_mode, new_mode) {
+            (Some(o), Some(n)) => (o & 0o170_000) != (n & 0o170_000),
+            _ => false,
+        };
         let old_is_sub = old_mode == Some(0o160_000);
         let new_is_sub = new_mode == Some(0o160_000);
+
+        if is_type_change && (old_is_sub || new_is_sub) {
+            let is_gen = drivers.is_linguist_generated(&path);
+            crate::userdiff::mark_path_linguist_generated(&path, is_gen);
+
+            let (del_is_binary, del_hunks, del_count) = if old_is_sub {
+                if let Some(oid) = old_id {
+                    (false, vec![submodule_single_side_hunk(oid, false)], 1)
+                } else {
+                    (false, Vec::new(), 0)
+                }
+            } else {
+                whole_blob_hunks_checked(repo, old_id, false)
+            };
+
+            let (add_is_binary, add_hunks, add_count) = if new_is_sub {
+                if let Some(oid) = new_id {
+                    (false, vec![submodule_single_side_hunk(oid, true)], 1)
+                } else {
+                    (false, Vec::new(), 0)
+                }
+            } else {
+                whole_blob_hunks_checked(repo, new_id, true)
+            };
+
+            total_deletions += del_count;
+            total_insertions += add_count;
+
+            for h in &del_hunks {
+                crate::patch::record_hunk_file_mode(
+                    path.as_bytes(),
+                    h.old_start,
+                    h.old_len,
+                    h.new_start,
+                    h.new_len,
+                    old_mode,
+                    None,
+                );
+            }
+            for h in &add_hunks {
+                crate::patch::record_hunk_file_mode(
+                    path.as_bytes(),
+                    h.old_start,
+                    h.old_len,
+                    h.new_start,
+                    h.new_len,
+                    None,
+                    new_mode,
+                );
+            }
+
+            files.push(FileDiff {
+                path: path.clone(),
+                status: FileChangeStatus::Deleted,
+                old_id,
+                new_id: None,
+                old_mode,
+                new_mode: None,
+                is_binary: del_is_binary,
+                additions: 0,
+                deletions: del_count,
+                hunks: del_hunks,
+            });
+            files.push(FileDiff {
+                path,
+                status: FileChangeStatus::Added,
+                old_id: None,
+                new_id,
+                old_mode: None,
+                new_mode,
+                is_binary: add_is_binary,
+                additions: add_count,
+                deletions: 0,
+                hunks: add_hunks,
+            });
+
+            cache.clear_resource_cache_keep_allocation();
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+
         if old_is_sub || new_is_sub {
             let mut sub_lines = Vec::new();
             if let (true, Some(oid)) = (old_is_sub, old_id) {
@@ -713,6 +854,10 @@ pub fn compute_commit_diff_cancellable(
                 func_context: None,
                 lines: sub_lines,
             });
+        } else if blob_header_exceeds_limit(repo, old_id, MAX_DIFF_BLOB_BYTES)
+            || blob_header_exceeds_limit(repo, new_id, MAX_DIFF_BLOB_BYTES)
+        {
+            is_binary = true;
         } else if let Ok(diff_platform) = change.diff(&mut cache) {
             diff_platform
                 .resource_cache
@@ -828,11 +973,6 @@ pub fn compute_commit_diff_cancellable(
         // modification. It emits a deletion of the old object followed by
         // an addition of the new one, because the two blobs are not
         // meaningfully comparable line-by-line.
-        let is_type_change = match (old_mode, new_mode) {
-            (Some(o), Some(n)) => (o & 0o170_000) != (n & 0o170_000),
-            _ => false,
-        };
-
         if is_type_change && let Some((old_content, new_content)) = type_change_buffers.take() {
             let (del_hunks, del_count) = whole_file_hunk(&old_content, false);
             let (add_hunks, add_count) = whole_file_hunk(&new_content, true);
@@ -1738,5 +1878,251 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
             saw_cancelled,
             "expected at least one cancellation during diff sweep (full_dur={full_dur:?})"
         );
+    }
+
+    /// Wraps `payload` in a valid single-block stored (uncompressed) zlib stream.
+    fn zlib_stored(payload: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(payload.len()).expect("payload fits u16");
+        let nlen = !len;
+        let mut out = Vec::with_capacity(payload.len() + 11);
+        out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(payload);
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in payload {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn test_chmod_plus_x_is_modified_not_type_changed() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+
+        fs::write(path.join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        git(&["add", "run.sh"]);
+        git(&["commit", "-m", "initial"]);
+
+        git(&["update-index", "--chmod=+x", "run.sh"]);
+        git(&["commit", "-m", "chmod +x"]);
+        let head = gix::ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let (repo, _) = crate::discovery::discover_repository(Some(path)).unwrap();
+        let diff = compute_commit_diff(&repo, head).expect("compute chmod diff");
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].status, FileChangeStatus::Modified);
+        assert_eq!(diff.files[0].old_mode, Some(0o100_644));
+        assert_eq!(diff.files[0].new_mode, Some(0o100_755));
+    }
+
+    #[test]
+    fn test_file_submodule_swap_emits_delete_and_add_hunks() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+
+        fs::write(path.join("target"), "alpha\nbeta\n").unwrap();
+        git(&["add", "target"]);
+        git(&["commit", "-m", "add regular file"]);
+        let sub_oid = git(&["rev-parse", "HEAD"]);
+
+        // 1. Replace regular file with submodule gitlink (100644 -> 160000).
+        git(&["rm", "--cached", "target"]);
+        git(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_oid},target"),
+        ]);
+        git(&["commit", "-m", "replace file with submodule"]);
+        let c_file_to_sub =
+            gix::ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        // 2. Replace submodule gitlink back with regular file (160000 -> 100644).
+        git(&["rm", "--cached", "target"]);
+        fs::write(path.join("target"), "gamma\ndelta\n").unwrap();
+        git(&["add", "target"]);
+        git(&["commit", "-m", "replace submodule with file"]);
+        let c_sub_to_file =
+            gix::ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let (repo, _) = crate::discovery::discover_repository(Some(path)).unwrap();
+
+        let diff_f2s = compute_commit_diff(&repo, c_file_to_sub).expect("file->sub diff");
+        assert_eq!(
+            diff_f2s.files.len(),
+            2,
+            "file -> submodule swap must split into deletion + addition"
+        );
+        assert_eq!(diff_f2s.files[0].status, FileChangeStatus::Deleted);
+        assert_eq!(diff_f2s.files[0].old_mode, Some(0o100_644));
+        assert_eq!(diff_f2s.files[0].deletions, 2);
+        assert_eq!(diff_f2s.files[0].hunks[0].lines[0].content, "alpha");
+        assert_eq!(diff_f2s.files[0].hunks[0].lines[1].content, "beta");
+        assert_eq!(diff_f2s.files[1].status, FileChangeStatus::Added);
+        assert_eq!(diff_f2s.files[1].new_mode, Some(0o160_000));
+        assert_eq!(diff_f2s.files[1].additions, 1);
+        assert_eq!(
+            diff_f2s.files[1].hunks[0].lines[0].content,
+            format!("Subproject commit {sub_oid}")
+        );
+        assert_eq!(diff_f2s.stats.deletions, 2);
+        assert_eq!(diff_f2s.stats.insertions, 1);
+
+        let expected_f2s = git(&[
+            "diff-tree",
+            "-p",
+            "--full-index",
+            "--no-commit-id",
+            &c_file_to_sub.to_string(),
+        ]);
+        let actual_f2s = crate::patch::format_patch(&diff_f2s, crate::patch::IndexAbbrev::Full);
+        assert_eq!(actual_f2s.trim(), expected_f2s.trim());
+
+        let diff_s2f = compute_commit_diff(&repo, c_sub_to_file).expect("sub->file diff");
+        assert_eq!(
+            diff_s2f.files.len(),
+            2,
+            "submodule -> file swap must split into deletion + addition"
+        );
+        assert_eq!(diff_s2f.files[0].status, FileChangeStatus::Deleted);
+        assert_eq!(diff_s2f.files[0].old_mode, Some(0o160_000));
+        assert_eq!(diff_s2f.files[0].deletions, 1);
+        assert_eq!(
+            diff_s2f.files[0].hunks[0].lines[0].content,
+            format!("Subproject commit {sub_oid}")
+        );
+        assert_eq!(diff_s2f.files[1].status, FileChangeStatus::Added);
+        assert_eq!(diff_s2f.files[1].new_mode, Some(0o100_644));
+        assert_eq!(diff_s2f.files[1].additions, 2);
+        assert_eq!(diff_s2f.files[1].hunks[0].lines[0].content, "gamma");
+        assert_eq!(diff_s2f.files[1].hunks[0].lines[1].content, "delta");
+        assert_eq!(diff_s2f.stats.deletions, 1);
+        assert_eq!(diff_s2f.stats.insertions, 2);
+
+        let expected_s2f = git(&[
+            "diff-tree",
+            "-p",
+            "--full-index",
+            "--no-commit-id",
+            &c_sub_to_file.to_string(),
+        ]);
+        let actual_s2f = crate::patch::format_patch(&diff_s2f, crate::patch::IndexAbbrev::Full);
+        assert_eq!(actual_s2f.trim(), expected_s2f.trim());
+    }
+
+    #[test]
+    fn test_diff_checks_blob_header_size_before_inflating() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+
+        // Write a tiny loose object whose Git header declares 60 MB (> MAX_DIFF_BLOB_BYTES),
+        // with only 1 byte of body. `find_header` reads only the header and reports 60 MB,
+        // whereas inflating the full blob fails (proving pre-inflation check ran first).
+        let huge_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let obj_dir = path.join(".git/objects").join(&huge_hex[..2]);
+        fs::create_dir_all(&obj_dir).unwrap();
+        let raw_header = format!("blob {}\0x", MAX_DIFF_BLOB_BYTES + 10_000_000);
+        fs::write(
+            obj_dir.join(&huge_hex[2..]),
+            zlib_stored(raw_header.as_bytes()),
+        )
+        .unwrap();
+
+        let tree_out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["mktree", "--missing"])
+            .current_dir(path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                writeln!(
+                    child.stdin.as_mut().unwrap(),
+                    "100644 blob {huge_hex}\thuge.bin"
+                )?;
+                child.wait_with_output()
+            })
+            .expect("mktree");
+        assert!(
+            tree_out.status.success(),
+            "mktree failed: {}",
+            String::from_utf8_lossy(&tree_out.stderr)
+        );
+        let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+        let commit_hex = git(&["commit-tree", &tree_oid, "-m", "add huge blob"]);
+        let commit_oid = gix::ObjectId::from_hex(commit_hex.as_bytes()).unwrap();
+
+        let (repo, _) = crate::discovery::discover_repository(Some(path)).unwrap();
+        let diff = compute_commit_diff(&repo, commit_oid).expect("diff with oversized blob");
+        assert_eq!(diff.files.len(), 1);
+        assert!(
+            diff.files[0].is_binary,
+            "oversized blob header must mark file binary before inflating payload"
+        );
+        assert!(diff.files[0].hunks.is_empty());
     }
 }

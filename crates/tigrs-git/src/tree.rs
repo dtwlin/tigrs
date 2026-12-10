@@ -293,11 +293,11 @@ pub const MAX_VIEW_BLOB_BYTES: usize = 50 * 1024 * 1024;
 
 /// Reads a blob object by its OID.
 pub fn read_blob(repo: &gix::Repository, oid: ObjectId, path: &str) -> Result<BlobContent> {
-    let object = repo
-        .find_object(oid)
+    let header = repo
+        .find_header(oid)
         .map_err(|e| TigError::Git(format!("Failed to read object {oid} at '{path}': {e}")))?;
 
-    if object.kind == gix::object::Kind::Commit {
+    if header.kind() == gix::object::Kind::Commit {
         return Ok(BlobContent {
             oid,
             path: path.to_string(),
@@ -306,15 +306,16 @@ pub fn read_blob(repo: &gix::Repository, oid: ObjectId, path: &str) -> Result<Bl
             lines: tigrs_core::LineBuffer::from(vec![format!("Subproject commit {oid}")]),
         });
     }
-    if object.kind != gix::object::Kind::Blob {
+    if header.kind() != gix::object::Kind::Blob {
         return Err(TigError::Git(format!(
             "Object {oid} at '{path}' is a {}, not a blob",
-            object.kind
+            header.kind()
         )));
     }
 
-    let size = object.data.len();
-    if size > MAX_VIEW_BLOB_BYTES {
+    let declared_size = header.size();
+    if declared_size > MAX_VIEW_BLOB_BYTES as u64 {
+        let size = usize::try_from(declared_size).unwrap_or(usize::MAX);
         return Ok(BlobContent {
             oid,
             path: path.to_string(),
@@ -322,13 +323,16 @@ pub fn read_blob(repo: &gix::Repository, oid: ObjectId, path: &str) -> Result<Bl
             is_binary: true,
             lines: tigrs_core::LineBuffer::from(vec![format!(
                 "[File exceeds 50 MB display limit: {} ({size} bytes)]",
-                format_human_size(size as u64)
+                format_human_size(declared_size)
             )]),
         });
     }
 
-    let data = object.data.clone();
-    let (is_binary, lines) = decode_blob_lines(&data);
+    let object = repo
+        .find_object(oid)
+        .map_err(|e| TigError::Git(format!("Failed to read object {oid} at '{path}': {e}")))?;
+    let size = object.data.len();
+    let (is_binary, lines) = decode_blob_lines(&object.data);
 
     Ok(BlobContent {
         oid,
@@ -344,6 +348,15 @@ const MAX_DIFF_CONTEXT_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
 /// Reads a blob object by its OID and splits into raw lines matching diff line splitting.
 pub fn read_blob_raw_lines(repo: &gix::Repository, oid: ObjectId) -> Result<Arc<[Arc<str>]>> {
+    let Ok(header) = repo.find_header(oid) else {
+        return Ok(Arc::from([]));
+    };
+    if header.kind() != gix::object::Kind::Blob
+        || header.size() > MAX_DIFF_CONTEXT_BLOB_BYTES as u64
+    {
+        return Ok(Arc::from([]));
+    }
+
     let Ok(object) = repo.find_object(oid) else {
         return Ok(Arc::from([]));
     };
@@ -756,5 +769,45 @@ mod tests {
         let link_entry = tree.entries.iter().find(|e| e.name == "link.txt").unwrap();
         assert_eq!(link_entry.kind, TreeEntryKind::Link);
         assert_eq!(link_entry.mode_str(), "lrwxrwxrwx");
+    }
+
+    fn zlib_stored(payload: &[u8]) -> Vec<u8> {
+        let len = u16::try_from(payload.len()).expect("payload fits u16");
+        let nlen = !len;
+        let mut out = Vec::with_capacity(payload.len() + 11);
+        out.extend_from_slice(&[0x78, 0x01, 0x01]);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(payload);
+        let (mut s1, mut s2) = (1u32, 0u32);
+        for &b in payload {
+            s1 = (s1 + u32::from(b)) % 65_521;
+            s2 = (s2 + s1) % 65_521;
+        }
+        out.extend_from_slice(&((s2 << 16) | s1).to_be_bytes());
+        out
+    }
+
+    #[test]
+    fn test_read_blob_checks_header_size_before_inflating() {
+        let (dir, repo, _commit_oid) = create_test_repo();
+        let huge_hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let declared_size = MAX_VIEW_BLOB_BYTES + 10_000_000;
+        let obj_dir = dir.path().join(".git/objects").join(&huge_hex[..2]);
+        fs::create_dir_all(&obj_dir).unwrap();
+        let raw_header = format!("blob {declared_size}\0x");
+        fs::write(
+            obj_dir.join(&huge_hex[2..]),
+            zlib_stored(raw_header.as_bytes()),
+        )
+        .unwrap();
+
+        let huge_oid = ObjectId::from_hex(huge_hex.as_bytes()).unwrap();
+        let blob = read_blob(&repo, huge_oid, "huge.bin")
+            .expect("read_blob must reject oversized blob from header without inflating");
+        assert!(blob.is_binary);
+        assert_eq!(blob.size, declared_size);
+        assert_eq!(blob.lines.len(), 1);
+        assert!(blob.lines[0].contains("50 MB display limit"));
     }
 }
