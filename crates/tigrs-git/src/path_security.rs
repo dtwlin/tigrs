@@ -2693,15 +2693,18 @@ fn read_symref_target_if_symref(path: &Path) -> std::result::Result<Option<Vec<u
             path.display()
         ));
     }
-    let first_line = rest.split(|&b| b == b'\n').next().unwrap_or(&rest);
+    let first_line = rest
+        .split(|&b| matches!(b, b'\0' | b'\r' | b'\n'))
+        .next()
+        .unwrap_or(&rest);
     let trimmed = first_line
         .iter()
         .copied()
-        .skip_while(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        .skip_while(|b| matches!(b, b' ' | b'\t'))
         .collect::<Vec<u8>>();
     let end = trimmed
         .iter()
-        .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r'))
+        .rposition(|b| !matches!(b, b' ' | b'\t'))
         .map_or(0, |i| i + 1);
     Ok(Some(trimmed[..end].to_vec()))
 }
@@ -2745,7 +2748,7 @@ fn verify_symref_targets_nonblocking(
             ));
         }
         if raw_target.is_empty()
-            || raw_target.contains(&0)
+            || raw_target.iter().any(|&b| b < 0x20 || b == 0x7f)
             || raw_target.contains(&b'\\')
             || raw_target.starts_with(b"/")
             || raw_target
@@ -2753,7 +2756,7 @@ fn verify_symref_targets_nonblocking(
                 .any(|seg| seg == b"." || seg == b"..")
         {
             return Err(format!(
-                "Untrusted repository symbolic reference target '{}' contains forbidden path characters or traversal",
+                "Untrusted repository symbolic reference target '{}' contains forbidden control characters or traversal",
                 String::from_utf8_lossy(&raw_target)
             ));
         }
@@ -2847,14 +2850,278 @@ fn verify_symref_targets_nonblocking(
     Ok(())
 }
 
-/// Validates a `sharedindex.*` file non-blockingly and non-recursively:
-/// rejects FIFOs/devices/oversized files, all-zero trailing checksums (which bypass `gix-index`
-/// checksum verification), trailing checksum mismatches against `<hex>`, and any nested
-/// split-index `link` extension (preventing infinite recursion / stack overflow in `gix-index`).
-fn verify_shared_index_file_nonblocking(path: &Path) -> std::result::Result<(), String> {
+/// Decodes Git's big-endian MSB-continuation varint (`varint.c` / `gix-utils::decode::leb64`),
+/// returning `(value, remaining_slice)`.
+fn decode_git_varint(data: &[u8]) -> Option<(u64, &[u8])> {
+    let mut idx = 0usize;
+    let first = *data.get(idx)?;
+    idx += 1;
+    let mut val = u64::from(first & 0x7f);
+    let mut b = first;
+    while (b & 0x80) != 0 {
+        val = val.checked_add(1)?;
+        val = val.checked_shl(7)?;
+        b = *data.get(idx)?;
+        idx += 1;
+        val |= u64::from(b & 0x7f);
+    }
+    Some((val, &data[idx..]))
+}
+
+/// Iteratively validates a `TREE` (cache-tree) index extension without recursion, enforcing a
+/// strict maximum nesting depth (`MAX_EXT_DEPTH = 256`) and node count so crafted deeply-nested
+/// `TREE` payloads cannot overflow the call stack in `gix-index`.
+fn verify_index_tree_extension_iterative(
+    mut data: &[u8],
+    hash_len: usize,
+) -> std::result::Result<(), String> {
+    const MAX_EXT_DEPTH: usize = 256;
+    const MAX_TREE_NODES: usize = 500_000;
+
+    let mut stack: Vec<usize> = Vec::with_capacity(32);
+    stack.push(1);
+    let mut nodes_seen = 0usize;
+
+    while let Some(rem) = stack.last_mut() {
+        if *rem == 0 {
+            stack.pop();
+            continue;
+        }
+        *rem -= 1;
+        nodes_seen += 1;
+        if nodes_seen > MAX_TREE_NODES {
+            return Err(format!(
+                "Untrusted repository index TREE extension exceeds maximum safe node count ({MAX_TREE_NODES})"
+            ));
+        }
+        let Some(nul_pos) = data.iter().position(|&b| b == 0) else {
+            return Ok(());
+        };
+        data = &data[nul_pos + 1..];
+        let Some(sp_pos) = data.iter().position(|&b| b == b' ') else {
+            return Ok(());
+        };
+        let entry_count_bytes = &data[..sp_pos];
+        data = &data[sp_pos + 1..];
+        let Ok(entry_count_str) = std::str::from_utf8(entry_count_bytes) else {
+            return Ok(());
+        };
+        let Ok(num_entries) = entry_count_str.parse::<i32>() else {
+            return Ok(());
+        };
+        let Some(line_end) = data.iter().position(|&b| b == b'\n') else {
+            return Ok(());
+        };
+        let subtree_bytes = &data[..line_end];
+        data = &data[line_end + 1..];
+        let Ok(subtree_str) = std::str::from_utf8(subtree_bytes) else {
+            return Ok(());
+        };
+        let Ok(subtree_count) = subtree_str.parse::<usize>() else {
+            return Ok(());
+        };
+        if num_entries >= 0 {
+            if data.len() < hash_len {
+                return Ok(());
+            }
+            data = &data[hash_len..];
+        }
+        if subtree_count > 0 {
+            if stack.len() >= MAX_EXT_DEPTH {
+                return Err(format!(
+                    "Untrusted repository index TREE extension exceeds maximum safe nesting depth ({MAX_EXT_DEPTH})"
+                ));
+            }
+            stack.push(subtree_count);
+        }
+    }
+    Ok(())
+}
+
+/// Iteratively validates an `UNTR` (untracked cache) index extension without recursion, enforcing
+/// a strict maximum nesting depth (`MAX_EXT_DEPTH = 256`) and directory-block count so crafted
+/// deeply-nested `UNTR` payloads cannot overflow the call stack in `gix-index`.
+fn verify_index_untr_extension_iterative(
+    data: &[u8],
+    hash_len: usize,
+) -> std::result::Result<(), String> {
+    const MAX_EXT_DEPTH: usize = 256;
+    const MAX_UNTR_DIRS: usize = 500_000;
+    const MAX_UNTR_ALLOC_BYTES: usize = 64 * 1024 * 1024;
+
+    if data.last().is_none_or(|&b| b != 0) {
+        return Ok(());
+    }
+    let Some((ident_len, rest)) = decode_git_varint(data) else {
+        return Ok(());
+    };
+    let Ok(ident_len) = usize::try_from(ident_len) else {
+        return Ok(());
+    };
+    if rest.len() < ident_len {
+        return Ok(());
+    }
+    let rest = &rest[ident_len..];
+    // info_exclude_stat (36) + excludes_file_stat (36) + dir_flags (4) + 2 * hash_len
+    let fixed_hdr = 36 + 36 + 4 + 2 * hash_len;
+    if rest.len() < fixed_hdr {
+        return Ok(());
+    }
+    let rest = &rest[fixed_hdr..];
+    let Some(nul_pos) = rest.iter().position(|&b| b == 0) else {
+        return Ok(());
+    };
+    let rest = &rest[nul_pos + 1..];
+    let Some((num_dir_blocks, mut cursor)) = decode_git_varint(rest) else {
+        return Ok(());
+    };
+    if num_dir_blocks == 0 {
+        return Ok(());
+    }
+    if num_dir_blocks > MAX_UNTR_DIRS as u64 {
+        return Err(format!(
+            "Untrusted repository index UNTR extension exceeds maximum safe directory count ({MAX_UNTR_DIRS})"
+        ));
+    }
+
+    let mut stack: Vec<usize> = Vec::with_capacity(32);
+    stack.push(1);
+    let mut blocks_seen = 0usize;
+    let mut est_alloc_bytes = (num_dir_blocks as usize).saturating_mul(128);
+    if est_alloc_bytes > MAX_UNTR_ALLOC_BYTES {
+        return Err(format!(
+            "Untrusted repository index UNTR extension exceeds maximum safe memory budget ({MAX_UNTR_ALLOC_BYTES} bytes)"
+        ));
+    }
+    while let Some(rem) = stack.last_mut() {
+        if *rem == 0 {
+            stack.pop();
+            continue;
+        }
+        *rem -= 1;
+        blocks_seen += 1;
+        if blocks_seen > MAX_UNTR_DIRS {
+            return Err(format!(
+                "Untrusted repository index UNTR extension exceeds maximum safe directory count ({MAX_UNTR_DIRS})"
+            ));
+        }
+        let Some((num_untracked, r1)) = decode_git_varint(cursor) else {
+            return Ok(());
+        };
+        let Some((num_dirs, r2)) = decode_git_varint(r1) else {
+            return Ok(());
+        };
+        let Some(name_nul) = r2.iter().position(|&b| b == 0) else {
+            return Ok(());
+        };
+        cursor = &r2[name_nul + 1..];
+        let Ok(num_untracked) = usize::try_from(num_untracked) else {
+            return Ok(());
+        };
+        let Ok(num_dirs) = usize::try_from(num_dirs) else {
+            return Ok(());
+        };
+        if num_untracked > cursor.len() / 2 || num_dirs > cursor.len() / 2 {
+            return Ok(());
+        }
+        est_alloc_bytes = est_alloc_bytes
+            .saturating_add(name_nul)
+            .saturating_add(num_untracked.saturating_mul(32))
+            .saturating_add(num_dirs.saturating_mul(8));
+        if est_alloc_bytes > MAX_UNTR_ALLOC_BYTES {
+            return Err(format!(
+                "Untrusted repository index UNTR extension exceeds maximum safe memory budget ({MAX_UNTR_ALLOC_BYTES} bytes)"
+            ));
+        }
+        for _ in 0..num_untracked {
+            let Some(u_nul) = cursor.iter().position(|&b| b == 0) else {
+                return Ok(());
+            };
+            est_alloc_bytes = est_alloc_bytes.saturating_add(u_nul);
+            if est_alloc_bytes > MAX_UNTR_ALLOC_BYTES {
+                return Err(format!(
+                    "Untrusted repository index UNTR extension exceeds maximum safe memory budget ({MAX_UNTR_ALLOC_BYTES} bytes)"
+                ));
+            }
+            cursor = &cursor[u_nul + 1..];
+        }
+        if num_dirs > 0 {
+            if stack.len() >= MAX_EXT_DEPTH {
+                return Err(format!(
+                    "Untrusted repository index UNTR extension exceeds maximum safe nesting depth ({MAX_EXT_DEPTH})"
+                ));
+            }
+            stack.push(num_dirs);
+        }
+    }
+    Ok(())
+}
+
+/// Iteratively validates a `REUC` (resolve-undo) index extension to bound decoded memory usage
+/// (which `gix-index`'s `resolve_undo::decode` does not enforce against `alloc_limit_bytes`).
+fn verify_index_reuc_extension_iterative(
+    mut data: &[u8],
+    hash_len: usize,
+) -> std::result::Result<(), String> {
+    const MAX_REUC_ALLOC_BYTES: usize = 64 * 1024 * 1024;
+    const APPROX_RESOLVE_PATH_BYTES: usize = 144;
+
+    let mut est_bytes = 0usize;
+    while !data.is_empty() {
+        let Some(path_nul) = data.iter().position(|&b| b == 0) else {
+            return Ok(());
+        };
+        est_bytes = est_bytes
+            .saturating_add(APPROX_RESOLVE_PATH_BYTES)
+            .saturating_add(path_nul);
+        if est_bytes > MAX_REUC_ALLOC_BYTES {
+            return Err(format!(
+                "Untrusted repository index REUC extension exceeds maximum safe memory budget ({MAX_REUC_ALLOC_BYTES} bytes)"
+            ));
+        }
+        data = &data[path_nul + 1..];
+        let mut modes = [0u32; 3];
+        for mode in &mut modes {
+            let Some(m_nul) = data.iter().position(|&b| b == 0) else {
+                return Ok(());
+            };
+            let Ok(m_str) = std::str::from_utf8(&data[..m_nul]) else {
+                return Ok(());
+            };
+            let Ok(m_val) = u32::from_str_radix(m_str, 8) else {
+                return Ok(());
+            };
+            *mode = m_val;
+            data = &data[m_nul + 1..];
+        }
+        for mode in modes {
+            if mode == 0 {
+                continue;
+            }
+            if data.len() < hash_len {
+                return Ok(());
+            }
+            data = &data[hash_len..];
+        }
+    }
+    Ok(())
+}
+
+/// Pure iterative (zero-recursion) binary pre-validator for `.git/index` and `sharedindex.*`
+/// files, guarding `gix-index` against:
+/// 1. Nested split-index `link` extensions and null/mismatched-checksum trailers in `sharedindex.*`
+/// 2. Deeply-nested `TREE` and `UNTR` extension stack overflows (`MAX_EXT_DEPTH = 256`)
+/// 3. Version 4 quadratic delta-path OOM bombs (>128 MiB expanded paths / >64 KiB single path)
+/// 4. Unchecked `REUC` resolve-undo memory amplification (>64 MiB estimated allocation)
+fn verify_index_binary_nonblocking(
+    path: &Path,
+    is_shared_index: bool,
+) -> std::result::Result<(), String> {
     use std::io::Read as _;
     const MAX_INDEX_OR_TABLE_BYTES: u64 = 256 * 1024 * 1024;
-    const MAX_INDEX_ALLOC_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_INDEX_PATH_BACKING_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_SINGLE_INDEX_PATH_BYTES: usize = 65_536;
+    const MAX_INDEX_ENTRIES: usize = 1_048_576;
 
     verify_regular_git_metadata_file(path, Some(MAX_INDEX_OR_TABLE_BYTES))?;
     let Ok(lmeta) = std::fs::symlink_metadata(path) else {
@@ -2865,55 +3132,56 @@ fn verify_shared_index_file_nonblocking(path: &Path) -> std::result::Result<(), 
     }
     let file = open_readonly_nonblocking(path).map_err(|e| {
         format!(
-            "Failed to open sharedindex file '{}' for validation: {e}",
+            "Failed to open index file '{}' for validation: {e}",
             path.display()
         )
     })?;
     let fd_meta = file
         .metadata()
-        .map_err(|e| format!("Failed to stat sharedindex file '{}': {e}", path.display()))?;
+        .map_err(|e| format!("Failed to stat index file '{}': {e}", path.display()))?;
     if !fd_meta.is_file() {
         return Ok(());
     }
     if fd_meta.len() > MAX_INDEX_OR_TABLE_BYTES {
         return Err(format!(
-            "Repository sharedindex file '{}' exceeds maximum safe size ({MAX_INDEX_OR_TABLE_BYTES} bytes)",
+            "Repository index file '{}' exceeds maximum safe size ({MAX_INDEX_OR_TABLE_BYTES} bytes)",
             path.display()
         ));
     }
     let mut bytes = Vec::with_capacity(fd_meta.len().min(4 * 1024 * 1024) as usize);
     file.take(MAX_INDEX_OR_TABLE_BYTES + 1)
         .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed to read sharedindex file '{}': {e}", path.display()))?;
+        .map_err(|e| format!("Failed to read index file '{}': {e}", path.display()))?;
     if bytes.len() as u64 > MAX_INDEX_OR_TABLE_BYTES {
         return Err(format!(
-            "Repository sharedindex file '{}' exceeds maximum safe size ({MAX_INDEX_OR_TABLE_BYTES} bytes)",
+            "Repository index file '{}' exceeds maximum safe size ({MAX_INDEX_OR_TABLE_BYTES} bytes)",
             path.display()
         ));
     }
 
-    let suffix_hex: Option<Vec<u8>> = path.file_name().and_then(|fname| {
-        #[cfg(unix)]
-        let raw = {
-            use std::os::unix::ffi::OsStrExt as _;
-            fname.as_bytes()
-        };
-        #[cfg(not(unix))]
-        let raw = fname.to_str()?.as_bytes();
-        let prefix_len = "sharedindex.".len();
-        if raw.len() > prefix_len && raw[..prefix_len].eq_ignore_ascii_case(b"sharedindex.") {
-            Some(raw[prefix_len..].to_vec())
-        } else {
-            None
-        }
-    });
-    let expected_oid = suffix_hex
-        .as_deref()
-        .and_then(|hex| gix::ObjectId::from_hex(hex).ok());
-    let hash_kind = expected_oid.map_or(gix::hash::Kind::Sha1, |oid| oid.kind());
-    let hash_len = hash_kind.len_in_bytes();
+    let expected_oid = if is_shared_index {
+        path.file_name().and_then(|fname| {
+            #[cfg(unix)]
+            let raw = {
+                use std::os::unix::ffi::OsStrExt as _;
+                fname.as_bytes()
+            };
+            #[cfg(not(unix))]
+            let raw = fname.to_str()?.as_bytes();
+            let prefix_len = "sharedindex.".len();
+            if raw.len() > prefix_len && raw[..prefix_len].eq_ignore_ascii_case(b"sharedindex.") {
+                gix::ObjectId::from_hex(&raw[prefix_len..]).ok()
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
+    let hash_len = expected_oid.map_or(20usize, |oid| oid.kind().len_in_bytes());
     if bytes.len() < 12 + hash_len {
-        if expected_oid.is_some() {
+        if is_shared_index && expected_oid.is_some() {
             return Err(format!(
                 "Untrusted repository sharedindex file '{}' is truncated or malformed",
                 path.display()
@@ -2921,55 +3189,204 @@ fn verify_shared_index_file_nonblocking(path: &Path) -> std::result::Result<(), 
         }
         return Ok(());
     }
-    let trailer = &bytes[bytes.len() - hash_len..];
-    if trailer.iter().all(|&b| b == 0) {
+    if &bytes[..4] != b"DIRC" {
+        if is_shared_index && expected_oid.is_some() {
+            return Err(format!(
+                "Untrusted repository sharedindex file '{}' has invalid DIRC header",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+
+    if is_shared_index {
+        let trailer = &bytes[bytes.len() - hash_len..];
+        if trailer.iter().all(|&b| b == 0) {
+            return Err(format!(
+                "Untrusted repository sharedindex file '{}' has forbidden all-zero trailing checksum",
+                path.display()
+            ));
+        }
+        if let Some(exp) = expected_oid
+            && trailer != exp.as_bytes()
+        {
+            return Err(format!(
+                "Untrusted repository sharedindex file '{}' trailing checksum does not match filename OID",
+                path.display()
+            ));
+        }
+    }
+
+    let version = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+    if !(2..=4).contains(&version) {
+        if is_shared_index && expected_oid.is_some() {
+            return Err(format!(
+                "Untrusted repository sharedindex file '{}' has unsupported index version {version}",
+                path.display()
+            ));
+        }
+        return Ok(());
+    }
+    let num_entries = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    if num_entries > MAX_INDEX_ENTRIES {
         return Err(format!(
-            "Untrusted repository sharedindex file '{}' has forbidden all-zero trailing checksum",
+            "Untrusted repository index file '{}' declares excessive entry count ({num_entries} > {MAX_INDEX_ENTRIES})",
             path.display()
         ));
     }
-    if let Some(exp) = expected_oid
-        && trailer != exp.as_bytes()
-    {
-        return Err(format!(
-            "Untrusted repository sharedindex file '{}' trailing checksum does not match filename OID",
-            path.display()
-        ));
+
+    let body = &bytes[..bytes.len() - hash_len];
+    let mut pos = 12usize;
+    let mut prev_path_len = 0usize;
+    let mut total_path_bytes = 0usize;
+    let fixed_entry_len = 40 + hash_len + 2;
+
+    for _ in 0..num_entries {
+        let entry_start = pos;
+        if pos + fixed_entry_len > body.len() {
+            if is_shared_index && expected_oid.is_some() {
+                return Err(format!(
+                    "Untrusted repository sharedindex file '{}' has truncated entry table",
+                    path.display()
+                ));
+            }
+            return Ok(());
+        }
+        let flags = u16::from_be_bytes([body[pos + 40 + hash_len], body[pos + 40 + hash_len + 1]]);
+        pos += fixed_entry_len;
+        if (flags & 0x4000) != 0 {
+            if pos + 2 > body.len() {
+                if is_shared_index && expected_oid.is_some() {
+                    return Err(format!(
+                        "Untrusted repository sharedindex file '{}' has truncated extended flags",
+                        path.display()
+                    ));
+                }
+                return Ok(());
+            }
+            pos += 2;
+        }
+        if version == 4 {
+            let Some((strip_len_u64, after_varint)) = decode_git_varint(&body[pos..]) else {
+                if is_shared_index && expected_oid.is_some() {
+                    return Err(format!(
+                        "Untrusted repository sharedindex file '{}' has malformed V4 strip varint",
+                        path.display()
+                    ));
+                }
+                return Ok(());
+            };
+            let Ok(strip_len) = usize::try_from(strip_len_u64) else {
+                return Ok(());
+            };
+            let Some(prefix_len) = prev_path_len.checked_sub(strip_len) else {
+                return Ok(());
+            };
+            let Some(nul_pos) = after_varint.iter().position(|&b| b == 0) else {
+                return Ok(());
+            };
+            let cur_path_len = prefix_len.saturating_add(nul_pos);
+            if cur_path_len > MAX_SINGLE_INDEX_PATH_BYTES {
+                return Err(format!(
+                    "Untrusted repository index '{}' V4 entry path exceeds safe length ({cur_path_len} > {MAX_SINGLE_INDEX_PATH_BYTES})",
+                    path.display()
+                ));
+            }
+            total_path_bytes = total_path_bytes.saturating_add(cur_path_len);
+            if total_path_bytes > MAX_INDEX_PATH_BACKING_BYTES {
+                return Err(format!(
+                    "Untrusted repository index '{}' V4 expanded path storage exceeds maximum safe budget ({MAX_INDEX_PATH_BACKING_BYTES} bytes)",
+                    path.display()
+                ));
+            }
+            prev_path_len = cur_path_len;
+            pos = body.len() - after_varint.len() + nul_pos + 1;
+        } else {
+            let path_len_field = (flags & 0x0fff) as usize;
+            if path_len_field == 0x0fff {
+                // Match `gix-index-0.59.0/src/decode/entries.rs:179-180` byte-for-byte.
+                let Some(nul_pos) = body[pos..].iter().position(|&b| b == 0) else {
+                    return Ok(());
+                };
+                if nul_pos > MAX_SINGLE_INDEX_PATH_BYTES {
+                    return Err(format!(
+                        "Untrusted repository index '{}' entry path exceeds safe length ({nul_pos} > {MAX_SINGLE_INDEX_PATH_BYTES})",
+                        path.display()
+                    ));
+                }
+                total_path_bytes = total_path_bytes.saturating_add(nul_pos);
+                if total_path_bytes > MAX_INDEX_PATH_BACKING_BYTES {
+                    return Err(format!(
+                        "Untrusted repository index '{}' path storage exceeds maximum safe budget ({MAX_INDEX_PATH_BACKING_BYTES} bytes)",
+                        path.display()
+                    ));
+                }
+                pos += nul_pos + 1;
+            } else {
+                if pos + path_len_field > body.len() {
+                    return Ok(());
+                }
+                total_path_bytes = total_path_bytes.saturating_add(path_len_field);
+                if total_path_bytes > MAX_INDEX_PATH_BACKING_BYTES {
+                    return Err(format!(
+                        "Untrusted repository index '{}' path storage exceeds maximum safe budget ({MAX_INDEX_PATH_BACKING_BYTES} bytes)",
+                        path.display()
+                    ));
+                }
+                pos += path_len_field;
+                let entry_used = pos - entry_start;
+                let padded = (entry_used + 8) & !7;
+                let skip = padded - entry_used;
+                if pos + skip > body.len() {
+                    return Ok(());
+                }
+                pos += skip;
+            }
+        }
     }
-    let decode_opts = gix::index::decode::Options {
-        thread_limit: Some(1),
-        min_extension_block_in_bytes_for_threading: usize::MAX,
-        expected_checksum: None,
-        alloc_limit_bytes: Some(MAX_INDEX_ALLOC_BYTES),
-    };
-    let zero_time = gix::index::State::new(hash_kind).timestamp();
-    match gix::index::State::from_bytes(&bytes, zero_time, hash_kind, decode_opts) {
-        Ok((state, _checksum)) => {
-            if state.link().is_some() {
+
+    // Walk index extensions iteratively (matching `gix_index::extension::Iter` byte-for-byte).
+    let mut ext_cursor = &body[pos..];
+    while ext_cursor.len() >= 8 {
+        let sig = &ext_cursor[..4];
+        let ext_len =
+            u32::from_be_bytes([ext_cursor[4], ext_cursor[5], ext_cursor[6], ext_cursor[7]])
+                as usize;
+        ext_cursor = &ext_cursor[8..];
+        let Some(ext_data) = ext_cursor.get(..ext_len) else {
+            break;
+        };
+        ext_cursor = &ext_cursor[ext_len..];
+
+        match sig {
+            b"link" if is_shared_index => {
                 return Err(format!(
                     "Untrusted repository sharedindex file '{}' contains forbidden nested split-index 'link' extension",
                     path.display()
                 ));
             }
+            b"TREE" => {
+                verify_index_tree_extension_iterative(ext_data, hash_len)?;
+            }
+            b"UNTR" => {
+                verify_index_untr_extension_iterative(ext_data, hash_len)?;
+            }
+            b"REUC" => {
+                verify_index_reuc_extension_iterative(ext_data, hash_len)?;
+            }
+            _ => {}
         }
-        Err(e) if expected_oid.is_some() => {
-            return Err(format!(
-                "Untrusted repository sharedindex file '{}' failed strict index validation: {e}",
-                path.display()
-            ));
-        }
-        Err(_) => {}
     }
+
     Ok(())
 }
 
 /// Validates `.git/index` and all `sharedindex.*` files under `git_dir` (and NFC-precomposed
-/// siblings) non-blockingly before any in-process `gix` index open.
+/// siblings) non-blockingly and iteratively before any in-process `gix` index open.
 pub(crate) fn verify_git_index_and_shared_indexes_nonblocking(git_dir: &Path) -> Result<()> {
-    const MAX_INDEX_OR_TABLE_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_SHARED_INDEX_FILES: usize = 64;
     for gd in expand_with_precomposed_paths(&[git_dir.to_path_buf()]) {
-        verify_regular_git_metadata_file(&gd.join("index"), Some(MAX_INDEX_OR_TABLE_BYTES))
-            .map_err(TigError::Security)?;
+        verify_index_binary_nonblocking(&gd.join("index"), false).map_err(TigError::Security)?;
         match std::fs::symlink_metadata(&gd) {
             Ok(m)
                 if m.is_dir()
@@ -2989,6 +3406,7 @@ pub(crate) fn verify_git_index_and_shared_indexes_nonblocking(git_dir: &Path) ->
                 gd.display()
             ))
         })?;
+        let mut shared_count = 0usize;
         for entry_res in entries {
             let entry = entry_res.map_err(|e| {
                 TigError::Security(format!(
@@ -2997,7 +3415,116 @@ pub(crate) fn verify_git_index_and_shared_indexes_nonblocking(git_dir: &Path) ->
                 ))
             })?;
             if os_starts_with_ignore_ascii_case(&entry.file_name(), "sharedindex.") {
-                verify_shared_index_file_nonblocking(&entry.path()).map_err(TigError::Security)?;
+                shared_count += 1;
+                if shared_count > MAX_SHARED_INDEX_FILES {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository git directory '{}' exceeds maximum safe sharedindex file count ({MAX_SHARED_INDEX_FILES})",
+                        gd.display()
+                    )));
+                }
+                verify_index_binary_nonblocking(&entry.path(), true).map_err(TigError::Security)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates `checkout: moving from <ref> to ...` targets recorded inside `<base>/logs/HEAD`
+/// so `@{-N}` lookups in `gix` or C Git cannot be redirected to unvalidated FIFOs/devices.
+fn verify_head_reflog_checkout_targets_nonblocking(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> std::result::Result<(), String> {
+    use std::io::Read as _;
+    const MAX_LOG_HEAD_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+    const PREFIX: &[u8] = b"checkout: moving from ";
+    const SEP: &[u8] = b" to ";
+
+    let mut dirs = Vec::with_capacity(2);
+    dirs.push(git_dir.to_path_buf());
+    if common_dir != git_dir {
+        dirs.push(common_dir.to_path_buf());
+    }
+    let mut seen: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    for base in expand_with_precomposed_paths(&dirs) {
+        let log_head = base.join("logs/HEAD");
+        verify_regular_git_metadata_file(&log_head, Some(64 * 1024 * 1024))?;
+        let Ok(file) = open_readonly_nonblocking(&log_head) else {
+            continue;
+        };
+        let Ok(fd_meta) = file.metadata() else {
+            continue;
+        };
+        if !fd_meta.is_file() {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(fd_meta.len().min(64 * 1024) as usize);
+        if file
+            .take(MAX_LOG_HEAD_SCAN_BYTES)
+            .read_to_end(&mut buf)
+            .is_err()
+        {
+            continue;
+        }
+        for line in buf.split(|&b| b == b'\n') {
+            if let Some(pos) = line.windows(PREFIX.len()).position(|w| w == PREFIX) {
+                let after = &line[pos + PREFIX.len()..];
+                if let Some(end) = after.windows(SEP.len()).position(|w| w == SEP) {
+                    let from_ref = &after[..end];
+                    if !from_ref.is_empty() && seen.insert(from_ref.to_vec()) {
+                        verify_symref_targets_nonblocking(
+                            vec![from_ref.to_vec()],
+                            git_dir,
+                            common_dir,
+                        )?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates ref/refspec values configured under `branch.<name>.merge`, `remote.<name>.fetch`,
+/// and `remote.<name>.push` against `git_dir` and `common_dir` so `@{u}` / `@{push}` lookups
+/// cannot open FIFOs, devices, or unwalked `.git/` subdirs.
+fn verify_config_refspec_value_nonblocking(
+    raw_val: &str,
+    git_dir: &Path,
+    common_dir: &Path,
+) -> std::result::Result<(), String> {
+    let val = trim_git_config_ws(raw_val.split('\0').next().unwrap_or(raw_val));
+    if val.is_empty() {
+        return Ok(());
+    }
+    for side in val.split(':') {
+        let side = side.trim_start_matches(['+', '^']);
+        if side.is_empty() {
+            continue;
+        }
+        let has_wildcard = side.contains('*');
+        let cleaned = side.split('*').next().unwrap_or(side).trim_end_matches('/');
+        if cleaned.is_empty() {
+            continue;
+        }
+        verify_symref_targets_nonblocking(vec![cleaned.as_bytes().to_vec()], git_dir, common_dir)?;
+        if has_wildcard && !cleaned.starts_with("refs/") && cleaned != "refs" {
+            let rel = raw_bytes_to_path_buf(cleaned.as_bytes());
+            for base in [common_dir, git_dir] {
+                let target_dir = base.join(&rel);
+                if is_forbidden_magic_include_path("", &target_dir) {
+                    return Err(format!(
+                        "Untrusted repository refspec target '{}' resolves through forbidden procfs/fd path",
+                        target_dir.display()
+                    ));
+                }
+                verify_git_tree_files_nonblocking(
+                    &target_dir,
+                    "refspec",
+                    MAX_CONFIG_FILE_BYTES,
+                    Some((base, common_dir)),
+                    None,
+                )?;
             }
         }
     }
@@ -3006,7 +3533,8 @@ pub(crate) fn verify_git_index_and_shared_indexes_nonblocking(git_dir: &Path) ->
 
 /// Validates a single user-supplied ref or revision specification (`rev_spec`) against
 /// `git_dir` and `common_dir` before in-process `gix` or CLI lookup (`resolve_revision` /
-/// `read_reflog`), covering direct `.git/<name>` probes, DWIM paths, and `logs/` paths.
+/// `read_reflog`), covering `^`-prefixed exclusions, direct `.git/<name>` probes, DWIM paths,
+/// `logs/` paths, `@{-N}` checkout history targets, and `@{u}`/`@{push}` config targets.
 pub(crate) fn verify_single_ref_spec_nonblocking(
     git_dir: &Path,
     common_dir: &Path,
@@ -3014,9 +3542,9 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
 ) -> Result<()> {
     let mut candidates: Vec<Vec<u8>> = Vec::with_capacity(4);
     let mut push_candidate = |s: &str| {
-        let trimmed = s.trim();
+        let trimmed = s.trim().trim_start_matches('^');
         if !trimmed.is_empty()
-            && !trimmed.contains('\0')
+            && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
             && !trimmed.starts_with('/')
             && !trimmed.contains('\\')
             && !trimmed.split('/').any(|seg| seg == "." || seg == "..")
@@ -3029,14 +3557,34 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
     };
     push_candidate(rev_spec);
     for part in rev_spec.split("..") {
-        let part = part.strip_prefix('.').unwrap_or(part);
+        let part = part
+            .strip_prefix('.')
+            .unwrap_or(part)
+            .trim_start_matches('^');
         let base = part.split(['~', '^', '@', ':']).next().unwrap_or(part);
         push_candidate(base);
     }
-    if candidates.is_empty() {
-        return Ok(());
+    for cand in candidates {
+        verify_symref_targets_nonblocking(vec![cand], git_dir, common_dir)
+            .map_err(TigError::Security)?;
     }
-    verify_symref_targets_nonblocking(candidates, git_dir, common_dir).map_err(TigError::Security)
+    if rev_spec.contains("@{") {
+        verify_head_reflog_checkout_targets_nonblocking(git_dir, common_dir)
+            .map_err(TigError::Security)?;
+        let mut scanner = ConfigSanitizationScanner::default();
+        if common_dir != git_dir {
+            scanner.scan_git_dir(common_dir, git_dir, true, false);
+        }
+        scanner.scan_git_dir(git_dir, git_dir, common_dir == git_dir, false);
+        if let Some(msg) = scanner.security_error {
+            return Err(TigError::Security(msg));
+        }
+        for target in &scanner.config_ref_targets {
+            verify_config_refspec_value_nonblocking(target, git_dir, common_dir)
+                .map_err(TigError::Security)?;
+        }
+    }
+    Ok(())
 }
 
 /// Recursively validates every file under a Git metadata tree (`refs/`, `logs/`, `tags/`,
@@ -3285,11 +3833,22 @@ fn verify_git_refs_and_logs_for_dir_nonblocking(
             continue;
         }
         if lmeta.is_symlink() && std::fs::metadata(&ep).is_ok_and(|m| m.is_dir()) {
+            if let Ok(canon) = ep.canonicalize()
+                && (canon == Path::new("/dev")
+                    || canon.starts_with("/proc")
+                    || canon.starts_with("/sys"))
+            {
+                return Err(format!(
+                    "Untrusted repository directory symlink '{}' targets forbidden device/procfs root '{}'",
+                    ep.display(),
+                    canon.display()
+                ));
+            }
             continue;
         }
-        if os_starts_with_ignore_ascii_case(&fname, "sharedindex.") {
-            verify_shared_index_file_nonblocking(&ep)?;
-        } else if os_eq_ignore_ascii_case(&fname, "index") {
+        if os_starts_with_ignore_ascii_case(&fname, "sharedindex.")
+            || os_eq_ignore_ascii_case(&fname, "index")
+        {
             verify_regular_git_metadata_file(&ep, Some(MAX_INDEX_OR_TABLE_BYTES))?;
         } else if os_eq_ignore_ascii_case(&fname, "packed-refs")
             || os_eq_ignore_ascii_case(&fname, "shallow")
@@ -3461,26 +4020,7 @@ fn verify_git_dir_metadata_nonblocking(
         record_metadata_pre_read(gitdir_file.clone(), w, pr);
     }
     verify_regular_git_metadata_file(&gitdir_file, Some(MAX_CONFIG_FILE_BYTES))?;
-    verify_regular_git_metadata_file(&git_dir.join("index"), Some(MAX_INDEX_OR_TABLE_BYTES))?;
-    if git_dir.is_dir() {
-        let entries = std::fs::read_dir(git_dir).map_err(|e| {
-            format!(
-                "Failed to inspect git directory '{}' for sharedindex files: {e}",
-                git_dir.display()
-            )
-        })?;
-        for entry_res in entries {
-            let entry = entry_res.map_err(|e| {
-                format!(
-                    "Failed to read git directory entry under '{}': {e}",
-                    git_dir.display()
-                )
-            })?;
-            if os_starts_with_ignore_ascii_case(&entry.file_name(), "sharedindex.") {
-                verify_shared_index_file_nonblocking(&entry.path())?;
-            }
-        }
-    }
+    verify_git_index_and_shared_indexes_nonblocking(git_dir).map_err(|e| e.to_string())?;
     let bases: Vec<&Path> = if common_dir == git_dir {
         vec![common_dir]
     } else {
@@ -5512,6 +6052,11 @@ fn is_magic_fs_path(p: &Path) -> bool {
         || p == Path::new("/dev/stdin")
         || p == Path::new("/dev/stdout")
         || p == Path::new("/dev/stderr")
+        || p == Path::new("/dev/zero")
+        || p == Path::new("/dev/full")
+        || p == Path::new("/dev/random")
+        || p == Path::new("/dev/urandom")
+        || p == Path::new("/dev/tty")
 }
 
 /// Returns `true` if `raw`, `resolved`, or ANY intermediate or chained symlink hop
@@ -5857,6 +6402,7 @@ struct ConfigSanitizationScanner {
     hook_friendly_with_command: std::collections::BTreeSet<String>,
     hook_friendly_with_event: std::collections::BTreeSet<String>,
     hook_friendly_if_satisfied: std::collections::BTreeSet<String>,
+    config_ref_targets: Vec<String>,
     visited_config_resets:
         std::collections::HashMap<(PathBuf, PathBuf), std::collections::BTreeSet<String>>,
 }
@@ -5904,9 +6450,9 @@ impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 75 static base + 51 empty-subsection + 29 known hook events + up to 2 worktree
-        // + 2 editor + 7 conditional local path/http + 1 protocol.allow = 167.
-        167usize
+        // 76 static base + 51 empty-subsection + 29 known hook events + up to 2 worktree
+        // + 2 editor + 7 conditional local path/http + 1 protocol.allow = 168.
+        168usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -6268,6 +6814,7 @@ impl ConfigSanitizationScanner {
         let mut in_pager_section = false;
         let mut in_gc_section = false;
         let mut in_remote_section = false;
+        let mut in_branch_section = false;
         let mut in_url_section = false;
         let mut in_protocol_no_sub = false;
         let mut in_submodule_section = false;
@@ -6318,6 +6865,7 @@ impl ConfigSanitizationScanner {
                 in_pager_section = false;
                 in_gc_section = false;
                 in_remote_section = false;
+                in_branch_section = false;
                 in_url_section = false;
                 in_protocol_no_sub = false;
                 in_submodule_section = false;
@@ -6517,6 +7065,8 @@ impl ConfigSanitizationScanner {
                     } else if is_repo_local {
                         if sec_trimmed.eq_ignore_ascii_case("remote") {
                             in_remote_section = true;
+                        } else if sec_trimmed.eq_ignore_ascii_case("branch") {
+                            in_branch_section = true;
                         } else if sec_trimmed.eq_ignore_ascii_case("url") {
                             in_url_section = true;
                         } else if sec_trimmed.eq_ignore_ascii_case("submodule") {
@@ -6763,6 +7313,13 @@ impl ConfigSanitizationScanner {
                 || (in_protocol_no_sub && key.eq_ignore_ascii_case("allow"))
             {
                 self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
+            } else if (in_branch_section && key.eq_ignore_ascii_case("merge"))
+                || (in_remote_section
+                    && (key.eq_ignore_ascii_case("fetch") || key.eq_ignore_ascii_case("push")))
+            {
+                if self.config_ref_targets.len() < 4_096 {
+                    self.config_ref_targets.push(val_buf.clone());
+                }
             } else if in_submodule_section && key.eq_ignore_ascii_case("gitdir") {
                 self.record_submodule_gitdir_target(
                     git_dir,
@@ -7600,6 +8157,7 @@ impl ConfigSanitizationScanner {
             ("core.hooksPath".to_string(), "/dev/null".to_string()),
             ("core.attributesFile".to_string(), "/dev/null".to_string()),
             ("core.useReplaceRefs".to_string(), "false".to_string()),
+            ("index.threads".to_string(), "1".to_string()),
             (
                 "core.alternateRefsCommand".to_string(),
                 "/bin/false".to_string(),
@@ -9043,11 +9601,35 @@ impl ConfigSanitizationScanner {
                     && header.subsection_name().is_some()
                 {
                     for key_name in section.value_names() {
-                        let trimmed_key = trim_git_config_ws(key_name.as_ref());
+                        let key_str: &str = key_name.as_ref();
+                        let trimmed_key = trim_git_config_ws(key_str);
                         if trimmed_key.eq_ignore_ascii_case("uploadpack")
                             || trimmed_key.eq_ignore_ascii_case("receivepack")
                         {
                             self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
+                        } else if trimmed_key.eq_ignore_ascii_case("fetch")
+                            || trimmed_key.eq_ignore_ascii_case("push")
+                        {
+                            for val in section.values(key_str) {
+                                if self.config_ref_targets.len() < 4_096 {
+                                    self.config_ref_targets
+                                        .push(bytes_to_latin1_raw(val.as_ref()));
+                                }
+                            }
+                        }
+                    }
+                } else if section_name.eq_ignore_ascii_case("branch")
+                    && header.subsection_name().is_some()
+                {
+                    for key_name in section.value_names() {
+                        let key_str: &str = key_name.as_ref();
+                        if trim_git_config_ws(key_str).eq_ignore_ascii_case("merge") {
+                            for val in section.values(key_str) {
+                                if self.config_ref_targets.len() < 4_096 {
+                                    self.config_ref_targets
+                                        .push(bytes_to_latin1_raw(val.as_ref()));
+                                }
+                            }
                         }
                     }
                 } else if section_name.eq_ignore_ascii_case("http") {
@@ -9232,6 +9814,7 @@ impl ConfigSanitizationScanner {
             ("core.hooksPath".to_string(), "/dev/null".to_string()),
             ("core.attributesFile".to_string(), "/dev/null".to_string()),
             ("core.useReplaceRefs".to_string(), "false".to_string()),
+            ("index.threads".to_string(), "1".to_string()),
             (
                 "core.alternateRefsCommand".to_string(),
                 "/bin/false".to_string(),
@@ -9990,12 +10573,22 @@ fn build_repo_config_sanitization_with_pre_reads(
         && let Some(ref active_git_dir) = worktree_base
     {
         let active_common = primary_dir.as_deref().unwrap_or(active_git_dir.as_path());
-        let wt_roots = if active_wt_root == work_dir {
-            vec![active_wt_root.clone()]
-        } else {
-            vec![active_wt_root.clone(), work_dir.to_path_buf()]
-        };
-        scanner.scan_index_and_head_submodules(active_git_dir, active_common, &wt_roots, 0);
+        for ref_target in &scanner.config_ref_targets {
+            if let Err(msg) =
+                verify_config_refspec_value_nonblocking(ref_target, active_git_dir, active_common)
+            {
+                scanner.security_error = Some(msg);
+                break;
+            }
+        }
+        if scanner.security_error.is_none() {
+            let wt_roots = if active_wt_root == work_dir {
+                vec![active_wt_root.clone()]
+            } else {
+                vec![active_wt_root.clone(), work_dir.to_path_buf()]
+            };
+            scanner.scan_index_and_head_submodules(active_git_dir, active_common, &wt_roots, 0);
+        }
     }
     if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
         let mut attr_files = Vec::new();
@@ -15897,8 +16490,370 @@ mod tests {
         let valid_shared_path = r3.join(format!(".git/sharedindex.{valid_sha_hex}"));
         std::fs::write(&valid_shared_path, &valid_nested_shared).unwrap();
         assert!(
-            verify_shared_index_file_nonblocking(&valid_shared_path).is_err(),
+            verify_index_binary_nonblocking(&valid_shared_path, true).is_err(),
             "R22 P1-1d: valid-checksum sharedindex with nested link extension must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round23_reverse_ieot_cr_symref_revspec_and_index_ext_bombs() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mkfifo = |path: &Path| {
+            let st = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success(), "mkfifo failed at {}", path.display());
+        };
+        let sha1_of = |data: &[u8]| -> [u8; 20] {
+            let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+            hasher.update(data);
+            let d = hasher.try_finalize().unwrap();
+            let mut out = [0u8; 20];
+            out.copy_from_slice(d.as_bytes());
+            out
+        };
+        let append_v2_entry = |buf: &mut Vec<u8>, entry_path: &[u8], oid: &[u8; 20]| {
+            buf.extend_from_slice(&0u32.to_be_bytes()); // ctime_s
+            buf.extend_from_slice(&0u32.to_be_bytes()); // ctime_ns
+            buf.extend_from_slice(&0u32.to_be_bytes()); // mtime_s
+            buf.extend_from_slice(&0u32.to_be_bytes()); // mtime_ns
+            buf.extend_from_slice(&0u32.to_be_bytes()); // dev
+            buf.extend_from_slice(&0u32.to_be_bytes()); // ino
+            buf.extend_from_slice(&0o100_644u32.to_be_bytes()); // mode
+            buf.extend_from_slice(&0u32.to_be_bytes()); // uid
+            buf.extend_from_slice(&0u32.to_be_bytes()); // gid
+            buf.extend_from_slice(&5u32.to_be_bytes()); // size
+            buf.extend_from_slice(oid);
+            let flags = (entry_path.len().min(0x0fff)) as u16;
+            buf.extend_from_slice(&flags.to_be_bytes());
+            buf.extend_from_slice(entry_path);
+            let entry_len = 62 + entry_path.len();
+            let pad = 8 - (entry_len % 8);
+            buf.extend(std::iter::repeat_n(0u8, pad));
+        };
+
+        // 1. P0-1: Reverse `EOIE` + `IEOT` parser differential (`gix` single-threaded vs C `git`
+        //    multi-threaded) hiding `../outside_secret.txt` inside an `XXXX` extension.
+        std::fs::write(temp.path().join("outside_secret.txt"), "TOP_SECRET_R23\n").unwrap();
+        let r1 = temp.path().join("r23_p0_1_reverse_ieot");
+        std::fs::create_dir_all(&r1).unwrap();
+        run_git(
+            &r1,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r1.join("a.txt"), "benign\n").unwrap();
+        run_git(&r1, &["add", "a.txt"]);
+        run_git(
+            &r1,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        run_git(&r1, &["config", "index.threads", "4"]);
+        let eng1 = crate::engine::GitEngine::open(Some(&r1)).unwrap();
+
+        // Get blob OID for `a.txt` so `git diff` can hash/diff cleanly.
+        let blob_hex = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["rev-parse", "HEAD:a.txt"])
+                .current_dir(&r1)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let blob_oid = gix::ObjectId::from_hex(blob_hex.trim().as_bytes()).unwrap();
+        let mut oid_arr = [0u8; 20];
+        oid_arr.copy_from_slice(blob_oid.as_bytes());
+
+        let mut rev_idx = Vec::new();
+        rev_idx.extend_from_slice(b"DIRC");
+        rev_idx.extend_from_slice(&2u32.to_be_bytes());
+        rev_idx.extend_from_slice(&1u32.to_be_bytes());
+        append_v2_entry(&mut rev_idx, b"a.txt", &oid_arr);
+        let ext_start = rev_idx.len() as u32;
+
+        let mut xxxx_payload = Vec::new();
+        append_v2_entry(&mut xxxx_payload, b"../outside_secret.txt", &oid_arr);
+        let mut ext_buf = Vec::new();
+        ext_buf.extend_from_slice(b"XXXX");
+        ext_buf.extend_from_slice(&(xxxx_payload.len() as u32).to_be_bytes());
+        ext_buf.extend_from_slice(&xxxx_payload);
+        let ieot_payload = {
+            let mut p = Vec::new();
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p.extend_from_slice(&(ext_start + 8).to_be_bytes());
+            p.extend_from_slice(&1u32.to_be_bytes());
+            p
+        };
+        ext_buf.extend_from_slice(b"IEOT");
+        ext_buf.extend_from_slice(&(ieot_payload.len() as u32).to_be_bytes());
+        ext_buf.extend_from_slice(&ieot_payload);
+        let ext_hash = sha1_of(&ext_buf);
+        rev_idx.extend_from_slice(&ext_buf);
+        rev_idx.extend_from_slice(b"EOIE");
+        rev_idx.extend_from_slice(&24u32.to_be_bytes());
+        rev_idx.extend_from_slice(&ext_start.to_be_bytes());
+        rev_idx.extend_from_slice(&ext_hash);
+        let trailer = sha1_of(&rev_idx);
+        rev_idx.extend_from_slice(&trailer);
+        std::fs::write(r1.join(".git/index"), &rev_idx).unwrap();
+
+        let plan = build_repo_config_sanitization(&r1).expect("plan");
+        assert!(
+            plan.env_config_pairs.contains(&(
+                std::ffi::OsString::from("index.threads"),
+                std::ffi::OsString::from("1")
+            )),
+            "R23 P0-1a: safe_git_command must pin index.threads=1"
+        );
+        let diff = eng1
+            .compute_status_section_diff(crate::status::StatusSection::Unstaged, &[])
+            .expect("unstaged diff");
+        let leaked = diff.files.iter().any(|f| {
+            f.path.contains("outside_secret")
+                || f.hunks
+                    .iter()
+                    .any(|h| h.lines.iter().any(|l| l.content.contains("TOP_SECRET_R23")))
+        });
+        assert!(
+            !leaked,
+            "R23 P0-1b: reverse EOIE+IEOT must never exfiltrate ../outside_secret.txt"
+        );
+
+        // 2. P0-2 & P0-3: `\r` symref truncation, `^<ref>`, `@{-1}` via logs/HEAD, and `@{u}` via config.
+        let r2 = temp.path().join("r23_p0_2_3_symref_and_revspecs");
+        std::fs::create_dir_all(&r2).unwrap();
+        run_git(
+            &r2,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r2.join("a.txt"), "ok\n").unwrap();
+        run_git(&r2, &["add", "a.txt"]);
+        run_git(
+            &r2,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let eng2 = crate::engine::GitEngine::open(Some(&r2)).unwrap();
+
+        // 2a. Interior `\r` symref into `.git/worktrees/evil/hooks/trap` FIFO
+        std::fs::create_dir_all(r2.join(".git/worktrees/evil/hooks")).unwrap();
+        let wt_hook_fifo = r2.join(".git/worktrees/evil/hooks/trap");
+        mkfifo(&wt_hook_fifo);
+        let cr_ref = r2.join(".git/refs/heads/cr_trap");
+        std::fs::write(&cr_ref, b"ref: worktrees/evil/hooks/trap\rx\n").unwrap();
+        assert!(
+            matches!(
+                crate::discovery::discover_repository(Some(&r2)),
+                Err(TigError::Security(_))
+            ),
+            "R23 P0-2a: CR-truncated symref to FIFO must fail closed in discover_repository"
+        );
+        assert!(
+            matches!(eng2.resolve_revision("cr_trap"), Err(TigError::Security(_))),
+            "R23 P0-2b: CR-truncated symref to FIFO must fail closed in resolve_revision"
+        );
+        std::fs::remove_file(&cr_ref).unwrap();
+
+        // 2b. `^`-prefixed exclusion specs in `resolve_revision` and `read_reflog`
+        std::fs::create_dir_all(r2.join(".git/hooks")).unwrap();
+        let hook_fifo = r2.join(".git/hooks/trap");
+        mkfifo(&hook_fifo);
+        assert!(
+            matches!(
+                eng2.resolve_revision("^worktrees/evil/hooks/trap"),
+                Err(TigError::Security(_))
+            ),
+            "R23 P0-3a: ^-prefixed refspec must fail closed in resolve_revision"
+        );
+        assert!(
+            matches!(eng2.read_reflog("^hooks/trap"), Err(TigError::Security(_))),
+            "R23 P0-3b: ^-prefixed refspec must fail closed in read_reflog"
+        );
+
+        // 2c. `@{-1}` via `checkout: moving from hooks/trap to main` in `.git/logs/HEAD`
+        let log_head = r2.join(".git/logs/HEAD");
+        let orig_log = std::fs::read(&log_head).unwrap();
+        let mut poisoned_log = orig_log.clone();
+        poisoned_log.extend_from_slice(
+            b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 Alice Developer <alice@example.com> 1700000000 +0000\tcheckout: moving from hooks/trap to main\n",
+        );
+        std::fs::write(&log_head, &poisoned_log).unwrap();
+        assert!(
+            matches!(eng2.resolve_revision("@{-1}"), Err(TigError::Security(_))),
+            "R23 P0-3c: @{{-1}} pointing to FIFO via logs/HEAD must fail closed in resolve_revision"
+        );
+        assert!(
+            matches!(eng2.read_reflog("@{-1}"), Err(TigError::Security(_))),
+            "R23 P0-3d: @{{-1}} pointing to FIFO via logs/HEAD must fail closed in read_reflog"
+        );
+        std::fs::write(&log_head, &orig_log).unwrap();
+
+        // 2d. `main@{u}` via `[branch "main"] remote = . ; merge = hooks/trap`
+        run_git(&r2, &["config", "branch.main.remote", "."]);
+        run_git(&r2, &["config", "branch.main.merge", "hooks/trap"]);
+        assert!(
+            matches!(eng2.read_reflog("main@{u}"), Err(TigError::Security(_))),
+            "R23 P0-3e: main@{{u}} targeting FIFO via branch.main.merge must fail closed in read_reflog"
+        );
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&r2),
+                Err(TigError::Security(_))
+            ),
+            "R23 P0-3f: branch.main.merge targeting FIFO must fail closed in build_repo_config_sanitization"
+        );
+
+        // 3. P0-4 & P1-1: Deeply nested `TREE` & `UNTR` extensions + V4 delta-path OOM + `REUC` OOM.
+        let r3 = temp.path().join("r23_p0_4_p1_1_index_bombs");
+        std::fs::create_dir_all(&r3).unwrap();
+        run_git(
+            &r3,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        let eng3 = crate::engine::GitEngine::open(Some(&r3)).unwrap();
+
+        let wrap_ext_index = |sig: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut b = Vec::new();
+            b.extend_from_slice(b"DIRC");
+            b.extend_from_slice(&2u32.to_be_bytes());
+            b.extend_from_slice(&0u32.to_be_bytes());
+            b.extend_from_slice(sig);
+            b.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            b.extend_from_slice(payload);
+            let tr = sha1_of(&b);
+            b.extend_from_slice(&tr);
+            b
+        };
+
+        // 3a. Deeply nested `TREE` extension (300 frames -> exceeds MAX_EXT_DEPTH = 256)
+        let mut tree_payload = Vec::new();
+        for _ in 0..300 {
+            tree_payload.extend_from_slice(b"\0-1 1\n");
+        }
+        tree_payload.extend_from_slice(b"\0-1 0\n");
+        let deep_tree_idx = wrap_ext_index(b"TREE", &tree_payload);
+        let shared_hex =
+            gix::ObjectId::from_bytes_or_panic(&deep_tree_idx[deep_tree_idx.len() - 20..])
+                .to_hex()
+                .to_string();
+        let shared_tree_path = r3.join(format!(".git/sharedindex.{shared_hex}"));
+        std::fs::write(&shared_tree_path, &deep_tree_idx).unwrap();
+        assert!(
+            matches!(
+                crate::discovery::discover_repository(Some(&r3)),
+                Err(TigError::Security(_))
+            ),
+            "R23 P0-4a: deeply nested TREE sharedindex must fail closed in discover_repository"
+        );
+        std::fs::remove_file(&shared_tree_path).unwrap();
+        std::fs::write(r3.join(".git/index"), &deep_tree_idx).unwrap();
+        assert!(
+            matches!(
+                eng3.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R23 P0-4b: deeply nested TREE .git/index must fail closed in load_status"
+        );
+
+        // 3b. Deeply nested `UNTR` extension (300 nested directory blocks)
+        let mut untr_payload = Vec::new();
+        untr_payload.push(0); // identifier_len = 0
+        untr_payload.extend(std::iter::repeat_n(0u8, 36 + 36 + 4 + 20 + 20)); // stats + flags + oids
+        untr_payload.push(0); // exclude_per_dir = ""
+        // varint(301) = [(301 >> 7) - 1 | 0x80, 301 & 0x7f] = [0x81, 0x2d]
+        untr_payload.extend_from_slice(&[0x81, 0x2d]);
+        for _ in 0..300 {
+            untr_payload.extend_from_slice(&[0x00, 0x01, 0x00]); // 0 untracked, 1 subdir, ""
+        }
+        untr_payload.extend_from_slice(&[0x00, 0x00, 0x00]); // leaf: 0 untracked, 0 subdirs, ""
+        untr_payload.push(0); // trailing NUL
+        let deep_untr_idx = wrap_ext_index(b"UNTR", &untr_payload);
+        std::fs::write(r3.join(".git/index"), &deep_untr_idx).unwrap();
+        assert!(
+            matches!(
+                eng3.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R23 P0-4c: deeply nested UNTR .git/index must fail closed in load_status"
+        );
+
+        // 3c. V4 quadratic delta-path OOM bomb (60 KiB Entry 0 + 2,500 delta entries -> ~150 MiB!)
+        let mut v4_idx = Vec::new();
+        v4_idx.extend_from_slice(b"DIRC");
+        v4_idx.extend_from_slice(&4u32.to_be_bytes());
+        v4_idx.extend_from_slice(&2_501u32.to_be_bytes());
+        // Entry 0: 60 KiB path
+        v4_idx.extend(std::iter::repeat_n(0u8, 40));
+        v4_idx.extend_from_slice(&[0x33u8; 20]);
+        v4_idx.extend_from_slice(&0x0fffu16.to_be_bytes());
+        v4_idx.push(0); // strip_len = 0
+        v4_idx.extend(std::iter::repeat_n(b'a', 60 * 1024));
+        v4_idx.push(0);
+        // 2,500 delta entries: strip_len = 0, suffix = "" (copies 60 KiB each = ~150 MiB total!)
+        for _ in 0..2_500 {
+            v4_idx.extend(std::iter::repeat_n(0u8, 40));
+            v4_idx.extend_from_slice(&[0x33u8; 20]);
+            v4_idx.extend_from_slice(&0x0fffu16.to_be_bytes());
+            v4_idx.push(0); // strip_len = 0
+            v4_idx.push(0); // empty suffix
+        }
+        let v4_trailer = sha1_of(&v4_idx);
+        v4_idx.extend_from_slice(&v4_trailer);
+        std::fs::write(r3.join(".git/index"), &v4_idx).unwrap();
+        assert!(
+            matches!(
+                eng3.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R23 P1-1a: V4 quadratic delta-path OOM bomb must fail closed in load_status"
+        );
+
+        // 3d. `REUC` memory amplification bomb (~500,000 minimal 7-byte records = 3.5 MiB -> ~72 MiB > 64 MiB budget)
+        let mut reuc_payload = Vec::with_capacity(500_000 * 7);
+        for _ in 0..500_000 {
+            reuc_payload.extend_from_slice(b"\x000\x000\x000\x00");
+        }
+        let reuc_idx = wrap_ext_index(b"REUC", &reuc_payload);
+        std::fs::write(r3.join(".git/index"), &reuc_idx).unwrap();
+        assert!(
+            matches!(
+                eng3.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R23 P1-1b: REUC amplification bomb must fail closed in load_status"
         );
     }
 }
