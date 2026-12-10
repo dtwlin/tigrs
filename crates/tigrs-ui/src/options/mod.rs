@@ -336,7 +336,7 @@ impl ViewOptions {
         }
         self.diff_context = match config.view.diff_context {
             tigrs_core::DiffContextLines::Full => Self::DIFF_CONTEXT_FULL,
-            tigrs_core::DiffContextLines::Lines(n) => n,
+            tigrs_core::DiffContextLines::Lines(n) => n as usize,
         };
         self.colors.clone_from(&config.colors);
         self.memory_profile = config.performance.memory_profile;
@@ -366,6 +366,8 @@ impl ViewOptions {
         config.general.line_graphics = self.line_graphics;
         config.general.vertical_split = if self.vertical_split {
             tigrs_core::VerticalSplitMode::Vertical
+        } else if config.general.vertical_split == tigrs_core::VerticalSplitMode::Horizontal {
+            tigrs_core::VerticalSplitMode::Horizontal
         } else {
             tigrs_core::VerticalSplitMode::Auto
         };
@@ -412,7 +414,9 @@ impl ViewOptions {
         config.view.diff_context = if self.diff_context == Self::DIFF_CONTEXT_FULL {
             tigrs_core::DiffContextLines::Full
         } else {
-            tigrs_core::DiffContextLines::Lines(self.diff_context)
+            tigrs_core::DiffContextLines::Lines(
+                u32::try_from(self.diff_context).unwrap_or(u32::MAX),
+            )
         };
         config.view.wrap_lines = self.wrap_lines;
         config.view.color_moved = self.color_moved;
@@ -679,8 +683,8 @@ impl ViewOptions {
             if self.diff_context == Self::DIFF_CONTEXT_FULL {
                 self.diff_context = 20;
             } else {
-                let current = self.diff_context as i64;
-                self.diff_context = (current + i64::from(delta)).max(0) as usize;
+                let step = usize::from(delta.unsigned_abs());
+                self.diff_context = self.diff_context.saturating_sub(step);
             }
         }
         let ctx_str = if self.diff_context == Self::DIFF_CONTEXT_FULL {
@@ -1605,5 +1609,45 @@ mod tests {
             "ResetAll must preserve custom_subject_rules"
         );
         assert!(opts.no_color, "ResetAll must preserve no_color");
+    }
+
+    #[test]
+    fn test_vertical_split_horizontal_preserved_across_unrelated_save() {
+        let mut cfg =
+            tigrs_core::Config::parse_toml("[general]\nvertical_split = \"horizontal\"\n")
+                .expect("parse horizontal vertical_split");
+        assert_eq!(
+            cfg.general.vertical_split,
+            tigrs_core::VerticalSplitMode::Horizontal
+        );
+        let mut opts = ViewOptions::default();
+        opts.apply_config(&cfg);
+        assert!(!opts.vertical_split);
+        opts.line_number = true;
+        opts.write_into_config(&mut cfg);
+        assert_eq!(
+            cfg.general.vertical_split,
+            tigrs_core::VerticalSplitMode::Horizontal,
+            "saving an unrelated option must preserve vertical_split = \"horizontal\""
+        );
+    }
+
+    #[test]
+    fn test_ui_memory_budget_monotonicity() {
+        let lean = UiMemoryBudget::for_profile(MemoryProfile::Lean);
+        let bal = UiMemoryBudget::for_profile(MemoryProfile::Balanced);
+        let greedy = UiMemoryBudget::for_profile(MemoryProfile::Greedy);
+
+        assert!(lean.diff_document_cache_capacity > 0);
+        assert!(lean.diff_document_cache_capacity <= bal.diff_document_cache_capacity);
+        assert!(bal.diff_document_cache_capacity <= greedy.diff_document_cache_capacity);
+        assert!(lean.diff_document_cache_byte_budget <= bal.diff_document_cache_byte_budget);
+        assert!(bal.diff_document_cache_byte_budget <= greedy.diff_document_cache_byte_budget);
+        assert!(lean.max_diff_highlight_total_lines <= bal.max_diff_highlight_total_lines);
+        assert!(bal.max_diff_highlight_total_lines <= greedy.max_diff_highlight_total_lines);
+        assert!(lean.revwalk_absorb_batches <= bal.revwalk_absorb_batches);
+        assert!(bal.revwalk_absorb_batches <= greedy.revwalk_absorb_batches);
+        assert!(lean.prefetch_window_radius <= bal.prefetch_window_radius);
+        assert!(bal.prefetch_window_radius <= greedy.prefetch_window_radius);
     }
 }

@@ -50,31 +50,54 @@ impl MemoryUsage {
     }
 }
 
-/// Reads the relative cgroup path for this process from `/proc/self/cgroup`.
-#[must_use]
-fn read_process_cgroup_path() -> Option<PathBuf> {
-    let content = fs::read_to_string("/proc/self/cgroup").ok()?;
-    parse_cgroup_proc_content(&content)
+/// Relative cgroup v2 and v1 memory hierarchy paths parsed from `/proc/self/cgroup`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct CgroupPaths {
+    v2: Option<PathBuf>,
+    v1_memory: Option<PathBuf>,
 }
 
-/// Parses the relative cgroup path from `/proc/self/cgroup` content.
-fn parse_cgroup_proc_content(content: &str) -> Option<PathBuf> {
+/// Reads the relative cgroup paths for this process from `/proc/self/cgroup`.
+#[must_use]
+fn read_process_cgroup_paths() -> CgroupPaths {
+    fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .map_or_else(CgroupPaths::default, |c| parse_cgroup_proc_content(&c))
+}
+
+/// Parses separate cgroup v2 (`0::`) and cgroup v1 `memory` controller paths from `/proc/self/cgroup`.
+fn parse_cgroup_proc_content(content: &str) -> CgroupPaths {
+    let mut paths = CgroupPaths::default();
     for line in content.lines() {
         let parts: Vec<&str> = line.splitn(3, ':').collect();
-        if parts.len() == 3 {
+        if parts.len() == 3 && !parts[2].is_empty() {
+            let trimmed = parts[2].trim_start_matches('/');
             // cgroup v2 format is "0::<path>"
-            if parts[0] == "0" && !parts[2].is_empty() {
-                let trimmed = parts[2].trim_start_matches('/');
-                return Some(PathBuf::from(trimmed));
+            if parts[0] == "0" && paths.v2.is_none() {
+                paths.v2 = Some(PathBuf::from(trimmed));
             }
             // cgroup v1 format with "memory" controller
-            if parts[1].split(',').any(|c| c == "memory") && !parts[2].is_empty() {
-                let trimmed = parts[2].trim_start_matches('/');
-                return Some(PathBuf::from(trimmed));
+            if parts[1].split(',').any(|c| c == "memory") && paths.v1_memory.is_none() {
+                paths.v1_memory = Some(PathBuf::from(trimmed));
             }
         }
     }
-    None
+    paths
+}
+
+fn select_higher_pressure(candidate: (u64, u64), best: Option<(u64, u64)>) -> (u64, u64) {
+    match best {
+        None => candidate,
+        Some(prev) => {
+            if u128::from(candidate.0) * u128::from(prev.1)
+                > u128::from(prev.0) * u128::from(candidate.1)
+            {
+                candidate
+            } else {
+                prev
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,10 +118,11 @@ fn parse_cgroup_bytes(raw: &str) -> Option<CgroupLimit> {
 /// Reads memory usage and limits from Linux cgroup filesystem.
 #[must_use]
 pub fn read_cgroup_memory_usage() -> Option<MemoryUsage> {
-    let rel = read_process_cgroup_path();
+    let paths = read_process_cgroup_paths();
     read_cgroup_memory_usage_from(
         Path::new("/sys/fs/cgroup"),
-        rel.as_deref(),
+        paths.v2.as_deref(),
+        paths.v1_memory.as_deref(),
         Path::new("/proc/meminfo"),
     )
 }
@@ -122,43 +146,45 @@ const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
 /// Internal helper allowing path overrides for testing cgroup hierarchies.
 pub(crate) fn read_cgroup_memory_usage_from(
     base: &Path,
-    rel_path: Option<&Path>,
+    v2_rel_path: Option<&Path>,
+    v1_rel_path: Option<&Path>,
     meminfo_path: &Path,
 ) -> Option<MemoryUsage> {
-    // 1. Try cgroup v2 under base: walk from leaf up to base to find the closest
-    // `memory.current` (adjusted for reclaimable `inactive_file` page cache) and
-    // the minimum non-unlimited `memory.max` across all ancestor slices.
+    // 1. Try cgroup v2 under base: walk from leaf up to base, evaluating each bounded slice
+    // using that slice's own `memory.current` (adjusted for reclaimable `inactive_file`) paired
+    // with its `memory.max`, and selecting the slice with the highest utilization ratio.
     if base.exists() {
-        let start_dir = match rel_path {
+        let start_dir = match v2_rel_path {
             Some(rel) => base.join(rel),
             None => base.to_path_buf(),
         };
         let mut current_dir = start_dir;
         let mut leaf_current: Option<u64> = None;
-        let mut effective_limit: Option<u64> = None;
+        let mut best_bounded: Option<(u64, u64)> = None;
 
         while current_dir.starts_with(base) {
+            let dir_current = fs::read_to_string(current_dir.join("memory.current"))
+                .ok()
+                .and_then(|s| parse_cgroup_bytes(&s))
+                .and_then(|lim| match lim {
+                    CgroupLimit::Bytes(raw_cur) => {
+                        let inactive_file = fs::read_to_string(current_dir.join("memory.stat"))
+                            .ok()
+                            .map_or(0, |s| parse_cgroup_inactive_file_bytes(&s));
+                        Some(raw_cur.saturating_sub(inactive_file))
+                    }
+                    CgroupLimit::Unlimited => None,
+                });
             if leaf_current.is_none() {
-                let cur_file = current_dir.join("memory.current");
-                if cur_file.exists()
-                    && let Ok(cur_str) = fs::read_to_string(&cur_file)
-                    && let Some(CgroupLimit::Bytes(raw_cur)) = parse_cgroup_bytes(&cur_str)
-                {
-                    let inactive_file = fs::read_to_string(current_dir.join("memory.stat"))
-                        .ok()
-                        .map_or(0, |s| parse_cgroup_inactive_file_bytes(&s));
-                    leaf_current = Some(raw_cur.saturating_sub(inactive_file));
-                }
+                leaf_current = dir_current;
             }
 
-            let max_file = current_dir.join("memory.max");
-            if let Ok(max_str) = fs::read_to_string(&max_file)
+            if let Ok(max_str) = fs::read_to_string(current_dir.join("memory.max"))
                 && let Some(CgroupLimit::Bytes(limit)) = parse_cgroup_bytes(&max_str)
+                && limit > 0
+                && let Some(cur) = dir_current.or(leaf_current)
             {
-                effective_limit = Some(match effective_limit {
-                    Some(prev) => prev.min(limit),
-                    None => limit,
-                });
+                best_bounded = Some(select_higher_pressure((cur, limit), best_bounded));
             }
 
             if current_dir == base {
@@ -171,13 +197,13 @@ pub(crate) fn read_cgroup_memory_usage_from(
             }
         }
 
+        if let Some((current_bytes, limit)) = best_bounded {
+            return Some(MemoryUsage {
+                current_bytes,
+                limit_bytes: Some(limit),
+            });
+        }
         if let Some(current_bytes) = leaf_current {
-            if effective_limit.is_some() {
-                return Some(MemoryUsage {
-                    current_bytes,
-                    limit_bytes: effective_limit,
-                });
-            }
             // All ancestor cgroup v2 slices report `memory.max = max` (unlimited);
             // fall back to `/proc/meminfo` so host memory pressure is still detected.
             if let Some(meminfo_usage) = read_proc_meminfo_from(meminfo_path) {
@@ -190,38 +216,37 @@ pub(crate) fn read_cgroup_memory_usage_from(
         }
     }
 
-    // 2. Try cgroup v1 under base/memory (walking from rel_path up to base/memory,
-    // ignoring Linux's PAGE_COUNTER_MAX sentinel >= 2^60 which means unlimited).
+    // 2. Try cgroup v1 under base/memory using the v1 memory controller path,
+    // ignoring Linux's PAGE_COUNTER_MAX sentinel >= 2^60 which means unlimited.
     let v1_base = base.join("memory");
     if v1_base.exists() {
-        let start_dir = match rel_path {
+        let start_dir = match v1_rel_path {
             Some(rel) => v1_base.join(rel),
             None => v1_base.clone(),
         };
         let mut current_dir = start_dir;
         let mut leaf_current: Option<u64> = None;
-        let mut effective_limit: Option<u64> = None;
+        let mut best_bounded: Option<(u64, u64)> = None;
 
         while current_dir.starts_with(&v1_base) {
+            let dir_current = fs::read_to_string(current_dir.join("memory.usage_in_bytes"))
+                .ok()
+                .and_then(|s| parse_cgroup_bytes(&s))
+                .and_then(|lim| match lim {
+                    CgroupLimit::Bytes(cur) => Some(cur),
+                    CgroupLimit::Unlimited => None,
+                });
             if leaf_current.is_none() {
-                let cur_file = current_dir.join("memory.usage_in_bytes");
-                if cur_file.exists()
-                    && let Ok(cur_str) = fs::read_to_string(&cur_file)
-                    && let Some(CgroupLimit::Bytes(cur)) = parse_cgroup_bytes(&cur_str)
-                {
-                    leaf_current = Some(cur);
-                }
+                leaf_current = dir_current;
             }
 
-            let lim_file = current_dir.join("memory.limit_in_bytes");
-            if let Ok(lim_str) = fs::read_to_string(&lim_file)
+            if let Ok(lim_str) = fs::read_to_string(current_dir.join("memory.limit_in_bytes"))
                 && let Some(CgroupLimit::Bytes(limit)) = parse_cgroup_bytes(&lim_str)
+                && limit > 0
                 && limit < CGROUP_V1_UNLIMITED_THRESHOLD
+                && let Some(cur) = dir_current.or(leaf_current)
             {
-                effective_limit = Some(match effective_limit {
-                    Some(prev) => prev.min(limit),
-                    None => limit,
-                });
+                best_bounded = Some(select_higher_pressure((cur, limit), best_bounded));
             }
 
             if current_dir == v1_base {
@@ -234,13 +259,13 @@ pub(crate) fn read_cgroup_memory_usage_from(
             }
         }
 
+        if let Some((current_bytes, limit)) = best_bounded {
+            return Some(MemoryUsage {
+                current_bytes,
+                limit_bytes: Some(limit),
+            });
+        }
         if let Some(current_bytes) = leaf_current {
-            if effective_limit.is_some() {
-                return Some(MemoryUsage {
-                    current_bytes,
-                    limit_bytes: effective_limit,
-                });
-            }
             if let Some(meminfo_usage) = read_proc_meminfo_from(meminfo_path) {
                 return Some(meminfo_usage);
             }
@@ -270,8 +295,8 @@ pub(crate) fn read_proc_meminfo_from(path: &Path) -> Option<MemoryUsage> {
     }
 
     if let (Some(total), Some(avail)) = (total_kb, avail_kb) {
-        let total_bytes = total * 1024;
-        let avail_bytes = avail * 1024;
+        let total_bytes = total.saturating_mul(1024);
+        let avail_bytes = avail.saturating_mul(1024);
         let current_bytes = total_bytes.saturating_sub(avail_bytes);
         Some(MemoryUsage {
             current_bytes,
@@ -334,15 +359,31 @@ mod tests {
         let v2 = "0::/user.slice/user-1000.slice/user@1000.service/app.slice/test.service\n";
         assert_eq!(
             parse_cgroup_proc_content(v2),
-            Some(PathBuf::from(
-                "user.slice/user-1000.slice/user@1000.service/app.slice/test.service"
-            ))
+            CgroupPaths {
+                v2: Some(PathBuf::from(
+                    "user.slice/user-1000.slice/user@1000.service/app.slice/test.service"
+                )),
+                v1_memory: None,
+            }
         );
 
         let v1 = "2:memory:/docker/1234567890abcdef\n1:cpu:/docker/1234567890abcdef\n";
         assert_eq!(
             parse_cgroup_proc_content(v1),
-            Some(PathBuf::from("docker/1234567890abcdef"))
+            CgroupPaths {
+                v2: None,
+                v1_memory: Some(PathBuf::from("docker/1234567890abcdef")),
+            }
+        );
+
+        // Hybrid v1+v2 host reports distinct paths for unified v2 and v1 memory controller.
+        let hybrid = "0::/unified/leaf\n2:memory:/v1_mem/container\n";
+        assert_eq!(
+            parse_cgroup_proc_content(hybrid),
+            CgroupPaths {
+                v2: Some(PathBuf::from("unified/leaf")),
+                v1_memory: Some(PathBuf::from("v1_mem/container")),
+            }
         );
     }
 
@@ -405,23 +446,34 @@ mod tests {
 
     #[test]
     fn test_parse_cgroup_proc_content_edge_cases() {
-        assert_eq!(parse_cgroup_proc_content(""), None);
-        assert_eq!(parse_cgroup_proc_content("invalid line"), None);
-        assert_eq!(parse_cgroup_proc_content("0::\n"), None);
-        assert_eq!(parse_cgroup_proc_content("1:cpu:/not-memory\n"), None);
-        assert_eq!(parse_cgroup_proc_content("2:memory:\n"), None);
+        assert_eq!(parse_cgroup_proc_content(""), CgroupPaths::default());
+        assert_eq!(
+            parse_cgroup_proc_content("invalid line"),
+            CgroupPaths::default()
+        );
+        assert_eq!(parse_cgroup_proc_content("0::\n"), CgroupPaths::default());
+        assert_eq!(
+            parse_cgroup_proc_content("1:cpu:/not-memory\n"),
+            CgroupPaths::default()
+        );
+        assert_eq!(
+            parse_cgroup_proc_content("2:memory:\n"),
+            CgroupPaths::default()
+        );
 
         let multi = "1:cpu:/cpu\n0::/system.slice/tigrs.service\n";
         assert_eq!(
             parse_cgroup_proc_content(multi),
-            Some(PathBuf::from("system.slice/tigrs.service"))
+            CgroupPaths {
+                v2: Some(PathBuf::from("system.slice/tigrs.service")),
+                v1_memory: None,
+            }
         );
     }
 
     #[test]
     fn test_read_process_cgroup_path() {
-        // Runs on host - returns Option<PathBuf>
-        let _ = read_process_cgroup_path();
+        let _ = read_process_cgroup_paths();
     }
 
     #[test]
@@ -462,24 +514,33 @@ mod tests {
         let meminfo = tmp.join("meminfo");
         fs::write(&meminfo, "MemTotal: 1000 kB\nMemAvailable: 500 kB\n").unwrap();
 
-        let u =
-            read_cgroup_memory_usage_from(&tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
-                .unwrap();
+        let u = read_cgroup_memory_usage_from(
+            &tmp,
+            Some(Path::new("user.slice/app.slice")),
+            None,
+            &meminfo,
+        )
+        .unwrap();
         assert_eq!(u.current_bytes, 52_428_800);
         assert_eq!(u.limit_bytes, Some(104_857_600));
 
         // Test with max = "max": falls back to /proc/meminfo when available,
         // or returns limit_bytes = None when meminfo is absent.
         fs::write(sub.join("memory.max"), "max\n").unwrap();
-        let u_meminfo =
-            read_cgroup_memory_usage_from(&tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
-                .unwrap();
+        let u_meminfo = read_cgroup_memory_usage_from(
+            &tmp,
+            Some(Path::new("user.slice/app.slice")),
+            None,
+            &meminfo,
+        )
+        .unwrap();
         assert_eq!(u_meminfo.limit_bytes, Some(1000 * 1024));
 
         let missing_meminfo = tmp.join("missing_meminfo");
         let u_unlimited = read_cgroup_memory_usage_from(
             &tmp,
             Some(Path::new("user.slice/app.slice")),
+            None,
             &missing_meminfo,
         )
         .unwrap();
@@ -492,9 +553,13 @@ mod tests {
         fs::write(tmp.join("user.slice").join("memory.current"), "123456\n").unwrap();
         fs::write(tmp.join("user.slice").join("memory.max"), "789012\n").unwrap();
 
-        let u_parent =
-            read_cgroup_memory_usage_from(&tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
-                .unwrap();
+        let u_parent = read_cgroup_memory_usage_from(
+            &tmp,
+            Some(Path::new("user.slice/app.slice")),
+            None,
+            &meminfo,
+        )
+        .unwrap();
         assert_eq!(u_parent.current_bytes, 123_456);
         assert_eq!(u_parent.limit_bytes, Some(789_012));
 
@@ -513,7 +578,7 @@ mod tests {
         let meminfo = tmp.join("meminfo");
         fs::write(&meminfo, "MemTotal: 1000 kB\nMemAvailable: 500 kB\n").unwrap();
 
-        let u = read_cgroup_memory_usage_from(&tmp, None, &meminfo).unwrap();
+        let u = read_cgroup_memory_usage_from(&tmp, None, None, &meminfo).unwrap();
         assert_eq!(u.current_bytes, 2_048_000);
         assert_eq!(u.limit_bytes, Some(4_096_000));
 
@@ -542,9 +607,13 @@ mod tests {
         // 90% host RAM used -> Critical
         fs::write(&meminfo, "MemTotal: 1000 kB\nMemAvailable: 100 kB\n").unwrap();
 
-        let u =
-            read_cgroup_memory_usage_from(tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
-                .unwrap();
+        let u = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("user.slice/app.slice")),
+            None,
+            &meminfo,
+        )
+        .unwrap();
         assert_eq!(u.limit_bytes, Some(1000 * 1024));
         assert_eq!(u.pressure_level(), MemoryPressureLevel::Critical);
     }
@@ -570,8 +639,13 @@ mod tests {
         let meminfo = tmp.join("meminfo");
         fs::write(&meminfo, "MemTotal: 2000 kB\nMemAvailable: 200 kB\n").unwrap();
 
-        let u = read_cgroup_memory_usage_from(tmp, Some(Path::new("docker/abc")), &meminfo)
-            .expect("read cgroup v1 leaf");
+        let u = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("unrelated/v2")),
+            Some(Path::new("docker/abc")),
+            &meminfo,
+        )
+        .expect("read cgroup v1 leaf");
         assert_eq!(u.current_bytes, 900);
         assert_eq!(u.limit_bytes, Some(1000));
 
@@ -581,9 +655,47 @@ mod tests {
             "9223372036854771712\n",
         )
         .unwrap();
-        let u_unlim = read_cgroup_memory_usage_from(tmp, Some(Path::new("docker/abc")), &meminfo)
-            .expect("fallback to meminfo");
+        let u_unlim = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("unrelated/v2")),
+            Some(Path::new("docker/abc")),
+            &meminfo,
+        )
+        .expect("fallback to meminfo");
         assert_eq!(u_unlim.limit_bytes, Some(2000 * 1024));
         assert_eq!(u_unlim.pressure_level(), MemoryPressureLevel::Critical);
+    }
+
+    #[test]
+    fn test_cgroup_v2_reports_ancestor_slice_pressure_when_leaf_is_unlimited() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let ancestor = tmp.join("user-1000.slice");
+        let leaf = ancestor.join("session-1.scope");
+        fs::create_dir_all(&leaf).unwrap();
+
+        // Leaf uses only 100 MiB and has memory.max = max, while ancestor slice is at 7.9 / 8 GiB.
+        fs::write(leaf.join("memory.current"), "104857600\n").unwrap();
+        fs::write(leaf.join("memory.max"), "max\n").unwrap();
+        fs::write(ancestor.join("memory.current"), "8482560409\n").unwrap();
+        fs::write(ancestor.join("memory.max"), "8589934592\n").unwrap();
+
+        let meminfo = tmp.join("meminfo");
+        fs::write(
+            &meminfo,
+            "MemTotal: 65536000 kB\nMemAvailable: 60000000 kB\n",
+        )
+        .unwrap();
+
+        let u = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("user-1000.slice/session-1.scope")),
+            None,
+            &meminfo,
+        )
+        .expect("must detect ancestor cgroup v2 pressure");
+        assert_eq!(u.current_bytes, 8_482_560_409);
+        assert_eq!(u.limit_bytes, Some(8_589_934_592));
+        assert_eq!(u.pressure_level(), MemoryPressureLevel::Critical);
     }
 }

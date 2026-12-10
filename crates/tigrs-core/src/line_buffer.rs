@@ -129,18 +129,18 @@ impl LineBuffer {
     {
         let iter = lines.into_iter();
         let (lower, _) = iter.size_hint();
-        let mut buf = String::with_capacity(lower * 32);
+        let mut buf = String::with_capacity(lower.saturating_mul(32));
         let mut starts = Vec::with_capacity(lower.saturating_add(1));
 
         for line in iter {
             let s = strip_control_chars(line.as_ref());
             let start_pos = u32::try_from(buf.len()).unwrap_or(u32::MAX);
             starts.push(start_pos);
-            if s.contains(['\n', '\r']) {
+            if s.contains('\n') {
                 for ch in s.chars() {
                     if ch == '\n' {
                         buf.push(' ');
-                    } else if ch != '\r' {
+                    } else {
                         buf.push(ch);
                     }
                 }

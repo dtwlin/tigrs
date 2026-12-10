@@ -1672,29 +1672,15 @@ impl ViewOptions {
         _var: &str,
         value: &str,
     ) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "auto" | "default" | "yes" | "true" | "1" | "on" => {
-                self.commit_title_graph = GraphDisplay::Auto;
+        match value.parse::<GraphDisplay>() {
+            Ok(mode) => {
+                self.commit_title_graph = mode;
                 Ok((
-                    ":set commit-title-graph = auto".to_string(),
+                    format!(":set commit-title-graph = {}", mode.as_str()),
                     OptionId::CommitTitleGraph.descriptor().effect,
                 ))
             }
-            "v2" => {
-                self.commit_title_graph = GraphDisplay::V2;
-                Ok((
-                    ":set commit-title-graph = v2".to_string(),
-                    OptionId::CommitTitleGraph.descriptor().effect,
-                ))
-            }
-            "no" | "false" | "off" | "0" => {
-                self.commit_title_graph = GraphDisplay::No;
-                Ok((
-                    ":set commit-title-graph = no".to_string(),
-                    OptionId::CommitTitleGraph.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
+            Err(_) => Err(format!(
                 "Invalid value for 'commit-title-graph': '{value}' (expected auto/v2/no)"
             )),
         }

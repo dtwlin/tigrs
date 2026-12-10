@@ -80,6 +80,8 @@ pub fn send_or_yield<T>(
                 msg = returned;
                 #[cfg(feature = "loom")]
                 {
+                    // Under Loom DPOR, yield directly to Loom's scheduler rather than
+                    // invoking Rayon/OS sleep timers so every thread interleaving is explored.
                     loom::thread::yield_now();
                 }
                 #[cfg(not(feature = "loom"))]

@@ -68,6 +68,36 @@ fn test_loom_send_or_yield_concurrent_cancellation() {
     });
 }
 
+#[cfg(feature = "loom")]
+#[test]
+fn test_loom_is_never_cancelled_vs_cancel_drop_and_reset() {
+    loom::model(|| {
+        let (mut source, token) = tigrs_core::CancellationToken::new();
+
+        let t_check = loom::thread::spawn(move || {
+            let never = token.is_never_cancelled();
+            let cancelled = token.is_cancelled();
+            // A token observed as never-cancelled must NEVER also be cancelled.
+            assert!(
+                !(never && cancelled),
+                "cancelled token must never report is_never_cancelled() == true"
+            );
+            (never, token)
+        });
+
+        let _fresh = source.reset();
+        drop(source);
+
+        let (observed_never, tok_after) = t_check.join().unwrap();
+        assert!(
+            !observed_never,
+            "token cancelled via source.reset() must never observe is_never_cancelled() == true"
+        );
+        assert!(tok_after.is_cancelled());
+        assert!(!tok_after.is_never_cancelled());
+    });
+}
+
 #[cfg(not(feature = "loom"))]
 mod os_concurrency_stress {
     use std::sync::Arc;

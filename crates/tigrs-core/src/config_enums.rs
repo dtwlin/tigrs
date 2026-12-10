@@ -150,6 +150,14 @@ macro_rules! config_enum {
                         let as_text = if v { "true" } else { "false" };
                         as_text.parse().map_err(de::Error::custom)
                     }
+
+                    fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
+                        v.to_string().parse().map_err(de::Error::custom)
+                    }
+
+                    fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
+                        v.to_string().parse().map_err(de::Error::custom)
+                    }
                 }
 
                 deserializer.deserialize_any(Visitor)
@@ -284,7 +292,7 @@ config_enum! {
         #[default]
         Full = "full", "default", "yes", "true", "on", "1";
         /// Abbreviated author name (e.g. `"L. Torvalds"`).
-        Abbreviated = "abbreviated";
+        Abbreviated = "abbreviated", "abbr";
         /// Author email username before `@`.
         Email = "email", "email-user";
         /// Disable author column.
@@ -296,10 +304,10 @@ config_enum! {
     /// Commit graph display mode.
     pub enum GraphDisplay {
         /// Automatically show graph when log order allows.
-        Auto = "auto", "default", "yes", "true", "on", "1", "v1";
+        Auto = "auto", "yes", "true", "on", "1", "v1";
         /// Extended v2 graph algorithm (default).
         #[default]
-        V2 = "v2";
+        V2 = "v2", "default";
         /// Disable graph drawing.
         No = "no", "false", "off", "0";
     }
@@ -310,7 +318,7 @@ config_enum! {
     pub enum IgnoreCaseMode {
         /// Case-sensitive search (default).
         #[default]
-        No = "no", "false", "off", "0";
+        No = "no", "default", "false", "off", "0";
         /// Always ignore case during search.
         Yes = "yes", "true", "on", "1";
         /// Smart case: ignore case unless the pattern contains an uppercase character.
@@ -420,18 +428,24 @@ impl<'de> Deserialize<'de> for SplitSize {
             }
 
             fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                let n = u16::try_from(v)
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| de::Error::custom(format!("invalid SplitSize '{v}'")))?;
+                let n = u16::try_from(v).ok().filter(|&n| n >= 1).ok_or_else(|| {
+                    de::Error::custom(ParseConfigEnumError {
+                        type_name: "SplitSize",
+                        value: v.to_string(),
+                        expected: SplitSize::EXPECTED,
+                    })
+                })?;
                 Ok(SplitSize::Cells(n))
             }
 
             fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                let n = u16::try_from(v)
-                    .ok()
-                    .filter(|&n| n >= 1)
-                    .ok_or_else(|| de::Error::custom(format!("invalid SplitSize '{v}'")))?;
+                let n = u16::try_from(v).ok().filter(|&n| n >= 1).ok_or_else(|| {
+                    de::Error::custom(ParseConfigEnumError {
+                        type_name: "SplitSize",
+                        value: v.to_string(),
+                        expected: SplitSize::EXPECTED,
+                    })
+                })?;
                 Ok(SplitSize::Cells(n))
             }
         }
@@ -505,14 +519,22 @@ impl<'de> Deserialize<'de> for HorizontalScrollStep {
 
             fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
                 let n = u16::try_from(v).ok().filter(|&n| n >= 1).ok_or_else(|| {
-                    de::Error::custom(format!("invalid HorizontalScrollStep '{v}'"))
+                    de::Error::custom(ParseConfigEnumError {
+                        type_name: "HorizontalScrollStep",
+                        value: v.to_string(),
+                        expected: HorizontalScrollStep::EXPECTED,
+                    })
                 })?;
                 Ok(HorizontalScrollStep::Columns(n))
             }
 
             fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
                 let n = u16::try_from(v).ok().filter(|&n| n >= 1).ok_or_else(|| {
-                    de::Error::custom(format!("invalid HorizontalScrollStep '{v}'"))
+                    de::Error::custom(ParseConfigEnumError {
+                        type_name: "HorizontalScrollStep",
+                        value: v.to_string(),
+                        expected: HorizontalScrollStep::EXPECTED,
+                    })
                 })?;
                 Ok(HorizontalScrollStep::Columns(n))
             }
@@ -526,7 +548,7 @@ impl<'de> Deserialize<'de> for HorizontalScrollStep {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum DiffContextLines {
     /// Fixed number of context lines around each hunk (default: `3`).
-    Lines(usize),
+    Lines(u32),
     /// Expand full-file context around hunks (`"full"`).
     Full,
 }
@@ -558,7 +580,7 @@ impl std::str::FromStr for DiffContextLines {
         if trimmed.eq_ignore_ascii_case("full") {
             return Ok(Self::Full);
         }
-        if let Ok(n) = trimmed.parse::<usize>() {
+        if let Ok(n) = trimmed.parse::<u32>() {
             return Ok(Self::Lines(n));
         }
         Err(ParseConfigEnumError {
@@ -572,7 +594,7 @@ impl std::str::FromStr for DiffContextLines {
 impl Serialize for DiffContextLines {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         match self {
-            Self::Lines(n) => serializer.serialize_i64(i64::try_from(*n).unwrap_or(i64::MAX)),
+            Self::Lines(n) => serializer.serialize_i64(i64::from(*n)),
             Self::Full => serializer.serialize_str("full"),
         }
     }
@@ -594,14 +616,24 @@ impl<'de> Deserialize<'de> for DiffContextLines {
             }
 
             fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                let n = usize::try_from(v)
-                    .map_err(|_| de::Error::custom(format!("invalid DiffContextLines '{v}'")))?;
+                let n = u32::try_from(v).map_err(|_| {
+                    de::Error::custom(ParseConfigEnumError {
+                        type_name: "DiffContextLines",
+                        value: v.to_string(),
+                        expected: DiffContextLines::EXPECTED,
+                    })
+                })?;
                 Ok(DiffContextLines::Lines(n))
             }
 
             fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                let n = usize::try_from(v)
-                    .map_err(|_| de::Error::custom(format!("invalid DiffContextLines '{v}'")))?;
+                let n = u32::try_from(v).map_err(|_| {
+                    de::Error::custom(ParseConfigEnumError {
+                        type_name: "DiffContextLines",
+                        value: v.to_string(),
+                        expected: DiffContextLines::EXPECTED,
+                    })
+                })?;
                 Ok(DiffContextLines::Lines(n))
             }
         }
@@ -763,18 +795,51 @@ mod tests {
 
     #[test]
     fn test_canonical_spelling_round_trips_through_parsing() {
-        for variant in DiffLayout::ALL {
-            assert_eq!(variant.as_str().parse::<DiffLayout>().unwrap(), *variant);
+        macro_rules! check_enum {
+            ($ty:ty) => {
+                for variant in <$ty>::ALL {
+                    assert_eq!(variant.as_str().parse::<$ty>().unwrap(), *variant);
+                }
+                if let Ok(parsed_default) = "default".parse::<$ty>() {
+                    assert_eq!(
+                        parsed_default,
+                        <$ty>::default(),
+                        concat!(
+                            stringify!($ty),
+                            ": \"default\" alias must match Default::default()"
+                        )
+                    );
+                }
+            };
         }
-        for variant in IgnoreSpace::ALL {
-            assert_eq!(variant.as_str().parse::<IgnoreSpace>().unwrap(), *variant);
-        }
-        for variant in CommitOrder::ALL {
-            assert_eq!(variant.as_str().parse::<CommitOrder>().unwrap(), *variant);
-        }
-        for variant in DiffIndicator::ALL {
-            assert_eq!(variant.as_str().parse::<DiffIndicator>().unwrap(), *variant);
-        }
+
+        check_enum!(LineGraphics);
+        check_enum!(CommitOrder);
+        check_enum!(DiffPresentation);
+        check_enum!(DiffHintsMode);
+        check_enum!(DiffLayout);
+        check_enum!(DiffIndicator);
+        check_enum!(WordDiffPairing);
+        check_enum!(IgnoreSpace);
+        check_enum!(DateFormat);
+        check_enum!(AuthorFormat);
+        check_enum!(GraphDisplay);
+        check_enum!(IgnoreCaseMode);
+        check_enum!(VerticalSplitMode);
+        check_enum!(UiThemeId);
+        check_enum!(MemoryProfile);
+        check_enum!(MainAuthorColor);
+        check_enum!(MainSpotlight);
+
+        assert_eq!(
+            "abbr".parse::<AuthorFormat>().unwrap(),
+            AuthorFormat::Abbreviated
+        );
+        assert_eq!("default".parse::<GraphDisplay>().unwrap(), GraphDisplay::V2);
+        assert_eq!(
+            "default".parse::<IgnoreCaseMode>().unwrap(),
+            IgnoreCaseMode::No
+        );
     }
 
     #[test]
@@ -879,5 +944,45 @@ diff_ctx_full = "full"
         assert!("0%".parse::<HorizontalScrollStep>().is_err());
         assert!("-1".parse::<DiffContextLines>().is_err());
         assert!("bogus".parse::<DiffContextLines>().is_err());
+        assert!("18446744073709551615".parse::<DiffContextLines>().is_err());
+    }
+
+    #[test]
+    fn test_legacy_integer_config_enums_and_invalid_integer_diagnostics() {
+        #[derive(Debug, Deserialize, PartialEq, Eq)]
+        struct LegacyInts {
+            vertical_split: VerticalSplitMode,
+            ignore_case: IgnoreCaseMode,
+            date: DateFormat,
+            author: AuthorFormat,
+            graph: GraphDisplay,
+        }
+        #[derive(Debug, Deserialize)]
+        struct WrapSplit {
+            #[allow(dead_code)]
+            s: SplitSize,
+        }
+        #[derive(Debug, Deserialize)]
+        struct WrapCtx {
+            #[allow(dead_code)]
+            c: DiffContextLines,
+        }
+
+        let legacy: LegacyInts = toml::from_str(
+            "vertical_split = 1\nignore_case = 1\ndate = 0\nauthor = 1\ngraph = 0\n",
+        )
+        .expect("legacy 0/1 integers must deserialize cleanly");
+        assert_eq!(legacy.vertical_split, VerticalSplitMode::Vertical);
+        assert_eq!(legacy.ignore_case, IgnoreCaseMode::Yes);
+        assert_eq!(legacy.date, DateFormat::Off);
+        assert_eq!(legacy.author, AuthorFormat::Full);
+        assert_eq!(legacy.graph, GraphDisplay::No);
+
+        for bad in ["s = 0", "s = -1", "s = 70000"] {
+            let err = toml::from_str::<WrapSplit>(bad).unwrap_err();
+            assert!(err.to_string().contains("expected one of"), "{err}");
+        }
+        let ctx_err = toml::from_str::<WrapCtx>("c = -1").unwrap_err();
+        assert!(ctx_err.to_string().contains("expected one of"), "{ctx_err}");
     }
 }

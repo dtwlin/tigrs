@@ -523,4 +523,40 @@ mod tests {
         cache.clear();
         assert!(cache.get_diff(&oid1).is_none());
     }
+
+    #[test]
+    fn test_git_memory_budget_monotonicity() {
+        let lean = GitMemoryBudget::for_profile(MemoryProfile::Lean);
+        let bal = GitMemoryBudget::for_profile(MemoryProfile::Balanced);
+        let greedy = GitMemoryBudget::for_profile(MemoryProfile::Greedy);
+
+        assert_eq!(lean.blame_cache_capacity, 0);
+        assert!(lean.diff_cache_capacity > 0);
+        assert!(lean.object_cache_bytes <= bal.object_cache_bytes);
+        assert!(bal.object_cache_bytes <= greedy.object_cache_bytes);
+        assert!(lean.delta_pack_cache_bytes <= bal.delta_pack_cache_bytes);
+        assert!(bal.delta_pack_cache_bytes <= greedy.delta_pack_cache_bytes);
+        assert!(lean.worker_object_cache_bytes <= bal.worker_object_cache_bytes);
+        assert!(bal.worker_object_cache_bytes <= greedy.worker_object_cache_bytes);
+        assert!(lean.worker_delta_pack_cache_bytes <= bal.worker_delta_pack_cache_bytes);
+        assert!(bal.worker_delta_pack_cache_bytes <= greedy.worker_delta_pack_cache_bytes);
+        assert!(lean.diff_cache_capacity <= bal.diff_cache_capacity);
+        assert!(bal.diff_cache_capacity <= greedy.diff_cache_capacity);
+        assert!(lean.diff_cache_byte_budget <= bal.diff_cache_byte_budget);
+        assert!(bal.diff_cache_byte_budget <= greedy.diff_cache_byte_budget);
+        assert!(lean.tree_cache_capacity <= bal.tree_cache_capacity);
+        assert!(bal.tree_cache_capacity <= greedy.tree_cache_capacity);
+        assert!(lean.tree_cache_byte_budget <= bal.tree_cache_byte_budget);
+        assert!(bal.tree_cache_byte_budget <= greedy.tree_cache_byte_budget);
+        assert!(lean.blob_cache_capacity <= bal.blob_cache_capacity);
+        assert!(bal.blob_cache_capacity <= greedy.blob_cache_capacity);
+        assert!(lean.blob_cache_byte_budget <= bal.blob_cache_byte_budget);
+        assert!(bal.blob_cache_byte_budget <= greedy.blob_cache_byte_budget);
+        assert!(lean.blame_cache_capacity <= bal.blame_cache_capacity);
+        assert!(bal.blame_cache_capacity <= greedy.blame_cache_capacity);
+        assert!(lean.blame_cache_byte_budget <= bal.blame_cache_byte_budget);
+        assert!(bal.blame_cache_byte_budget <= greedy.blame_cache_byte_budget);
+        assert!(lean.revwalk_chunk_size <= bal.revwalk_chunk_size);
+        assert!(bal.revwalk_chunk_size <= greedy.revwalk_chunk_size);
+    }
 }
