@@ -45,25 +45,59 @@ fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
     meta.source == gix::config::Source::Api
 }
 
+/// Hardens `gix` open options for related repositories (submodules and linked worktrees)
+/// initiated by an opened repository, validating target gitdir metadata non-blockingly before
+/// `gix` opens any files inside it.
+fn guard_related_repository(
+    related: gix::open::RelatedRepository<'_>,
+    options: gix::open::Options,
+) -> gix::Result<std::ops::ControlFlow<(), gix::open::Options>> {
+    if let Err(err) = crate::path_security::verify_related_git_dir_nonblocking(
+        related.git_dir,
+        related.inferred_worktree,
+    ) {
+        return Err(gix::error::Message::new(err.to_string()).into());
+    }
+    Ok(std::ops::ControlFlow::Continue(
+        options
+            .filter_config_section(allow_only_api_config_source)
+            .config_overrides([
+                "core.useReplaceRefs=false",
+                "gitoxide.objects.allocLimit=134217728",
+            ]),
+    ))
+}
+
 /// Hardens the `gix` open options used for every repository `tigrs` opens in-process.
 ///
 /// The per-trust-level defaults are preserved (so a repository owned by another
 /// user stays on `gix`'s reduced-permission profile), security-sensitive
-/// configuration lookups accept only programmatic `Source::Api` overrides, and
-/// `core.useReplaceRefs=false` disables `refs/replace/*` unconditionally.
+/// configuration lookups accept only programmatic `Source::Api` overrides,
+/// `core.useReplaceRefs=false` disables `refs/replace/*` unconditionally,
+/// `gitoxide.objects.allocLimit=134217728` (128 MiB) bounds object/index/pack
+/// allocations against untrusted OOM bombs, and `configure_related_repository`
+/// validates related submodules/worktrees non-blockingly before opening them.
 fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> gix::open::Options {
     options
         .filter_config_section(allow_only_api_config_source)
-        .config_overrides(["core.useReplaceRefs=false"])
+        .config_overrides([
+            "core.useReplaceRefs=false",
+            "gitoxide.objects.allocLimit=134217728",
+        ])
+        .configure_related_repository(guard_related_repository)
 }
 
 /// Returns isolated, hardened `gix` open options that ignore global/system config,
-/// reject all non-API security-sensitive configuration sources, and disable
-/// `refs/replace/*`.
+/// reject all non-API security-sensitive configuration sources, disable `refs/replace/*`,
+/// bound `gix` object/index/pack allocations to 128 MiB, and guard related repository opens.
 pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
     gix::open::Options::isolated()
         .filter_config_section(allow_only_api_config_source)
-        .config_overrides(["core.useReplaceRefs=false"])
+        .config_overrides([
+            "core.useReplaceRefs=false",
+            "gitoxide.objects.allocLimit=134217728",
+        ])
+        .configure_related_repository(guard_related_repository)
 }
 
 /// Discovers and opens a Git repository starting from `path` (or current working directory).
@@ -115,9 +149,13 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
         .map(|wd| wd.canonicalize().unwrap_or_else(|_| cwd.join(wd)));
     let is_bare = repo.is_bare();
 
+    verify_discovered_worktree_anchor(&start_path, &git_dir, &common_dir, work_dir.as_deref())?;
     verify_untrusted_core_worktree(&git_dir, &common_dir, work_dir.as_deref())?;
 
     let is_reftable = detect_reftable(&git_dir, &common_dir);
+    if !is_reftable {
+        crate::path_security::verify_repo_head_objects_nonblocking(&repo, &git_dir, &common_dir)?;
+    }
 
     let info = RepoInfo {
         git_dir,
@@ -222,6 +260,104 @@ fn has_dot_git_component(rel: &Path) -> bool {
             std::path::Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".git")
         )
     })
+}
+
+/// Validates that the discovered `work_dir` is anchored to `start_path` / `git_dir` and was not
+/// hijacked by an untrusted `.git/commondir` + `.git/gitdir` pair into another directory or
+/// inside `.git/` metadata itself.
+fn verify_discovered_worktree_anchor(
+    start_path: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    work_dir: Option<&Path>,
+) -> Result<()> {
+    let Some(wd) = work_dir else {
+        return Ok(());
+    };
+    let canon_git_dir = resolve_path_even_if_missing(git_dir)?;
+    let canon_common_dir = resolve_path_even_if_missing(common_dir)?;
+    let canon_wd = resolve_path_even_if_missing(wd)?;
+
+    // 1. Worktree may never equal or lie inside git metadata, nor be named `.git`.
+    if canon_wd.starts_with(&canon_git_dir)
+        || canon_wd.starts_with(&canon_common_dir)
+        || canon_wd
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
+    {
+        return Err(TigError::Security(format!(
+            "Untrusted repository worktree '{}' points inside Git metadata '{}'",
+            canon_wd.display(),
+            canon_git_dir.display()
+        )));
+    }
+
+    let start_dir = if start_path.is_dir() {
+        start_path
+    } else {
+        start_path.parent().unwrap_or(start_path)
+    };
+    let canon_start = resolve_path_even_if_missing(start_dir)?;
+
+    // 2. If discovery began inside `git_dir` itself (e.g. `tigrs /repo/.git` or
+    //    `tigrs /repo/.git/worktrees/wt`), require a verified bidirectional link from
+    //    `<work_dir>/.git` (directory or gitfile) back to `canon_git_dir`.
+    if canon_start.starts_with(&canon_git_dir) {
+        let dot_git_in_wd = canon_wd.join(".git");
+        if std::fs::symlink_metadata(&dot_git_in_wd).is_ok() {
+            if dot_git_in_wd.is_dir() {
+                if resolve_path_even_if_missing(&dot_git_in_wd)? == canon_git_dir {
+                    return Ok(());
+                }
+            } else if let Some(target) =
+                crate::path_security::parse_gitfile_target_nonblocking(&dot_git_in_wd, &canon_wd)?
+                && resolve_path_even_if_missing(&target)? == canon_git_dir
+            {
+                return Ok(());
+            }
+        }
+        return Err(TigError::Security(format!(
+            "Untrusted repository gitdir '{}' redirects worktree to unlinked directory '{}'",
+            canon_git_dir.display(),
+            canon_wd.display()
+        )));
+    }
+
+    // 3. Otherwise discovery walked upward from `start_dir` and found `<expected_wt>/.git`.
+    //    Require `canon_wd == expected_wt`, rejecting `.git/commondir` + `.git/gitdir`
+    //    redirection into arbitrary external directories.
+    let mut cursor = Some(canon_start.as_path());
+    while let Some(anc) = cursor {
+        let cand_dot_git = anc.join(".git");
+        if std::fs::symlink_metadata(&cand_dot_git).is_ok() {
+            let matches_git_dir = if cand_dot_git.is_dir() {
+                resolve_path_even_if_missing(&cand_dot_git).ok().as_deref()
+                    == Some(canon_git_dir.as_path())
+            } else {
+                crate::path_security::parse_gitfile_target_nonblocking(&cand_dot_git, anc)?
+                    .and_then(|t| resolve_path_even_if_missing(&t).ok())
+                    .as_deref()
+                    == Some(canon_git_dir.as_path())
+            };
+            if matches_git_dir {
+                if canon_wd == anc {
+                    return Ok(());
+                }
+                return Err(TigError::Security(format!(
+                    "Untrusted repository '.git/gitdir' redirects worktree from '{}' to '{}'",
+                    anc.display(),
+                    canon_wd.display()
+                )));
+            }
+        }
+        cursor = anc.parent();
+    }
+
+    Err(TigError::Security(format!(
+        "Untrusted repository worktree '{}' is not anchored to discovery path '{}'",
+        canon_wd.display(),
+        canon_start.display()
+    )))
 }
 
 /// Validates that `.git/config`, `config.worktree`, and any recursively included config files

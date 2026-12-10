@@ -105,9 +105,12 @@ pub fn stage_file_os(
         && target_full.join(".git").symlink_metadata().is_ok()
     {
         let obj_dirs = crate::path_security::verify_nested_git_nonblocking(&target_full)?;
+        // Open `sub/.git` with `open_path_as_is(true)` so an invalid decoy `sub/.git` can never
+        // cause `gix` to fall back to treating `sub/` itself as a bare repository (where an
+        // unvalidated `sub/HEAD` FIFO would block in-process).
         let head_oid_hex = match gix::open_opts(
-            &target_full,
-            crate::discovery::isolated_hardened_open_options(),
+            target_full.join(".git"),
+            crate::discovery::isolated_hardened_open_options().open_path_as_is(true),
         ) {
             Ok(sub_repo) => {
                 match crate::path_security::resolve_head_commit_oid_nonblocking(

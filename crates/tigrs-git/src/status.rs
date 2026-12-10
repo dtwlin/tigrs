@@ -339,9 +339,15 @@ pub(crate) fn scan_status_gix(
     repo: &gix::Repository,
     cancel: &CancellationToken,
 ) -> Result<StatusBuckets> {
+    // Validate `git_dir` metadata (including `index`, `sharedindex.*`, `shallow`, `info/*`,
+    // `HEAD` symrefs, `objects/pack/*`, and `alternates`) BEFORE loading `.git/index`.
+    let obj_dirs = crate::path_security::verify_status_pre_index_nonblocking(repo)?;
     let index = repo
         .index_or_empty()
         .map_err(|err| TigError::Git(format!("Failed to load git index: {err}")))?;
+    // Validate `HEAD` loose commit/tree, `.gitmodules`, and every `160000` gitlink's nested `.git`
+    // non-blockingly BEFORE `gix::Repository::status` runs.
+    crate::path_security::verify_status_prerequisites_nonblocking(repo, &index, &obj_dirs)?;
     let head_tree_id: Option<ObjectId> = repo.head_tree_id_or_empty().ok().map(Into::into);
 
     // Fast path: when `.git/index` carries a valid root `TREE` (`cache-tree`) extension whose

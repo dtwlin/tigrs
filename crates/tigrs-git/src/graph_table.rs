@@ -24,12 +24,17 @@ impl GraphOidTable {
     /// if present.
     #[must_use]
     pub fn open_with_hash(common_dir: &Path, object_hash: gix::hash::Kind) -> Self {
+        const MAX_COMMIT_GRAPH_ALLOC_BYTES: usize = 256 * 1024 * 1024;
         let info_dir = common_dir.join("objects").join("info");
         let single_file = info_dir.join("commit-graph");
         let chain_dir = info_dir.join("commit-graphs");
 
         if single_file.exists()
-            && let Ok(graph) = gix_commitgraph::at(&single_file, object_hash, None)
+            && let Ok(graph) = gix_commitgraph::at(
+                &single_file,
+                object_hash,
+                Some(MAX_COMMIT_GRAPH_ALLOC_BYTES),
+            )
         {
             return Self {
                 graph: Some(Arc::new(graph)),
@@ -37,7 +42,8 @@ impl GraphOidTable {
         }
 
         if chain_dir.exists()
-            && let Ok(graph) = gix_commitgraph::at(&chain_dir, object_hash, None)
+            && let Ok(graph) =
+                gix_commitgraph::at(&chain_dir, object_hash, Some(MAX_COMMIT_GRAPH_ALLOC_BYTES))
         {
             return Self {
                 graph: Some(Arc::new(graph)),
@@ -45,7 +51,8 @@ impl GraphOidTable {
         }
 
         if info_dir.exists()
-            && let Ok(graph) = gix_commitgraph::at(&info_dir, object_hash, None)
+            && let Ok(graph) =
+                gix_commitgraph::at(&info_dir, object_hash, Some(MAX_COMMIT_GRAPH_ALLOC_BYTES))
         {
             return Self {
                 graph: Some(Arc::new(graph)),

@@ -737,6 +737,7 @@ fn parse_commit_raw(
     parents: ParentIds,
     pathspecs: &[String],
 ) -> std::result::Result<Option<ParsedCommitRaw>, String> {
+    crate::path_security::verify_loose_object_in_repo_nonblocking(repo, commit_id)?;
     let obj = repo
         .find_object(commit_id)
         .map_err(|err| format!("Failed to load commit {commit_id}: {err}"))?;
