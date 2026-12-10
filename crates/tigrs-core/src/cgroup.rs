@@ -109,6 +109,10 @@ fn parse_cgroup_inactive_file_bytes(stat_content: &str) -> u64 {
     0
 }
 
+/// Threshold above which cgroup v1 `memory.limit_in_bytes` is treated as unlimited
+/// (matching Linux's `PAGE_COUNTER_MAX` sentinel across 4 KiB–64 KiB page sizes).
+const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
+
 /// Internal helper allowing path overrides for testing cgroup hierarchies.
 pub(crate) fn read_cgroup_memory_usage_from(
     base: &Path,
@@ -162,30 +166,83 @@ pub(crate) fn read_cgroup_memory_usage_from(
         }
 
         if let Some(current_bytes) = leaf_current {
+            if effective_limit.is_some() {
+                return Some(MemoryUsage {
+                    current_bytes,
+                    limit_bytes: effective_limit,
+                });
+            }
+            // All ancestor cgroup v2 slices report `memory.max = max` (unlimited);
+            // fall back to `/proc/meminfo` so host memory pressure is still detected.
+            if let Some(meminfo_usage) = read_proc_meminfo_from(meminfo_path) {
+                return Some(meminfo_usage);
+            }
             return Some(MemoryUsage {
                 current_bytes,
-                limit_bytes: effective_limit,
+                limit_bytes: None,
             });
         }
     }
 
-    // 2. Try cgroup v1 under base/memory
-    let v1_dir = base.join("memory");
-    let v1_cur = v1_dir.join("memory.usage_in_bytes");
-    let v1_lim = v1_dir.join("memory.limit_in_bytes");
-    if v1_cur.exists()
-        && let Ok(cur_str) = fs::read_to_string(v1_cur)
-        && let Some(Some(current_bytes)) = parse_cgroup_bytes(&cur_str)
-    {
-        let limit_bytes = fs::read_to_string(v1_lim)
-            .ok()
-            .and_then(|s| parse_cgroup_bytes(&s))
-            .flatten();
+    // 2. Try cgroup v1 under base/memory (walking from rel_path up to base/memory,
+    // ignoring Linux's PAGE_COUNTER_MAX sentinel >= 2^60 which means unlimited).
+    let v1_base = base.join("memory");
+    if v1_base.exists() {
+        let start_dir = match rel_path {
+            Some(rel) => v1_base.join(rel),
+            None => v1_base.clone(),
+        };
+        let mut current_dir = start_dir;
+        let mut leaf_current: Option<u64> = None;
+        let mut effective_limit: Option<u64> = None;
 
-        return Some(MemoryUsage {
-            current_bytes,
-            limit_bytes,
-        });
+        while current_dir.starts_with(&v1_base) {
+            if leaf_current.is_none() {
+                let cur_file = current_dir.join("memory.usage_in_bytes");
+                if cur_file.exists()
+                    && let Ok(cur_str) = fs::read_to_string(&cur_file)
+                    && let Some(Some(cur)) = parse_cgroup_bytes(&cur_str)
+                {
+                    leaf_current = Some(cur);
+                }
+            }
+
+            let lim_file = current_dir.join("memory.limit_in_bytes");
+            if let Ok(lim_str) = fs::read_to_string(&lim_file)
+                && let Some(Some(limit)) = parse_cgroup_bytes(&lim_str)
+                && limit < CGROUP_V1_UNLIMITED_THRESHOLD
+            {
+                effective_limit = Some(match effective_limit {
+                    Some(prev) => prev.min(limit),
+                    None => limit,
+                });
+            }
+
+            if current_dir == v1_base {
+                break;
+            }
+            if let Some(parent) = current_dir.parent() {
+                current_dir = parent.to_path_buf();
+            } else {
+                break;
+            }
+        }
+
+        if let Some(current_bytes) = leaf_current {
+            if effective_limit.is_some() {
+                return Some(MemoryUsage {
+                    current_bytes,
+                    limit_bytes: effective_limit,
+                });
+            }
+            if let Some(meminfo_usage) = read_proc_meminfo_from(meminfo_path) {
+                return Some(meminfo_usage);
+            }
+            return Some(MemoryUsage {
+                current_bytes,
+                limit_bytes: None,
+            });
+        }
     }
 
     // 3. Fallback to /proc/meminfo
@@ -402,11 +459,21 @@ mod tests {
         assert_eq!(u.current_bytes, 52_428_800);
         assert_eq!(u.limit_bytes, Some(104_857_600));
 
-        // Test with max = "max"
+        // Test with max = "max": falls back to /proc/meminfo when available,
+        // or returns limit_bytes = None when meminfo is absent.
         fs::write(sub.join("memory.max"), "max\n").unwrap();
-        let u_unlimited =
+        let u_meminfo =
             read_cgroup_memory_usage_from(&tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
                 .unwrap();
+        assert_eq!(u_meminfo.limit_bytes, Some(1000 * 1024));
+
+        let missing_meminfo = tmp.join("missing_meminfo");
+        let u_unlimited = read_cgroup_memory_usage_from(
+            &tmp,
+            Some(Path::new("user.slice/app.slice")),
+            &missing_meminfo,
+        )
+        .unwrap();
         assert_eq!(u_unlimited.current_bytes, 52_428_800);
         assert_eq!(u_unlimited.limit_bytes, None);
 
@@ -451,5 +518,65 @@ mod tests {
             level,
             MemoryPressureLevel::Normal | MemoryPressureLevel::High | MemoryPressureLevel::Critical
         ));
+    }
+
+    #[test]
+    fn test_cgroup_v2_max_falls_back_to_meminfo() {
+        let tmp = std::env::temp_dir().join(format!("tigrs_cg_v2_max_{}", std::process::id()));
+        let sub = tmp.join("user.slice").join("app.slice");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("memory.current"), "52428800\n").unwrap();
+        fs::write(sub.join("memory.max"), "max\n").unwrap();
+
+        let meminfo = tmp.join("meminfo");
+        // 90% host RAM used -> Critical
+        fs::write(&meminfo, "MemTotal: 1000 kB\nMemAvailable: 100 kB\n").unwrap();
+
+        let u =
+            read_cgroup_memory_usage_from(&tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
+                .unwrap();
+        assert_eq!(u.limit_bytes, Some(1000 * 1024));
+        assert_eq!(u.pressure_level(), MemoryPressureLevel::Critical);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_cgroup_v1_uses_rel_path_and_treats_page_counter_max_as_unlimited() {
+        let tmp = std::env::temp_dir().join(format!("tigrs_cg_v1_rel_{}", std::process::id()));
+        let root_mem = tmp.join("memory");
+        let leaf_mem = root_mem.join("docker").join("abc");
+        fs::create_dir_all(&leaf_mem).unwrap();
+
+        // Root cgroup has unlimited PAGE_COUNTER_MAX sentinel; leaf cgroup has a real 1000-byte limit.
+        fs::write(root_mem.join("memory.usage_in_bytes"), "100\n").unwrap();
+        fs::write(
+            root_mem.join("memory.limit_in_bytes"),
+            "9223372036854771712\n",
+        )
+        .unwrap();
+        fs::write(leaf_mem.join("memory.usage_in_bytes"), "900\n").unwrap();
+        fs::write(leaf_mem.join("memory.limit_in_bytes"), "1000\n").unwrap();
+
+        let meminfo = tmp.join("meminfo");
+        fs::write(&meminfo, "MemTotal: 2000 kB\nMemAvailable: 200 kB\n").unwrap();
+
+        let u = read_cgroup_memory_usage_from(&tmp, Some(Path::new("docker/abc")), &meminfo)
+            .expect("read cgroup v1 leaf");
+        assert_eq!(u.current_bytes, 900);
+        assert_eq!(u.limit_bytes, Some(1000));
+
+        // If leaf also has PAGE_COUNTER_MAX (unlimited), must fall back to /proc/meminfo.
+        fs::write(
+            leaf_mem.join("memory.limit_in_bytes"),
+            "9223372036854771712\n",
+        )
+        .unwrap();
+        let u_unlim = read_cgroup_memory_usage_from(&tmp, Some(Path::new("docker/abc")), &meminfo)
+            .expect("fallback to meminfo");
+        assert_eq!(u_unlim.limit_bytes, Some(2000 * 1024));
+        assert_eq!(u_unlim.pressure_level(), MemoryPressureLevel::Critical);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

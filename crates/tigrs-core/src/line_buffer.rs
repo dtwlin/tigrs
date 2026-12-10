@@ -139,7 +139,17 @@ impl LineBuffer {
             let s = strip_control_chars(line.as_ref());
             let start_pos = u32::try_from(buf.len()).unwrap_or(u32::MAX);
             starts.push(start_pos);
-            buf.push_str(&s);
+            if s.contains(['\n', '\r']) {
+                for ch in s.chars() {
+                    if ch == '\n' {
+                        buf.push(' ');
+                    } else if ch != '\r' {
+                        buf.push(ch);
+                    }
+                }
+            } else {
+                buf.push_str(&s);
+            }
             buf.push('\n');
         }
 
@@ -432,5 +442,21 @@ mod tests {
         assert_eq!(iter.len(), 0);
         assert_eq!(iter.next(), None);
         assert_eq!(iter.next_back(), None);
+    }
+
+    #[test]
+    fn test_line_buffer_from_lines_strips_embedded_newlines() {
+        let lb = LineBuffer::from_lines(["first\nsecond", "third\r\nfourth"]);
+        assert_eq!(lb.len(), 2);
+        assert!(
+            !lb.get(0).unwrap().contains('\n'),
+            "LineBuffer::from_lines must not preserve embedded newlines, got: {:?}",
+            lb.get(0)
+        );
+        assert!(
+            !lb.get(1).unwrap().contains(['\r', '\n']),
+            "LineBuffer::from_lines must not preserve embedded CR/LF, got: {:?}",
+            lb.get(1)
+        );
     }
 }

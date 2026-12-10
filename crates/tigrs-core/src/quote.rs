@@ -959,6 +959,8 @@ pub fn verify_shell_safety(cmd: &str) -> Result<()> {
                     } else {
                         QuoteState::Unquoted
                     };
+                } else if ch == '\\' && inner != InnerQuote::SingleQuoted {
+                    escaped = true;
                 } else {
                     subshell_buf.push(ch);
                     let mut next_state = QuoteState::CommandSub {
@@ -1360,6 +1362,25 @@ mod tests {
         assert_eq!(
             String::from_utf8_lossy(&output_sq.stdout),
             "Prompt: foo; echo INJECTED; 'bar'!"
+        );
+    }
+
+    #[test]
+    fn test_verify_shell_safety_preserves_backslash_escape_inside_command_sub() {
+        // An escaped `\)` inside `$(...)` must not prematurely terminate the command substitution.
+        assert!(
+            verify_shell_safety(r"echo $(printf '%s' \))").is_ok(),
+            "escaped `\\)` inside `$(...)` must not fail safety check"
+        );
+        // An escaped `\"` inside `$(...)` must not open an unclosed double-quoted string.
+        assert!(
+            verify_shell_safety(r#"echo $(printf '%s' \")"#).is_ok(),
+            "escaped `\\\"` inside `$(...)` must not open an unclosed quote"
+        );
+        // An escaped `\'` inside `$(...)` must not open an unclosed single-quoted string.
+        assert!(
+            verify_shell_safety(r"echo $(printf '%s' \')").is_ok(),
+            "escaped `\\'` inside `$(...)` must not open an unclosed quote"
         );
     }
 }

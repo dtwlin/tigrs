@@ -223,7 +223,12 @@ pub fn truncate_display_width(s: &str, max_width: usize) -> &str {
     }
     let mut total_w = 0;
     for (idx, ch) in s.char_indices() {
-        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        let cw = if ch == '\t' || ch == '\n' {
+            let mut buf = [0u8; 4];
+            unicode_width::UnicodeWidthStr::width(ch.encode_utf8(&mut buf))
+        } else {
+            unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+        };
         if total_w + cw > max_width {
             return &s[..idx];
         }
@@ -283,7 +288,7 @@ pub fn truncate_visible_width(input: &str, max_width: usize) -> String {
     }
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len.min(max_width * 2));
+    let mut out = String::with_capacity(len.min(max_width.saturating_mul(2)));
     let mut cur_width = 0;
     let mut i = 0;
     let mut in_style = false;
@@ -302,7 +307,7 @@ pub fn truncate_visible_width(input: &str, max_width: usize) -> String {
             }
             i = next_i;
         } else if b == b'\t' || b == b'\n' {
-            let ch_w = 1;
+            let ch_w = unicode_width::UnicodeWidthStr::width(if b == b'\t' { "\t" } else { "\n" });
             if cur_width + ch_w > max_width {
                 break;
             }
@@ -640,5 +645,29 @@ mod tests {
         let padded = pad_display_width("日本", 6);
         assert_eq!(padded, "日本  ");
         assert_eq!(unicode_width::UnicodeWidthStr::width(&*padded), 6);
+    }
+
+    #[test]
+    fn test_truncate_visible_width_no_overflow_and_tab_newline_consistency() {
+        // Must not overflow `max_width * 2` when passed `usize::MAX`
+        assert_eq!(truncate_visible_width("hello", usize::MAX), "hello");
+
+        // Width accounting for `\n` and `\t` must stay consistent across `visible_width`,
+        // `truncate_visible_width`, `truncate_display_width`, and `pad_display_width`.
+        for sample in ["a\nb\nc", "a\tb\tc", "a\t\nb"] {
+            for max_w in 0..=6 {
+                let tv = truncate_visible_width(sample, max_w);
+                assert!(
+                    visible_width(&tv) <= max_w,
+                    "truncate_visible_width({sample:?}, {max_w}) = {tv:?} exceeded width"
+                );
+                let td = truncate_display_width(sample, max_w);
+                assert!(
+                    visible_width(td) <= max_w,
+                    "truncate_display_width({sample:?}, {max_w}) = {td:?} exceeded width"
+                );
+            }
+        }
+        assert_eq!(visible_width(&pad_display_width("a\nb\nc", 3)), 3);
     }
 }
