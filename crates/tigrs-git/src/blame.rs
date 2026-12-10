@@ -92,7 +92,12 @@ pub fn compute_blame_cancellable(
     match compute_blame_gix_cancellable(repo, commit_oid, path, cancel) {
         Ok(result) => Ok(result),
         Err(TigError::Cancelled) => Err(TigError::Cancelled),
-        Err(_err) => compute_blame_via_cli_cancellable(work_dir, Some(commit_oid), path, cancel),
+        Err(_err) => {
+            let fallback_dir = work_dir
+                .or_else(|| repo.workdir())
+                .or_else(|| Some(repo.git_dir()));
+            compute_blame_via_cli_cancellable(fallback_dir, Some(commit_oid), path, cancel)
+        }
     }
 }
 
@@ -119,6 +124,34 @@ pub fn compute_blame_gix(
     )
 }
 
+/// Thin ODB wrapper that aborts `gix::blame::file` promptly when `cancel` is triggered.
+struct CancellableOdb<'a, O> {
+    inner: &'a O,
+    cancel: &'a tigrs_core::CancellationToken,
+}
+
+impl<O: gix::objs::Find> gix::objs::Find for CancellableOdb<'_, O> {
+    fn try_find<'a>(
+        &self,
+        id: &gix::hash::oid,
+        buffer: &'a mut Vec<u8>,
+    ) -> gix::Result<Option<gix::objs::Data<'a>>> {
+        if self.cancel.is_cancelled() {
+            return Err(gix::error::message("blame cancelled").into());
+        }
+        self.inner.try_find(id, buffer)
+    }
+}
+
+impl<O: gix::objs::FindHeader> gix::objs::FindHeader for CancellableOdb<'_, O> {
+    fn try_header(&self, id: &gix::hash::oid) -> gix::Result<Option<gix::objs::Header>> {
+        if self.cancel.is_cancelled() {
+            return Err(gix::error::message("blame cancelled").into());
+        }
+        self.inner.try_header(id)
+    }
+}
+
 /// Cancellable in-process blame via `gix`.
 pub fn compute_blame_gix_cancellable(
     repo: &gix::Repository,
@@ -129,11 +162,40 @@ pub fn compute_blame_gix_cancellable(
     cancel.check_cancelled()?;
     let clean_path = crate::path_security::verify_relative_path(path)?;
     let bpath = clean_path.as_bytes().as_bstr();
-    let options = gix::repository::blame_file::Options::default();
 
-    let outcome = repo
-        .blame_file(bpath, commit_oid, options)
-        .map_err(|e| TigError::Git(format!("gix blame failed: {e}")))?;
+    let cache = repo
+        .commit_graph_if_enabled()
+        .map_err(|e| TigError::Git(format!("gix blame commit-graph failed: {e}")))?;
+    let mut resource_cache = repo
+        .diff_resource_cache_for_tree_diff()
+        .map_err(|e| TigError::Git(format!("gix blame resource cache failed: {e}")))?;
+    let diff_algorithm = repo
+        .diff_algorithm()
+        .map_err(|e| TigError::Git(format!("gix blame diff algorithm failed: {e}")))?;
+    let options = gix::blame::Options {
+        diff_algorithm,
+        ranges: gix::blame::BlameRanges::default(),
+        since: None,
+        rewrites: Some(gix::diff::Rewrites::default()),
+        debug_track_path: false,
+    };
+
+    let odb = CancellableOdb {
+        inner: &repo.objects,
+        cancel,
+    };
+    let outcome = match gix::blame::file(
+        odb,
+        gix::blame::Start::Commit(commit_oid),
+        cache,
+        &mut resource_cache,
+        bpath,
+        options,
+    ) {
+        Ok(outcome) => outcome,
+        Err(_e) if cancel.is_cancelled() => return Err(TigError::Cancelled),
+        Err(e) => return Err(TigError::Git(format!("gix blame failed: {e}"))),
+    };
     cancel.check_cancelled()?;
 
     if is_binary_data(&outcome.blob) {
@@ -262,7 +324,7 @@ pub fn compute_blame_gix_cancellable(
                 source_path: entry
                     .source_file_name
                     .as_ref()
-                    .map(std::string::ToString::to_string),
+                    .map(|name| strip_control_chars(&name.to_str_lossy()).into_owned()),
                 source_line_number: source_line,
             });
             continue;
@@ -317,16 +379,24 @@ pub fn compute_blame_via_cli_cancellable(
 ) -> Result<BlameResult> {
     cancel.check_cancelled()?;
     let clean_path = crate::path_security::verify_relative_path(path)?;
-    let mut cmd = if let Some(cwd) = work_dir {
-        crate::path_security::safe_git_command(cwd)
-    } else {
-        crate::path_security::safe_git_command(Path::new("."))
+    let Some(cwd) = work_dir else {
+        return Err(TigError::Git(
+            "Repository directory is required for git blame".to_string(),
+        ));
     };
+    let mut cmd = crate::path_security::safe_git_command(cwd);
     // `--porcelain` repeats a commit's header block only once, unlike
     // `--line-porcelain` which repeats it for every annotated line. On a file
     // with many lines per commit that is an order of magnitude less output to
     // pipe and parse; `parse_line_porcelain_blame` understands both.
-    cmd.args(["blame", "--no-textconv", "--porcelain"]);
+    // `-c core.quotePath=false` prevents octal quoting of non-ASCII filenames.
+    cmd.args([
+        "-c",
+        "core.quotePath=false",
+        "blame",
+        "--no-textconv",
+        "--porcelain",
+    ]);
     if let Some(cid) = commit_oid {
         cmd.arg(cid.to_hex().to_string());
     }
@@ -574,7 +644,7 @@ mod tests {
     fn test_format_epoch_date() {
         assert_eq!(format_epoch_date(0), "1970-01-01");
         assert_eq!(format_epoch_date(1_789_286_400), "2026-09-13");
-        assert_eq!(format_epoch_date(-500), "1970-01-01");
+        assert_eq!(format_epoch_date(-500), "1969-12-31");
     }
 
     #[test]
@@ -943,6 +1013,195 @@ filename current_file.txt\n\
         assert_eq!(
             cli_renamed.lines[0].source_path.as_deref(),
             Some("old_name.txt")
+        );
+    }
+
+    #[test]
+    fn test_tier1_blame_sanitizes_control_chars_in_source_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        run(&["config", "user.name", "Alice Developer"]);
+
+        // Original filename contains an ANSI escape sequence; later renamed to a normal file.
+        let evil_name = "evil\x1b[31mred.txt";
+        std::fs::write(
+            path.join(evil_name),
+            "line1\nline2\nline3\nline4\nline5\nline6\n",
+        )
+        .unwrap();
+        run(&["add", "--", evil_name]);
+        run(&["commit", "-qm", "add evil filename"]);
+
+        run(&["mv", "--", evil_name, "clean.txt"]);
+        run(&["commit", "-qm", "rename to clean"]);
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+        let blame = compute_blame_gix(&repo, head, "clean.txt").expect("tier-1 blame");
+        assert_eq!(blame.lines.len(), 6);
+        let src = blame.lines[0]
+            .source_path
+            .as_deref()
+            .expect("renamed file must record source_path");
+        assert!(
+            !src.contains('\x1b'),
+            "Tier-1 blame source_path must strip terminal control chars; got {src:?}"
+        );
+    }
+
+    #[test]
+    fn test_tier2_blame_requires_explicit_work_dir_and_unquotes_non_ascii_paths() {
+        // 1. Passing `work_dir = None` must not silently run `git blame` in the process CWD.
+        let none_res = compute_blame_via_cli(None, None, "Cargo.toml");
+        assert!(
+            none_res.is_err(),
+            "compute_blame_via_cli(None, ...) must not blame process CWD"
+        );
+
+        // 2. Non-ASCII filename must not be octal-quoted in Tier-2 porcelain output.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        // Explicitly enable core.quotePath=true in repo config so Tier-2 must override it.
+        run(&["config", "core.quotePath", "true"]);
+
+        let utf8_name = "caf\u{00e9}.txt";
+        std::fs::write(path.join(utf8_name), "bonjour\n").unwrap();
+        run(&["add", "--", utf8_name]);
+        run(&["commit", "-qm", "add non-ascii file"]);
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+        let res = compute_blame_via_cli(Some(path), Some(head), utf8_name).expect("cli blame");
+        assert_eq!(res.lines.len(), 1);
+        assert_eq!(
+            res.lines[0].source_path.as_deref(),
+            Some(utf8_name),
+            "Tier-2 blame must pass -c core.quotePath=false so non-ASCII filenames are not quoted"
+        );
+    }
+
+    #[test]
+    fn test_tier1_blame_propagates_cancellation_mid_walk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        run(&["config", "user.name", "Alice Developer"]);
+
+        // Build 400 commits modifying one line each via `git fast-import` so Tier-1 blame
+        // walks a long history and takes measurable time (>30ms).
+        let mut import_stream = String::with_capacity(512 * 1024);
+        let mut lines: Vec<String> = (0..400).map(|i| format!("initial line {i}\n")).collect();
+        for commit_idx in 0..400usize {
+            use std::fmt::Write as _;
+            lines[commit_idx] = format!("modified in commit {commit_idx}\n");
+            let body: String = lines.concat();
+            let ts = 1_700_000_000 + commit_idx as i64;
+            let _ = writeln!(import_stream, "commit refs/heads/main");
+            let _ = writeln!(
+                import_stream,
+                "committer Alice Developer <alice@example.com> {ts} +0000"
+            );
+            let msg = format!("commit {commit_idx}");
+            let _ = writeln!(import_stream, "data {}\n{msg}", msg.len());
+            let _ = writeln!(import_stream, "M 100644 inline history.txt");
+            let _ = writeln!(import_stream, "data {}", body.len());
+            import_stream.push_str(&body);
+        }
+
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["fast-import", "--quiet"])
+            .current_dir(path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(import_stream.as_bytes())?;
+                child.wait_with_output()
+            })
+            .expect("fast-import");
+        assert!(
+            out.status.success(),
+            "fast-import failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+
+        let t0 = std::time::Instant::now();
+        let full = compute_blame_gix(&repo, head, "history.txt").expect("full tier-1 blame");
+        let full_dur = t0.elapsed();
+        assert_eq!(full.lines.len(), 400);
+
+        let (src, token) = tigrs_core::CancellationToken::new();
+        let trigger = full_dur / 8;
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(trigger);
+            src.cancel();
+        });
+        let t1 = std::time::Instant::now();
+        let res = compute_blame_gix_cancellable(&repo, head, "history.txt", &token);
+        let cancel_dur = t1.elapsed();
+        let _ = canceller.join();
+
+        assert!(
+            matches!(res, Err(TigError::Cancelled)),
+            "cancelled Tier-1 blame must return TigError::Cancelled"
+        );
+        assert!(
+            cancel_dur < full_dur * 2 / 3,
+            "Tier-1 blame must abort mid-walk on cancellation (cancel_dur={cancel_dur:?}, full_dur={full_dur:?})"
         );
     }
 }

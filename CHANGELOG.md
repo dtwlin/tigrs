@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Diff & Blob Handling (`tigrs-git`)**: Classify permission-only changes (`100644` ↔ `100755`) as `Modified` instead of `TypeChanged`, split file ↔ submodule (`160000`) swaps into full deletion + addition entries matching Git, and check object headers before inflating oversized blobs in `diff` and `tree`.
 - **Status Scanning & Cancellation (`tigrs-git`)**: Preserve `TigError::Cancelled` without wrapping it into `TigError::Git` during status item diffs, pass `-uall` in Tier-2 `git status` so untracked subdirectories expand consistently with Tier-1 `gix`, and avoid copying staged rename `orig_path` onto unstaged `2 RM` entries.
 - **Engine Revisions, Refs, Reflog & Pack Estimator (`tigrs-git`)**: Exclude all merge bases for `A...B` symmetric difference ranges (including criss-cross merges), populate annotated tag tagger names and timestamps in `list_refs`, report genuine `old_id` values in `read_reflog` across both `files` and `reftable` repositories, and follow `OBJ_REF_DELTA` (`type == 7`) chains in the pack commit estimator.
+- **Blame & Epoch Dates (`tigrs-git`)**: Sanitize control characters in Tier-1 blame `source_path` (with rename tracking enabled), propagate cooperative cancellation directly into `gix::blame::file` ODB lookups, require an explicit repository directory and pass `-c core.quotePath=false` in Tier-2 `git blame`, and use `div_euclid(86_400)` in `format_epoch_date_buf` for pre-1970 timestamps.
 
 ## [0.2.0] - 2026-11-28
 

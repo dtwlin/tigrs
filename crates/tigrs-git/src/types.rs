@@ -126,7 +126,7 @@ pub fn format_relative_date(time_secs: i64, now_secs: i64) -> String {
 /// Formats a Unix epoch timestamp (seconds) into `YYYY-MM-DD` in a 10-byte stack buffer with zero heap allocations.
 #[allow(clippy::similar_names)]
 pub fn format_epoch_date_buf(secs: i64, buf: &mut [u8; 10]) -> &str {
-    let days = (secs / 86_400) + 719_468;
+    let days = secs.div_euclid(86_400) + 719_468;
     let era = if days >= 0 { days } else { days - 146_096 } / 146_097;
     let doe = (days - era * 146_097) as u32;
     let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
@@ -370,5 +370,9 @@ mod tests {
         assert_eq!(format_epoch_date_buf(1_726_214_745, &mut buf), "2024-09-13");
         // Leap day 2024-02-29 (1709164800)
         assert_eq!(format_epoch_date_buf(1_709_164_800, &mut buf), "2024-02-29");
+        // Pre-1970 negative timestamps must floor-divide days via div_euclid
+        assert_eq!(format_epoch_date_buf(-1, &mut buf), "1969-12-31");
+        assert_eq!(format_epoch_date_buf(-86_400, &mut buf), "1969-12-31");
+        assert_eq!(format_epoch_date_buf(-86_401, &mut buf), "1969-12-30");
     }
 }
