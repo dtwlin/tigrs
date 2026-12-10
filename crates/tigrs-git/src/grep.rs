@@ -110,7 +110,9 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
     }
 
     let stdout = String::from_utf8_lossy(&raw_stdout);
-    Ok(parse_git_grep_output(&stdout))
+    let matches = parse_git_grep_output(&stdout);
+    crate::path_security::verify_grep_match_paths_in_worktree(dir, &matches)?;
+    Ok(matches)
 }
 
 /// Maximum byte length retained per matched line in [`GrepMatch::content`].
