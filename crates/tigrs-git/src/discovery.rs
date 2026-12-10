@@ -119,13 +119,17 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
         None => cwd.clone(),
     };
 
+    let effective_start = start_path
+        .canonicalize()
+        .unwrap_or_else(|_| start_path.clone());
+
     // Validate `.git` / bare metadata (HEAD symref chain, config + includes, packed-refs,
     // reftable, alternates, and packfiles) non-blockingly BEFORE `gix` opens any file so
     // planted FIFOs or procfs symlinks fail closed immediately instead of hanging startup.
-    crate::path_security::verify_discovery_metadata_nonblocking(&start_path)?;
+    crate::path_security::verify_discovery_metadata_nonblocking(&effective_start)?;
 
     let repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
-        &start_path,
+        &effective_start,
         gix::discover::upwards::Options::default(),
         harden_open_options,
     )
@@ -149,7 +153,12 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
         .map(|wd| wd.canonicalize().unwrap_or_else(|_| cwd.join(wd)));
     let is_bare = repo.is_bare();
 
-    verify_discovered_worktree_anchor(&start_path, &git_dir, &common_dir, work_dir.as_deref())?;
+    verify_discovered_worktree_anchor(
+        &effective_start,
+        &git_dir,
+        &common_dir,
+        work_dir.as_deref(),
+    )?;
     verify_untrusted_core_worktree(&git_dir, &common_dir, work_dir.as_deref())?;
 
     let is_reftable = detect_reftable(&git_dir, &common_dir);

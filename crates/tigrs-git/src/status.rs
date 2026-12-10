@@ -340,6 +340,25 @@ fn index_matches_head_tree(index: &gix::index::State, head_tree_id: Option<Objec
     }
 }
 
+/// Maps a `gix::status` error into [`TigError`], preserving any wrapped [`TigError::Security`]
+/// raised by `guard_related_repository` across the full `gix::Error` cause chain so `scan_status`
+/// fails closed instead of falling back to CLI `git status`.
+fn map_gix_status_err(context: &str, err: &(dyn std::error::Error + 'static)) -> TigError {
+    let full_chain = format!("{err:#}");
+    if full_chain.contains("Security error:") {
+        return TigError::Security(full_chain);
+    }
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        let s = format!("{e:#}");
+        if s.contains("Security error:") {
+            return TigError::Security(s);
+        }
+        cur = e.source();
+    }
+    TigError::Git(format!("{context}: {full_chain}"))
+}
+
 /// Scans repository status in-process via `gix::Repository::status`.
 pub(crate) fn scan_status_gix(
     repo: &gix::Repository,
@@ -363,17 +382,9 @@ pub(crate) fn scan_status_gix(
     // every tree object in `HEAD^{tree}` (~220 MB RSS and ~180 ms on a Linux kernel worktree).
     let is_clean_index = index_matches_head_tree(&index, head_tree_id);
 
-    let map_status_err = |context: &str, err: String| -> TigError {
-        if err.contains("Security error:") {
-            TigError::Security(err)
-        } else {
-            TigError::Git(format!("{context}: {err}"))
-        }
-    };
-
     let platform = repo
         .status(gix::progress::Discard)
-        .map_err(|err| map_status_err("Failed to initialize gix status", err.to_string()))?
+        .map_err(|err| map_gix_status_err("Failed to initialize gix status", &err))?
         .index(gix::worktree::IndexPersistedOrInMemory::Persisted(index))
         .index_worktree_submodules(gix::status::Submodule::Given {
             ignore: gix::submodule::config::Ignore::Dirty,
@@ -391,15 +402,11 @@ pub(crate) fn scan_status_gix(
         let iter = platform
             .into_index_worktree_iter(Vec::<gix::bstr::BString>::new())
             .map_err(|err| {
-                map_status_err(
-                    "Failed to run gix status into_index_worktree_iter",
-                    err.to_string(),
-                )
+                map_gix_status_err("Failed to run gix status into_index_worktree_iter", &err)
             })?;
         for item in iter {
             cancel.check_cancelled()?;
-            let item =
-                item.map_err(|err| map_status_err("Error reading status item", err.to_string()))?;
+            let item = item.map_err(|err| map_gix_status_err("Error reading status item", &err))?;
             record_index_worktree_item(&item, &mut unstaged, &mut untracked, &mut unmerged);
         }
         return Ok((staged, unstaged, untracked, unmerged));
@@ -407,12 +414,11 @@ pub(crate) fn scan_status_gix(
 
     let iter = platform
         .into_iter(Vec::<gix::bstr::BString>::new())
-        .map_err(|err| map_status_err("Failed to run gix status into_iter", err.to_string()))?;
+        .map_err(|err| map_gix_status_err("Failed to run gix status into_iter", &err))?;
 
     for item in iter {
         cancel.check_cancelled()?;
-        let item =
-            item.map_err(|err| map_status_err("Error reading status item", err.to_string()))?;
+        let item = item.map_err(|err| map_gix_status_err("Error reading status item", &err))?;
         match item {
             gix::status::Item::TreeIndex(change) => {
                 let (status_code, old_path) = match &change {
@@ -2411,5 +2417,27 @@ new file mode 100644
         let files = parse_unified_diff_bytes(deleted, b"fallback", &FileChangeStatus::Modified);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].path, "dir b/old.txt");
+    }
+
+    #[test]
+    fn test_map_gix_status_err_preserves_wrapped_security_error() {
+        use gix::error::ResultExt as _;
+        let inner: gix::Error =
+            gix::error::Message::new(TigError::Security("blocked FIFO".to_string()).to_string())
+                .into();
+        let wrapped = Err::<(), gix::Error>(inner)
+            .or_raise(|| {
+                gix::error::Message::new("Could not determine status for submodule at \"sub\"")
+            })
+            .unwrap_err();
+        assert!(
+            !wrapped.to_string().contains("Security error:"),
+            "sanity check: plain Display omits inner cause"
+        );
+        let mapped = map_gix_status_err("status", &wrapped);
+        assert!(
+            matches!(mapped, TigError::Security(ref msg) if msg.contains("blocked FIFO")),
+            "wrapped guard_related_repository Security error must survive map_gix_status_err, got: {mapped:?}"
+        );
     }
 }
