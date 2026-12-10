@@ -613,6 +613,11 @@ impl GitEngine {
             &self.info.common_dir,
             rev,
         )?;
+        if rev.contains(':') {
+            crate::path_security::verify_git_index_and_shared_indexes_nonblocking(
+                &self.info.git_dir,
+            )?;
+        }
         if self.info.is_reftable {
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
             crate::reftable::resolve_rev_via_cli(dir, rev)

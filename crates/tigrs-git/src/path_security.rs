@@ -2877,10 +2877,13 @@ fn verify_index_tree_extension_iterative(
 ) -> std::result::Result<(), String> {
     const MAX_EXT_DEPTH: usize = 256;
     const MAX_TREE_NODES: usize = 500_000;
+    const MAX_TREE_ALLOC_BYTES: usize = 64 * 1024 * 1024;
+    const APPROX_TREE_NODE_BYTES: usize = 88;
 
     let mut stack: Vec<usize> = Vec::with_capacity(32);
     stack.push(1);
     let mut nodes_seen = 0usize;
+    let mut est_reserve_bytes = APPROX_TREE_NODE_BYTES;
 
     while let Some(rem) = stack.last_mut() {
         if *rem == 0 {
@@ -2927,6 +2930,13 @@ fn verify_index_tree_extension_iterative(
             data = &data[hash_len..];
         }
         if subtree_count > 0 {
+            est_reserve_bytes = est_reserve_bytes
+                .saturating_add(subtree_count.saturating_mul(APPROX_TREE_NODE_BYTES));
+            if est_reserve_bytes > MAX_TREE_ALLOC_BYTES {
+                return Err(format!(
+                    "Untrusted repository index TREE extension exceeds maximum safe memory budget ({MAX_TREE_ALLOC_BYTES} bytes)"
+                ));
+            }
             if stack.len() >= MAX_EXT_DEPTH {
                 return Err(format!(
                     "Untrusted repository index TREE extension exceeds maximum safe nesting depth ({MAX_EXT_DEPTH})"
@@ -3241,7 +3251,7 @@ fn verify_index_binary_nonblocking(
     let mut total_path_bytes = 0usize;
     let fixed_entry_len = 40 + hash_len + 2;
 
-    for _ in 0..num_entries {
+    for entry_idx in 0..num_entries {
         let entry_start = pos;
         if pos + fixed_entry_len > body.len() {
             if is_shared_index && expected_oid.is_some() {
@@ -3276,11 +3286,34 @@ fn verify_index_binary_nonblocking(
                 }
                 return Ok(());
             };
-            let Ok(strip_len) = usize::try_from(strip_len_u64) else {
-                return Ok(());
-            };
-            let Some(prefix_len) = prev_path_len.checked_sub(strip_len) else {
-                return Ok(());
+            let prefix_len = if entry_idx == 0 {
+                // `gix-index-0.59.0` ignores `strip_len` on Entry 0 when `prev_path` is `None`.
+                // Reject non-zero `strip_len` on Entry 0 outright so it can never desync this
+                // pre-validator from `gix-index`.
+                if strip_len_u64 != 0 {
+                    return Err(format!(
+                        "Untrusted repository index '{}' V4 entry 0 has forbidden non-zero strip_len ({strip_len_u64})",
+                        path.display()
+                    ));
+                }
+                0usize
+            } else {
+                let Ok(strip_len) = usize::try_from(strip_len_u64) else {
+                    return Err(format!(
+                        "Untrusted repository index '{}' V4 strip_len overflows usize",
+                        path.display()
+                    ));
+                };
+                let Some(p) = prev_path_len.checked_sub(strip_len) else {
+                    if is_shared_index {
+                        return Err(format!(
+                            "Untrusted repository sharedindex '{}' V4 strip_len exceeds previous path length",
+                            path.display()
+                        ));
+                    }
+                    return Ok(());
+                };
+                p
             };
             let Some(nul_pos) = after_varint.iter().position(|&b| b == 0) else {
                 return Ok(());
@@ -3304,44 +3337,32 @@ fn verify_index_binary_nonblocking(
         } else {
             let path_len_field = (flags & 0x0fff) as usize;
             if path_len_field == 0x0fff {
-                // Match `gix-index-0.59.0/src/decode/entries.rs:179-180` byte-for-byte.
-                let Some(nul_pos) = body[pos..].iter().position(|&b| b == 0) else {
-                    return Ok(());
-                };
-                if nul_pos > MAX_SINGLE_INDEX_PATH_BYTES {
-                    return Err(format!(
-                        "Untrusted repository index '{}' entry path exceeds safe length ({nul_pos} > {MAX_SINGLE_INDEX_PATH_BYTES})",
-                        path.display()
-                    ));
-                }
-                total_path_bytes = total_path_bytes.saturating_add(nul_pos);
-                if total_path_bytes > MAX_INDEX_PATH_BACKING_BYTES {
-                    return Err(format!(
-                        "Untrusted repository index '{}' path storage exceeds maximum safe budget ({MAX_INDEX_PATH_BACKING_BYTES} bytes)",
-                        path.display()
-                    ));
-                }
-                pos += nul_pos + 1;
-            } else {
-                if pos + path_len_field > body.len() {
-                    return Ok(());
-                }
-                total_path_bytes = total_path_bytes.saturating_add(path_len_field);
-                if total_path_bytes > MAX_INDEX_PATH_BACKING_BYTES {
-                    return Err(format!(
-                        "Untrusted repository index '{}' path storage exceeds maximum safe budget ({MAX_INDEX_PATH_BACKING_BYTES} bytes)",
-                        path.display()
-                    ));
-                }
-                pos += path_len_field;
-                let entry_used = pos - entry_start;
-                let padded = (entry_used + 8) & !7;
-                let skip = padded - entry_used;
-                if pos + skip > body.len() {
-                    return Ok(());
-                }
-                pos += skip;
+                // `gix-index-0.59.0` omits 8-byte padding after V2/V3 `0x0fff` entries while C Git
+                // pads to an 8-byte boundary. Reject V2/V3 `0x0fff` (>=4095-byte) entries outright
+                // to prevent index entry desynchronization between `gix` and C `git`.
+                return Err(format!(
+                    "Untrusted repository index '{}' V{version} entry uses forbidden >=4095-byte path length (0x0fff)",
+                    path.display()
+                ));
             }
+            if pos + path_len_field > body.len() {
+                return Ok(());
+            }
+            total_path_bytes = total_path_bytes.saturating_add(path_len_field);
+            if total_path_bytes > MAX_INDEX_PATH_BACKING_BYTES {
+                return Err(format!(
+                    "Untrusted repository index '{}' path storage exceeds maximum safe budget ({MAX_INDEX_PATH_BACKING_BYTES} bytes)",
+                    path.display()
+                ));
+            }
+            pos += path_len_field;
+            let entry_used = pos - entry_start;
+            let padded = (entry_used + 8) & !7;
+            let skip = padded - entry_used;
+            if pos + skip > body.len() {
+                return Ok(());
+            }
+            pos += skip;
         }
     }
 
@@ -3467,17 +3488,22 @@ fn verify_head_reflog_checkout_targets_nonblocking(
             continue;
         }
         for line in buf.split(|&b| b == b'\n') {
-            if let Some(pos) = line.windows(PREFIX.len()).position(|w| w == PREFIX) {
-                let after = &line[pos + PREFIX.len()..];
-                if let Some(end) = after.windows(SEP.len()).position(|w| w == SEP) {
-                    let from_ref = &after[..end];
-                    if !from_ref.is_empty() && seen.insert(from_ref.to_vec()) {
-                        verify_symref_targets_nonblocking(
-                            vec![from_ref.to_vec()],
-                            git_dir,
-                            common_dir,
-                        )?;
-                    }
+            // Both `gix` and C Git parse `checkout: moving from <ref> to ...` strictly from the
+            // reflog message after the first `\t`, never from committer metadata before `\t`.
+            let Some(tab_pos) = line.iter().position(|&b| b == b'\t') else {
+                continue;
+            };
+            let msg = &line[tab_pos + 1..];
+            if let Some(after) = msg.strip_prefix(PREFIX)
+                && let Some(end) = after.windows(SEP.len()).position(|w| w == SEP)
+            {
+                let from_ref = &after[..end];
+                if !from_ref.is_empty() && seen.insert(from_ref.to_vec()) {
+                    verify_symref_targets_nonblocking(
+                        vec![from_ref.to_vec()],
+                        git_dir,
+                        common_dir,
+                    )?;
                 }
             }
         }
@@ -3503,38 +3529,88 @@ fn verify_config_refspec_value_nonblocking(
             continue;
         }
         let has_wildcard = side.contains('*');
-        let cleaned = side.split('*').next().unwrap_or(side).trim_end_matches('/');
+        let before_star = side.split('*').next().unwrap_or(side);
+        if has_wildcard {
+            if !before_star.starts_with("refs/") {
+                // Reject root-level wildcards outside `refs/` (e.g. `*` or `h*`), which could
+                // match arbitrary paths under `.git/`. For non-`refs/` subdirectory wildcards
+                // (e.g. `hooks/*` or `hooks/x*`), walk the entire enclosing directory AND its
+                // corresponding `logs/` directory.
+                let Some((dir_prefix, _)) = before_star.rsplit_once('/') else {
+                    return Err(format!(
+                        "Untrusted repository refspec '{val}' uses forbidden non-refs/ root wildcard"
+                    ));
+                };
+                if dir_prefix.is_empty()
+                    || dir_prefix.bytes().any(|b| b < 0x20 || b == 0x7f)
+                    || dir_prefix.starts_with('/')
+                    || dir_prefix.contains('\\')
+                    || dir_prefix.split('/').any(|seg| seg == "." || seg == "..")
+                {
+                    return Err(format!(
+                        "Untrusted repository refspec '{val}' contains forbidden wildcard path prefix"
+                    ));
+                }
+                let rel = raw_bytes_to_path_buf(dir_prefix.as_bytes());
+                for base in [common_dir, git_dir] {
+                    for target_dir in [base.join(&rel), base.join("logs").join(&rel)] {
+                        if is_forbidden_magic_include_path("", &target_dir) {
+                            return Err(format!(
+                                "Untrusted repository refspec target '{}' resolves through forbidden procfs/fd path",
+                                target_dir.display()
+                            ));
+                        }
+                        if let Ok(canon) = target_dir.canonicalize()
+                            && ((canon.starts_with("/dev") && !canon.starts_with("/dev/shm"))
+                                || canon.starts_with("/proc")
+                                || canon.starts_with("/sys"))
+                        {
+                            return Err(format!(
+                                "Untrusted repository refspec target '{}' resolves into forbidden device/procfs root '{}'",
+                                target_dir.display(),
+                                canon.display()
+                            ));
+                        }
+                        verify_git_tree_files_nonblocking(
+                            &target_dir,
+                            "refspec",
+                            MAX_CONFIG_FILE_BYTES,
+                            Some((base, common_dir)),
+                            None,
+                        )?;
+                    }
+                }
+            }
+            continue;
+        }
+        let cleaned = before_star.trim_end_matches('/');
         if cleaned.is_empty() {
             continue;
         }
         verify_symref_targets_nonblocking(vec![cleaned.as_bytes().to_vec()], git_dir, common_dir)?;
-        if has_wildcard && !cleaned.starts_with("refs/") && cleaned != "refs" {
-            let rel = raw_bytes_to_path_buf(cleaned.as_bytes());
-            for base in [common_dir, git_dir] {
-                let target_dir = base.join(&rel);
-                if is_forbidden_magic_include_path("", &target_dir) {
-                    return Err(format!(
-                        "Untrusted repository refspec target '{}' resolves through forbidden procfs/fd path",
-                        target_dir.display()
-                    ));
-                }
-                verify_git_tree_files_nonblocking(
-                    &target_dir,
-                    "refspec",
-                    MAX_CONFIG_FILE_BYTES,
-                    Some((base, common_dir)),
-                    None,
-                )?;
-            }
-        }
     }
     Ok(())
+}
+
+/// Strips Git revision suffixes (`~`, `^`, `:`, and `@{`), preserving bare `@` characters
+/// embedded inside valid reference names (e.g., `hooks/a@b^0` -> `hooks/a@b`).
+fn strip_revspec_suffix(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut cut = bytes.len();
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'~' | b'^' | b':') || (b == b'@' && bytes.get(i + 1) == Some(&b'{')) {
+            cut = i;
+            break;
+        }
+    }
+    &s[..cut]
 }
 
 /// Validates a single user-supplied ref or revision specification (`rev_spec`) against
 /// `git_dir` and `common_dir` before in-process `gix` or CLI lookup (`resolve_revision` /
 /// `read_reflog`), covering `^`-prefixed exclusions, direct `.git/<name>` probes, DWIM paths,
-/// `logs/` paths, `@{-N}` checkout history targets, and `@{u}`/`@{push}` config targets.
+/// `logs/` paths, ref names containing `@`, `@{-N}` checkout history targets, and `@{u}`/`@{push}`
+/// config targets.
 pub(crate) fn verify_single_ref_spec_nonblocking(
     git_dir: &Path,
     common_dir: &Path,
@@ -3543,6 +3619,7 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
     let mut candidates: Vec<Vec<u8>> = Vec::with_capacity(4);
     let mut push_candidate = |s: &str| {
         let trimmed = s.trim().trim_start_matches('^');
+        let trimmed = if trimmed == "@" { "HEAD" } else { trimmed };
         if !trimmed.is_empty()
             && !trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
             && !trimmed.starts_with('/')
@@ -3561,7 +3638,7 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
             .strip_prefix('.')
             .unwrap_or(part)
             .trim_start_matches('^');
-        let base = part.split(['~', '^', '@', ':']).next().unwrap_or(part);
+        let base = strip_revspec_suffix(part);
         push_candidate(base);
     }
     for cand in candidates {
@@ -3834,7 +3911,7 @@ fn verify_git_refs_and_logs_for_dir_nonblocking(
         }
         if lmeta.is_symlink() && std::fs::metadata(&ep).is_ok_and(|m| m.is_dir()) {
             if let Ok(canon) = ep.canonicalize()
-                && (canon == Path::new("/dev")
+                && ((canon.starts_with("/dev") && !canon.starts_with("/dev/shm"))
                     || canon.starts_with("/proc")
                     || canon.starts_with("/sys"))
             {
@@ -6402,7 +6479,7 @@ struct ConfigSanitizationScanner {
     hook_friendly_with_command: std::collections::BTreeSet<String>,
     hook_friendly_with_event: std::collections::BTreeSet<String>,
     hook_friendly_if_satisfied: std::collections::BTreeSet<String>,
-    config_ref_targets: Vec<String>,
+    config_ref_targets: std::collections::BTreeSet<String>,
     visited_config_resets:
         std::collections::HashMap<(PathBuf, PathBuf), std::collections::BTreeSet<String>>,
 }
@@ -6449,6 +6526,22 @@ fn is_known_git_hook_event(name: &str) -> bool {
 impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
+    fn record_config_ref_target(&mut self, val: String) {
+        const MAX_CONFIG_REF_TARGETS: usize = 4_096;
+        if self.config_ref_targets.contains(&val) {
+            return;
+        }
+        if self.config_ref_targets.len() >= MAX_CONFIG_REF_TARGETS {
+            if self.security_error.is_none() {
+                self.security_error = Some(format!(
+                    "Untrusted repository config exceeds maximum safe distinct branch/remote refspec count ({MAX_CONFIG_REF_TARGETS})"
+                ));
+            }
+            return;
+        }
+        self.config_ref_targets.insert(val);
+    }
+
     fn estimated_override_count(&self) -> usize {
         // 76 static base + 51 empty-subsection + 29 known hook events + up to 2 worktree
         // + 2 editor + 7 conditional local path/http + 1 protocol.allow = 168.
@@ -7317,9 +7410,7 @@ impl ConfigSanitizationScanner {
                 || (in_remote_section
                     && (key.eq_ignore_ascii_case("fetch") || key.eq_ignore_ascii_case("push")))
             {
-                if self.config_ref_targets.len() < 4_096 {
-                    self.config_ref_targets.push(val_buf.clone());
-                }
+                self.record_config_ref_target(val_buf.clone());
             } else if in_submodule_section && key.eq_ignore_ascii_case("gitdir") {
                 self.record_submodule_gitdir_target(
                     git_dir,
@@ -9481,6 +9572,7 @@ impl ConfigSanitizationScanner {
             let mut discovered_hook_events = Vec::new();
             let mut discovered_http_ssl_subs = Vec::new();
             let mut discovered_submodule_gitdirs = Vec::new();
+            let mut discovered_config_ref_targets = Vec::new();
             let mut file_hook_with_command = std::collections::BTreeSet::new();
             let mut file_hook_with_event = std::collections::BTreeSet::new();
             for section in file.sections() {
@@ -9544,6 +9636,7 @@ impl ConfigSanitizationScanner {
                         }
                         continue;
                     }
+                    let mut read_event = false;
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         let trimmed_key = trim_git_config_ws(key_str);
@@ -9553,7 +9646,8 @@ impl ConfigSanitizationScanner {
                             } else {
                                 self.hook_friendly_with_command.insert(sub_str.clone());
                             }
-                        } else if trimmed_key.eq_ignore_ascii_case("event") {
+                        } else if !read_event && trimmed_key.eq_ignore_ascii_case("event") {
+                            read_event = true;
                             // Ordered `hook_friendly_with_event` state is tracked exclusively by
                             // the inline-include-ordered stream pass so out-of-order `gix` replay
                             // can never undo an included `event = ""` reset or reset-then-set.
@@ -9600,6 +9694,8 @@ impl ConfigSanitizationScanner {
                 } else if section_name.eq_ignore_ascii_case("remote")
                     && header.subsection_name().is_some()
                 {
+                    let mut read_fetch = false;
+                    let mut read_push = false;
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         let trimmed_key = trim_git_config_ws(key_str);
@@ -9607,14 +9703,17 @@ impl ConfigSanitizationScanner {
                             || trimmed_key.eq_ignore_ascii_case("receivepack")
                         {
                             self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
-                        } else if trimmed_key.eq_ignore_ascii_case("fetch")
-                            || trimmed_key.eq_ignore_ascii_case("push")
-                        {
+                        } else if !read_fetch && trimmed_key.eq_ignore_ascii_case("fetch") {
+                            read_fetch = true;
                             for val in section.values(key_str) {
-                                if self.config_ref_targets.len() < 4_096 {
-                                    self.config_ref_targets
-                                        .push(bytes_to_latin1_raw(val.as_ref()));
-                                }
+                                discovered_config_ref_targets
+                                    .push(bytes_to_latin1_raw(val.as_ref()));
+                            }
+                        } else if !read_push && trimmed_key.eq_ignore_ascii_case("push") {
+                            read_push = true;
+                            for val in section.values(key_str) {
+                                discovered_config_ref_targets
+                                    .push(bytes_to_latin1_raw(val.as_ref()));
                             }
                         }
                     }
@@ -9625,11 +9724,10 @@ impl ConfigSanitizationScanner {
                         let key_str: &str = key_name.as_ref();
                         if trim_git_config_ws(key_str).eq_ignore_ascii_case("merge") {
                             for val in section.values(key_str) {
-                                if self.config_ref_targets.len() < 4_096 {
-                                    self.config_ref_targets
-                                        .push(bytes_to_latin1_raw(val.as_ref()));
-                                }
+                                discovered_config_ref_targets
+                                    .push(bytes_to_latin1_raw(val.as_ref()));
                             }
+                            break;
                         }
                     }
                 } else if section_name.eq_ignore_ascii_case("http") {
@@ -9667,15 +9765,18 @@ impl ConfigSanitizationScanner {
                                 discovered_submodule_gitdirs
                                     .push(bytes_to_latin1_raw(val.as_ref()));
                             }
+                            break;
                         }
                     }
                 } else if section_name.eq_ignore_ascii_case("core")
                     && header.subsection_name().is_none()
                 {
+                    let mut read_worktree = false;
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         let trimmed_key = trim_git_config_ws(key_str);
-                        if trimmed_key.eq_ignore_ascii_case("worktree") {
+                        if !read_worktree && trimmed_key.eq_ignore_ascii_case("worktree") {
+                            read_worktree = true;
                             for val in section.values(key_str) {
                                 worktree_vals.push(bytes_to_latin1_raw(val.as_ref()));
                             }
@@ -9764,6 +9865,9 @@ impl ConfigSanitizationScanner {
                 if !self.check_override_budget() {
                     self.hook_events.insert(ev);
                 }
+            }
+            for target in discovered_config_ref_targets {
+                self.record_config_ref_target(target);
             }
         }
 
@@ -16854,6 +16958,227 @@ mod tests {
                 Err(TigError::Security(_))
             ),
             "R23 P1-1b: REUC amplification bomb must fail closed in load_status"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round24_v4_entry0_0x0fff_colon_rev_reflog_tab_config_cap_and_at_ref() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mkfifo = |path: &Path| {
+            let st = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success(), "mkfifo failed at {}", path.display());
+        };
+        let sha1_of = |data: &[u8]| -> [u8; 20] {
+            let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+            hasher.update(data);
+            let d = hasher.try_finalize().unwrap();
+            let mut out = [0u8; 20];
+            out.copy_from_slice(d.as_bytes());
+            out
+        };
+
+        let r1 = temp.path().join("r24_index_checks");
+        std::fs::create_dir_all(&r1).unwrap();
+        run_git(
+            &r1,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r1.join("a.txt"), "ok\n").unwrap();
+        run_git(&r1, &["add", "a.txt"]);
+        run_git(
+            &r1,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let eng1 = crate::engine::GitEngine::open(Some(&r1)).unwrap();
+
+        // 1. P0-1: V4 Entry 0 with `strip_len = 1` + deeply nested `TREE` extension must fail closed!
+        let mut v4_bad_e0 = Vec::new();
+        v4_bad_e0.extend_from_slice(b"DIRC");
+        v4_bad_e0.extend_from_slice(&4u32.to_be_bytes());
+        v4_bad_e0.extend_from_slice(&1u32.to_be_bytes());
+        v4_bad_e0.extend(std::iter::repeat_n(0u8, 40));
+        v4_bad_e0.extend_from_slice(&[0x33u8; 20]);
+        v4_bad_e0.extend_from_slice(&5u16.to_be_bytes());
+        v4_bad_e0.push(1); // non-zero strip_len = 1 on Entry 0!
+        v4_bad_e0.extend_from_slice(b"a.txt\0");
+        let mut tree_payload = Vec::new();
+        for _ in 0..300 {
+            tree_payload.extend_from_slice(b"\0-1 1\n");
+        }
+        tree_payload.extend_from_slice(b"\0-1 0\n");
+        v4_bad_e0.extend_from_slice(b"TREE");
+        v4_bad_e0.extend_from_slice(&(tree_payload.len() as u32).to_be_bytes());
+        v4_bad_e0.extend_from_slice(&tree_payload);
+        let tr1 = sha1_of(&v4_bad_e0);
+        v4_bad_e0.extend_from_slice(&tr1);
+        std::fs::write(r1.join(".git/index"), &v4_bad_e0).unwrap();
+        assert!(
+            matches!(
+                eng1.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R24 P0-1: V4 Entry 0 non-zero strip_len must fail closed in load_status"
+        );
+
+        // 2. P0-3: `resolve_revision(":a.txt")` must also validate `.git/index`!
+        assert!(
+            matches!(eng1.resolve_revision(":a.txt"), Err(TigError::Security(_))),
+            "R24 P0-3: resolve_revision(:a.txt) must fail closed on hostile .git/index"
+        );
+
+        // 3. P0-2: V2 `flags & 0x0fff == 0x0fff` entry must fail closed!
+        let mut v2_0fff = Vec::new();
+        v2_0fff.extend_from_slice(b"DIRC");
+        v2_0fff.extend_from_slice(&2u32.to_be_bytes());
+        v2_0fff.extend_from_slice(&1u32.to_be_bytes());
+        v2_0fff.extend(std::iter::repeat_n(0u8, 40));
+        v2_0fff.extend_from_slice(&[0x44u8; 20]);
+        v2_0fff.extend_from_slice(&0x8fffu16.to_be_bytes()); // ASSUME_VALID | 0x0fff
+        v2_0fff.extend(std::iter::repeat_n(b'a', 4098));
+        v2_0fff.extend(std::iter::repeat_n(0u8, 8));
+        let tr2 = sha1_of(&v2_0fff);
+        v2_0fff.extend_from_slice(&tr2);
+        std::fs::write(r1.join(".git/index"), &v2_0fff).unwrap();
+        assert!(
+            matches!(
+                eng1.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R24 P0-2: V2 0x0fff entry must fail closed to prevent gix/git padding differential"
+        );
+
+        // 4. P0-4, P0-5, P1-1: `\t`-spoofed logs/HEAD, 4096+ config ref targets, wildcard refspecs,
+        //    and ref names containing `@`.
+        let r2 = temp.path().join("r24_ref_checks");
+        std::fs::create_dir_all(&r2).unwrap();
+        run_git(
+            &r2,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r2.join("a.txt"), "ok\n").unwrap();
+        run_git(&r2, &["add", "a.txt"]);
+        run_git(
+            &r2,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let eng2 = crate::engine::GitEngine::open(Some(&r2)).unwrap();
+        std::fs::create_dir_all(r2.join(".git/hooks")).unwrap();
+        mkfifo(&r2.join(".git/hooks/trap"));
+        mkfifo(&r2.join(".git/hooks/xtrap"));
+        mkfifo(&r2.join(".git/hooks/a@b"));
+
+        // 4a. P0-4: Committer name spoofing `checkout: moving from main to x` before `\t`
+        let log_head = r2.join(".git/logs/HEAD");
+        let orig_log = std::fs::read(&log_head).unwrap();
+        let mut spoof_log = orig_log.clone();
+        spoof_log.extend_from_slice(
+            b"0000000000000000000000000000000000000000 1111111111111111111111111111111111111111 checkout: moving from main to x <alice@example.com> 1700000000 +0000\tcheckout: moving from hooks/trap to main\n",
+        );
+        std::fs::write(&log_head, &spoof_log).unwrap();
+        assert!(
+            matches!(eng2.resolve_revision("@{-1}"), Err(TigError::Security(_))),
+            "R24 P0-4: pre-tab committer spoof must not bypass @{{-1}} FIFO validation"
+        );
+        std::fs::write(&log_head, &orig_log).unwrap();
+
+        // 4b. P1-1: Ref name containing `@` (`hooks/a@b^0` and `hooks/a@b@{0}`)
+        assert!(
+            matches!(
+                eng2.resolve_revision("hooks/a@b^0"),
+                Err(TigError::Security(_))
+            ),
+            "R24 P1-1a: ref name containing @ with ^0 must fail closed in resolve_revision"
+        );
+        assert!(
+            matches!(eng2.read_reflog("hooks/a@b^0"), Err(TigError::Security(_))),
+            "R24 P1-1b: ref name containing @ with ^0 must fail closed in read_reflog"
+        );
+
+        // 4c. P0-5a: 4,096+ duplicate benign merge lines + malicious last merge line
+        let cfg_path = r2.join(".git/config");
+        let orig_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+        let mut spam_cfg = orig_cfg.clone();
+        spam_cfg.push_str("\n[branch \"main\"]\n\tremote = .\n");
+        for _ in 0..4_100 {
+            spam_cfg.push_str("\tmerge = refs/heads/main\n");
+        }
+        spam_cfg.push_str("\tmerge = hooks/trap\n");
+        std::fs::write(&cfg_path, &spam_cfg).unwrap();
+        assert!(
+            matches!(eng2.read_reflog("main@{u}"), Err(TigError::Security(_))),
+            "R24 P0-5a: 4100 benign merges + final FIFO merge must fail closed"
+        );
+
+        // 4d. P0-5b: Mid-component wildcard `hooks/x*` and bare wildcard `*`
+        let mid_wc_cfg = format!(
+            "{orig_cfg}\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/trap\n[remote \"origin\"]\n\tfetch = +refs/heads/*:hooks/x*\n"
+        );
+        std::fs::write(&cfg_path, &mid_wc_cfg).unwrap();
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&r2),
+                Err(TigError::Security(_))
+            ),
+            "R24 P0-5b: mid-component wildcard hooks/x* with hooks/xtrap FIFO must fail closed"
+        );
+
+        let bare_wc_cfg = format!(
+            "{orig_cfg}\n[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/hooks/trap\n[remote \"origin\"]\n\tfetch = +refs/heads/*:*\n"
+        );
+        std::fs::write(&cfg_path, &bare_wc_cfg).unwrap();
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&r2),
+                Err(TigError::Security(_))
+            ),
+            "R24 P0-5c: bare root wildcard * refspec must fail closed"
+        );
+        std::fs::write(&cfg_path, &orig_cfg).unwrap();
+
+        // 5. P2-2: TREE cumulative try_reserve bomb (250 nested nodes each declaring 1_300_000 children)
+        let mut reserve_tree = Vec::new();
+        for _ in 0..250 {
+            reserve_tree.extend_from_slice(b"\0-1 1300000\n");
+        }
+        assert!(
+            verify_index_tree_extension_iterative(&reserve_tree, 20).is_err(),
+            "R24 P2-2: TREE cumulative reserve bomb must fail closed"
         );
     }
 }
