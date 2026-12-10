@@ -205,7 +205,8 @@ pub fn read_tree_at_path_cancellable(
         entry
             .object()
             .map_err(|e| TigError::Git(format!("Failed to open tree object: {e}")))?
-            .into_tree()
+            .try_into_tree()
+            .map_err(|_| TigError::Git(format!("Object at '{clean_path}' is not a tree")))?
     };
 
     let mut entries = Vec::new();

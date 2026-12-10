@@ -2013,7 +2013,7 @@ fn verify_midx_pnam_nonblocking(
 /// raw/CR-stripped lines, and both C-Git immediate-relative and `gix-odb` root-relative alternate
 /// paths up to depth 5 / 32 alternates / 256 entries) non-blockingly and returns all reachable
 /// `objects/` dirs for per-OID loose-object FIFO validation.
-fn verify_objects_and_alternates_nonblocking(
+pub(crate) fn verify_objects_and_alternates_nonblocking(
     git_dir: &Path,
     common_dir: &Path,
 ) -> std::result::Result<Vec<PathBuf>, String> {
@@ -2385,7 +2385,7 @@ fn has_loose_object(obj_dirs: &[PathBuf], oid: gix::ObjectId) -> bool {
 /// Validates the loose-object file path (`objects/XX/YYYY...`) for `oid` across all reachable
 /// `obj_dirs` non-blockingly BEFORE `gix` opens it so a planted FIFO or `/dev/zero` symlink
 /// fails closed immediately instead of hanging in-process.
-fn verify_loose_object_nonblocking(
+pub(crate) fn verify_loose_object_nonblocking(
     obj_dirs: &[PathBuf],
     oid: gix::ObjectId,
 ) -> std::result::Result<(), String> {
@@ -3129,6 +3129,59 @@ fn verify_index_reuc_extension_iterative(
     Ok(())
 }
 
+/// Detects whether the Git directory containing an index file uses SHA-256 (`32` bytes) or
+/// SHA-1 (`20` bytes) by inspecting `config` (or `<commondir>/config` for linked worktrees)
+/// non-blockingly without following untrusted `[include]` directives.
+fn detect_git_dir_hash_len(git_dir_opt: Option<&Path>) -> usize {
+    let Some(git_dir) = git_dir_opt else {
+        return 20;
+    };
+    let mut candidates = vec![git_dir.join("config")];
+    let commondir_path = git_dir.join("commondir");
+    if let ConfigReadOutcome::Bytes(raw) = read_raw_bytes_checked(&commondir_path)
+        && let Ok(text) = std::str::from_utf8(&raw)
+    {
+        let rel = text.trim();
+        if !rel.is_empty() {
+            let p = Path::new(rel);
+            let common = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                git_dir.join(p)
+            };
+            candidates.push(common.join("config"));
+        }
+    }
+    for cfg_path in candidates {
+        if let ConfigReadOutcome::Bytes(raw) = read_raw_bytes_checked(&cfg_path) {
+            if let Ok(cfg) = gix::config::File::from_bytes_no_includes(
+                &raw,
+                gix::config::file::Metadata::api(),
+                gix::config::file::init::Options::default(),
+            ) {
+                let ver = cfg
+                    .integer("core.repositoryformatversion")
+                    .ok()
+                    .flatten()
+                    .unwrap_or(0);
+                if ver >= 1
+                    && cfg
+                        .string("extensions.objectformat")
+                        .is_some_and(|s| s.eq_ignore_ascii_case(b"sha256"))
+                {
+                    return 32;
+                }
+            } else {
+                let lower = String::from_utf8_lossy(&raw).to_ascii_lowercase();
+                if lower.contains("objectformat") && lower.contains("sha256") {
+                    return 32;
+                }
+            }
+        }
+    }
+    20
+}
+
 /// Pure iterative (zero-recursion) binary pre-validator for `.git/index` and `sharedindex.*`
 /// files, guarding `gix-index` against:
 /// 1. Nested split-index `link` extensions and null/mismatched-checksum trailers in `sharedindex.*`
@@ -3201,7 +3254,10 @@ fn verify_index_binary_nonblocking(
         None
     };
 
-    let hash_len = expected_oid.map_or(20usize, |oid| oid.kind().len_in_bytes());
+    let hash_len = expected_oid.map_or_else(
+        || detect_git_dir_hash_len(path.parent()),
+        |oid| oid.kind().len_in_bytes(),
+    );
     if bytes.len() < 12 + hash_len {
         if is_shared_index && expected_oid.is_some() {
             return Err(format!(
@@ -3951,6 +4007,34 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
     Ok(())
 }
 
+#[cfg(unix)]
+type DirVisitKey = (u64, u64);
+#[cfg(not(unix))]
+type DirVisitKey = PathBuf;
+
+/// Returns a canonical directory identity key (`(dev, ino)` on Unix, canonical path elsewhere)
+/// for pre-enqueue BFS cycle deduplication.
+fn dir_visit_key(path: &Path) -> Option<DirVisitKey> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .map(|m| (m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::metadata(path)
+            .ok()
+            .filter(std::fs::Metadata::is_dir)
+            .map(|_| {
+                path.canonicalize()
+                    .unwrap_or_else(|_| normalize_lexical_path(path))
+            })
+    }
+}
+
 /// Recursively validates every file under a Git metadata tree (`refs/`, `logs/`, `tags/`,
 /// `heads/`, `remotes/`), failing closed on unreadable/`chmod 0111` directories, FIFOs/devices,
 /// procfs/fd symlinks, oversized files, excessive depth/count, and (when `follow_symrefs` is
@@ -3964,6 +4048,7 @@ fn verify_git_tree_files_nonblocking(
 ) -> std::result::Result<(), String> {
     const MAX_META_TREE_DIRS: usize = 4_096;
     const MAX_META_TREE_FILES: usize = 65_536;
+    const MAX_META_TREE_ENTRIES: usize = 65_536;
     const MAX_META_TREE_DEPTH: usize = 32;
 
     let lmeta = match std::fs::symlink_metadata(root) {
@@ -3998,14 +4083,15 @@ fn verify_git_tree_files_nonblocking(
         return verify_regular_git_metadata_file(root, Some(max_file_bytes));
     }
 
-    #[cfg(unix)]
-    let mut visited_dirs: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
-    #[cfg(not(unix))]
-    let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+    let mut visited_dirs: std::collections::HashSet<DirVisitKey> = std::collections::HashSet::new();
+    if let Some(root_key) = dir_visit_key(root) {
+        visited_dirs.insert(root_key);
+    }
 
     let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
     queue.push_back((root.to_path_buf(), 0));
     let mut dirs_visited = 0usize;
+    let mut entries_seen = 0usize;
     let mut files_checked = 0usize;
 
     while let Some((dir, depth)) = queue.pop_front() {
@@ -4014,30 +4100,14 @@ fn verify_git_tree_files_nonblocking(
                 "Untrusted repository {label} directory depth exceeds maximum safe limit ({MAX_META_TREE_DEPTH})"
             ));
         }
-        let dir_meta = match std::fs::metadata(&dir) {
-            Ok(m) => m,
+        match std::fs::metadata(&dir) {
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
                 return Err(format!(
                     "Failed to inspect repository {label} directory '{}': {e}",
                     dir.display()
                 ));
-            }
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
-                continue;
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let key = dir
-                .canonicalize()
-                .unwrap_or_else(|_| normalize_lexical_path(&dir));
-            if !visited_dirs.insert(key) {
-                continue;
             }
         }
         dirs_visited += 1;
@@ -4056,6 +4126,12 @@ fn verify_git_tree_files_nonblocking(
             )
         })?;
         for entry_res in entries {
+            entries_seen += 1;
+            if entries_seen > MAX_META_TREE_ENTRIES {
+                return Err(format!(
+                    "Untrusted repository {label} entry count exceeds maximum safe limit ({MAX_META_TREE_ENTRIES})"
+                ));
+            }
             let entry = entry_res.map_err(|e| {
                 format!(
                     "Failed to read repository {label} entry under '{}': {e}",
@@ -4078,7 +4154,11 @@ fn verify_git_tree_files_nonblocking(
             if entry_lmeta.is_symlink() {
                 match std::fs::metadata(&ep) {
                     Ok(tmeta) if tmeta.is_dir() => {
-                        queue.push_back((ep, depth + 1));
+                        if let Some(k) = dir_visit_key(&ep)
+                            && visited_dirs.insert(k)
+                        {
+                            queue.push_back((ep, depth + 1));
+                        }
                     }
                     Ok(tmeta) => {
                         files_checked += 1;
@@ -4119,7 +4199,11 @@ fn verify_git_tree_files_nonblocking(
                     }
                 }
             } else if entry_lmeta.is_dir() {
-                queue.push_back((ep, depth + 1));
+                if let Some(k) = dir_visit_key(&ep)
+                    && visited_dirs.insert(k)
+                {
+                    queue.push_back((ep, depth + 1));
+                }
             } else {
                 files_checked += 1;
                 if files_checked > MAX_META_TREE_FILES {
@@ -5510,6 +5594,7 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
         ValidatedReftable,
     }
     const MAX_MODULES_DIRS: usize = 512;
+    const MAX_MODULES_ENTRIES: usize = 8_192;
     const MAX_REFS_PROBE_DIRS: usize = 4_096;
     const MAX_INDEX_OR_TABLE_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_PACKED_REFS_BYTES: u64 = 64 * 1024 * 1024;
@@ -5546,7 +5631,9 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
 
     let mut queue: std::collections::VecDeque<(PathBuf, usize, ModuleDirRole)> =
         std::collections::VecDeque::new();
-    let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut visited: std::collections::HashSet<DirVisitKey> = std::collections::HashSet::new();
+    let mut dirs_visited = 0usize;
+    let mut outer_entries_seen = 0usize;
     for base in expand_with_precomposed_paths(&[git_dir.to_path_buf(), common_dir.to_path_buf()]) {
         let mods = base.join("modules");
         if mods.symlink_metadata().is_ok() {
@@ -5557,7 +5644,11 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
                 )));
             }
             if mods.is_dir() {
-                queue.push_back((mods, 0, ModuleDirRole::Normal));
+                if let Some(k) = dir_visit_key(&mods)
+                    && visited.insert(k)
+                {
+                    queue.push_back((mods, 0, ModuleDirRole::Normal));
+                }
             } else {
                 verify_regular_git_metadata_file(&mods, Some(MAX_CONFIG_FILE_BYTES))
                     .map_err(TigError::Security)?;
@@ -5565,18 +5656,13 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
         }
     }
     while let Some((dir, depth, role)) = queue.pop_front() {
-        if depth > 16 || visited.len() >= MAX_MODULES_DIRS {
+        if depth > 16 || dirs_visited >= MAX_MODULES_DIRS {
             return Err(TigError::Security(
                 "Untrusted repository .git/modules directory exceeds maximum safe depth/count"
                     .to_string(),
             ));
         }
-        let canon = dir
-            .canonicalize()
-            .unwrap_or_else(|_| normalize_lexical_path(&dir));
-        if !visited.insert(canon) {
-            continue;
-        }
+        dirs_visited += 1;
         let entries = std::fs::read_dir(&dir).map_err(|e| {
             TigError::Security(format!(
                 "Failed to inspect modules directory '{}': {e}",
@@ -5584,6 +5670,12 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
             ))
         })?;
         for entry_res in entries {
+            outer_entries_seen += 1;
+            if outer_entries_seen > MAX_MODULES_ENTRIES {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository .git/modules exceeds maximum safe entry count ({MAX_MODULES_ENTRIES})"
+                )));
+            }
             let entry = entry_res.map_err(|e| {
                 TigError::Security(format!(
                     "Failed to read modules entry under '{}': {e}",
@@ -5610,7 +5702,11 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
                     verify_related_git_dir_nonblocking(&ep, None)?;
                     // Keep recursing inside `ep` so nested/sibling submodule dirs like
                     // `.git/modules/a/b` or `.git/modules/a/modules/c` cannot hide beneath `a`.
-                    queue.push_back((ep, depth + 1, ModuleDirRole::ValidatedGitDir));
+                    if let Some(k) = dir_visit_key(&ep)
+                        && visited.insert(k)
+                    {
+                        queue.push_back((ep, depth + 1, ModuleDirRole::ValidatedGitDir));
+                    }
                     continue;
                 }
                 if role == ModuleDirRole::ValidatedObjects {
@@ -5635,9 +5731,16 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
                     if os_eq_ignore_ascii_case(&name, "refs")
                         || os_eq_ignore_ascii_case(&name, "logs")
                     {
+                        const MAX_MODULE_PROBE_ENTRIES: usize = 8_192;
+                        let mut probe_visited: std::collections::HashSet<DirVisitKey> =
+                            std::collections::HashSet::new();
+                        if let Some(k) = dir_visit_key(&ep) {
+                            probe_visited.insert(k);
+                        }
                         let mut probe_q = std::collections::VecDeque::new();
                         probe_q.push_back((ep, 0usize));
                         let mut probed = 0usize;
+                        let mut probe_entries_seen = 0usize;
                         while let Some((pdir, pdepth)) = probe_q.pop_front() {
                             if pdepth > 16 || probed >= MAX_REFS_PROBE_DIRS {
                                 return Err(TigError::Security(
@@ -5653,6 +5756,12 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
                                 ))
                             })?;
                             for pe_res in pentries {
+                                probe_entries_seen += 1;
+                                if probe_entries_seen > MAX_MODULE_PROBE_ENTRIES {
+                                    return Err(TigError::Security(format!(
+                                        "Untrusted repository .git/modules refs/logs exceeds maximum safe entry count ({MAX_MODULE_PROBE_ENTRIES})"
+                                    )));
+                                }
                                 let pe = pe_res.map_err(|e| {
                                     TigError::Security(format!(
                                         "Failed to read modules refs/logs entry under '{}': {e}",
@@ -5675,12 +5784,18 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
                                 if pft.is_dir() || (pft.is_symlink() && pp.is_dir()) {
                                     if has_git_markers(&pp) {
                                         verify_related_git_dir_nonblocking(&pp, None)?;
-                                        queue.push_back((
-                                            pp,
-                                            depth + 1,
-                                            ModuleDirRole::ValidatedGitDir,
-                                        ));
-                                    } else {
+                                        if let Some(k) = dir_visit_key(&pp)
+                                            && visited.insert(k)
+                                        {
+                                            queue.push_back((
+                                                pp,
+                                                depth + 1,
+                                                ModuleDirRole::ValidatedGitDir,
+                                            ));
+                                        }
+                                    } else if let Some(k) = dir_visit_key(&pp)
+                                        && probe_visited.insert(k)
+                                    {
                                         probe_q.push_back((pp, pdepth + 1));
                                     }
                                 }
@@ -5716,7 +5831,11 @@ fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<(
                     }
                     _ => ModuleDirRole::Normal,
                 };
-                queue.push_back((ep, depth + 1, child_role));
+                if let Some(k) = dir_visit_key(&ep)
+                    && visited.insert(k)
+                {
+                    queue.push_back((ep, depth + 1, child_role));
+                }
             } else {
                 let max_bytes = match role {
                     ModuleDirRole::ValidatedGitDir => {
@@ -6045,7 +6164,10 @@ where
                 out_buf.extend_from_slice(data.data);
                 Ok(Some(tid.kind()))
             }
-            Ok(_) | Err(_) => Ok(None),
+            Ok(_) => Ok(None),
+            Err(e) => Err(TigError::Security(format!(
+                "Untrusted repository tree object {tid} could not be decoded safely: {e}"
+            ))),
         }
     };
 
@@ -6089,7 +6211,12 @@ where
                 loop {
                     match (l_iter.peek(), r_iter.peek()) {
                         (None, None) => break,
-                        (Some(Err(_)), _) | (_, Some(Err(_))) => return Ok(None),
+                        (Some(Err(_)), _) | (_, Some(Err(_))) => {
+                            return Err(TigError::Security(
+                                "Untrusted repository tree object contains malformed entry"
+                                    .to_string(),
+                            ));
+                        }
                         (Some(Ok(_)), None) => {
                             if let Some(Ok(l)) = l_iter.next() {
                                 push_single_tree_entry(
@@ -6206,7 +6333,9 @@ where
             (Some(lk), None) => {
                 for entry_res in gix::objs::TreeRefIter::from_bytes(lhs_buf, lk) {
                     let Ok(entry) = entry_res else {
-                        return Ok(None);
+                        return Err(TigError::Security(
+                            "Untrusted repository tree object contains malformed entry".to_string(),
+                        ));
                     };
                     push_single_tree_entry(
                         entry,
@@ -6233,7 +6362,9 @@ where
             (None, Some(rk)) => {
                 for entry_res in gix::objs::TreeRefIter::from_bytes(rhs_buf, rk) {
                     let Ok(entry) = entry_res else {
-                        return Ok(None);
+                        return Err(TigError::Security(
+                            "Untrusted repository tree object contains malformed entry".to_string(),
+                        ));
                     };
                     push_single_tree_entry(
                         entry,
@@ -6304,18 +6435,20 @@ where
         Ok(())
     };
 
+    let mut visited_this_call = 0usize;
     let Some(root_frame) = build_frame(
         root_key,
         &mut scratch,
         &mut lhs_buf,
         &mut rhs_buf,
         cumulative_obj_bytes,
-        memo.len(),
+        visited_this_call,
     )?
     else {
         memo.insert(root_key, TreeDagStats::default());
         return Ok(TreeDagStats::default());
     };
+    visited_this_call += 1;
     in_progress.insert(root_key);
     stack.push(root_frame);
 
@@ -6344,15 +6477,15 @@ where
                     "Untrusted repository tree DAG exceeds maximum safe nesting depth ({MAX_TREE_DAG_DEPTH})"
                 )));
             }
-            let unique_count = memo.len().saturating_add(stack_len);
             if let Some(child_frame) = build_frame(
                 child_key,
                 &mut scratch,
                 &mut lhs_buf,
                 &mut rhs_buf,
                 cumulative_obj_bytes,
-                unique_count,
+                visited_this_call,
             )? {
+                visited_this_call += 1;
                 in_progress.insert(child_key);
                 stack.push(child_frame);
             } else {
@@ -6373,6 +6506,652 @@ where
     }
 
     Ok(memo.get(&root_key).copied().unwrap_or_default())
+}
+
+/// Validates every sparse-index `040000` (`Mode::DIR`) tree entry in `index` so neither `gix`
+/// nor C Git's `ensure_full_index()` can OOM expanding an exponential sparse tree DAG bomb.
+pub(crate) fn verify_index_sparse_trees_bounded_in_repo(
+    repo: &gix::Repository,
+    index: &gix::index::State,
+    obj_dirs: Option<&[PathBuf]>,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<()> {
+    let mut sparse_oids: Vec<gix::ObjectId> = Vec::new();
+    let mut seen: std::collections::HashSet<gix::ObjectId> = std::collections::HashSet::new();
+    for entry in index.entries() {
+        if entry.mode == gix::index::entry::Mode::DIR && seen.insert(entry.id) {
+            sparse_oids.push(entry.id);
+        }
+    }
+    if sparse_oids.is_empty() {
+        return Ok(());
+    }
+    let owned_dirs = match obj_dirs {
+        Some(_) => None,
+        None => Some(
+            verify_objects_and_alternates_nonblocking(repo.git_dir(), repo.common_dir())
+                .map_err(TigError::Security)?,
+        ),
+    };
+    let effective_dirs = obj_dirs.or(owned_dirs.as_deref());
+    let mut memo = TreeDagMemo::new();
+    let mut cumulative_obj_bytes = 0u64;
+    for tid in sparse_oids {
+        let _ = verify_tree_diff_dag_bounded_with_odb(
+            &repo.objects,
+            Some(repo),
+            effective_dirs,
+            None,
+            Some(tid),
+            &mut memo,
+            &mut cumulative_obj_bytes,
+            cancel,
+        )?;
+    }
+    Ok(())
+}
+
+/// Looks up a repository-relative path inside `root_tree` using bounded, non-blocking ODB reads.
+fn lookup_path_in_tree_nonblocking<O>(
+    odb: &O,
+    obj_dirs: &[PathBuf],
+    root_tree: gix::ObjectId,
+    rel_path: &[u8],
+) -> Result<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>>
+where
+    O: gix::objs::Find + gix::objs::FindHeader,
+{
+    let parts: Vec<&[u8]> = rel_path
+        .split(|&b| b == b'/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() || parts.len() > MAX_TREE_DAG_DEPTH {
+        return Ok(None);
+    }
+    let mut cur_tree = root_tree;
+    let mut scratch = Vec::new();
+    for (idx, &comp) in parts.iter().enumerate() {
+        verify_loose_object_nonblocking(obj_dirs, cur_tree).map_err(TigError::Security)?;
+        match odb.try_header(&cur_tree) {
+            Ok(Some(hdr)) if hdr.kind == gix::objs::Kind::Tree => {
+                if hdr.size > MAX_SINGLE_TREE_OBJECT_BYTES {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository tree object {cur_tree} exceeds maximum safe size ({MAX_SINGLE_TREE_OBJECT_BYTES} bytes)"
+                    )));
+                }
+            }
+            _ => return Ok(None),
+        }
+        scratch.clear();
+        let Ok(Some(data)) = odb.try_find(&cur_tree, &mut scratch) else {
+            return Ok(None);
+        };
+        if data.kind != gix::objs::Kind::Tree {
+            return Ok(None);
+        }
+        let mut found: Option<(gix::objs::tree::EntryMode, gix::ObjectId)> = None;
+        for entry_res in gix::objs::TreeRefIter::from_bytes(data.data, cur_tree.kind()) {
+            let Ok(entry) = entry_res else {
+                return Err(TigError::Security(
+                    "Untrusted repository tree object contains malformed entry".to_string(),
+                ));
+            };
+            if entry.filename == comp {
+                found = Some((entry.mode, entry.oid.to_owned()));
+                break;
+            }
+        }
+        let Some((mode, oid)) = found else {
+            return Ok(None);
+        };
+        if idx + 1 == parts.len() {
+            return Ok(Some((mode, oid)));
+        }
+        if !mode.is_tree() {
+            return Ok(None);
+        }
+        cur_tree = oid;
+    }
+    Ok(None)
+}
+
+/// Collects deleted non-tree paths between an already-validated `(lhs_root, rhs_root)` diff pair,
+/// returning `Ok(None)` if the count exceeds `max_paths`.
+fn collect_deleted_blob_paths_bounded<O>(
+    odb: &O,
+    obj_dirs: &[PathBuf],
+    lhs_root: gix::ObjectId,
+    rhs_root: gix::ObjectId,
+    max_paths: usize,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<Option<Vec<Vec<u8>>>>
+where
+    O: gix::objs::Find + gix::objs::FindHeader,
+{
+    let norm = |opt: Option<gix::ObjectId>| opt.filter(|id| !id.is_empty_tree());
+    let mut stack: Vec<(Option<gix::ObjectId>, Option<gix::ObjectId>, Vec<u8>)> =
+        vec![(norm(Some(lhs_root)), norm(Some(rhs_root)), Vec::new())];
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let mut scratch = Vec::new();
+    let mut lhs_buf = Vec::new();
+    let mut rhs_buf = Vec::new();
+    let mut steps = 0usize;
+
+    let load_buf = |tid: gix::ObjectId,
+                    scratch_buf: &mut Vec<u8>,
+                    out_buf: &mut Vec<u8>|
+     -> Result<Option<gix::hash::Kind>> {
+        verify_loose_object_nonblocking(obj_dirs, tid).map_err(TigError::Security)?;
+        match odb.try_header(&tid) {
+            Ok(Some(hdr)) if hdr.kind == gix::objs::Kind::Tree => {
+                if hdr.size > MAX_SINGLE_TREE_OBJECT_BYTES {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository tree object {tid} exceeds maximum safe size ({MAX_SINGLE_TREE_OBJECT_BYTES} bytes)"
+                    )));
+                }
+            }
+            _ => return Ok(None),
+        }
+        scratch_buf.clear();
+        match odb.try_find(&tid, scratch_buf) {
+            Ok(Some(data)) if data.kind == gix::objs::Kind::Tree => {
+                out_buf.clear();
+                out_buf.extend_from_slice(data.data);
+                Ok(Some(tid.kind()))
+            }
+            _ => Ok(None),
+        }
+    };
+
+    let join_prefix = |prefix: &[u8], name: &[u8]| -> Vec<u8> {
+        let mut p = Vec::with_capacity(prefix.len() + usize::from(!prefix.is_empty()) + name.len());
+        if !prefix.is_empty() {
+            p.extend_from_slice(prefix);
+            p.push(b'/');
+        }
+        p.extend_from_slice(name);
+        p
+    };
+
+    while let Some((lhs_opt, rhs_opt, prefix)) = stack.pop() {
+        cancel.check_cancelled()?;
+        steps += 1;
+        if steps > MAX_TREE_DAG_UNIQUE_PAIRS {
+            return Ok(None);
+        }
+        if lhs_opt == rhs_opt || lhs_opt.is_none() {
+            continue;
+        }
+        let Some(lid) = lhs_opt else {
+            continue;
+        };
+        let Some(lk) = load_buf(lid, &mut scratch, &mut lhs_buf)? else {
+            continue;
+        };
+        let rhs_kind = match rhs_opt {
+            Some(rid) => load_buf(rid, &mut scratch, &mut rhs_buf)?,
+            None => None,
+        };
+        match rhs_kind {
+            Some(rk) => {
+                let mut l_iter = gix::objs::TreeRefIter::from_bytes(&lhs_buf, lk).peekable();
+                let mut r_iter = gix::objs::TreeRefIter::from_bytes(&rhs_buf, rk).peekable();
+                loop {
+                    match (l_iter.peek(), r_iter.peek()) {
+                        (None, _) => break,
+                        (Some(Err(_)), _) | (_, Some(Err(_))) => {
+                            return Err(TigError::Security(
+                                "Untrusted repository tree object contains malformed entry"
+                                    .to_string(),
+                            ));
+                        }
+                        (Some(Ok(_)), None) => {
+                            if let Some(Ok(l)) = l_iter.next() {
+                                let child = join_prefix(&prefix, l.filename.as_ref());
+                                if l.mode.is_tree() {
+                                    let tid = l.oid.to_owned();
+                                    if !tid.is_empty_tree() {
+                                        stack.push((Some(tid), None, child));
+                                    }
+                                } else {
+                                    if out.len() >= max_paths {
+                                        return Ok(None);
+                                    }
+                                    out.push(child);
+                                }
+                            }
+                        }
+                        (Some(Ok(l)), Some(Ok(r))) => {
+                            let ord = gix::objs::tree::name_order(
+                                l.filename,
+                                l.mode.is_tree(),
+                                r.filename,
+                                r.mode.is_tree(),
+                            );
+                            match ord {
+                                std::cmp::Ordering::Less => {
+                                    if let Some(Ok(l)) = l_iter.next() {
+                                        let child = join_prefix(&prefix, l.filename.as_ref());
+                                        if l.mode.is_tree() {
+                                            let tid = l.oid.to_owned();
+                                            if !tid.is_empty_tree() {
+                                                stack.push((Some(tid), None, child));
+                                            }
+                                        } else {
+                                            if out.len() >= max_paths {
+                                                return Ok(None);
+                                            }
+                                            out.push(child);
+                                        }
+                                    }
+                                }
+                                std::cmp::Ordering::Greater => {
+                                    let _ = r_iter.next();
+                                }
+                                std::cmp::Ordering::Equal => {
+                                    if let (Some(Ok(l)), Some(Ok(r))) =
+                                        (l_iter.next(), r_iter.next())
+                                    {
+                                        if l.oid == r.oid && l.mode == r.mode {
+                                            continue;
+                                        }
+                                        if l.mode.is_tree() && r.mode.is_tree() {
+                                            let l_tid = norm(Some(l.oid.to_owned()));
+                                            let r_tid = norm(Some(r.oid.to_owned()));
+                                            if l_tid != r_tid && l_tid.is_some() {
+                                                let child =
+                                                    join_prefix(&prefix, l.filename.as_ref());
+                                                stack.push((l_tid, r_tid, child));
+                                            }
+                                        } else if l.mode.is_tree() {
+                                            let l_tid = norm(Some(l.oid.to_owned()));
+                                            if l_tid.is_some() {
+                                                let child =
+                                                    join_prefix(&prefix, l.filename.as_ref());
+                                                stack.push((l_tid, None, child));
+                                            }
+                                        } else if r.mode.is_tree() {
+                                            if out.len() >= max_paths {
+                                                return Ok(None);
+                                            }
+                                            out.push(join_prefix(&prefix, l.filename.as_ref()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None => {
+                for entry_res in gix::objs::TreeRefIter::from_bytes(&lhs_buf, lk) {
+                    let Ok(l) = entry_res else {
+                        return Err(TigError::Security(
+                            "Untrusted repository tree object contains malformed entry".to_string(),
+                        ));
+                    };
+                    let child = join_prefix(&prefix, l.filename.as_ref());
+                    if l.mode.is_tree() {
+                        let tid = l.oid.to_owned();
+                        if !tid.is_empty_tree() {
+                            stack.push((Some(tid), None, child));
+                        }
+                    } else {
+                        if out.len() >= max_paths {
+                            return Ok(None);
+                        }
+                        out.push(child);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(out))
+}
+
+/// Validates ancestor tree diffs along `path`'s blame history before spawning Tier-2 CLI
+/// `git blame --porcelain` so ancestor commits, merge parents, rename chains, or direct calls
+/// to [`crate::blame::compute_blame_via_cli`] cannot trigger exponential tree-DAG bomb OOM/hangs
+/// inside C Git's `find_rename` -> `diff_tree_oid`.
+pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
+    cwd: &Path,
+    commit_oid: Option<gix::ObjectId>,
+    clean_path: &str,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<()> {
+    const MAX_CLI_BLAME_COMMITS: usize = 100_000;
+    const MAX_COMMIT_OBJ_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_RENAME_CANDIDATES: usize = 256;
+
+    cancel.check_cancelled()?;
+    let mut sec_err = None;
+    let meta = discover_git_metadata_dirs_with_watched(cwd, &mut sec_err);
+    if let Some(msg) = sec_err {
+        return Err(TigError::Security(msg));
+    }
+    let Some(git_dir) = meta.primary_repo_dir.clone() else {
+        return Ok(());
+    };
+    let common_dir = meta
+        .dirs
+        .iter()
+        .find(|d| *d != &git_dir)
+        .cloned()
+        .unwrap_or_else(|| git_dir.clone());
+    let obj_dirs = verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
+        .map_err(TigError::Security)?;
+
+    // Resolve `clean_path` relative to the repository worktree root when `cwd` is a subdirectory.
+    let effective_rel_bytes: Vec<u8> = if let Some(ref wt_root) = meta.repo_worktree_root
+        && let (Ok(wt_canon), Ok(cwd_canon)) = (wt_root.canonicalize(), cwd.canonicalize())
+        && let Ok(prefix) = cwd_canon.strip_prefix(&wt_canon)
+        && !prefix.as_os_str().is_empty()
+    {
+        let joined = prefix.join(clean_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            joined.as_os_str().as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            joined.to_string_lossy().replace('\\', "/").into_bytes()
+        }
+    } else {
+        clean_path.as_bytes().to_vec()
+    };
+
+    let gix_repo = gix::open_opts(
+        &git_dir,
+        crate::discovery::isolated_hardened_open_options().open_path_as_is(true),
+    )
+    .ok();
+    let is_reftable = git_dir.join("reftable").symlink_metadata().is_ok()
+        || common_dir.join("reftable").symlink_metadata().is_ok();
+
+    let start_commit = match commit_oid {
+        Some(cid) => cid,
+        None => {
+            if let Some(ref repo) = gix_repo
+                && !is_reftable
+            {
+                match resolve_head_commit_oid_nonblocking(repo, &obj_dirs)? {
+                    Some(cid) => cid,
+                    None => return Ok(()),
+                }
+            } else {
+                let mut cmd = safe_git_command(cwd)?;
+                cmd.args(["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
+                let out = crate::status::run_command_cancellable(&mut cmd, cancel)?;
+                if !out.status.success() {
+                    return Ok(());
+                }
+                let hex = String::from_utf8_lossy(&out.stdout);
+                match gix::ObjectId::from_hex(hex.trim().as_bytes()) {
+                    Ok(cid) => cid,
+                    Err(_) => return Ok(()),
+                }
+            }
+        }
+    };
+
+    // Load shallow boundary commits non-blockingly so we stop at shallow roots like `git blame`.
+    let mut shallow_set: std::collections::HashSet<gix::ObjectId> =
+        std::collections::HashSet::new();
+    for sdir in [&git_dir, &common_dir] {
+        let sp = sdir.join("shallow");
+        match read_raw_bytes_checked(&sp) {
+            ConfigReadOutcome::Bytes(raw) => {
+                for line in raw.split(|&b| b == b'\n' || b == b'\r') {
+                    let trimmed = line.trim_ascii();
+                    if let Ok(oid) = gix::ObjectId::from_hex(trimmed) {
+                        shallow_set.insert(oid);
+                    }
+                }
+            }
+            ConfigReadOutcome::SecurityViolation(msg) => return Err(TigError::Security(msg)),
+            ConfigReadOutcome::MissingOrSkipped => {}
+        }
+    }
+
+    let fallback_odb = if gix_repo.is_none() {
+        gix::odb::at_opts(
+            common_dir.join("objects"),
+            start_commit.kind(),
+            std::iter::empty(),
+            gix::odb::store::init::Options::default(),
+        )
+        .ok()
+    } else {
+        None
+    };
+    let odb: &gix::odb::Handle = if let Some(ref repo) = gix_repo {
+        &repo.objects
+    } else if let Some(ref h) = fallback_odb {
+        h
+    } else {
+        return Ok(());
+    };
+
+    let read_commit_tree_and_parents =
+        |cid: gix::ObjectId| -> Result<Option<(gix::ObjectId, Vec<gix::ObjectId>)>> {
+            use gix::objs::{Find as _, FindHeader as _};
+            verify_loose_object_nonblocking(&obj_dirs, cid).map_err(TigError::Security)?;
+            match odb.try_header(&cid) {
+                Ok(Some(hdr)) if hdr.kind == gix::objs::Kind::Commit => {
+                    if hdr.size > MAX_COMMIT_OBJ_BYTES {
+                        return Err(TigError::Security(format!(
+                            "Untrusted repository commit object {cid} exceeds maximum safe size ({MAX_COMMIT_OBJ_BYTES} bytes)"
+                        )));
+                    }
+                }
+                _ => return Ok(None),
+            }
+            let mut buf = Vec::new();
+            let Ok(Some(data)) = odb.try_find(&cid, &mut buf) else {
+                return Ok(None);
+            };
+            if data.kind != gix::objs::Kind::Commit {
+                return Ok(None);
+            }
+            let mut iter = gix::objs::CommitRefIter::from_bytes(data.data, cid.kind());
+            let Ok(tree_id) = iter.tree_id() else {
+                return Ok(None);
+            };
+            let mut parents = Vec::new();
+            for token in iter {
+                match token {
+                    Ok(gix::objs::commit::ref_iter::Token::Parent { id }) => {
+                        parents.push(id);
+                        if parents.len() > 256 {
+                            return Err(TigError::Security(format!(
+                                "Untrusted repository commit {cid} exceeds maximum safe parent count (256)"
+                            )));
+                        }
+                    }
+                    Ok(gix::objs::commit::ref_iter::Token::Author { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            Ok(Some((tree_id, parents)))
+        };
+
+    let mut commit_cache: std::collections::HashMap<
+        gix::ObjectId,
+        (gix::ObjectId, Vec<gix::ObjectId>),
+    > = std::collections::HashMap::new();
+    let mut visited: std::collections::HashSet<(gix::ObjectId, Option<Vec<u8>>)> =
+        std::collections::HashSet::new();
+    let mut validated_edges: std::collections::HashSet<(gix::ObjectId, gix::ObjectId)> =
+        std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<(gix::ObjectId, Option<Vec<u8>>)> =
+        std::collections::VecDeque::new();
+    let mut memo = TreeDagMemo::new();
+    let mut commits_walked = 0usize;
+
+    let init_state = (start_commit, Some(effective_rel_bytes));
+    visited.insert(init_state.clone());
+    queue.push_back(init_state);
+
+    while let Some((cid, path_opt)) = queue.pop_front() {
+        cancel.check_cancelled()?;
+        commits_walked += 1;
+        if commits_walked > MAX_CLI_BLAME_COMMITS {
+            return Err(TigError::Security(format!(
+                "Untrusted repository CLI blame history pre-check exceeded safe commit budget ({MAX_CLI_BLAME_COMMITS})"
+            )));
+        }
+        if shallow_set.contains(&cid) {
+            continue;
+        }
+        let (c_tree, parents) = if let Some(cached) = commit_cache.get(&cid) {
+            cached.clone()
+        } else {
+            let Some(info) = read_commit_tree_and_parents(cid)? else {
+                continue;
+            };
+            if commit_cache.len() < 65_536 {
+                commit_cache.insert(cid, info.clone());
+            }
+            info
+        };
+        if parents.is_empty() {
+            continue;
+        }
+
+        if let Some(cur_path) = path_opt {
+            let entry_c = lookup_path_in_tree_nonblocking(odb, &obj_dirs, c_tree, &cur_path)?;
+            if entry_c.is_none() && cid == start_commit {
+                if commit_oid.is_some() {
+                    return Ok(());
+                }
+                let mut local_cum = 0u64;
+                let _ = verify_tree_diff_dag_bounded_with_odb(
+                    odb,
+                    gix_repo.as_ref(),
+                    Some(&obj_dirs),
+                    None,
+                    Some(c_tree),
+                    &mut memo,
+                    &mut local_cum,
+                    cancel,
+                )?;
+            }
+
+            let mut parent_infos = Vec::with_capacity(parents.len());
+            let mut exact_match_parent: Option<gix::ObjectId> = None;
+            for pid in parents {
+                let p_tree = if let Some(cached) = commit_cache.get(&pid) {
+                    cached.0
+                } else {
+                    let Some(info) = read_commit_tree_and_parents(pid)? else {
+                        continue;
+                    };
+                    let pt = info.0;
+                    if commit_cache.len() < 65_536 {
+                        commit_cache.insert(pid, info);
+                    }
+                    pt
+                };
+                let entry_p = lookup_path_in_tree_nonblocking(odb, &obj_dirs, p_tree, &cur_path)?;
+                if entry_c.is_some() && entry_p == entry_c && exact_match_parent.is_none() {
+                    exact_match_parent = Some(pid);
+                }
+                parent_infos.push((pid, p_tree, entry_p));
+            }
+
+            if let Some(match_pid) = exact_match_parent {
+                let next = (match_pid, Some(cur_path));
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+                continue;
+            }
+
+            for (pid, p_tree, entry_p) in parent_infos {
+                if entry_p.is_some() {
+                    let next = (pid, Some(cur_path.clone()));
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next);
+                    }
+                } else {
+                    if memo.len() > 250_000 {
+                        memo.clear();
+                    }
+                    if validated_edges.insert((p_tree, c_tree)) {
+                        let mut edge_cum_bytes = 0u64;
+                        let _ = verify_tree_diff_dag_bounded_with_odb(
+                            odb,
+                            gix_repo.as_ref(),
+                            Some(&obj_dirs),
+                            Some(p_tree),
+                            Some(c_tree),
+                            &mut memo,
+                            &mut edge_cum_bytes,
+                            cancel,
+                        )?;
+                    }
+                    if let Some(deleted) = collect_deleted_blob_paths_bounded(
+                        odb,
+                        &obj_dirs,
+                        p_tree,
+                        c_tree,
+                        MAX_RENAME_CANDIDATES,
+                        cancel,
+                    )? {
+                        for old_path in deleted {
+                            let next = (pid, Some(old_path));
+                            if visited.insert(next.clone()) {
+                                queue.push_back(next);
+                            }
+                        }
+                    } else {
+                        let next = (pid, None);
+                        if visited.insert(next.clone()) {
+                            queue.push_back(next);
+                        }
+                    }
+                }
+            }
+        } else {
+            for pid in parents {
+                let p_tree = if let Some(cached) = commit_cache.get(&pid) {
+                    cached.0
+                } else {
+                    let Some(info) = read_commit_tree_and_parents(pid)? else {
+                        continue;
+                    };
+                    let pt = info.0;
+                    if commit_cache.len() < 65_536 {
+                        commit_cache.insert(pid, info);
+                    }
+                    pt
+                };
+                if memo.len() > 250_000 {
+                    memo.clear();
+                }
+                if validated_edges.insert((p_tree, c_tree)) {
+                    let mut edge_cum_bytes = 0u64;
+                    let _ = verify_tree_diff_dag_bounded_with_odb(
+                        odb,
+                        gix_repo.as_ref(),
+                        Some(&obj_dirs),
+                        Some(p_tree),
+                        Some(c_tree),
+                        &mut memo,
+                        &mut edge_cum_bytes,
+                        cancel,
+                    )?;
+                }
+                let next = (pid, None);
+                if visited.insert(next.clone()) {
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+
+    Ok(())
 }
 
 /// Validates a single tree object's expanded DAG size in `repo` before full-tree inflation
@@ -7441,9 +8220,9 @@ impl ConfigSanitizationScanner {
     }
 
     fn estimated_override_count(&self) -> usize {
-        // 79 static base + 51 empty-subsection + 29 known hook events + up to 2 worktree
-        // + 2 editor + 7 conditional local path/http + 1 protocol.allow = 171.
-        171usize
+        // 83 static base + 51 empty-subsection + 29 known hook events + up to 2 worktree
+        // + 2 editor + 7 conditional local path/http + 1 protocol.allow = 175.
+        175usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -8683,6 +9462,8 @@ impl ConfigSanitizationScanner {
     /// stored under `.git/modules/`. Fails closed if `modules/` exceeds 256 directories or
     /// depth 16, or traverses a forbidden procfs/fd symlink.
     fn scan_modules_dir(&mut self, modules_dir: &Path, depth: usize) {
+        const MAX_MODULES_ENTRIES: usize = 8_192;
+        const MAX_MODULE_PROBE_ENTRIES: usize = 8_192;
         if self.override_budget_exceeded || self.security_error.is_some() {
             return;
         }
@@ -8734,9 +9515,15 @@ impl ConfigSanitizationScanner {
             false
         };
 
+        let mut outer_visited: std::collections::HashSet<DirVisitKey> =
+            std::collections::HashSet::new();
+        if let Some(k) = dir_visit_key(modules_dir) {
+            outer_visited.insert(k);
+        }
         let mut queue = std::collections::VecDeque::new();
         queue.push_back((modules_dir.to_path_buf(), 0usize, false));
         let mut visited_dirs = 0usize;
+        let mut outer_entries_seen = 0usize;
         while let Some((dir, rel_depth, parent_is_validated_gitdir)) = queue.pop_front() {
             if self.override_budget_exceeded || self.security_error.is_some() {
                 break;
@@ -8844,6 +9631,15 @@ impl ConfigSanitizationScanner {
             let dir_is_validated_objects =
                 parent_is_validated_gitdir && dir.file_name().is_some_and(|n| n == "objects");
             for entry_res in entries {
+                outer_entries_seen += 1;
+                if outer_entries_seen > MAX_MODULES_ENTRIES {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Untrusted repository .git/modules exceeds maximum safe entry count ({MAX_MODULES_ENTRIES})"
+                        ));
+                    }
+                    return;
+                }
                 let entry = match entry_res {
                     Ok(e) => e,
                     Err(err) => {
@@ -8904,9 +9700,15 @@ impl ConfigSanitizationScanner {
                             continue;
                         }
                         Some("refs" | "logs") if !is_git_metadata_dir(&path) => {
+                            let mut probe_visited: std::collections::HashSet<DirVisitKey> =
+                                std::collections::HashSet::new();
+                            if let Some(k) = dir_visit_key(&path) {
+                                probe_visited.insert(k);
+                            }
                             let mut probe_q = std::collections::VecDeque::new();
                             probe_q.push_back((path.clone(), 0usize));
                             let mut probed = 0usize;
+                            let mut probe_entries_seen = 0usize;
                             while let Some((pdir, pdepth)) = probe_q.pop_front() {
                                 if pdepth > 16 || probed >= 4_096 {
                                     if self.security_error.is_none() {
@@ -8931,6 +9733,15 @@ impl ConfigSanitizationScanner {
                                     }
                                 };
                                 for pe_res in pentries {
+                                    probe_entries_seen += 1;
+                                    if probe_entries_seen > MAX_MODULE_PROBE_ENTRIES {
+                                        if self.security_error.is_none() {
+                                            self.security_error = Some(format!(
+                                                "Untrusted repository .git/modules refs/logs exceeds maximum safe entry count ({MAX_MODULE_PROBE_ENTRIES})"
+                                            ));
+                                        }
+                                        return;
+                                    }
                                     let pe = match pe_res {
                                         Ok(e) => e,
                                         Err(err) => {
@@ -8960,7 +9771,9 @@ impl ConfigSanitizationScanner {
                                     if pp.is_dir() {
                                         if is_git_metadata_dir(&pp) {
                                             subdirs.push(pp);
-                                        } else {
+                                        } else if let Some(k) = dir_visit_key(&pp)
+                                            && probe_visited.insert(k)
+                                        {
                                             probe_q.push_back((pp, pdepth + 1));
                                         }
                                     }
@@ -8975,7 +9788,11 @@ impl ConfigSanitizationScanner {
             }
             subdirs.sort();
             for subdir in subdirs {
-                queue.push_back((subdir, rel_depth + 1, is_validated_module_gitdir));
+                if let Some(k) = dir_visit_key(&subdir)
+                    && outer_visited.insert(k)
+                {
+                    queue.push_back((subdir, rel_depth + 1, is_validated_module_gitdir));
+                }
             }
         }
     }
@@ -9150,6 +9967,10 @@ impl ConfigSanitizationScanner {
             ("grep.threads".to_string(), "1".to_string()),
             ("grep.fallbackToNoIndex".to_string(), "false".to_string()),
             ("mailmap.blob".to_string(), String::new()),
+            ("diff.renameLimit".to_string(), "1000".to_string()),
+            ("status.renameLimit".to_string(), "1000".to_string()),
+            ("merge.renameLimit".to_string(), "1000".to_string()),
+            ("checkout.workers".to_string(), "1".to_string()),
             (
                 "core.alternateRefsCommand".to_string(),
                 "/bin/false".to_string(),
@@ -9945,7 +10766,23 @@ impl ConfigSanitizationScanner {
             }
 
             let mut visited_trees = 0usize;
+            let mut dag_memo = TreeDagMemo::new();
+            let mut dag_cum_bytes = 0u64;
+            let dag_cancel = tigrs_core::cancel::CancellationToken::none();
             for (prefix, tree_id) in sparse_trees {
+                if let Err(err) = verify_tree_diff_dag_bounded_with_odb(
+                    &repo.objects,
+                    Some(repo),
+                    Some(&obj_dirs),
+                    None,
+                    Some(tree_id),
+                    &mut dag_memo,
+                    &mut dag_cum_bytes,
+                    &dag_cancel,
+                ) {
+                    self.security_error = Some(err.to_string());
+                    return;
+                }
                 self.collect_gitlinks_from_gix_tree(
                     repo,
                     tree_id,
@@ -9978,6 +10815,19 @@ impl ConfigSanitizationScanner {
                                 self.security_error = Some(format!(
                                     "Repository HEAD tree object exceeds maximum safe size ({MAX_TREE_OBJECT_BYTES} bytes)"
                                 ));
+                                return;
+                            }
+                            if let Err(err) = verify_tree_diff_dag_bounded_with_odb(
+                                &repo.objects,
+                                Some(repo),
+                                Some(&obj_dirs),
+                                None,
+                                Some(tree_oid),
+                                &mut dag_memo,
+                                &mut dag_cum_bytes,
+                                &dag_cancel,
+                            ) {
+                                self.security_error = Some(err.to_string());
                                 return;
                             }
                             if let Ok(head_tree) = repo.find_tree(tree_oid) {
@@ -10870,6 +11720,10 @@ impl ConfigSanitizationScanner {
             ("grep.threads".to_string(), "1".to_string()),
             ("grep.fallbackToNoIndex".to_string(), "false".to_string()),
             ("mailmap.blob".to_string(), String::new()),
+            ("diff.renameLimit".to_string(), "1000".to_string()),
+            ("status.renameLimit".to_string(), "1000".to_string()),
+            ("merge.renameLimit".to_string(), "1000".to_string()),
+            ("checkout.workers".to_string(), "1".to_string()),
             (
                 "core.alternateRefsCommand".to_string(),
                 "/bin/false".to_string(),
@@ -19263,5 +20117,571 @@ mod tests {
             matches!(eng_parent.load_status(&cancel), Err(TigError::Security(_))),
             "R27 P0-4h: load_status must fail closed on nested submodule tree DAG bomb"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round28_p0_malformed_tree_diff_head_blame_sparse_into_tree_renamelimit_and_modules_bfs()
+    {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = tigrs_core::CancellationToken::none();
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let run_git_stdin = |dir: &Path, args: &[&str], stdin_bytes: &[u8]| -> String {
+            let mut child = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(dir)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn git");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(stdin_bytes)
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let init_repo = |dir: &Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            run_git(
+                dir,
+                &["init", "--ref-format=files", "--initial-branch=main"],
+            );
+            std::fs::write(dir.join("a.txt"), "hello world\n").unwrap();
+            run_git(dir, &["add", "a.txt"]);
+            run_git(
+                dir,
+                &[
+                    "-c",
+                    "user.name=Alice Developer",
+                    "-c",
+                    "user.email=alice@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ],
+            );
+        };
+        let write_raw_tree = |dir: &Path, entries: &[(&str, &str, &str)]| -> String {
+            let mut raw = Vec::new();
+            for &(mode, name, hex_oid) in entries {
+                raw.extend_from_slice(mode.as_bytes());
+                raw.push(b' ');
+                raw.extend_from_slice(name.as_bytes());
+                raw.push(0);
+                let oid = gix::ObjectId::from_hex(hex_oid.as_bytes()).unwrap();
+                raw.extend_from_slice(oid.as_bytes());
+            }
+            run_git_stdin(
+                dir,
+                &["hash-object", "-w", "-t", "tree", "--stdin", "--literally"],
+                &raw,
+            )
+        };
+        let build_binary_tree_bomb = |dir: &Path, levels: usize| -> (String, String) {
+            let blob_oid = run_git_stdin(dir, &["hash-object", "-w", "--stdin"], b"x\n");
+            let mut cur = write_raw_tree(dir, &[("100644", "f", &blob_oid)]);
+            for _ in 0..levels {
+                cur = write_raw_tree(dir, &[("40000", "a", &cur), ("40000", "b", &cur)]);
+            }
+            (cur, blob_oid)
+        };
+
+        // 1. R28 P0-1: Trailing malformed entry after Entry 1 bomb must fail CLOSED (not Ok(None)).
+        let r1 = temp.path().join("r28_p0_1_malformed_tree");
+        init_repo(&r1);
+        let (t27_r1, _) = build_binary_tree_bomb(&r1, 27);
+        let mut malformed_raw = Vec::new();
+        malformed_raw.extend_from_slice(b"40000 bomb\0");
+        malformed_raw.extend_from_slice(
+            gix::ObjectId::from_hex(t27_r1.as_bytes())
+                .unwrap()
+                .as_bytes(),
+        );
+        // Trailing truncated entry with no NUL/OID:
+        malformed_raw.extend_from_slice(b"100644 z");
+        let malformed_tree_hex = run_git_stdin(
+            &r1,
+            &["hash-object", "-w", "-t", "tree", "--stdin", "--literally"],
+            &malformed_raw,
+        );
+        let c_mal_hex = run_git(
+            &r1,
+            &["commit-tree", &malformed_tree_hex, "-m", "malformed"],
+        );
+        let c_mal_oid = gix::ObjectId::from_hex(c_mal_hex.as_bytes()).unwrap();
+        run_git(&r1, &["update-ref", "refs/heads/main", &c_mal_hex]);
+        let _ = std::fs::remove_file(r1.join(".git/index"));
+        let t1 = std::time::Instant::now();
+        let eng1 = crate::engine::GitEngine::open(Some(&r1)).expect("open malformed tree repo");
+        assert!(
+            matches!(eng1.load_status(&cancel), Err(TigError::Security(_))),
+            "R28 P0-1a: load_status must fail closed on tree bomb with trailing malformed entry"
+        );
+        assert!(
+            matches!(
+                eng1.compute_commit_diff(c_mal_oid),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-1b: compute_commit_diff must fail closed on tree bomb with trailing malformed entry"
+        );
+        assert!(
+            matches!(safe_git_command(&r1), Err(TigError::Security(_))),
+            "R28 P0-1c: safe_git_command must fail closed on tree bomb with trailing malformed entry"
+        );
+        assert!(
+            t1.elapsed() < std::time::Duration::from_secs(2),
+            "R28 P0-1 took {:?}",
+            t1.elapsed()
+        );
+
+        // 2. R28 P0-2: `compute_commit_diff` must use `for_each_to_obtain_tree_with_cache` and
+        //    never inflate `HEAD^{tree}` when `.git/index` is missing.
+        let r2 = temp.path().join("r28_p0_2_diff_head");
+        init_repo(&r2);
+        std::fs::write(r2.join("a.txt"), "hello world v2\n").unwrap();
+        run_git(&r2, &["add", "a.txt"]);
+        run_git(
+            &r2,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "second clean commit",
+            ],
+        );
+        let clean_c1_oid =
+            gix::ObjectId::from_hex(run_git(&r2, &["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let (t27_r2, b_r2) = build_binary_tree_bomb(&r2, 27);
+        let head_bomb_hex = run_git(&r2, &["commit-tree", &t27_r2, "-m", "head bomb"]);
+        let note_child_tree = write_raw_tree(
+            &r2,
+            &[("40000", "bomb", &t27_r2), ("100644", "note.txt", &b_r2)],
+        );
+        let wrap_parent_tree = write_raw_tree(&r2, &[("40000", "bomb", &t27_r2)]);
+        let wrap_parent_hex = run_git(&r2, &["commit-tree", &wrap_parent_tree, "-m", "wrap bomb"]);
+        let note_child_hex = run_git(
+            &r2,
+            &[
+                "commit-tree",
+                &note_child_tree,
+                "-p",
+                &wrap_parent_hex,
+                "-m",
+                "add note alongside unchanged bomb",
+            ],
+        );
+        let note_child_oid = gix::ObjectId::from_hex(note_child_hex.as_bytes()).unwrap();
+        // Point HEAD at T_27 and remove `.git/index`!
+        run_git(&r2, &["update-ref", "refs/heads/main", &head_bomb_hex]);
+        let _ = std::fs::remove_file(r2.join(".git/index"));
+        let t2 = std::time::Instant::now();
+        let eng2 = crate::engine::GitEngine::open(Some(&r2)).expect("open r2");
+        assert!(
+            eng2.compute_commit_diff(clean_c1_oid).is_ok(),
+            "R28 P0-2a: diffing clean commit must not inflate indexless HEAD tree bomb"
+        );
+        assert!(
+            eng2.compute_commit_diff(note_child_oid).is_ok(),
+            "R28 P0-2b: diffing commit with unchanged bomb must not inflate HEAD tree bomb"
+        );
+        assert!(
+            t2.elapsed() < std::time::Duration::from_secs(2),
+            "R28 P0-2 took {:?}",
+            t2.elapsed()
+        );
+
+        // 3. R28 P0-3: Blame non-repeated deep chain, commit-graph ancestor bomb, corrupt
+        //    commit-graph, direct `compute_blame_via_cli` ancestor/rename/merge bombs.
+        let r3 = temp.path().join("r28_p0_3_blame");
+        init_repo(&r3);
+        let r3_c0 = run_git(&r3, &["rev-parse", "HEAD"]);
+        let b_line1 = run_git_stdin(&r3, &["hash-object", "-w", "--stdin"], b"line 1\n");
+        let b_line2 = run_git_stdin(&r3, &["hash-object", "-w", "--stdin"], b"line 1\nline 2\n");
+        // 3a: Non-repeated 270-level deep chain (depth > 256, zero repeated tree OIDs!).
+        let long_dir = "d".repeat(120);
+        let mut chain_cur = write_raw_tree(&r3, &[("100644", "leaf.txt", &b_line1)]);
+        for idx in 0..270 {
+            let dirname = format!("{long_dir}_{idx:03}");
+            chain_cur = write_raw_tree(&r3, &[("40000", &dirname, &chain_cur)]);
+        }
+        let deep_tree = write_raw_tree(
+            &r3,
+            &[
+                ("40000", "deep", &chain_cur),
+                ("100644", "target_deep.txt", &b_line1),
+            ],
+        );
+        let c_deep_hex = run_git(
+            &r3,
+            &[
+                "commit-tree",
+                &deep_tree,
+                "-p",
+                &r3_c0,
+                "-m",
+                "non-repeated deep chain",
+            ],
+        );
+        let c_deep_oid = gix::ObjectId::from_hex(c_deep_hex.as_bytes()).unwrap();
+        let eng3 = crate::engine::GitEngine::open(Some(&r3)).expect("open r3");
+        let t3a = std::time::Instant::now();
+        assert!(
+            matches!(
+                crate::blame::compute_blame_cancellable(
+                    eng3.repository(),
+                    Some(&r3),
+                    c_deep_oid,
+                    "target_deep.txt",
+                    &cancel,
+                ),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-3a: blame must fail closed on non-repeated 270-level deep tree chain"
+        );
+        assert!(
+            t3a.elapsed() < std::time::Duration::from_secs(2),
+            "R28 P0-3a took {:?}",
+            t3a.elapsed()
+        );
+
+        // 3b & 3c: Ancestor bomb + commit-graph + corrupt commit-graph + direct CLI + rename + merge.
+        let (t27_r3, _) = build_binary_tree_bomb(&r3, 27);
+        let t_c1 = write_raw_tree(
+            &r3,
+            &[("40000", "bomb", &t27_r3), ("100644", "old.txt", &b_line1)],
+        );
+        let c1_hex = run_git(
+            &r3,
+            &[
+                "commit-tree",
+                &t_c1,
+                "-p",
+                &r3_c0,
+                "-m",
+                "c1 adds bomb + old.txt",
+            ],
+        );
+        let t_c2 = write_raw_tree(
+            &r3,
+            &[("40000", "bomb", &t27_r3), ("100644", "old.txt", &b_line2)],
+        );
+        let c2_hex = run_git(
+            &r3,
+            &[
+                "commit-tree",
+                &t_c2,
+                "-p",
+                &c1_hex,
+                "-m",
+                "c2 edits old.txt (bomb unchanged)",
+            ],
+        );
+        let c2_oid = gix::ObjectId::from_hex(c2_hex.as_bytes()).unwrap();
+        let t_c2_ren = write_raw_tree(
+            &r3,
+            &[("40000", "bomb", &t27_r3), ("100644", "new.txt", &b_line2)],
+        );
+        let c2_ren_hex = run_git(
+            &r3,
+            &[
+                "commit-tree",
+                &t_c2_ren,
+                "-p",
+                &c1_hex,
+                "-m",
+                "c2 renames old.txt -> new.txt",
+            ],
+        );
+        let c2_ren_oid = gix::ObjectId::from_hex(c2_ren_hex.as_bytes()).unwrap();
+        // Merge commit: parent 1 has old.txt (modified), parent 2 lacks old.txt and has bomb.
+        let merge_left_tree = write_raw_tree(&r3, &[("100644", "old.txt", &b_line1)]);
+        let p1_hex = run_git(
+            &r3,
+            &["commit-tree", &merge_left_tree, "-p", &r3_c0, "-m", "p1"],
+        );
+        let merge_right_tree = write_raw_tree(&r3, &[("40000", "bomb", &t27_r3)]);
+        let p2_hex = run_git(
+            &r3,
+            &["commit-tree", &merge_right_tree, "-p", &r3_c0, "-m", "p2"],
+        );
+        let t_merge = write_raw_tree(&r3, &[("100644", "old.txt", &b_line2)]);
+        let c_merge_hex = run_git(
+            &r3,
+            &[
+                "commit-tree",
+                &t_merge,
+                "-p",
+                &p1_hex,
+                "-p",
+                &p2_hex,
+                "-m",
+                "merge",
+            ],
+        );
+        let c_merge_oid = gix::ObjectId::from_hex(c_merge_hex.as_bytes()).unwrap();
+
+        // Write a real commit-graph covering all these commits!
+        run_git(&r3, &["update-ref", "refs/heads/cg_c2", &c2_hex]);
+        run_git(&r3, &["update-ref", "refs/heads/cg_ren", &c2_ren_hex]);
+        run_git(&r3, &["update-ref", "refs/heads/cg_merge", &c_merge_hex]);
+        run_git(&r3, &["commit-graph", "write", "--reachable"]);
+        let eng3_cg = crate::engine::GitEngine::open(Some(&r3)).expect("open r3 with cg");
+        let t3b = std::time::Instant::now();
+        assert!(
+            matches!(
+                crate::blame::compute_blame_cancellable(
+                    eng3_cg.repository(),
+                    Some(&r3),
+                    c2_oid,
+                    "old.txt",
+                    &cancel,
+                ),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-3b: blame with commit-graph must catch ancestor tree bomb"
+        );
+        // Corrupt commit-graph (7 bytes) must NOT silently bypass into unguarded CLI!
+        let cg_path = r3.join(".git/objects/info/commit-graph");
+        let _ = std::fs::remove_file(&cg_path);
+        std::fs::write(&cg_path, b"CGPH\x00\x00\x00").unwrap();
+        let eng3_bad_cg = crate::engine::GitEngine::open(Some(&r3)).expect("open r3 bad cg");
+        assert!(
+            matches!(
+                crate::blame::compute_blame_cancellable(
+                    eng3_bad_cg.repository(),
+                    Some(&r3),
+                    c2_oid,
+                    "old.txt",
+                    &cancel,
+                ),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-3c1: corrupt commit-graph must stay guarded and catch ancestor bomb"
+        );
+        // Direct public `compute_blame_via_cli` on ancestor bomb, rename chain, and merge parent 2:
+        assert!(
+            matches!(
+                crate::blame::compute_blame_via_cli(Some(&r3), Some(c2_oid), "old.txt"),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-3c2: direct compute_blame_via_cli must catch ancestor bomb"
+        );
+        assert!(
+            matches!(
+                crate::blame::compute_blame_via_cli(Some(&r3), Some(c2_ren_oid), "new.txt"),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-3c3: direct compute_blame_via_cli must follow rename and catch ancestor bomb"
+        );
+        assert!(
+            matches!(
+                crate::blame::compute_blame_via_cli(Some(&r3), Some(c_merge_oid), "old.txt"),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-3c4: direct compute_blame_via_cli must catch merge second-parent bomb"
+        );
+        assert!(
+            t3b.elapsed() < std::time::Duration::from_secs(4),
+            "R28 P0-3b-c took {:?}",
+            t3b.elapsed()
+        );
+
+        // 4. R28 P0-4: 15-level binary DAG over 2,000-blob leaf (32,768 tree visits < 65,536,
+        //    65.5M expanded blobs > 2M cap) in HEAD AND in sparse-index `040000`.
+        let r4 = temp.path().join("r28_p0_4_blob_leaf_bomb");
+        init_repo(&r4);
+        let leaf_blob = run_git_stdin(&r4, &["hash-object", "-w", "--stdin"], b"z\n");
+        let leaf_names: Vec<String> = (0..2_000).map(|i| format!("b_{i:04}")).collect();
+        let leaf_entries: Vec<(&str, &str, &str)> = leaf_names
+            .iter()
+            .map(|n| ("100644", n.as_str(), leaf_blob.as_str()))
+            .collect();
+        let mut t15 = write_raw_tree(&r4, &leaf_entries);
+        for _ in 0..15 {
+            t15 = write_raw_tree(&r4, &[("40000", "a", &t15), ("40000", "b", &t15)]);
+        }
+        let c_t15 = run_git(
+            &r4,
+            &["commit-tree", &t15, "-m", "15-level 2000-blob leaf bomb"],
+        );
+        let r4_clean_head = run_git(&r4, &["rev-parse", "HEAD"]);
+        run_git(&r4, &["update-ref", "refs/heads/main", &c_t15]);
+        let t4 = std::time::Instant::now();
+        assert!(
+            matches!(safe_git_command(&r4), Err(TigError::Security(_))),
+            "R28 P0-4a: safe_git_command must reject 15-level + 2k-blob bomb in HEAD"
+        );
+        assert!(
+            matches!(
+                crate::status::compute_status_section_diff_cancellable(
+                    &r4,
+                    crate::status::StatusSection::Staged,
+                    &[],
+                    &cancel,
+                ),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-4b: compute_status_section_diff(Staged) must reject HEAD blob-leaf bomb"
+        );
+        // Restore clean HEAD, put T_15 into a sparse-index `040000` entry!
+        run_git(&r4, &["update-ref", "refs/heads/main", &r4_clean_head]);
+        run_git(
+            &r4,
+            &["sparse-checkout", "init", "--cone", "--sparse-index"],
+        );
+        run_git(
+            &r4,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("040000,{t15},sdir"),
+            ],
+        );
+        assert!(
+            matches!(safe_git_command(&r4), Err(TigError::Security(_))),
+            "R28 P0-4c: safe_git_command must reject sparse-index 040000 blob-leaf bomb"
+        );
+        let eng4 = crate::engine::GitEngine::open(Some(&r4)).expect("open r4 sparse");
+        assert!(
+            matches!(eng4.load_status(&cancel), Err(TigError::Security(_))),
+            "R28 P0-4d: load_status must reject sparse-index 040000 blob-leaf bomb"
+        );
+        assert!(
+            matches!(
+                crate::grep::run_git_grep("hello", Some(&r4)),
+                Err(TigError::Security(_))
+            ),
+            "R28 P0-4e: run_git_grep must reject sparse-index 040000 blob-leaf bomb"
+        );
+        assert!(
+            t4.elapsed() < std::time::Duration::from_secs(4),
+            "R28 P0-4 took {:?}",
+            t4.elapsed()
+        );
+
+        // 5. R28 P0-5: `tree.rs` `.into_tree()` must return Err (never panic) when `40000` points
+        //    at a blob OID.
+        let r5 = temp.path().join("r28_p0_5_type_mismatch");
+        init_repo(&r5);
+        let b5 = run_git_stdin(&r5, &["hash-object", "-w", "--stdin"], b"not a tree\n");
+        let bad_tree = write_raw_tree(&r5, &[("40000", "sub", &b5)]);
+        let c5_hex = run_git(&r5, &["commit-tree", &bad_tree, "-m", "40000 blob"]);
+        let c5_oid = gix::ObjectId::from_hex(c5_hex.as_bytes()).unwrap();
+        let eng5 = crate::engine::GitEngine::open(Some(&r5)).expect("open r5");
+        assert!(
+            matches!(
+                crate::tree::read_tree_at_path(eng5.repository(), c5_oid, "sub"),
+                Err(TigError::Git(_))
+            ),
+            "R28 P0-5: read_tree_at_path must return Err (never panic) on 40000->blob mismatch"
+        );
+
+        // 6. R28 P0-6 & P1-1: `diff.renameLimit=0` / `status.renameLimit=0` / `checkout.workers=64`
+        //    must be overridden in both `gix` and `safe_git_command`.
+        let r6 = temp.path().join("r28_p0_6_rename_limit");
+        init_repo(&r6);
+        let mut cfg6 = std::fs::read_to_string(r6.join(".git/config")).unwrap();
+        cfg6.push_str(
+            "\n[diff]\n\trenameLimit = 0\n[status]\n\trenameLimit = 0\n[merge]\n\trenameLimit = 0\n[checkout]\n\tworkers = 64\n",
+        );
+        std::fs::write(r6.join(".git/config"), cfg6).unwrap();
+        let (gix_r6, _) = crate::discovery::discover_repository(Some(&r6)).expect("discover r6");
+        assert_eq!(
+            gix_r6.config_snapshot().integer("diff.renameLimit"),
+            Some(1000),
+            "R28 P0-6a: gix must override untrusted diff.renameLimit=0 to 1000"
+        );
+        assert_eq!(
+            gix_r6.config_snapshot().integer("status.renameLimit"),
+            Some(1000),
+            "R28 P0-6b: gix must override untrusted status.renameLimit=0 to 1000"
+        );
+        let plan6 = build_repo_config_sanitization(&r6).expect("sanitization r6");
+        for (k, v) in [
+            ("diff.renameLimit", "1000"),
+            ("status.renameLimit", "1000"),
+            ("merge.renameLimit", "1000"),
+            ("checkout.workers", "1"),
+        ] {
+            assert!(
+                plan6
+                    .env_config_pairs
+                    .iter()
+                    .any(|(ek, ev)| ek == k && ev == v),
+                "R28 P0-6/P1-1: expected {k}={v} in GIT_CONFIG_COUNT overrides"
+            );
+        }
+
+        // 7. R28 P0-7 & P2-1: `.git/modules/sub/refs/` self-referential symlink cycle BFS must
+        //    deduplicate in O(N) without queue OOM, and `format_relative_date` must not overflow.
+        let r7 = temp.path().join("r28_p0_7_modules_bfs");
+        init_repo(&r7);
+        let sub_mod = r7.join(".git/modules/sub");
+        std::fs::create_dir_all(sub_mod.join("objects")).unwrap();
+        std::fs::create_dir_all(sub_mod.join("refs/heads")).unwrap();
+        std::fs::create_dir_all(sub_mod.join("logs")).unwrap();
+        std::fs::write(sub_mod.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            sub_mod.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        for i in 0..256 {
+            std::os::unix::fs::symlink(".", sub_mod.join("refs").join(format!("s{i:03}"))).unwrap();
+            std::os::unix::fs::symlink(".", r7.join(".git/modules").join(format!("m{i:03}")))
+                .unwrap();
+        }
+        let t7 = std::time::Instant::now();
+        assert!(
+            verify_modules_dir_nonblocking(&r7.join(".git"), &r7.join(".git")).is_ok(),
+            "R28 P0-7a: verify_modules_dir_nonblocking must deduplicate symlink cycles cleanly"
+        );
+        assert!(
+            build_repo_config_sanitization(&r7).is_ok(),
+            "R28 P0-7b: build_repo_config_sanitization must deduplicate modules symlink cycles cleanly"
+        );
+        assert!(
+            t7.elapsed() < std::time::Duration::from_secs(2),
+            "R28 P0-7 took {:?}",
+            t7.elapsed()
+        );
+        // P2-1 saturating_sub check:
+        let _ = crate::types::format_relative_date(i64::MIN + 1, 100);
     }
 }

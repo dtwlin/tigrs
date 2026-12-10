@@ -96,7 +96,7 @@ impl CommitSummary {
 /// changes entries in the main view) that are not backed by a [`CommitSummary`].
 #[must_use]
 pub fn format_relative_date(time_secs: i64, now_secs: i64) -> String {
-    let diff = now_secs - time_secs;
+    let diff = now_secs.saturating_sub(time_secs);
     if diff < 0 {
         return "in the future".to_string();
     }

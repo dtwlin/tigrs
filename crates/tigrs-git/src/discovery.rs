@@ -65,6 +65,9 @@ fn guard_related_repository(
                 "core.useReplaceRefs=false",
                 "gitoxide.objects.allocLimit=134217728",
                 "index.threads=1",
+                "diff.renameLimit=1000",
+                "status.renameLimit=1000",
+                "merge.renameLimit=1000",
             ]),
     ))
 }
@@ -85,6 +88,9 @@ fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> 
             "core.useReplaceRefs=false",
             "gitoxide.objects.allocLimit=134217728",
             "index.threads=1",
+            "diff.renameLimit=1000",
+            "status.renameLimit=1000",
+            "merge.renameLimit=1000",
         ])
         .configure_related_repository(guard_related_repository)
 }
@@ -100,6 +106,9 @@ pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
             "core.useReplaceRefs=false",
             "gitoxide.objects.allocLimit=134217728",
             "index.threads=1",
+            "diff.renameLimit=1000",
+            "status.renameLimit=1000",
+            "merge.renameLimit=1000",
         ])
         .configure_related_repository(guard_related_repository)
 }

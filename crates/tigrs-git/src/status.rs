@@ -212,6 +212,9 @@ pub fn scan_status(
         crate::path_security::verify_git_index_and_shared_indexes_nonblocking(repo.git_dir())?;
         let idx = repo.open_index().ok();
         crate::path_security::verify_worktree_status_files_nonblocking(work_dir, idx.as_ref())?;
+        if let Some(ref i) = idx {
+            crate::path_security::verify_index_sparse_trees_bounded_in_repo(repo, i, None, cancel)?;
+        }
         if let Some(cid) = head_commit
             && let Ok(head_commit_obj) = repo.find_commit(cid)
             && let Ok(tid) = head_commit_obj.tree_id()
@@ -238,6 +241,11 @@ pub fn scan_status(
                     work_dir,
                     idx.as_ref(),
                 )?;
+                if let Some(ref i) = idx {
+                    crate::path_security::verify_index_sparse_trees_bounded_in_repo(
+                        repo, i, None, cancel,
+                    )?;
+                }
                 let fallback_head_tree = head_commit
                     .and_then(|cid| repo.find_commit(cid).ok())
                     .and_then(|c| c.tree_id().ok())
@@ -401,6 +409,12 @@ pub(crate) fn scan_status_gix(
     // Validate `HEAD` loose commit/tree, `.gitmodules`, and every `160000` gitlink's nested `.git`
     // non-blockingly BEFORE `gix::Repository::status` runs.
     crate::path_security::verify_status_prerequisites_nonblocking(repo, &index, &obj_dirs)?;
+    crate::path_security::verify_index_sparse_trees_bounded_in_repo(
+        repo,
+        &index,
+        Some(&obj_dirs),
+        cancel,
+    )?;
     let head_tree_id: Option<ObjectId> = repo.head_tree_id_or_empty().ok().map(Into::into);
 
     // Fast path: when `.git/index` carries a valid root `TREE` (`cache-tree`) extension whose

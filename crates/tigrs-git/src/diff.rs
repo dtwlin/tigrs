@@ -760,6 +760,24 @@ pub fn compute_commit_diff_cancellable(
         .changes()
         .map_err(|e| TigError::Git(format!("Failed to initialize tree diff: {e}")))?;
 
+    // Explicit `IdMapping`-only rewrite resource cache backed by an empty index so
+    // `for_each_to_obtain_tree_with_cache` never invokes `repo.diff_resource_cache()` ->
+    // `index_or_load_from_head_or_empty()` (which would otherwise open an unvalidated
+    // `.git/index` or inflate an unvalidated `HEAD^{tree}` DAG bomb on bare/indexless repos).
+    let rewrite_attr_stack = repo
+        .attributes_only(
+            &empty_index,
+            gix::worktree::stack::state::attributes::Source::IdMapping,
+        )
+        .map_err(|e| TigError::Git(format!("Failed to build rewrite attribute stack: {e}")))?;
+    let mut rewrite_cache = gix::diff::resource_cache(
+        repo,
+        gix::diff::blob::pipeline::Mode::ToGit,
+        rewrite_attr_stack.detach(),
+        gix::diff::blob::pipeline::WorktreeRoots::default(),
+    )
+    .map_err(|e| TigError::Git(format!("Failed to create rewrite diff resource cache: {e}")))?;
+
     // Built once: it holds the gitattributes stack and a cache of compiled
     // driver regexes, both far too expensive to rebuild per file.
     let mut drivers = DriverResolver::try_new(repo)?;
@@ -770,124 +788,110 @@ pub fn compute_commit_diff_cancellable(
     let mut cancelled = false;
     let mut security_err: Option<TigError> = None;
 
-    let walk_res = old_changes.for_each_to_obtain_tree(&new_tree, |change| {
-        if cancel.is_cancelled() {
-            cancelled = true;
-            return Ok(std::ops::ControlFlow::Break(()));
-        }
-        // Ignore directory tree entries; process blobs, symlinks, and submodule commits (0o160000).
-        if change.entry_mode().is_tree() {
-            return Ok(std::ops::ControlFlow::Continue(()));
-        }
+    let walk_res =
+        old_changes.for_each_to_obtain_tree_with_cache(&new_tree, &mut rewrite_cache, |change| {
+            if cancel.is_cancelled() {
+                cancelled = true;
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+            // Ignore directory tree entries; process blobs, symlinks, and submodule commits (0o160000).
+            if change.entry_mode().is_tree() {
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
 
-        let loc_bytes: &[u8] = change.location().as_ref();
-        let path = strip_control_chars(&change.location().to_str_lossy()).into_owned();
-        let raw_path =
-            (loc_bytes != path.as_bytes()).then(|| loc_bytes.to_vec().into_boxed_slice());
-        let (status, raw_old_path, old_id, new_id, old_mode, new_mode) = match change {
-            gix::object::tree::diff::Change::Addition { entry_mode, id, .. } => (
-                FileChangeStatus::Added,
-                None,
-                None,
-                Some(id.detach()),
-                None,
-                Some(u32::from(entry_mode.value())),
-            ),
-            gix::object::tree::diff::Change::Deletion { entry_mode, id, .. } => (
-                FileChangeStatus::Deleted,
-                None,
-                Some(id.detach()),
-                None,
-                Some(u32::from(entry_mode.value())),
-                None,
-            ),
-            gix::object::tree::diff::Change::Modification {
-                previous_entry_mode,
-                previous_id,
-                entry_mode,
-                id,
-                ..
-            } => {
-                let st = if (previous_entry_mode.value() & 0o170_000)
-                    == (entry_mode.value() & 0o170_000)
-                {
-                    FileChangeStatus::Modified
-                } else {
-                    FileChangeStatus::TypeChanged
-                };
-                (
-                    st,
+            let loc_bytes: &[u8] = change.location().as_ref();
+            let path = strip_control_chars(&change.location().to_str_lossy()).into_owned();
+            let raw_path =
+                (loc_bytes != path.as_bytes()).then(|| loc_bytes.to_vec().into_boxed_slice());
+            let (status, raw_old_path, old_id, new_id, old_mode, new_mode) = match change {
+                gix::object::tree::diff::Change::Addition { entry_mode, id, .. } => (
+                    FileChangeStatus::Added,
                     None,
-                    Some(previous_id.detach()),
+                    None,
                     Some(id.detach()),
-                    Some(u32::from(previous_entry_mode.value())),
+                    None,
                     Some(u32::from(entry_mode.value())),
-                )
-            }
-            gix::object::tree::diff::Change::Rewrite {
-                source_location,
-                source_entry_mode,
-                source_id,
-                entry_mode,
-                id,
-                copy,
-                similarity,
-                ..
-            } => {
-                let pct = similarity.map_or(100, |s| u32::from(s.percentage()));
-                let src_bytes: &[u8] = source_location.as_ref();
-                let clean_source_path =
-                    strip_control_chars(&source_location.to_str_lossy()).into_owned();
-                let raw_src = (src_bytes != clean_source_path.as_bytes())
-                    .then(|| src_bytes.to_vec().into_boxed_slice());
-                let st = if copy {
-                    FileChangeStatus::Copied {
-                        source_path: clean_source_path,
-                        similarity_pct: pct,
-                    }
-                } else {
-                    FileChangeStatus::Renamed {
-                        source_path: clean_source_path,
-                        similarity_pct: pct,
-                    }
-                };
-                (
-                    st,
-                    raw_src,
-                    Some(source_id.detach()),
+                ),
+                gix::object::tree::diff::Change::Deletion { entry_mode, id, .. } => (
+                    FileChangeStatus::Deleted,
+                    None,
                     Some(id.detach()),
-                    Some(u32::from(source_entry_mode.value())),
+                    None,
                     Some(u32::from(entry_mode.value())),
-                )
-            }
-        };
+                    None,
+                ),
+                gix::object::tree::diff::Change::Modification {
+                    previous_entry_mode,
+                    previous_id,
+                    entry_mode,
+                    id,
+                    ..
+                } => {
+                    let st = if (previous_entry_mode.value() & 0o170_000)
+                        == (entry_mode.value() & 0o170_000)
+                    {
+                        FileChangeStatus::Modified
+                    } else {
+                        FileChangeStatus::TypeChanged
+                    };
+                    (
+                        st,
+                        None,
+                        Some(previous_id.detach()),
+                        Some(id.detach()),
+                        Some(u32::from(previous_entry_mode.value())),
+                        Some(u32::from(entry_mode.value())),
+                    )
+                }
+                gix::object::tree::diff::Change::Rewrite {
+                    source_location,
+                    source_entry_mode,
+                    source_id,
+                    entry_mode,
+                    id,
+                    copy,
+                    similarity,
+                    ..
+                } => {
+                    let pct = similarity.map_or(100, |s| u32::from(s.percentage()));
+                    let src_bytes: &[u8] = source_location.as_ref();
+                    let clean_source_path =
+                        strip_control_chars(&source_location.to_str_lossy()).into_owned();
+                    let raw_src = (src_bytes != clean_source_path.as_bytes())
+                        .then(|| src_bytes.to_vec().into_boxed_slice());
+                    let st = if copy {
+                        FileChangeStatus::Copied {
+                            source_path: clean_source_path,
+                            similarity_pct: pct,
+                        }
+                    } else {
+                        FileChangeStatus::Renamed {
+                            source_path: clean_source_path,
+                            similarity_pct: pct,
+                        }
+                    };
+                    (
+                        st,
+                        raw_src,
+                        Some(source_id.detach()),
+                        Some(id.detach()),
+                        Some(u32::from(source_entry_mode.value())),
+                        Some(u32::from(entry_mode.value())),
+                    )
+                }
+            };
 
-        let src_loc_bytes: Option<&[u8]> = match change {
-            gix::object::tree::diff::Change::Rewrite {
-                source_location, ..
-            } => Some(source_location.as_ref()),
-            _ => None,
-        };
-        let mut use_primary_cache = true;
-        if let Some(wd) = work_dir {
-            match crate::path_security::verify_worktree_gitattributes_for_path_cached(
-                wd,
-                loc_bytes,
-                &mut checked_attr_dirs,
-            ) {
-                Ok(crate::path_security::WorktreeAttrSafety::SafeForWorktree) => {}
-                Ok(crate::path_security::WorktreeAttrSafety::UseIdMappingOnly) => {
-                    use_primary_cache = false;
-                }
-                Err(err) => {
-                    security_err = Some(err);
-                    return Ok(std::ops::ControlFlow::Break(()));
-                }
-            }
-            if let Some(src_bytes) = src_loc_bytes {
+            let src_loc_bytes: Option<&[u8]> = match change {
+                gix::object::tree::diff::Change::Rewrite {
+                    source_location, ..
+                } => Some(source_location.as_ref()),
+                _ => None,
+            };
+            let mut use_primary_cache = true;
+            if let Some(wd) = work_dir {
                 match crate::path_security::verify_worktree_gitattributes_for_path_cached(
                     wd,
-                    src_bytes,
+                    loc_bytes,
                     &mut checked_attr_dirs,
                 ) {
                     Ok(crate::path_security::WorktreeAttrSafety::SafeForWorktree) => {}
@@ -899,339 +903,357 @@ pub fn compute_commit_diff_cancellable(
                         return Ok(std::ops::ControlFlow::Break(()));
                     }
                 }
-            }
-        }
-
-        let is_generated = match drivers.try_is_linguist_generated_bytes(loc_bytes) {
-            Ok(v) => v,
-            Err(err) => {
-                security_err = Some(err);
-                return Ok(std::ops::ControlFlow::Break(()));
-            }
-        };
-        let mut hunks = Vec::new();
-        let mut additions = 0;
-        let mut deletions = 0;
-        let mut is_binary = false;
-        // Populated only when the entry type changed, so the delete/add
-        // pair can be synthesized from the original blob contents.
-        let mut type_change_buffers: Option<(Vec<u8>, Vec<u8>)> = None;
-
-        let is_type_change = match (old_mode, new_mode) {
-            (Some(o), Some(n)) => (o & 0o170_000) != (n & 0o170_000),
-            _ => false,
-        };
-        let old_is_sub = old_mode == Some(0o160_000);
-        let new_is_sub = new_mode == Some(0o160_000);
-
-        if is_type_change && (old_is_sub || new_is_sub) {
-            let (del_is_binary, del_hunks, del_count) = if old_is_sub {
-                if let Some(oid) = old_id {
-                    (false, vec![submodule_single_side_hunk(oid, false)], 1)
-                } else {
-                    (false, Vec::new(), 0)
-                }
-            } else {
-                whole_blob_hunks_checked(repo, old_id, false)
-            };
-
-            let (add_is_binary, add_hunks, add_count) = if new_is_sub {
-                if let Some(oid) = new_id {
-                    (false, vec![submodule_single_side_hunk(oid, true)], 1)
-                } else {
-                    (false, Vec::new(), 0)
-                }
-            } else {
-                whole_blob_hunks_checked(repo, new_id, true)
-            };
-
-            total_deletions += del_count;
-            total_insertions += add_count;
-
-            files.push(FileDiff {
-                path: path.clone(),
-                raw_path: raw_path.clone(),
-                raw_old_path: None,
-                status: FileChangeStatus::Deleted,
-                old_id,
-                new_id: None,
-                old_mode,
-                new_mode: None,
-                is_binary: del_is_binary,
-                is_generated,
-                additions: 0,
-                deletions: del_count,
-                hunks: del_hunks,
-            });
-            files.push(FileDiff {
-                path,
-                raw_path,
-                raw_old_path: None,
-                status: FileChangeStatus::Added,
-                old_id: None,
-                new_id,
-                old_mode: None,
-                new_mode,
-                is_binary: add_is_binary,
-                is_generated,
-                additions: add_count,
-                deletions: 0,
-                hunks: add_hunks,
-            });
-
-            cache.clear_resource_cache_keep_allocation();
-            if let Some(ref mut id_cache) = id_only_cache {
-                id_cache.clear_resource_cache_keep_allocation();
-            }
-            return Ok(std::ops::ControlFlow::Continue(()));
-        }
-
-        if old_is_sub || new_is_sub {
-            let mut sub_lines = Vec::new();
-            if let (true, Some(oid)) = (old_is_sub, old_id) {
-                sub_lines.push(HunkLine {
-                    kind: DiffLineKind::Remove,
-                    content: format!("Subproject commit {oid}"),
-                    no_newline_at_eof: false,
-                });
-                deletions += 1;
-            }
-            if let (true, Some(oid)) = (new_is_sub, new_id) {
-                sub_lines.push(HunkLine {
-                    kind: DiffLineKind::Add,
-                    content: format!("Subproject commit {oid}"),
-                    no_newline_at_eof: false,
-                });
-                additions += 1;
-            }
-            hunks.push(DiffHunk {
-                old_start: u32::from(old_is_sub),
-                old_len: u32::from(old_is_sub),
-                new_start: u32::from(new_is_sub),
-                new_len: u32::from(new_is_sub),
-                func_context: None,
-                lines: sub_lines,
-                raw_lines: Vec::new(),
-            });
-        } else if old_id.is_some() && old_id == new_id && !is_type_change {
-            // Pure mode change (e.g. chmod +x) or 100% rename/copy: blob contents are identical,
-            // so skip size probing/inflation and never emit a false "Binary files ... differ".
-        } else if blob_header_exceeds_limit(repo, old_id, MAX_DIFF_BLOB_BYTES)
-            || blob_header_exceeds_limit(repo, new_id, MAX_DIFF_BLOB_BYTES)
-        {
-            is_binary = true;
-        } else {
-            let active_cache: Option<&mut gix::diff::blob::Platform> = if use_primary_cache {
-                Some(&mut cache)
-            } else {
-                if id_only_cache.is_none()
-                    && let Ok(id_stack) = repo.attributes_only(
-                        &empty_index,
-                        gix::worktree::stack::state::attributes::Source::IdMapping,
-                    )
-                    && let Ok(c) = gix::diff::resource_cache(
-                        repo,
-                        gix::diff::blob::pipeline::Mode::ToGit,
-                        id_stack.detach(),
-                        gix::diff::blob::pipeline::WorktreeRoots::default(),
-                    )
-                {
-                    id_only_cache = Some(c);
-                }
-                id_only_cache.as_mut()
-            };
-            if let Some(active_cache) = active_cache
-                && let Ok(diff_platform) = change.diff(active_cache)
-            {
-                diff_platform
-                    .resource_cache
-                    .options
-                    .skip_internal_diff_if_external_is_configured = false;
-                if let Ok(prep) = diff_platform.resource_cache.prepare_diff() {
-                    match prep.operation {
-                        Operation::InternalDiff { algorithm, .. } => {
-                            // Git only prints `\ No newline at end of file` for
-                            // the final line of a side, so the collector needs
-                            // both the line count and the terminator state of
-                            // each blob to place the marker correctly.
-                            let old_buf = prep.old.data.as_slice().unwrap_or_default();
-                            let new_buf = prep.new.data.as_slice().unwrap_or_default();
-
-                            if old_buf.len() > MAX_DIFF_BLOB_BYTES
-                                || new_buf.len() > MAX_DIFF_BLOB_BYTES
-                            {
-                                is_binary = true;
-                            } else {
-                                // A symlink/file swap needs both blobs verbatim so
-                                // the delete/add pair can be rebuilt below.
-                                if is_type_change {
-                                    type_change_buffers =
-                                        Some((old_buf.to_vec(), new_buf.to_vec()));
-                                }
-
-                                if old_buf.is_empty() {
-                                    let (h, a) = whole_file_hunk(new_buf, true);
-                                    hunks = h;
-                                    additions = a;
-                                } else if new_buf.is_empty() {
-                                    let (h, d) = whole_file_hunk(old_buf, false);
-                                    hunks = h;
-                                    deletions = d;
-                                } else {
-                                    let old_lines = split_lines(old_buf);
-                                    let new_lines = split_lines(new_buf);
-                                    let old_tokens = split_lines_inclusive(old_buf);
-                                    let new_tokens = split_lines_inclusive(new_buf);
-
-                                    // Tokenize here rather than using `prep.interned_input()`:
-                                    // `gix`'s line tokenizer strips a trailing `\r` along with
-                                    // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
-                                    // token and a pure LF->CRLF conversion produces no hunks at
-                                    // all. Git treats `\r` as ordinary content, so the lines
-                                    // must differ. Furthermore, keeping the trailing `\n` on
-                                    // each token ensures that an EOF line without a trailing
-                                    // newline (`"foo"`) does not intern to the same token as a
-                                    // newline-terminated line (`"foo\n"`).
-                                    let mut input: InternedInput<&[u8]> = InternedInput::default();
-                                    input.update_before(old_tokens.iter().copied());
-                                    input.update_after(new_tokens.iter().copied());
-
-                                    let diff = gix::diff::blob::diff_with_slider_heuristics(
-                                        algorithm, &input,
-                                    );
-                                    let matcher = match drivers.try_matcher_for_bytes(loc_bytes) {
-                                        Ok(m) => m,
-                                        Err(err) => {
-                                            security_err = Some(err);
-                                            active_cache.clear_resource_cache_keep_allocation();
-                                            return Ok(std::ops::ControlFlow::Break(()));
-                                        }
-                                    };
-                                    let collector = HunkCollector {
-                                        hunks: Vec::new(),
-                                        additions: 0,
-                                        deletions: 0,
-                                        old_total_lines: count_lines(old_buf),
-                                        new_total_lines: count_lines(new_buf),
-                                        old_no_newline: lacks_trailing_newline(old_buf),
-                                        new_no_newline: lacks_trailing_newline(new_buf),
-                                        old_lines,
-                                        new_lines,
-                                        matcher,
-                                        last_func_scan: None,
-                                        cancel,
-                                    };
-                                    let unified = gix::diff::blob::UnifiedDiff::new(
-                                        &diff,
-                                        &input,
-                                        collector,
-                                        ContextSize::symmetrical(3),
-                                    );
-
-                                    match unified.consume() {
-                                        Ok((h, a, d)) => {
-                                            hunks = h;
-                                            additions = a;
-                                            deletions = d;
-                                        }
-                                        Err(err)
-                                            if err.kind() == std::io::ErrorKind::Interrupted
-                                                || cancel.is_cancelled() =>
-                                        {
-                                            cancelled = true;
-                                            active_cache.clear_resource_cache_keep_allocation();
-                                            return Ok(std::ops::ControlFlow::Break(()));
-                                        }
-                                        Err(_) => {}
-                                    }
-                                }
-                            }
+                if let Some(src_bytes) = src_loc_bytes {
+                    match crate::path_security::verify_worktree_gitattributes_for_path_cached(
+                        wd,
+                        src_bytes,
+                        &mut checked_attr_dirs,
+                    ) {
+                        Ok(crate::path_security::WorktreeAttrSafety::SafeForWorktree) => {}
+                        Ok(crate::path_security::WorktreeAttrSafety::UseIdMappingOnly) => {
+                            use_primary_cache = false;
                         }
-                        Operation::SourceOrDestinationIsBinary => {
-                            is_binary = true;
+                        Err(err) => {
+                            security_err = Some(err);
+                            return Ok(std::ops::ControlFlow::Break(()));
                         }
-                        Operation::ExternalCommand { .. } | Operation::NeitherExists => {}
                     }
                 }
             }
-        }
 
-        total_insertions += additions;
-        total_deletions += deletions;
+            let is_generated = match drivers.try_is_linguist_generated_bytes(loc_bytes) {
+                Ok(v) => v,
+                Err(err) => {
+                    security_err = Some(err);
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+            };
+            let mut hunks = Vec::new();
+            let mut additions = 0;
+            let mut deletions = 0;
+            let mut is_binary = false;
+            // Populated only when the entry type changed, so the delete/add
+            // pair can be synthesized from the original blob contents.
+            let mut type_change_buffers: Option<(Vec<u8>, Vec<u8>)> = None;
 
-        // Git never renders a symlink/regular-file swap as a single
-        // modification. It emits a deletion of the old object followed by
-        // an addition of the new one, because the two blobs are not
-        // meaningfully comparable line-by-line.
-        if is_type_change && let Some((old_content, new_content)) = type_change_buffers.take() {
-            let (del_hunks, del_count) = whole_file_hunk(&old_content, false);
-            let (add_hunks, add_count) = whole_file_hunk(&new_content, true);
+            let is_type_change = match (old_mode, new_mode) {
+                (Some(o), Some(n)) => (o & 0o170_000) != (n & 0o170_000),
+                _ => false,
+            };
+            let old_is_sub = old_mode == Some(0o160_000);
+            let new_is_sub = new_mode == Some(0o160_000);
 
-            // Replace the single modification's counts with the
-            // delete-plus-add totals the split representation implies.
-            total_insertions = total_insertions - additions + add_count;
-            total_deletions = total_deletions - deletions + del_count;
+            if is_type_change && (old_is_sub || new_is_sub) {
+                let (del_is_binary, del_hunks, del_count) = if old_is_sub {
+                    if let Some(oid) = old_id {
+                        (false, vec![submodule_single_side_hunk(oid, false)], 1)
+                    } else {
+                        (false, Vec::new(), 0)
+                    }
+                } else {
+                    whole_blob_hunks_checked(repo, old_id, false)
+                };
 
-            files.push(FileDiff {
-                path: path.clone(),
-                raw_path: raw_path.clone(),
-                raw_old_path: None,
-                status: FileChangeStatus::Deleted,
-                old_id,
-                new_id: None,
-                old_mode,
-                new_mode: None,
-                is_binary,
-                is_generated,
-                additions: 0,
-                deletions: del_count,
-                hunks: del_hunks,
-            });
+                let (add_is_binary, add_hunks, add_count) = if new_is_sub {
+                    if let Some(oid) = new_id {
+                        (false, vec![submodule_single_side_hunk(oid, true)], 1)
+                    } else {
+                        (false, Vec::new(), 0)
+                    }
+                } else {
+                    whole_blob_hunks_checked(repo, new_id, true)
+                };
+
+                total_deletions += del_count;
+                total_insertions += add_count;
+
+                files.push(FileDiff {
+                    path: path.clone(),
+                    raw_path: raw_path.clone(),
+                    raw_old_path: None,
+                    status: FileChangeStatus::Deleted,
+                    old_id,
+                    new_id: None,
+                    old_mode,
+                    new_mode: None,
+                    is_binary: del_is_binary,
+                    is_generated,
+                    additions: 0,
+                    deletions: del_count,
+                    hunks: del_hunks,
+                });
+                files.push(FileDiff {
+                    path,
+                    raw_path,
+                    raw_old_path: None,
+                    status: FileChangeStatus::Added,
+                    old_id: None,
+                    new_id,
+                    old_mode: None,
+                    new_mode,
+                    is_binary: add_is_binary,
+                    is_generated,
+                    additions: add_count,
+                    deletions: 0,
+                    hunks: add_hunks,
+                });
+
+                cache.clear_resource_cache_keep_allocation();
+                if let Some(ref mut id_cache) = id_only_cache {
+                    id_cache.clear_resource_cache_keep_allocation();
+                }
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
+
+            if old_is_sub || new_is_sub {
+                let mut sub_lines = Vec::new();
+                if let (true, Some(oid)) = (old_is_sub, old_id) {
+                    sub_lines.push(HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content: format!("Subproject commit {oid}"),
+                        no_newline_at_eof: false,
+                    });
+                    deletions += 1;
+                }
+                if let (true, Some(oid)) = (new_is_sub, new_id) {
+                    sub_lines.push(HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: format!("Subproject commit {oid}"),
+                        no_newline_at_eof: false,
+                    });
+                    additions += 1;
+                }
+                hunks.push(DiffHunk {
+                    old_start: u32::from(old_is_sub),
+                    old_len: u32::from(old_is_sub),
+                    new_start: u32::from(new_is_sub),
+                    new_len: u32::from(new_is_sub),
+                    func_context: None,
+                    lines: sub_lines,
+                    raw_lines: Vec::new(),
+                });
+            } else if old_id.is_some() && old_id == new_id && !is_type_change {
+                // Pure mode change (e.g. chmod +x) or 100% rename/copy: blob contents are identical,
+                // so skip size probing/inflation and never emit a false "Binary files ... differ".
+            } else if blob_header_exceeds_limit(repo, old_id, MAX_DIFF_BLOB_BYTES)
+                || blob_header_exceeds_limit(repo, new_id, MAX_DIFF_BLOB_BYTES)
+            {
+                is_binary = true;
+            } else {
+                let active_cache: Option<&mut gix::diff::blob::Platform> = if use_primary_cache {
+                    Some(&mut cache)
+                } else {
+                    if id_only_cache.is_none()
+                        && let Ok(id_stack) = repo.attributes_only(
+                            &empty_index,
+                            gix::worktree::stack::state::attributes::Source::IdMapping,
+                        )
+                        && let Ok(c) = gix::diff::resource_cache(
+                            repo,
+                            gix::diff::blob::pipeline::Mode::ToGit,
+                            id_stack.detach(),
+                            gix::diff::blob::pipeline::WorktreeRoots::default(),
+                        )
+                    {
+                        id_only_cache = Some(c);
+                    }
+                    id_only_cache.as_mut()
+                };
+                if let Some(active_cache) = active_cache
+                    && let Ok(diff_platform) = change.diff(active_cache)
+                {
+                    diff_platform
+                        .resource_cache
+                        .options
+                        .skip_internal_diff_if_external_is_configured = false;
+                    if let Ok(prep) = diff_platform.resource_cache.prepare_diff() {
+                        match prep.operation {
+                            Operation::InternalDiff { algorithm, .. } => {
+                                // Git only prints `\ No newline at end of file` for
+                                // the final line of a side, so the collector needs
+                                // both the line count and the terminator state of
+                                // each blob to place the marker correctly.
+                                let old_buf = prep.old.data.as_slice().unwrap_or_default();
+                                let new_buf = prep.new.data.as_slice().unwrap_or_default();
+
+                                if old_buf.len() > MAX_DIFF_BLOB_BYTES
+                                    || new_buf.len() > MAX_DIFF_BLOB_BYTES
+                                {
+                                    is_binary = true;
+                                } else {
+                                    // A symlink/file swap needs both blobs verbatim so
+                                    // the delete/add pair can be rebuilt below.
+                                    if is_type_change {
+                                        type_change_buffers =
+                                            Some((old_buf.to_vec(), new_buf.to_vec()));
+                                    }
+
+                                    if old_buf.is_empty() {
+                                        let (h, a) = whole_file_hunk(new_buf, true);
+                                        hunks = h;
+                                        additions = a;
+                                    } else if new_buf.is_empty() {
+                                        let (h, d) = whole_file_hunk(old_buf, false);
+                                        hunks = h;
+                                        deletions = d;
+                                    } else {
+                                        let old_lines = split_lines(old_buf);
+                                        let new_lines = split_lines(new_buf);
+                                        let old_tokens = split_lines_inclusive(old_buf);
+                                        let new_tokens = split_lines_inclusive(new_buf);
+
+                                        // Tokenize here rather than using `prep.interned_input()`:
+                                        // `gix`'s line tokenizer strips a trailing `\r` along with
+                                        // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
+                                        // token and a pure LF->CRLF conversion produces no hunks at
+                                        // all. Git treats `\r` as ordinary content, so the lines
+                                        // must differ. Furthermore, keeping the trailing `\n` on
+                                        // each token ensures that an EOF line without a trailing
+                                        // newline (`"foo"`) does not intern to the same token as a
+                                        // newline-terminated line (`"foo\n"`).
+                                        let mut input: InternedInput<&[u8]> =
+                                            InternedInput::default();
+                                        input.update_before(old_tokens.iter().copied());
+                                        input.update_after(new_tokens.iter().copied());
+
+                                        let diff = gix::diff::blob::diff_with_slider_heuristics(
+                                            algorithm, &input,
+                                        );
+                                        let matcher = match drivers.try_matcher_for_bytes(loc_bytes)
+                                        {
+                                            Ok(m) => m,
+                                            Err(err) => {
+                                                security_err = Some(err);
+                                                active_cache.clear_resource_cache_keep_allocation();
+                                                return Ok(std::ops::ControlFlow::Break(()));
+                                            }
+                                        };
+                                        let collector = HunkCollector {
+                                            hunks: Vec::new(),
+                                            additions: 0,
+                                            deletions: 0,
+                                            old_total_lines: count_lines(old_buf),
+                                            new_total_lines: count_lines(new_buf),
+                                            old_no_newline: lacks_trailing_newline(old_buf),
+                                            new_no_newline: lacks_trailing_newline(new_buf),
+                                            old_lines,
+                                            new_lines,
+                                            matcher,
+                                            last_func_scan: None,
+                                            cancel,
+                                        };
+                                        let unified = gix::diff::blob::UnifiedDiff::new(
+                                            &diff,
+                                            &input,
+                                            collector,
+                                            ContextSize::symmetrical(3),
+                                        );
+
+                                        match unified.consume() {
+                                            Ok((h, a, d)) => {
+                                                hunks = h;
+                                                additions = a;
+                                                deletions = d;
+                                            }
+                                            Err(err)
+                                                if err.kind()
+                                                    == std::io::ErrorKind::Interrupted
+                                                    || cancel.is_cancelled() =>
+                                            {
+                                                cancelled = true;
+                                                active_cache.clear_resource_cache_keep_allocation();
+                                                return Ok(std::ops::ControlFlow::Break(()));
+                                            }
+                                            Err(_) => {}
+                                        }
+                                    }
+                                }
+                            }
+                            Operation::SourceOrDestinationIsBinary => {
+                                is_binary = true;
+                            }
+                            Operation::ExternalCommand { .. } | Operation::NeitherExists => {}
+                        }
+                    }
+                }
+            }
+
+            total_insertions += additions;
+            total_deletions += deletions;
+
+            // Git never renders a symlink/regular-file swap as a single
+            // modification. It emits a deletion of the old object followed by
+            // an addition of the new one, because the two blobs are not
+            // meaningfully comparable line-by-line.
+            if is_type_change && let Some((old_content, new_content)) = type_change_buffers.take() {
+                let (del_hunks, del_count) = whole_file_hunk(&old_content, false);
+                let (add_hunks, add_count) = whole_file_hunk(&new_content, true);
+
+                // Replace the single modification's counts with the
+                // delete-plus-add totals the split representation implies.
+                total_insertions = total_insertions - additions + add_count;
+                total_deletions = total_deletions - deletions + del_count;
+
+                files.push(FileDiff {
+                    path: path.clone(),
+                    raw_path: raw_path.clone(),
+                    raw_old_path: None,
+                    status: FileChangeStatus::Deleted,
+                    old_id,
+                    new_id: None,
+                    old_mode,
+                    new_mode: None,
+                    is_binary,
+                    is_generated,
+                    additions: 0,
+                    deletions: del_count,
+                    hunks: del_hunks,
+                });
+                files.push(FileDiff {
+                    path,
+                    raw_path,
+                    raw_old_path: None,
+                    status: FileChangeStatus::Added,
+                    old_id: None,
+                    new_id,
+                    old_mode: None,
+                    new_mode,
+                    is_binary,
+                    is_generated,
+                    additions: add_count,
+                    deletions: 0,
+                    hunks: add_hunks,
+                });
+
+                cache.clear_resource_cache_keep_allocation();
+                if let Some(ref mut id_cache) = id_only_cache {
+                    id_cache.clear_resource_cache_keep_allocation();
+                }
+                return Ok(std::ops::ControlFlow::Continue(()));
+            }
+
             files.push(FileDiff {
                 path,
                 raw_path,
-                raw_old_path: None,
-                status: FileChangeStatus::Added,
-                old_id: None,
+                raw_old_path,
+                status,
+                old_id,
                 new_id,
-                old_mode: None,
+                old_mode,
                 new_mode,
                 is_binary,
                 is_generated,
-                additions: add_count,
-                deletions: 0,
-                hunks: add_hunks,
+                additions,
+                deletions,
+                hunks,
             });
 
             cache.clear_resource_cache_keep_allocation();
             if let Some(ref mut id_cache) = id_only_cache {
                 id_cache.clear_resource_cache_keep_allocation();
             }
-            return Ok(std::ops::ControlFlow::Continue(()));
-        }
-
-        files.push(FileDiff {
-            path,
-            raw_path,
-            raw_old_path,
-            status,
-            old_id,
-            new_id,
-            old_mode,
-            new_mode,
-            is_binary,
-            is_generated,
-            additions,
-            deletions,
-            hunks,
+            Ok(std::ops::ControlFlow::Continue(()))
         });
-
-        cache.clear_resource_cache_keep_allocation();
-        if let Some(ref mut id_cache) = id_only_cache {
-            id_cache.clear_resource_cache_keep_allocation();
-        }
-        Ok(std::ops::ControlFlow::Continue(()))
-    });
 
     if let Some(err) = security_err {
         return Err(err);
