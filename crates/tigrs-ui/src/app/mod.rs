@@ -1634,6 +1634,11 @@ pub fn run_app_with_state(
         app.defer_view_refresh = false;
         app.flush_deferred_view_refresh();
 
+        if let Some(panic_msg) = tigrs_core::global_compute_pool().take_last_panic() {
+            app.status_message = Some(format!("Internal worker error: {panic_msg}"));
+            needs_render = true;
+        }
+
         // ---- Render phase -------------------------------------------------
         // A child process (editor, `!` command) or a SIGTSTP/SIGCONT cycle
         // leaves and re-enters the alternate screen, which comes back blank.

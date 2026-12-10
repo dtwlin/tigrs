@@ -1957,9 +1957,12 @@ fn test_s0_config_home_fallback_and_editor_control_char_argument_injection() {
         branch: Some("\u{202e}--upload-pack=evil".to_string()),
         ..Default::default()
     };
-    assert_eq!(ctx.get_var("file").as_deref(), Some("./-c!sh"));
-    assert_eq!(ctx.get_var("file_old").as_deref(), Some("./+!sh"));
-    assert_eq!(ctx.get_var("branch").as_deref(), Some("upload-pack=evil"));
+    assert_eq!(ctx.expand("%(file)", |_| None).unwrap(), "'./-c!sh'");
+    assert_eq!(ctx.expand("%(file_old)", |_| None).unwrap(), "'./+!sh'");
+    assert_eq!(
+        ctx.expand("%(branch)", |_| None).unwrap(),
+        "'upload-pack=evil'"
+    );
 
     // 3. Verify S0 CWE-78: `$(...)` inside double quotes (`echo "$(echo %(branch))"`)
     // must NOT wrap the single-quoted macro payload in inner double quotes (`"'$(...)'"`).

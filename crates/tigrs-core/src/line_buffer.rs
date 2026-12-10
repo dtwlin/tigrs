@@ -61,12 +61,9 @@ impl LineBuffer {
             return (false, Self::empty());
         }
 
-        // Fast path: valid UTF-8 with no C0 control characters (\r, \x1b, etc.), DELETE (0x7f),
-        // UTF-8 C1 control lead byte (0xc2), or Unicode BiDi override lead byte (0xe2).
+        // Fast path: valid UTF-8 with no C0 controls (except \t/\n), DEL, C1 controls, or BiDi overrides.
         if let Ok(utf8_str) = std::str::from_utf8(data) {
-            let clean = !data.iter().any(|&b| {
-                (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f || b == 0xc2 || b == 0xe2
-            });
+            let clean = !crate::ansi::has_control_or_dangerous_bytes(data);
             if clean {
                 let mut starts = Vec::new();
                 starts.push(0);
@@ -125,7 +122,7 @@ impl LineBuffer {
     /// Creates a `LineBuffer` from a slice or iterator of string-like lines,
     /// sanitizing each line against terminal control sequences and `BiDi` overrides.
     #[must_use]
-    pub fn from_lines<I, S>(lines: I) -> Self
+    fn from_lines<I, S>(lines: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,

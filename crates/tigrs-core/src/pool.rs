@@ -4,26 +4,29 @@
 //! Rayon Compute Pool and Thread Budget Manager.
 //!
 //! Enforces:
-//! - Thread Budget: UI/render (1) + Input Reader/IO (1) + Rayon pool `max(1, N - 2)`.
-//!   Total threads == logical core count N (honest accounting, zero oversubscription).
+//! - Thread Budget: UI/render (1) + Input Reader/IO (1) + Rayon pool `clamp(N - 2, 2, 16)`.
+//!   Reserves two threads for UI rendering and terminal I/O while maintaining a floor of 2
+//!   compute workers to avoid head-of-line starvation and capping at 16 workers on high-core hosts.
 //! - Clean, safe abstractions for CPU-bound computations (diff, graph parsing, blame, search).
 
 use crate::cancel::CancellationToken;
 use crate::error::{Result, TigError};
 use rayon::{ThreadPool, ThreadPoolBuilder};
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Global compute pool instance initialized according to system thread budget.
 static GLOBAL_COMPUTE_POOL: OnceLock<ComputePool> = OnceLock::new();
 
-/// Calculates the default worker thread budget :
+/// Calculates the default worker thread budget: `clamp(N - 2, 2, 16)` where `N` is the
+/// system logical core count.
 ///
-/// Thread Budget: `max(2, N - 2)` where N is system logical core count.
 /// - 1 thread reserved for UI and terminal rendering
 /// - 1 thread reserved for Input reading and I/O coordination
-/// - Remainder dedicated to compute workers (floor of 2 to prevent single-task head-of-line starvation)
+/// - Remainder dedicated to compute workers (floor of 2 to prevent single-task head-of-line
+///   starvation, capped at 16 to avoid oversubscribing memory caches on many-core hosts)
 #[must_use]
-pub fn default_compute_threads() -> usize {
+pub(crate) fn default_compute_threads() -> usize {
     let cores = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     cores.saturating_sub(2).clamp(2, 16)
 }
@@ -77,12 +80,15 @@ pub fn send_or_yield<T>(
 /// Compute worker pool for CPU-bound git operations.
 pub struct ComputePool {
     pool: ThreadPool,
+    #[cfg_attr(not(test), allow(dead_code))]
     num_threads: usize,
+    has_panic: Arc<AtomicBool>,
+    last_panic: Arc<Mutex<Option<String>>>,
 }
 
 impl ComputePool {
     /// Creates a new compute pool with `num_threads` worker threads.
-    pub fn new(num_threads: usize) -> Result<Self> {
+    pub(crate) fn new(num_threads: usize) -> Result<Self> {
         let num_threads = num_threads.max(1);
         let pool = ThreadPoolBuilder::new()
             .num_threads(num_threads)
@@ -90,13 +96,19 @@ impl ComputePool {
             .build()
             .map_err(|err| TigError::Internal(format!("Failed to build compute pool: {err}")))?;
 
-        Ok(Self { pool, num_threads })
+        Ok(Self {
+            pool,
+            num_threads,
+            has_panic: Arc::new(AtomicBool::new(false)),
+            last_panic: Arc::new(Mutex::new(None)),
+        })
     }
 
     /// Returns the number of worker threads in this pool.
+    #[cfg(test)]
     #[inline]
     #[must_use]
-    pub fn num_threads(&self) -> usize {
+    pub(crate) fn num_threads(&self) -> usize {
         self.num_threads
     }
 
@@ -111,28 +123,54 @@ impl ComputePool {
 
     /// Spawns an asynchronous task onto this pool.
     ///
+    /// Panics inside `op` are caught so worker threads stay alive and raw stderr output
+    /// never corrupts the active terminal screen; retrieve the sanitized message via
+    /// [`Self::take_last_panic`].
+    ///
     /// # Panics / Blocking
     ///
     /// The closure MUST NOT block on a channel, lock, or syscall for an unbounded
-    /// time. Rayon workers are a fixed, small budget (see [`default_compute_threads`]);
+    /// time. Rayon workers are a fixed, small budget (`clamp(N - 2, 2, 16)`);
     /// a parked worker is a permanently lost slot. Use [`send_or_yield`] for channel
     /// sends and pass a [`CancellationToken`] into any long loop.
     pub fn spawn<OP>(&self, op: OP)
     where
         OP: FnOnce() + Send + 'static,
     {
+        let has_panic = Arc::clone(&self.has_panic);
+        let last_panic = Arc::clone(&self.last_panic);
         self.pool.spawn(move || {
-            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).is_err() {
-                eprintln!("tigrs: background task panicked on compute pool");
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)) {
+                let raw = payload
+                    .downcast_ref::<&str>()
+                    .copied()
+                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                    .unwrap_or("unknown background worker panic");
+                let clean = crate::ansi::strip_control_chars(raw).into_owned();
+                *last_panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(clean);
+                has_panic.store(true, Ordering::Release);
             }
         });
     }
+
+    /// Returns and clears the most recent sanitized worker panic message, if any.
+    ///
+    /// Uses an atomic fast-path so polling in the UI event loop never acquires a lock
+    /// in the common no-panic case.
+    #[must_use]
+    pub fn take_last_panic(&self) -> Option<String> {
+        if !self.has_panic.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.last_panic
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
 }
 
-/// Initializes the global compute pool.
-///
-/// If called with `None`, uses `default_compute_threads()`.
-pub fn init_global_compute_pool(num_threads: Option<usize>) -> Result<&'static ComputePool> {
+/// Initializes the global compute pool with the default thread budget if not already initialized.
+fn init_global_compute_pool(num_threads: Option<usize>) -> Result<&'static ComputePool> {
     if let Some(pool) = GLOBAL_COMPUTE_POOL.get() {
         return Ok(pool);
     }
@@ -158,13 +196,15 @@ pub fn global_compute_pool() -> &'static ComputePool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn test_default_compute_threads_bounded() {
         let threads = default_compute_threads();
-        assert!(threads >= 2, "Thread count floor must be at least 2");
+        assert!(
+            (2..=16).contains(&threads),
+            "Thread count must stay within clamp(N - 2, 2, 16), got {threads}"
+        );
     }
 
     #[test]
@@ -173,7 +213,7 @@ mod tests {
         let pool = ComputePool::new(1).expect("Must create 1-thread pool");
         let (tx, rx) = crossbeam_channel::bounded::<usize>(2);
         let (src, token) = CancellationToken::new();
-        let side_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let side_flag = Arc::new(AtomicBool::new(false));
         let side_flag_clone = Arc::clone(&side_flag);
 
         let tx_clone = tx.clone();
@@ -214,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn test_compute_pool_spawn() {
+    fn test_compute_pool_spawn_and_clean_panic_delivery() {
         let pool = ComputePool::new(2).expect("Must create pool");
         let counter = Arc::new(AtomicUsize::new(0));
         let c = Arc::clone(&counter);
@@ -227,6 +267,24 @@ mod tests {
 
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         assert_eq!(counter.load(Ordering::SeqCst), 42);
+        assert!(pool.take_last_panic().is_none());
+
+        // Trigger a controlled panic containing ANSI escapes and verify it is captured & sanitized.
+        pool.spawn(|| {
+            panic!("worker boom\x1b[2J");
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut caught = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(msg) = pool.take_last_panic() {
+                caught = Some(msg);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(caught.as_deref(), Some("worker boom"));
+        assert!(pool.take_last_panic().is_none());
     }
 
     #[test]

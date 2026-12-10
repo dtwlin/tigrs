@@ -14,7 +14,7 @@ use std::env;
 use std::path::{Path, PathBuf};
 
 /// Default maximum number of history entries retained in memory and on disk.
-pub const DEFAULT_HISTORY_SIZE: usize = 500;
+pub(crate) const DEFAULT_HISTORY_SIZE: usize = 500;
 
 /// Maximum allowed history file size (4 MiB) to prevent OOM or special-file hangs.
 const MAX_HISTORY_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -125,27 +125,32 @@ impl HistoryManager {
     }
 
     /// Returns the active persistent file path, if any.
+    #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
     /// Returns all history entries from oldest to newest.
-    pub fn entries(&self) -> &[String] {
+    #[cfg(test)]
+    fn entries(&self) -> &[String] {
         &self.entries
     }
 
     /// Returns the number of history entries.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.entries.len()
     }
 
     /// Returns true if the history is empty.
-    pub fn is_empty(&self) -> bool {
+    #[cfg(test)]
+    fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
     /// Clears all history entries and resets navigation.
-    pub fn clear(&mut self) {
+    #[cfg(test)]
+    fn clear(&mut self) {
         self.entries.clear();
         self.cursor = None;
         self.draft.clear();

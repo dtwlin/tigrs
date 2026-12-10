@@ -429,7 +429,7 @@ impl Config {
     }
 
     /// Maximum allowed configuration file size (4 MiB) to prevent OOM or special-file hangs.
-    pub const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
+    const MAX_CONFIG_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
     /// Reads a regular file up to [`Self::MAX_CONFIG_FILE_BYTES`] into a UTF-8 string.
     fn read_bounded_config_string(path: &Path) -> Result<String> {
@@ -577,7 +577,7 @@ impl Config {
     /// When `minimal` is `true`, only keys whose values differ from `default_baseline` are
     /// persisted (and keys reverted to `default_baseline` are removed from `[general]` / `[view]` / `[performance]`).
     /// When `minimal` is `false`, all `[general]`, `[view]`, and `[performance]` keys are written.
-    pub fn render_merged_toml(
+    fn render_merged_toml(
         &self,
         default_baseline: &Self,
         existing_toml: Option<&str>,

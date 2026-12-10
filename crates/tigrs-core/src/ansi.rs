@@ -19,13 +19,105 @@ pub(crate) fn is_dangerous_unicode_char(ch: char) -> bool {
     )
 }
 
+/// If `bytes[i..]` begins with a UTF-8 encoded C1 control (`U+0080..=U+009F`) or
+/// Unicode `BiDi` override/isolate (`U+202A..=U+202E`, `U+2066..=U+2069`), returns
+/// its exact UTF-8 byte length (`2` or `3`); otherwise returns `0`.
+///
+/// Checking the exact multi-byte sequences avoids triggering slow-path allocations on
+/// ordinary `0xC2` (`©`, `°`, `·`) and `0xE2` (`─`, `│`, `—`, `’`, `↑`) characters.
+#[inline]
+fn dangerous_utf8_len_at(bytes: &[u8], i: usize) -> usize {
+    match bytes[i] {
+        0xC2 if i + 1 < bytes.len() && (0x80..=0x9F).contains(&bytes[i + 1]) => 2,
+        0xE2 if i + 2 < bytes.len()
+            && ((bytes[i + 1] == 0x80 && (0xAA..=0xAE).contains(&bytes[i + 2]))
+                || (bytes[i + 1] == 0x81 && (0xA6..=0xA9).contains(&bytes[i + 2]))) =>
+        {
+            3
+        }
+        _ => 0,
+    }
+}
+
+/// Returns `true` if `bytes` contains any ASCII C0 control (other than `\t`/`\n`),
+/// `DEL` (`0x7F`), UTF-8 C1 control (`U+0080..=U+009F`), or `BiDi` override/isolate.
+#[inline]
+pub(crate) fn has_control_or_dangerous_bytes(bytes: &[u8]) -> bool {
+    let mut i = 0;
+    let len = bytes.len();
+    while i < len {
+        let b = bytes[i];
+        if (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f {
+            return true;
+        }
+        if (b == 0xC2 || b == 0xE2) && dangerous_utf8_len_at(bytes, i) > 0 {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Unified single-pass byte scanner backing [`strip_control_chars`] and [`filter_sgr_only`].
+///
+/// Returns [`Cow::Borrowed`] with zero heap allocation whenever no bytes need removal
+/// (including clean UTF-8 containing box-drawing, punctuation, or—when `keep_sgr` is `true`—
+/// valid SGR color codes).
+fn sanitize_ansi(input: &str, keep_sgr: bool) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out: Option<String> = None;
+    let mut copied_until = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if b == 0x1b {
+            let next_i = skip_escape_sequence(bytes, i);
+            if keep_sgr && is_sgr_sequence(&bytes[i..next_i]) {
+                i = next_i;
+            } else {
+                let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                buf.push_str(&input[copied_until..i]);
+                copied_until = next_i;
+                i = next_i;
+            }
+        } else if (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f {
+            let buf = out.get_or_insert_with(|| String::with_capacity(len));
+            buf.push_str(&input[copied_until..i]);
+            copied_until = i + 1;
+            i += 1;
+        } else if b == 0xC2 || b == 0xE2 {
+            let dlen = dangerous_utf8_len_at(bytes, i);
+            if dlen > 0 {
+                let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                buf.push_str(&input[copied_until..i]);
+                copied_until = i + dlen;
+                i += dlen;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    match out {
+        None => Cow::Borrowed(input),
+        Some(mut buf) => {
+            buf.push_str(&input[copied_until..]);
+            Cow::Owned(buf)
+        }
+    }
+}
+
 /// Strips all ANSI escape sequences and non-printable control characters from `input`.
 ///
 /// This policy is mandatory for untrusted repository-supplied metadata such as
 /// commit subjects, author names, email addresses, branch names, and tag labels.
 ///
 /// Returns [`Cow::Borrowed`] when no control characters or escape sequences are present,
-/// avoiding heap allocation entirely for clean inputs.
+/// avoiding heap allocation entirely for clean inputs (including box-drawing and `0xE2` UTF-8).
 ///
 /// Kept characters:
 /// - Printable ASCII (`0x20..=0x7E`)
@@ -39,65 +131,9 @@ pub(crate) fn is_dangerous_unicode_char(ch: char) -> bool {
 /// - UTF-8 C1 control codes (`U+0080..=U+009F`, e.g. 8-bit CSI/OSC)
 /// - Unicode `BiDi` override characters (`U+202A..=U+202E`, `U+2066..=U+2069`)
 /// - Carriage return `\r` is stripped to prevent line-overwriting attacks
+#[must_use]
 pub fn strip_control_chars(input: &str) -> Cow<'_, str> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-
-    // Fast-path: check if any sanitization is required
-    let mut needs_strip = false;
-    for &b in bytes {
-        if b < 0x20 {
-            if b != b'\t' && b != b'\n' {
-                needs_strip = true;
-                break;
-            }
-        } else if b == 0x7f || b == 0x1b || b == 0xc2 || b == 0xe2 {
-            needs_strip = true;
-            break;
-        }
-    }
-
-    if !needs_strip {
-        return Cow::Borrowed(input);
-    }
-
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        let b = bytes[i];
-        if b == 0x1b {
-            // Escape sequence start: skip it entirely
-            i = skip_escape_sequence(bytes, i);
-        } else if b == b'\t' || b == b'\n' {
-            out.push(b as char);
-            i += 1;
-        } else if b < 0x20 || b == 0x7f {
-            // Control character or DEL: skip
-            i += 1;
-        } else if b < 0x80 {
-            // Printable ASCII
-            out.push(b as char);
-            i += 1;
-        } else {
-            // Multibyte UTF-8 sequence
-            if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
-                if !is_dangerous_unicode_char(ch) {
-                    out.push(ch);
-                }
-                i += ch.len_utf8();
-            } else {
-                // Invalid UTF-8 boundary fallback
-                i += 1;
-            }
-        }
-    }
-
-    if out.len() == len {
-        Cow::Borrowed(input)
-    } else {
-        Cow::Owned(out)
-    }
+    sanitize_ansi(input, false)
 }
 
 /// Filters ANSI escape sequences to allow ONLY SGR (Select Graphic Rendition) color codes.
@@ -106,7 +142,7 @@ pub fn strip_control_chars(input: &str) -> Cow<'_, str> {
 /// diffs where color formatting should be preserved for the TUI, but harmful sequences
 /// (cursor movement, clear screen, OSC hyperlinks/titles, mode switching) must be neutralized.
 ///
-/// Returns [`Cow::Borrowed`] when no escape sequences or non-printable characters are found.
+/// Returns [`Cow::Borrowed`] when no disallowed escape sequences or control characters are found.
 ///
 /// Allowed:
 /// - SGR sequences: `\x1b[<params>m` (e.g., `\x1b[0m`, `\x1b[31;1m`, `\x1b[38;2;r;g;bm`)
@@ -116,66 +152,9 @@ pub fn strip_control_chars(input: &str) -> Cow<'_, str> {
 /// - Non-SGR CSI commands (`\x1b[2J`, `\x1b[H`, `\x1b[?25l`, etc.)
 /// - OSC sequences (`\x1b]...`)
 /// - Dangerous control codes (`\r`, `\x07`, `\x08`, C1 controls, `BiDi` overrides)
+#[must_use]
 pub fn filter_sgr_only(input: &str) -> Cow<'_, str> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-
-    let mut needs_filter = false;
-    for &b in bytes {
-        if b < 0x20 {
-            if b != b'\t' && b != b'\n' {
-                needs_filter = true;
-                break;
-            }
-        } else if b == 0x7f || b == 0x1b || b == 0xc2 || b == 0xe2 {
-            needs_filter = true;
-            break;
-        }
-    }
-
-    if !needs_filter {
-        return Cow::Borrowed(input);
-    }
-
-    let mut out = String::with_capacity(len);
-    let mut i = 0;
-
-    while i < len {
-        let b = bytes[i];
-        if b == 0x1b {
-            let start = i;
-            let next_i = skip_escape_sequence(bytes, i);
-            if is_sgr_sequence(&bytes[start..next_i]) {
-                // Safe SGR sequence, preserve verbatim
-                if let Ok(s) = std::str::from_utf8(&bytes[start..next_i]) {
-                    out.push_str(s);
-                }
-            }
-            i = next_i;
-        } else if b == b'\t' || b == b'\n' {
-            out.push(b as char);
-            i += 1;
-        } else if b < 0x20 || b == 0x7f {
-            // Control character: skip
-            i += 1;
-        } else if b < 0x80 {
-            out.push(b as char);
-            i += 1;
-        } else if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
-            if !is_dangerous_unicode_char(ch) {
-                out.push(ch);
-            }
-            i += ch.len_utf8();
-        } else {
-            i += 1;
-        }
-    }
-
-    if out.len() == len {
-        Cow::Borrowed(input)
-    } else {
-        Cow::Owned(out)
-    }
+    sanitize_ansi(input, true)
 }
 
 /// Sanitizes an owned [`String`] in place, reusing its allocation when possible.
@@ -669,5 +648,20 @@ mod tests {
             }
         }
         assert_eq!(visible_width(&pad_display_width("a\nb\nc", 3)), 3);
+    }
+
+    #[test]
+    fn test_clean_0xe2_and_0xc2_utf8_and_valid_sgr_stay_borrowed_zero_alloc() {
+        // Box-drawing (`0xE2 0x94 ...`), em-dash (`0xE2 0x80 0x94`), arrows (`0xE2 0x86 ...`),
+        // smart quotes (`0xE2 0x80 0x98/99`), and copyright/degree (`0xC2 0xA9/B0`) must stay Borrowed.
+        let clean_utf8 = "─ │ ├ └ — ‘quoted’ ↑ © 2026 °C";
+        assert!(matches!(strip_control_chars(clean_utf8), Cow::Borrowed(_)));
+        assert!(matches!(filter_sgr_only(clean_utf8), Cow::Borrowed(_)));
+        assert!(!has_control_or_dangerous_bytes(clean_utf8.as_bytes()));
+
+        // Valid SGR wrapping `0xE2`/`0xC2` UTF-8 must also stay Borrowed in `filter_sgr_only`.
+        let clean_sgr = "\x1b[32m─ │ — ↑ ©\x1b[0m";
+        assert!(matches!(filter_sgr_only(clean_sgr), Cow::Borrowed(_)));
+        assert_eq!(strip_control_chars(clean_sgr), "─ │ — ↑ ©");
     }
 }

@@ -64,12 +64,13 @@ impl MacroContext {
     }
 
     /// Retrieves a variable by its canonical macro key name (without `%(...)`).
-    pub fn get_var(&self, key: &str) -> Option<String> {
+    #[cfg(test)]
+    fn get_var(&self, key: &str) -> Option<String> {
         self.get_var_cow(key).map(Cow::into_owned)
     }
 
     /// Retrieves a variable by its canonical macro key name as a [`Cow<str>`], avoiding clones.
-    pub fn get_var_cow(&self, key: &str) -> Option<Cow<'_, str>> {
+    fn get_var_cow(&self, key: &str) -> Option<Cow<'_, str>> {
         fn safe_rel_path(s: &str) -> Cow<'_, str> {
             let cleaned = crate::ansi::strip_control_chars(s);
             if cleaned.starts_with('-') || cleaned.starts_with('+') {
@@ -122,7 +123,7 @@ impl MacroContext {
     }
 
     /// Internal helper that yields the inner key slice of each well-formed `%(key)` token in `template`.
-    pub fn for_each_macro_token<'a, F>(template: &'a str, mut f: F)
+    fn for_each_macro_token<'a, F>(template: &'a str, mut f: F)
     where
         F: FnMut(&'a str),
     {

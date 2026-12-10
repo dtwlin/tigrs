@@ -52,13 +52,13 @@ impl MemoryUsage {
 
 /// Reads the relative cgroup path for this process from `/proc/self/cgroup`.
 #[must_use]
-pub fn read_process_cgroup_path() -> Option<PathBuf> {
+fn read_process_cgroup_path() -> Option<PathBuf> {
     let content = fs::read_to_string("/proc/self/cgroup").ok()?;
     parse_cgroup_proc_content(&content)
 }
 
 /// Parses the relative cgroup path from `/proc/self/cgroup` content.
-pub fn parse_cgroup_proc_content(content: &str) -> Option<PathBuf> {
+fn parse_cgroup_proc_content(content: &str) -> Option<PathBuf> {
     for line in content.lines() {
         let parts: Vec<&str> = line.splitn(3, ':').collect();
         if parts.len() == 3 {
@@ -77,13 +77,19 @@ pub fn parse_cgroup_proc_content(content: &str) -> Option<PathBuf> {
     None
 }
 
-/// Parses a byte count from a cgroup metric file (handles "max" and raw numbers).
-pub fn parse_cgroup_bytes(raw: &str) -> Option<Option<u64>> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CgroupLimit {
+    Bytes(u64),
+    Unlimited,
+}
+
+/// Parses a byte count from a cgroup metric file (handles `"max"` / `"infinity"` and raw numbers).
+fn parse_cgroup_bytes(raw: &str) -> Option<CgroupLimit> {
     let s = raw.trim();
     if s == "max" || s == "infinity" {
-        return Some(None);
+        return Some(CgroupLimit::Unlimited);
     }
-    s.parse::<u64>().ok().map(Some)
+    s.parse::<u64>().ok().map(CgroupLimit::Bytes)
 }
 
 /// Reads memory usage and limits from Linux cgroup filesystem.
@@ -136,7 +142,7 @@ pub(crate) fn read_cgroup_memory_usage_from(
                 let cur_file = current_dir.join("memory.current");
                 if cur_file.exists()
                     && let Ok(cur_str) = fs::read_to_string(&cur_file)
-                    && let Some(Some(raw_cur)) = parse_cgroup_bytes(&cur_str)
+                    && let Some(CgroupLimit::Bytes(raw_cur)) = parse_cgroup_bytes(&cur_str)
                 {
                     let inactive_file = fs::read_to_string(current_dir.join("memory.stat"))
                         .ok()
@@ -147,7 +153,7 @@ pub(crate) fn read_cgroup_memory_usage_from(
 
             let max_file = current_dir.join("memory.max");
             if let Ok(max_str) = fs::read_to_string(&max_file)
-                && let Some(Some(limit)) = parse_cgroup_bytes(&max_str)
+                && let Some(CgroupLimit::Bytes(limit)) = parse_cgroup_bytes(&max_str)
             {
                 effective_limit = Some(match effective_limit {
                     Some(prev) => prev.min(limit),
@@ -201,7 +207,7 @@ pub(crate) fn read_cgroup_memory_usage_from(
                 let cur_file = current_dir.join("memory.usage_in_bytes");
                 if cur_file.exists()
                     && let Ok(cur_str) = fs::read_to_string(&cur_file)
-                    && let Some(Some(cur)) = parse_cgroup_bytes(&cur_str)
+                    && let Some(CgroupLimit::Bytes(cur)) = parse_cgroup_bytes(&cur_str)
                 {
                     leaf_current = Some(cur);
                 }
@@ -209,7 +215,7 @@ pub(crate) fn read_cgroup_memory_usage_from(
 
             let lim_file = current_dir.join("memory.limit_in_bytes");
             if let Ok(lim_str) = fs::read_to_string(&lim_file)
-                && let Some(Some(limit)) = parse_cgroup_bytes(&lim_str)
+                && let Some(CgroupLimit::Bytes(limit)) = parse_cgroup_bytes(&lim_str)
                 && limit < CGROUP_V1_UNLIMITED_THRESHOLD
             {
                 effective_limit = Some(match effective_limit {
@@ -342,9 +348,12 @@ mod tests {
 
     #[test]
     fn test_parse_cgroup_bytes() {
-        assert_eq!(parse_cgroup_bytes("1048576\n"), Some(Some(1_048_576)));
-        assert_eq!(parse_cgroup_bytes("max\n"), Some(None));
-        assert_eq!(parse_cgroup_bytes("infinity"), Some(None));
+        assert_eq!(
+            parse_cgroup_bytes("1048576\n"),
+            Some(CgroupLimit::Bytes(1_048_576))
+        );
+        assert_eq!(parse_cgroup_bytes("max\n"), Some(CgroupLimit::Unlimited));
+        assert_eq!(parse_cgroup_bytes("infinity"), Some(CgroupLimit::Unlimited));
         assert_eq!(parse_cgroup_bytes("invalid"), None);
     }
 

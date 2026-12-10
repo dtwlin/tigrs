@@ -40,11 +40,8 @@ pub use config_enums::{
     UiThemeId, VerticalSplitMode, WordDiffPairing,
 };
 pub use error::{Result, TigError};
-pub use history::{DEFAULT_HISTORY_SIZE, HistoryManager};
+pub use history::HistoryManager;
 pub use line_buffer::{LineBuffer, LineBufferIter};
 pub use macro_ctx::MacroContext;
-pub use pool::{
-    ComputePool, default_compute_threads, global_compute_pool, init_global_compute_pool,
-    send_or_yield,
-};
+pub use pool::{ComputePool, global_compute_pool, send_or_yield};
 pub use quote::{shell_quote, verify_shell_safety};
