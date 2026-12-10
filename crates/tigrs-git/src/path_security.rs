@@ -1347,14 +1347,323 @@ fn verify_regular_git_metadata_file(
     Ok(())
 }
 
+/// Checks whether raw ref target bytes (`refs/...`) are syntactically safe to join onto a
+/// Git directory (allowing non-UTF-8 and `.git` ref segments while forbidding NUL, leading `/`,
+/// and `.` / `..` traversal components).
+fn is_safe_raw_ref_rel_bytes(raw: &[u8]) -> bool {
+    if raw.is_empty()
+        || !raw.starts_with(b"refs/")
+        || raw.contains(&0)
+        || raw.starts_with(b"/")
+        || raw.contains(&b'\\')
+    {
+        return false;
+    }
+    !raw.split(|&b| b == b'/')
+        .any(|seg| seg == b"." || seg == b"..")
+}
+
+type WatchedPreReads<'a> = (&'a mut Vec<PathBuf>, &'a mut Vec<(PathBuf, u64)>);
+
+/// Follows `HEAD` (both symlink `HEAD` and chained `ref:` symbolic refs up to 16 hops,
+/// supporting non-UTF-8 and `.git`-segment ref names) using non-blocking regular-file checks
+/// so planted FIFOs or procfs symlinks fail closed before `gix` or Git opens them.
+fn verify_head_symref_chain_nonblocking(
+    git_dir: &Path,
+    common_dir: &Path,
+    mut watched_out: Option<WatchedPreReads<'_>>,
+) -> std::result::Result<(), String> {
+    let mut cur_path = git_dir.join("HEAD");
+    for _hop in 0..16 {
+        if let Some((ref mut w, ref mut pr)) = watched_out {
+            record_metadata_pre_read(cur_path.clone(), w, pr);
+        }
+        let Ok(lmeta) = std::fs::symlink_metadata(&cur_path) else {
+            return Ok(());
+        };
+        if is_forbidden_magic_include_path("", &cur_path) {
+            return Err(format!(
+                "Untrusted repository ref path '{}' resolves through forbidden procfs/fd path",
+                cur_path.display()
+            ));
+        }
+        let next_rel_bytes: Option<Vec<u8>> = if lmeta.file_type().is_symlink() {
+            let target = std::fs::read_link(&cur_path).map_err(|e| {
+                format!(
+                    "Failed to read symbolic ref symlink '{}': {e}",
+                    cur_path.display()
+                )
+            })?;
+            #[cfg(unix)]
+            let raw_bytes = {
+                use std::os::unix::ffi::OsStrExt;
+                target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let raw_bytes = target.to_string_lossy().into_owned().into_bytes();
+            if !is_safe_raw_ref_rel_bytes(&raw_bytes) {
+                // Non-`refs/` symlink targets are not valid Git symrefs, but still guard against
+                // FIFO/device/procfs if something opens `cur_path` directly.
+                verify_regular_git_metadata_file(&cur_path, Some(MAX_CONFIG_FILE_BYTES))?;
+                return Ok(());
+            }
+            Some(raw_bytes)
+        } else {
+            verify_regular_git_metadata_file(&cur_path, Some(MAX_CONFIG_FILE_BYTES))?;
+            match read_raw_bytes_checked(&cur_path) {
+                ConfigReadOutcome::Bytes(raw) => {
+                    let c_str = raw.split(|&b| b == 0).next().unwrap_or(&raw);
+                    if let Some(mut rest) = c_str.strip_prefix(b"ref:") {
+                        while let Some((&b, tail)) = rest.split_first() {
+                            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                                rest = tail;
+                            } else {
+                                break;
+                            }
+                        }
+                        let line = rest
+                            .split(|&b| b == b'\r' || b == b'\n')
+                            .next()
+                            .unwrap_or(rest);
+                        let mut end_trimmed = line;
+                        while end_trimmed.last().is_some_and(|&b| b == b' ' || b == b'\t') {
+                            end_trimmed = &end_trimmed[..end_trimmed.len() - 1];
+                        }
+                        if end_trimmed == b"refs/heads/.invalid" {
+                            return Ok(());
+                        }
+                        if is_safe_raw_ref_rel_bytes(end_trimmed) {
+                            Some(end_trimmed.to_vec())
+                        } else {
+                            return Ok(());
+                        }
+                    } else {
+                        return Ok(());
+                    }
+                }
+                ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
+                ConfigReadOutcome::MissingOrSkipped => return Ok(()),
+            }
+        };
+
+        let Some(rel_bytes) = next_rel_bytes else {
+            return Ok(());
+        };
+        let rel_path = raw_bytes_to_path_buf(&rel_bytes);
+        let gd_candidate = git_dir.join(&rel_path);
+        let cd_candidate = common_dir.join(&rel_path);
+        if let Some((ref mut w, ref mut pr)) = watched_out {
+            record_metadata_pre_read(cd_candidate.clone(), w, pr);
+            if common_dir != git_dir {
+                record_metadata_pre_read(gd_candidate.clone(), w, pr);
+            }
+        }
+        if gd_candidate.symlink_metadata().is_ok() {
+            verify_regular_git_metadata_file(&gd_candidate, Some(MAX_CONFIG_FILE_BYTES))?;
+        }
+        if cd_candidate != gd_candidate && cd_candidate.symlink_metadata().is_ok() {
+            verify_regular_git_metadata_file(&cd_candidate, Some(MAX_CONFIG_FILE_BYTES))?;
+        }
+        cur_path = if gd_candidate.symlink_metadata().is_ok() {
+            gd_candidate
+        } else {
+            cd_candidate
+        };
+    }
+    Err(format!(
+        "Untrusted repository '{}' symbolic ref chain from HEAD exceeds maximum safe depth (16)",
+        git_dir.display()
+    ))
+}
+
+/// Validates `objects/pack/*`, `objects/info/*`, and recursive `objects/info/alternates` chains
+/// (up to depth 5 / 32 alternates) non-blockingly and returns all reachable `objects/` dirs for
+/// per-OID loose-object FIFO validation.
+fn verify_objects_and_alternates_nonblocking(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    const MAX_PACK_FILES: usize = 4_096;
+    const MAX_COMMIT_GRAPH_FILES: usize = 256;
+    const MAX_ALTERNATE_DEPTH: usize = 5;
+    const MAX_ALTERNATES: usize = 32;
+
+    let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    let mut obj_dirs: Vec<PathBuf> = Vec::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+
+    for base in [common_dir, git_dir] {
+        let obj_dir = base.join("objects");
+        if obj_dir.symlink_metadata().is_ok() {
+            queue.push_back((obj_dir, 0));
+        }
+    }
+
+    while let Some((obj_dir, alt_depth)) = queue.pop_front() {
+        if alt_depth > MAX_ALTERNATE_DEPTH || obj_dirs.len() >= MAX_ALTERNATES {
+            return Err(
+                "Untrusted repository objects/info/alternates exceeds maximum safe depth/count"
+                    .to_string(),
+            );
+        }
+        if is_forbidden_magic_include_path("", &obj_dir) {
+            return Err(format!(
+                "Untrusted repository objects directory '{}' resolves through forbidden procfs/fd path",
+                obj_dir.display()
+            ));
+        }
+        if !obj_dir.is_dir() {
+            continue;
+        }
+        let canon = obj_dir
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical_path(&obj_dir));
+        if !visited.insert(canon) {
+            continue;
+        }
+        obj_dirs.push(obj_dir.clone());
+
+        let info_dir = obj_dir.join("info");
+        verify_regular_git_metadata_file(&info_dir.join("packs"), Some(MAX_CONFIG_FILE_BYTES))?;
+        verify_regular_git_metadata_file(&info_dir.join("commit-graph"), Some(256 * 1024 * 1024))?;
+        let cg_dir = info_dir.join("commit-graphs");
+        if cg_dir.is_dir() {
+            let entries = std::fs::read_dir(&cg_dir).map_err(|e| {
+                format!(
+                    "Failed to inspect commit-graphs directory '{}': {e}",
+                    cg_dir.display()
+                )
+            })?;
+            let mut count = 0usize;
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| {
+                    format!(
+                        "Failed to read commit-graphs entry under '{}': {e}",
+                        cg_dir.display()
+                    )
+                })?;
+                count += 1;
+                if count > MAX_COMMIT_GRAPH_FILES {
+                    return Err(format!(
+                        "Repository commit-graphs directory '{}' exceeds maximum safe entry count",
+                        cg_dir.display()
+                    ));
+                }
+                verify_regular_git_metadata_file(&entry.path(), Some(256 * 1024 * 1024))?;
+            }
+        }
+
+        let pack_dir = obj_dir.join("pack");
+        if pack_dir.symlink_metadata().is_ok() {
+            if is_forbidden_magic_include_path("", &pack_dir) {
+                return Err(format!(
+                    "Untrusted repository pack directory '{}' resolves through forbidden procfs/fd path",
+                    pack_dir.display()
+                ));
+            }
+            if pack_dir.is_dir() {
+                let entries = std::fs::read_dir(&pack_dir).map_err(|e| {
+                    format!(
+                        "Failed to inspect pack directory '{}': {e}",
+                        pack_dir.display()
+                    )
+                })?;
+                let mut count = 0usize;
+                for entry_res in entries {
+                    let entry = entry_res.map_err(|e| {
+                        format!(
+                            "Failed to read pack directory entry under '{}': {e}",
+                            pack_dir.display()
+                        )
+                    })?;
+                    count += 1;
+                    if count > MAX_PACK_FILES {
+                        return Err(format!(
+                            "Repository pack directory '{}' exceeds maximum safe entry count",
+                            pack_dir.display()
+                        ));
+                    }
+                    // No size cap on `.pack` files (Linux kernel packs exceed 2 GiB), only
+                    // reject FIFOs/devices/sockets and procfs magic paths non-blockingly.
+                    verify_regular_git_metadata_file(&entry.path(), None)?;
+                }
+            }
+        }
+
+        let alternates_file = info_dir.join("alternates");
+        if alternates_file.symlink_metadata().is_ok() {
+            match read_raw_bytes_checked(&alternates_file) {
+                ConfigReadOutcome::Bytes(raw) => {
+                    for line in raw.split(|&b| b == b'\n') {
+                        let line = line.strip_suffix(b"\r").unwrap_or(line);
+                        if line.is_empty() || line.starts_with(b"#") {
+                            continue;
+                        }
+                        if line.contains(&0) {
+                            return Err(format!(
+                                "Untrusted repository alternates file '{}' contains NUL byte",
+                                alternates_file.display()
+                            ));
+                        }
+                        let stripped =
+                            if line.len() >= 2 && line[0] == b'"' && line[line.len() - 1] == b'"' {
+                                &line[1..line.len() - 1]
+                            } else {
+                                line
+                            };
+                        let alt_path = raw_bytes_to_path_buf(stripped);
+                        let resolved = if alt_path.is_absolute() {
+                            alt_path
+                        } else {
+                            obj_dir.join(alt_path)
+                        };
+                        if is_forbidden_magic_include_path("", &resolved) {
+                            return Err(format!(
+                                "Untrusted repository alternate object directory '{}' resolves through forbidden procfs/fd path",
+                                resolved.display()
+                            ));
+                        }
+                        queue.push_back((resolved, alt_depth + 1));
+                    }
+                }
+                ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
+                ConfigReadOutcome::MissingOrSkipped => {}
+            }
+        }
+    }
+
+    Ok(obj_dirs)
+}
+
+/// Validates the loose-object file path (`objects/XX/YYYY...`) for `oid` across all reachable
+/// `obj_dirs` non-blockingly BEFORE `gix` opens it so a planted FIFO or `/dev/zero` symlink
+/// fails closed immediately instead of hanging in-process.
+fn verify_loose_object_nonblocking(
+    obj_dirs: &[PathBuf],
+    oid: gix::ObjectId,
+) -> std::result::Result<(), String> {
+    const MAX_LOOSE_OBJ_BYTES: u64 = 64 * 1024 * 1024;
+    let mut hex_buf = [0u8; 64];
+    let hex_str = oid.hex_to_buf(&mut hex_buf);
+    let (prefix, rest) = hex_str.split_at(2);
+    for obj_dir in obj_dirs {
+        let loose = obj_dir.join(prefix).join(rest);
+        if loose.symlink_metadata().is_ok() {
+            verify_regular_git_metadata_file(&loose, Some(MAX_LOOSE_OBJ_BYTES))?;
+        }
+    }
+    Ok(())
+}
+
 /// Non-blockingly verifies Git metadata files (`index`, `sharedindex.*`, `packed-refs`,
-/// loose `HEAD` ref target, `reftable/tables.list` + listed `.ref` tables, and
-/// `objects/info/alternates`) so planted FIFOs or `/dev/zero` symlinks fail closed before
-/// in-process `gix` or Git plumbing opens them.
+/// chained `HEAD` symrefs, `reftable/tables.list` + raw byte table names, `objects/pack/*`,
+/// `objects/info/*`, and recursive `objects/info/alternates`) and returns reachable `objects/`
+/// dirs for per-OID loose-object validation.
 fn verify_git_dir_metadata_nonblocking(
     git_dir: &Path,
     common_dir: &Path,
-) -> std::result::Result<(), String> {
+    watched_out: Option<WatchedPreReads<'_>>,
+) -> std::result::Result<Vec<PathBuf>, String> {
     const MAX_INDEX_OR_TABLE_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_PACKED_REFS_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -1372,28 +1681,31 @@ fn verify_git_dir_metadata_nonblocking(
     }
     for base in [common_dir, git_dir] {
         verify_regular_git_metadata_file(&base.join("packed-refs"), Some(MAX_PACKED_REFS_BYTES))?;
-        verify_regular_git_metadata_file(
-            &base.join("objects").join("info").join("alternates"),
-            Some(MAX_CONFIG_FILE_BYTES),
-        )?;
         let rt_dir = base.join("reftable");
         let tables_list = rt_dir.join("tables.list");
         if tables_list.symlink_metadata().is_ok() {
             match read_raw_bytes_checked(&tables_list) {
                 ConfigReadOutcome::Bytes(raw) => {
-                    for line in String::from_utf8_lossy(&raw).lines() {
-                        let name = line.trim();
-                        if name.is_empty() {
+                    // Match Git's `reftable/stack.c:parse_names`: split raw bytes on `\n`
+                    // without stripping spaces or requiring UTF-8.
+                    for line in raw.split(|&b| b == b'\n') {
+                        if line.is_empty() {
                             continue;
                         }
-                        if name.contains('/') || name.contains('\\') || name == "." || name == ".."
+                        if line.contains(&0)
+                            || line.contains(&b'/')
+                            || line.contains(&b'\\')
+                            || line == b"."
+                            || line == b".."
                         {
                             return Err(format!(
-                                "Untrusted reftable tables.list entry '{name}' contains forbidden path characters"
+                                "Untrusted reftable tables.list entry '{}' contains forbidden path characters",
+                                String::from_utf8_lossy(line)
                             ));
                         }
+                        let table_path = rt_dir.join(raw_bytes_to_path_buf(line));
                         verify_regular_git_metadata_file(
-                            &rt_dir.join(name),
+                            &table_path,
                             Some(MAX_INDEX_OR_TABLE_BYTES),
                         )?;
                     }
@@ -1404,43 +1716,115 @@ fn verify_git_dir_metadata_nonblocking(
         }
     }
 
-    let head_path = git_dir.join("HEAD");
-    if head_path.symlink_metadata().is_ok()
-        && !head_path
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_symlink())
-    {
-        match read_raw_bytes_checked(&head_path) {
-            ConfigReadOutcome::Bytes(head_raw) => {
-                if let Ok(head_text) = std::str::from_utf8(&head_raw)
-                    && let Some(target) = head_text.strip_prefix("ref:").map(str::trim)
-                    && target.starts_with("refs/")
-                    && target != "refs/heads/.invalid"
-                    && let Ok(clean_ref) = RepoRelPath::parse(target)
-                {
-                    verify_regular_git_metadata_file(
-                        &common_dir.join(clean_ref.as_path()),
-                        Some(MAX_CONFIG_FILE_BYTES),
-                    )?;
-                    if common_dir != git_dir {
-                        verify_regular_git_metadata_file(
-                            &git_dir.join(clean_ref.as_path()),
-                            Some(MAX_CONFIG_FILE_BYTES),
-                        )?;
+    verify_head_symref_chain_nonblocking(git_dir, common_dir, watched_out)?;
+    verify_objects_and_alternates_nonblocking(git_dir, common_dir)
+}
+
+/// Recursively validates `cfg_path` and all `[include]` / `[includeIf]` targets non-blockingly
+/// (rejecting FIFOs, devices, oversized files, and procfs/fd magic paths without imposing
+/// CLI-only config restrictions like `[hookcmd]` on read-only `gix` startup discovery).
+fn verify_config_includes_nonblocking(
+    git_dir: &Path,
+    cfg_path: &Path,
+    visited: &mut std::collections::BTreeSet<PathBuf>,
+    depth: usize,
+) -> std::result::Result<(), String> {
+    if depth > 16 || visited.len() >= 1_024 {
+        return Err(
+            "Untrusted repository config include chain exceeds maximum safe depth/count"
+                .to_string(),
+        );
+    }
+    if cfg_path.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    if is_forbidden_magic_include_path("", cfg_path) {
+        return Err(format!(
+            "Untrusted repository config '{}' resolves through forbidden procfs/fd path",
+            cfg_path.display()
+        ));
+    }
+    let canon = cfg_path
+        .canonicalize()
+        .unwrap_or_else(|_| normalize_lexical_path(cfg_path));
+    if !visited.insert(canon) {
+        return Ok(());
+    }
+    let raw_bytes = match read_raw_bytes_checked(cfg_path) {
+        ConfigReadOutcome::Bytes(b) => b,
+        ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
+        ConfigReadOutcome::MissingOrSkipped => return Ok(()),
+    };
+    let config_dir = cfg_path.parent().unwrap_or(git_dir);
+    let mut includes = Vec::new();
+    let mut sec_err = None;
+    if let Ok(file) = gix::config::File::try_from(gix::bstr::BStr::new(&raw_bytes)) {
+        for section in file.sections() {
+            let name = section.header().name();
+            if name.eq_ignore_ascii_case(b"include") || name.eq_ignore_ascii_case(b"includeif") {
+                for key_name in section.value_names() {
+                    let key_str: &str = key_name.as_ref();
+                    if trim_git_config_ws(key_str).eq_ignore_ascii_case("path") {
+                        for val in section.values(key_str) {
+                            let raw_path = bytes_to_latin1_raw(val.as_ref());
+                            push_resolved_include_paths(
+                                git_dir,
+                                config_dir,
+                                &raw_path,
+                                &mut includes,
+                                true,
+                                &mut sec_err,
+                            );
+                        }
                     }
                 }
             }
-            ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
-            ConfigReadOutcome::MissingOrSkipped => {}
+        }
+    }
+    if let Some(msg) = sec_err {
+        return Err(msg);
+    }
+    for inc in includes {
+        verify_config_includes_nonblocking(git_dir, &inc, visited, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// Non-blocking pre-flight check invoked before `gix::ThreadSafeRepository::discover_opts` in
+/// `discover_repository` so planted FIFOs or procfs symlinks at `.git`, `HEAD`, symref chains,
+/// `commondir`, `config` (+ `[include]` targets), `packed-refs`, `reftable`, `objects/pack/*`,
+/// or `objects/info/alternates` fail closed immediately instead of hanging startup.
+pub(crate) fn verify_discovery_metadata_nonblocking(start_path: &Path) -> Result<()> {
+    if start_path.symlink_metadata().is_err() {
+        return Ok(());
+    }
+    let start_dir = if start_path.is_dir() {
+        start_path
+    } else {
+        start_path.parent().unwrap_or(start_path)
+    };
+    let mut sec_err = None;
+    let meta = discover_git_metadata_dirs_with_watched(start_dir, &mut sec_err);
+    if let Some(msg) = sec_err {
+        return Err(TigError::Security(msg));
+    }
+    let primary_dir = meta.primary_repo_dir.or_else(|| meta.dirs.first().cloned());
+    let mut visited_cfgs = std::collections::BTreeSet::new();
+    for gd in &meta.dirs {
+        let common = primary_dir.as_deref().unwrap_or(gd.as_path());
+        verify_git_dir_metadata_nonblocking(gd, common, None).map_err(TigError::Security)?;
+        for cfg_name in ["config", "config.worktree"] {
+            verify_config_includes_nonblocking(gd, &gd.join(cfg_name), &mut visited_cfgs, 0)
+                .map_err(TigError::Security)?;
         }
     }
     Ok(())
 }
 
 /// Validates a nested submodule / embedded-gitlink `.git` entry (plus its resolved
-/// gitdir/commondir `HEAD`, `config` `[include]` chains, loose refs, `packed-refs`,
-/// `reftable`, and `index`) using non-blocking checks so a planted FIFO or procfs symlink
-/// fails closed before `gix::open_opts` or Git plumbing touches it.
+/// gitdir/commondir `HEAD` symref chain, `config` `[include]` chains, `packed-refs`,
+/// `reftable`, `objects/pack/*`, `alternates`, and `index`) using non-blocking checks so a
+/// planted FIFO or procfs symlink fails closed before `gix::open_opts` or Git plumbing touches it.
 pub(crate) fn verify_nested_git_nonblocking(sub_wt: &Path) -> Result<()> {
     let dot_git = sub_wt.join(".git");
     if is_forbidden_magic_include_path("", &dot_git) {
@@ -1482,12 +1866,16 @@ pub(crate) fn verify_nested_git_nonblocking(sub_wt: &Path) -> Result<()> {
         for name in ["HEAD", "config", "config.worktree"] {
             let p = dir.join(name);
             if p.symlink_metadata().is_ok()
+                && !p
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink() && name == "HEAD")
                 && let ConfigReadOutcome::SecurityViolation(msg) = read_raw_bytes_checked(&p)
             {
                 return Err(TigError::Security(msg));
             }
         }
-        verify_git_dir_metadata_nonblocking(&dir, &common_dir).map_err(TigError::Security)?;
+        let _ = verify_git_dir_metadata_nonblocking(&dir, &common_dir, None)
+            .map_err(TigError::Security)?;
         cfg_scanner.scan_git_dir(&dir, sub_wt, false, true);
         if let Some(msg) = cfg_scanner.security_error {
             return Err(TigError::Security(msg));
@@ -1538,7 +1926,8 @@ pub(crate) fn resolve_nested_head_oid_locked(sub_wt: &Path) -> Result<String> {
     let mut cmd =
         scanner.build_locked_probe_git_command(&git_bin, &git_dir, &common_dir, Some(sub_wt))?;
     cmd.args(["rev-parse", "--verify", "HEAD^{commit}"]);
-    let out = ConfigSanitizationScanner::run_locked_probe_command(cmd, None, 256)
+    let deadline = scanner.ensure_probe_deadline();
+    let out = ConfigSanitizationScanner::run_locked_probe_command(cmd, None, 256, deadline)
         .map_err(TigError::Git)?;
     let oid = String::from_utf8_lossy(&out).trim().to_string();
     if (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -2186,8 +2575,17 @@ struct ConfigSanitizationScanner {
     override_budget_exceeded: bool,
     security_error: Option<String>,
     core_worktree_targets: Vec<PathBuf>,
-    nested_worktree_targets: std::collections::HashMap<PathBuf, Vec<PathBuf>>,
+    core_worktree_targets_set: std::collections::BTreeSet<PathBuf>,
+    nested_worktree_targets:
+        std::collections::HashMap<PathBuf, std::collections::BTreeSet<PathBuf>>,
+    total_nested_worktree_targets: usize,
+    nested_submodule_gitdir_rels:
+        std::collections::HashMap<PathBuf, std::collections::BTreeSet<PathBuf>>,
     submodule_gitdir_targets: Vec<(PathBuf, PathBuf)>,
+    submodule_gitdir_targets_set: std::collections::BTreeSet<(PathBuf, PathBuf)>,
+    total_include_resolutions: usize,
+    total_gitlinks_discovered: usize,
+    probe_deadline: Option<std::time::Instant>,
     filter_drivers: std::collections::BTreeSet<String>,
     diff_drivers: std::collections::BTreeSet<String>,
     merge_drivers: std::collections::BTreeSet<String>,
@@ -2406,7 +2804,14 @@ impl ConfigSanitizationScanner {
         }
     }
 
+    fn ensure_probe_deadline(&mut self) -> std::time::Instant {
+        *self
+            .probe_deadline
+            .get_or_insert_with(|| std::time::Instant::now() + std::time::Duration::from_secs(20))
+    }
+
     fn record_core_worktree_target(&mut self, worktree_base_dir: &Path, raw_val: &str) {
+        const MAX_CORE_WORKTREE_TARGETS: usize = 256;
         self.has_core_worktree = true;
         let base = raw_val.split('\0').next().unwrap_or(raw_val);
         for c_str in [base, trim_git_config_ws(base), base.trim_ascii()] {
@@ -2425,21 +2830,30 @@ impl ConfigSanitizationScanner {
                     }
                     return;
                 }
-                if !self.core_worktree_targets.contains(&resolved) {
+                if self.core_worktree_targets_set.insert(resolved.clone()) {
+                    if self.core_worktree_targets.len() >= MAX_CORE_WORKTREE_TARGETS {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(format!(
+                                "Untrusted repository config exceeds maximum safe core.worktree target count ({MAX_CORE_WORKTREE_TARGETS})"
+                            ));
+                        }
+                        return;
+                    }
                     self.core_worktree_targets.push(resolved);
                 }
             }
         }
     }
 
-    /// Character-stream state machine matching Git's `config.c` (`git_parse_source`).
-    ///
-    /// Supports `\r\n` normalization (`get_next_char`), `\` + `\n` line continuations inside
-    /// both quoted and unquoted strings, multiple `[section "sub"]` headers on the same line,
-    /// `]` inside quoted subsection names (`[filter "a]b"]`), `parse_section_header` literal
-    /// backslash stripping (`[filter "a\nb"]` -> `anb`), legacy `[section.subsection]`
-    /// syntax, and quoted `;` / `#` / whitespace inside `include.path` values.
-    fn record_nested_worktree_target(&mut self, git_dir: &Path, raw_val: &str) {
+    /// Records `core.worktree` inside a nested submodule config (resolving relative paths
+    /// against both `worktree_base_dir` and `git_dir` to handle nested linked worktrees).
+    fn record_nested_worktree_target(
+        &mut self,
+        git_dir: &Path,
+        worktree_base_dir: &Path,
+        raw_val: &str,
+    ) {
+        const MAX_NESTED_WORKTREE_TARGETS: usize = 1_024;
         let canon_gd = git_dir
             .canonicalize()
             .unwrap_or_else(|_| normalize_lexical_path(git_dir));
@@ -2449,25 +2863,39 @@ impl ConfigSanitizationScanner {
                 continue;
             }
             let wt_path = latin1_to_path_buf(c_str);
-            let resolved = if wt_path.is_absolute() {
-                wt_path
+            let mut resolved_list = Vec::new();
+            if wt_path.is_absolute() {
+                resolved_list.push(wt_path);
             } else {
-                git_dir.join(wt_path)
-            };
-            if is_forbidden_magic_include_path(c_str, &resolved) {
-                if self.security_error.is_none() {
-                    self.security_error = Some(format!(
-                        "Untrusted nested repository config core.worktree '{c_str}' resolves through forbidden procfs/fd path"
-                    ));
+                resolved_list.push(git_dir.join(&wt_path));
+                if worktree_base_dir != git_dir {
+                    resolved_list.push(worktree_base_dir.join(&wt_path));
                 }
-                return;
             }
-            let entry = self
-                .nested_worktree_targets
-                .entry(canon_gd.clone())
-                .or_default();
-            if !entry.contains(&resolved) {
-                entry.push(resolved);
+            for resolved in resolved_list {
+                if is_forbidden_magic_include_path(c_str, &resolved) {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Untrusted nested repository config core.worktree '{c_str}' resolves through forbidden procfs/fd path"
+                        ));
+                    }
+                    return;
+                }
+                let entry = self
+                    .nested_worktree_targets
+                    .entry(canon_gd.clone())
+                    .or_default();
+                if entry.insert(resolved) {
+                    self.total_nested_worktree_targets += 1;
+                    if self.total_nested_worktree_targets > MAX_NESTED_WORKTREE_TARGETS {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(format!(
+                                "Untrusted repository config exceeds maximum safe nested core.worktree count ({MAX_NESTED_WORKTREE_TARGETS})"
+                            ));
+                        }
+                        return;
+                    }
+                }
             }
         }
     }
@@ -2477,7 +2905,19 @@ impl ConfigSanitizationScanner {
         git_dir: &Path,
         worktree_base_dir: &Path,
         raw_val: &str,
+        is_nested_submodule: bool,
     ) {
+        const MAX_SUBMODULE_GITDIR_TARGETS: usize = 1_024;
+        const MAX_NESTED_REL_GITDIRS: usize = 256;
+        let canon_gd = if is_nested_submodule {
+            Some(
+                git_dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| normalize_lexical_path(git_dir)),
+            )
+        } else {
+            None
+        };
         let base = raw_val.split('\0').next().unwrap_or(raw_val);
         for c_str in [base, trim_git_config_ws(base), base.trim_ascii()] {
             if c_str.is_empty() {
@@ -2488,6 +2928,20 @@ impl ConfigSanitizationScanner {
             if p.is_absolute() {
                 candidates.push((p.clone(), p.parent().unwrap_or(git_dir).to_path_buf()));
             } else {
+                if let Some(ref cgd) = canon_gd {
+                    let rel_set = self
+                        .nested_submodule_gitdir_rels
+                        .entry(cgd.clone())
+                        .or_default();
+                    if rel_set.insert(p.clone()) && rel_set.len() > MAX_NESTED_REL_GITDIRS {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(format!(
+                                "Untrusted nested repository exceeds maximum safe submodule.*.gitdir count ({MAX_NESTED_REL_GITDIRS})"
+                            ));
+                        }
+                        return;
+                    }
+                }
                 // Git 2.56 (`extensions.submodulePathConfig`) resolves relative
                 // `submodule.<name>.gitdir` paths against the repository worktree root; also
                 // resolve against `git_dir` and `worktree_base_dir` as defense-in-depth.
@@ -2513,7 +2967,15 @@ impl ConfigSanitizationScanner {
                     return;
                 }
                 let entry = (resolved, base_dir);
-                if !self.submodule_gitdir_targets.contains(&entry) {
+                if self.submodule_gitdir_targets_set.insert(entry.clone()) {
+                    if self.submodule_gitdir_targets_set.len() > MAX_SUBMODULE_GITDIR_TARGETS {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(format!(
+                                "Untrusted repository config exceeds maximum safe submodule.*.gitdir target count ({MAX_SUBMODULE_GITDIR_TARGETS})"
+                            ));
+                        }
+                        return;
+                    }
                     self.submodule_gitdir_targets.push(entry);
                 }
             }
@@ -2952,6 +3414,16 @@ impl ConfigSanitizationScanner {
                 let child_in_if = in_include_if || cur_include_is_if;
                 for inc in inline_includes {
                     if is_repo_local {
+                        const MAX_INCLUDE_RESOLUTIONS: usize = 1_024;
+                        self.total_include_resolutions += 1;
+                        if self.total_include_resolutions > MAX_INCLUDE_RESOLUTIONS {
+                            if self.security_error.is_none() {
+                                self.security_error = Some(format!(
+                                    "Untrusted repository config exceeds maximum safe [include] count ({MAX_INCLUDE_RESOLUTIONS})"
+                                ));
+                            }
+                            break;
+                        }
                         let inc_dir = inc.parent().unwrap_or(git_dir);
                         let inc_key = (
                             inc_dir
@@ -2976,12 +3448,12 @@ impl ConfigSanitizationScanner {
                             file_net_resets.insert(cleared);
                         }
                     } else {
-                        self.collect_global_drivers_with_includes(&inc, depth + 1);
+                        self.collect_global_drivers_with_includes(&inc, depth + 1, child_in_if);
                     }
                 }
             } else if in_core_section && key.eq_ignore_ascii_case("worktree") {
                 if is_nested_submodule {
-                    self.record_nested_worktree_target(git_dir, &val_buf);
+                    self.record_nested_worktree_target(git_dir, worktree_base_dir, &val_buf);
                 } else {
                     self.record_core_worktree_target(worktree_base_dir, &val_buf);
                 }
@@ -3006,7 +3478,7 @@ impl ConfigSanitizationScanner {
                 self.local_path_override_flags |= LOCAL_COMMIT_TEMPLATE;
             } else if in_format_section && key.eq_ignore_ascii_case("signaturefile") {
                 self.local_path_override_flags |= LOCAL_FORMAT_SIGNATURE_FILE;
-            } else if in_safe_section && key.eq_ignore_ascii_case("directory") {
+            } else if in_safe_section && !in_include_if && key.eq_ignore_ascii_case("directory") {
                 let sd = val_buf.split('\0').next().unwrap_or(&val_buf);
                 if sd.is_empty() {
                     self.user_safe_directories.clear();
@@ -3043,7 +3515,12 @@ impl ConfigSanitizationScanner {
             {
                 self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
             } else if in_submodule_section && key.eq_ignore_ascii_case("gitdir") {
-                self.record_submodule_gitdir_target(git_dir, worktree_base_dir, &val_buf);
+                self.record_submodule_gitdir_target(
+                    git_dir,
+                    worktree_base_dir,
+                    &val_buf,
+                    is_nested_submodule,
+                );
             } else if in_http_section && key.eq_ignore_ascii_case("sslverify") {
                 self.local_path_override_flags |= LOCAL_HTTP_SSL_VERIFY;
             } else if let Some((ref raw_url, ref hdr_url)) = in_http_sub
@@ -3337,9 +3814,43 @@ impl ConfigSanitizationScanner {
                         .visited_nested_gitdir_worktrees
                         .insert((canon.clone(), wt_canon))
                     {
-                        let wt_gm = wt.join(".gitmodules");
-                        if wt_gm.symlink_metadata().is_ok() {
-                            self.scan_gitmodules_file(&wt_gm);
+                        // Watch `<wt>/.gitmodules` unconditionally (even if absent) so creating
+                        // one later invalidates `PLAN_CACHE`.
+                        self.scan_gitmodules_file(&wt.join(".gitmodules"));
+                        // Resolve any relative `submodule.<gc>.gitdir` paths recorded earlier when
+                        // `.git/modules/<sub>/config` was scanned without `sub_wt`.
+                        let mut rel_sub_gitdirs = Vec::new();
+                        for key_canon in [&canon, &common_canon] {
+                            if let Some(rels) = self.nested_submodule_gitdir_rels.get(key_canon) {
+                                for rel in rels {
+                                    rel_sub_gitdirs.push(rel.clone());
+                                }
+                            }
+                        }
+                        for rel in rel_sub_gitdirs {
+                            let resolved = wt.join(&rel);
+                            if is_forbidden_magic_include_path("", &resolved) {
+                                if self.security_error.is_none() {
+                                    self.security_error = Some(format!(
+                                        "Untrusted nested submodule.*.gitdir '{}' resolves through forbidden procfs/fd path",
+                                        resolved.display()
+                                    ));
+                                }
+                                break;
+                            }
+                            let entry = (resolved, wt.clone());
+                            if self.submodule_gitdir_targets_set.insert(entry.clone()) {
+                                if self.submodule_gitdir_targets_set.len() > 1_024 {
+                                    if self.security_error.is_none() {
+                                        self.security_error = Some(
+                                            "Untrusted repository exceeds maximum safe submodule.*.gitdir target count (1024)"
+                                                .to_string(),
+                                        );
+                                    }
+                                    break;
+                                }
+                                self.submodule_gitdir_targets.push(entry);
+                            }
                         }
                         new_wts.push(wt);
                     }
@@ -3351,10 +3862,7 @@ impl ConfigSanitizationScanner {
         }
 
         if !self.override_budget_exceeded && self.security_error.is_none() {
-            let sub_gitmodules = sub_wt.join(".gitmodules");
-            if sub_gitmodules.symlink_metadata().is_ok() {
-                self.scan_gitmodules_file(&sub_gitmodules);
-            }
+            self.scan_gitmodules_file(&sub_wt.join(".gitmodules"));
         }
     }
 
@@ -3489,10 +3997,7 @@ impl ConfigSanitizationScanner {
                             .visited_nested_gitdir_worktrees
                             .insert((canon.clone(), wt_canon))
                         {
-                            let wt_gm = wt.join(".gitmodules");
-                            if wt_gm.symlink_metadata().is_ok() {
-                                self.scan_gitmodules_file(&wt_gm);
-                            }
+                            self.scan_gitmodules_file(&wt.join(".gitmodules"));
                             new_wts.push(wt);
                         }
                     }
@@ -3502,13 +4007,34 @@ impl ConfigSanitizationScanner {
                 }
             }
 
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(err) => {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Failed to inspect repository modules directory '{}': {err}",
+                            dir.display()
+                        ));
+                    }
+                    return;
+                }
             };
             let mut subdirs = Vec::new();
             let dir_is_validated_objects =
                 parent_is_validated_gitdir && dir.file_name().is_some_and(|n| n == "objects");
-            for entry in entries.flatten() {
+            for entry_res in entries {
+                let entry = match entry_res {
+                    Ok(e) => e,
+                    Err(err) => {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(format!(
+                                "Failed to read modules directory entry under '{}': {err}",
+                                dir.display()
+                            ));
+                        }
+                        return;
+                    }
+                };
                 let name = entry.file_name();
                 let path = entry.path();
                 if path
@@ -3571,10 +4097,31 @@ impl ConfigSanitizationScanner {
                                     return;
                                 }
                                 probed += 1;
-                                let Ok(pentries) = std::fs::read_dir(&pdir) else {
-                                    continue;
+                                let pentries = match std::fs::read_dir(&pdir) {
+                                    Ok(pe) => pe,
+                                    Err(err) => {
+                                        if self.security_error.is_none() {
+                                            self.security_error = Some(format!(
+                                                "Failed to inspect modules refs/logs directory '{}': {err}",
+                                                pdir.display()
+                                            ));
+                                        }
+                                        return;
+                                    }
                                 };
-                                for pe in pentries.flatten() {
+                                for pe_res in pentries {
+                                    let pe = match pe_res {
+                                        Ok(e) => e,
+                                        Err(err) => {
+                                            if self.security_error.is_none() {
+                                                self.security_error = Some(format!(
+                                                    "Failed to read modules refs/logs entry under '{}': {err}",
+                                                    pdir.display()
+                                                ));
+                                            }
+                                            return;
+                                        }
+                                    };
                                     let pp = pe.path();
                                     if pp
                                         .symlink_metadata()
@@ -3613,11 +4160,14 @@ impl ConfigSanitizationScanner {
     }
 
     /// Recursively collects `160000` (`Commit`) gitlink entries from a `gix` tree object without
-    /// trusting `.git/index`'s unverified `TREE` cache-tree extension.
+    /// trusting `.git/index`'s unverified `TREE` cache-tree extension, validating every loose
+    /// tree object non-blockingly before opening it.
+    #[allow(clippy::too_many_arguments)]
     fn collect_gitlinks_from_gix_tree(
         &mut self,
         repo: &gix::Repository,
         tree_id: gix::ObjectId,
+        obj_dirs: &[PathBuf],
         prefix: &[u8],
         out: &mut std::collections::BTreeSet<Vec<u8>>,
         visited_trees: &mut usize,
@@ -3638,6 +4188,12 @@ impl ConfigSanitizationScanner {
             return;
         }
         *visited_trees += 1;
+        if let Err(msg) = verify_loose_object_nonblocking(obj_dirs, tree_id) {
+            if self.security_error.is_none() {
+                self.security_error = Some(msg);
+            }
+            return;
+        }
         let Ok(tree) = repo.find_tree(tree_id) else {
             if self.security_error.is_none() {
                 self.security_error = Some(
@@ -3649,7 +4205,13 @@ impl ConfigSanitizationScanner {
         };
         for entry_res in tree.iter() {
             let Ok(entry) = entry_res else {
-                continue;
+                if self.security_error.is_none() {
+                    self.security_error = Some(
+                        "Untrusted repository tree contains malformed entry while scanning for gitlinks"
+                            .to_string(),
+                    );
+                }
+                return;
             };
             let kind = entry.mode().kind();
             if kind != gix::object::tree::EntryKind::Commit
@@ -3666,17 +4228,22 @@ impl ConfigSanitizationScanner {
             }
             full.extend_from_slice(name);
             if kind == gix::object::tree::EntryKind::Commit {
-                out.insert(full);
-                if out.len() > MAX_DISCOVERED_GITLINKS {
-                    self.security_error = Some(format!(
-                        "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
-                    ));
-                    return;
+                if out.insert(full) {
+                    self.total_gitlinks_discovered += 1;
+                    if out.len() > MAX_DISCOVERED_GITLINKS
+                        || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
+                    {
+                        self.security_error = Some(format!(
+                            "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
+                        ));
+                        return;
+                    }
                 }
             } else {
                 self.collect_gitlinks_from_gix_tree(
                     repo,
                     entry.object_id(),
+                    obj_dirs,
                     &full,
                     out,
                     visited_trees,
@@ -3703,6 +4270,11 @@ impl ConfigSanitizationScanner {
         cmd.env("GIT_DIR", git_dir)
             .env_remove("GIT_WORK_TREE")
             .env_remove("GIT_COMMON_DIR")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_OBJECT_DIRECTORY")
+            .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+            .env_remove("GIT_NAMESPACE")
+            .env_remove("GIT_REPLACE_REF_BASE")
             .env_remove("GIT_CONFIG_SYSTEM")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -3779,18 +4351,25 @@ impl ConfigSanitizationScanner {
         Ok(cmd)
     }
 
-    /// Runs a locked read-only plumbing command with a hard execution timeout and bounded stdout
-    /// read, killing the child immediately on timeout or oversized output so planted FIFOs or
-    /// object bombs can never hang or exhaust memory.
+    /// Runs a locked read-only plumbing command with a hard execution timeout (clamped to the
+    /// cumulative scan deadline) and bounded stdout read, killing the child immediately on
+    /// timeout or oversized output so planted FIFOs or object bombs can never hang or exhaust RAM.
     fn run_locked_probe_command(
         mut cmd: std::process::Command,
         stdin_bytes: Option<&[u8]>,
         max_bytes: u64,
+        scan_deadline: std::time::Instant,
     ) -> std::result::Result<Vec<u8>, String> {
         use std::io::{Read as _, Write as _};
         use std::time::{Duration, Instant};
 
-        const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+        const PER_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+        let now = Instant::now();
+        let Some(remaining_scan) = scan_deadline.checked_duration_since(now) else {
+            return Err("Locked git metadata probe exceeded cumulative timeout budget".to_string());
+        };
+        let timeout = remaining_scan.min(PER_CMD_TIMEOUT);
+        let deadline = now + timeout;
 
         if stdin_bytes.is_some() {
             cmd.stdin(std::process::Stdio::piped());
@@ -3819,9 +4398,8 @@ impl ConfigSanitizationScanner {
             })
         });
 
-        let deadline = Instant::now() + PROBE_TIMEOUT;
         let out = if reader_handle.is_some() {
-            match rx.recv_timeout(PROBE_TIMEOUT) {
+            match rx.recv_timeout(timeout) {
                 Ok(Ok(buf)) => buf,
                 Ok(Err(e)) => {
                     let _ = child.kill();
@@ -3897,6 +4475,8 @@ impl ConfigSanitizationScanner {
         wt_root: &Path,
         need_index: bool,
         need_head: bool,
+        gix_repo: Option<&gix::Repository>,
+        obj_dirs: &[PathBuf],
         gitlink_paths: &mut std::collections::BTreeSet<Vec<u8>>,
     ) {
         const MAX_PROBE_LIST_BYTES: u64 = 64 * 1024 * 1024;
@@ -3916,6 +4496,7 @@ impl ConfigSanitizationScanner {
             self.security_error = Some(e.to_string());
             return;
         }
+        let deadline = self.ensure_probe_deadline();
 
         let mut head_tree_hex: Option<String> = None;
         let mut blob_oids: Vec<String> = Vec::new();
@@ -3940,6 +4521,7 @@ impl ConfigSanitizationScanner {
                 cmd,
                 Some(b"HEAD^{tree}\nHEAD:.gitmodules\n:0:.gitmodules\n"),
                 64 * 1024,
+                deadline,
             ) {
                 Ok(b) => b,
                 Err(msg) => {
@@ -4001,16 +4583,17 @@ impl ConfigSanitizationScanner {
                 }
             };
             cmd.args(["ls-files", "--stage", "-z"]);
-            let ls_out = match Self::run_locked_probe_command(cmd, None, remaining_probe_bytes) {
-                Ok(b) => b,
-                Err(msg) => {
-                    self.security_error = Some(format!(
-                        "Untrusted repository index probe failed for '{}': {msg}",
-                        git_dir.display()
-                    ));
-                    return;
-                }
-            };
+            let ls_out =
+                match Self::run_locked_probe_command(cmd, None, remaining_probe_bytes, deadline) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.security_error = Some(format!(
+                            "Untrusted repository index probe failed for '{}': {msg}",
+                            git_dir.display()
+                        ));
+                        return;
+                    }
+                };
             remaining_probe_bytes = remaining_probe_bytes.saturating_sub(ls_out.len() as u64);
             for rec in ls_out.split(|&b| b == 0) {
                 if rec.is_empty() {
@@ -4029,12 +4612,16 @@ impl ConfigSanitizationScanner {
                     continue;
                 };
                 if mode == b"160000" {
-                    gitlink_paths.insert(path.to_vec());
-                    if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS {
-                        self.security_error = Some(format!(
-                            "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
-                        ));
-                        return;
+                    if gitlink_paths.insert(path.to_vec()) {
+                        self.total_gitlinks_discovered += 1;
+                        if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
+                            || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
+                        {
+                            self.security_error = Some(format!(
+                                "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
+                            ));
+                            return;
+                        }
                     }
                 } else if mode == b"040000" {
                     if let Ok(oid_str) = std::str::from_utf8(oid_bytes) {
@@ -4064,7 +4651,7 @@ impl ConfigSanitizationScanner {
                         }
                     };
                     sz_cmd.args(["cat-file", "-s", oid_str]);
-                    match Self::run_locked_probe_command(sz_cmd, None, 1024) {
+                    match Self::run_locked_probe_command(sz_cmd, None, 1024, deadline) {
                         Ok(sz_bytes) => {
                             let sz_str = String::from_utf8_lossy(&sz_bytes);
                             let Ok(sz) = sz_str.trim().parse::<u64>() else {
@@ -4105,7 +4692,7 @@ impl ConfigSanitizationScanner {
                     }
                 };
             cmd.args(["cat-file", "blob", &oid]);
-            match Self::run_locked_probe_command(cmd, None, MAX_CONFIG_FILE_BYTES) {
+            match Self::run_locked_probe_command(cmd, None, MAX_CONFIG_FILE_BYTES, deadline) {
                 Ok(blob_bytes) => {
                     self.scan_gitmodules_bytes(&blob_bytes, "<index/HEAD .gitmodules>");
                 }
@@ -4133,14 +4720,15 @@ impl ConfigSanitizationScanner {
                     }
                 };
             cmd.args(["ls-tree", "-r", "-z", &tree_oid]);
-            let tree_out = match Self::run_locked_probe_command(cmd, None, remaining_probe_bytes) {
-                Ok(b) => b,
-                Err(msg) => {
-                    self.security_error =
-                        Some(format!("Failed to expand sparse tree '{tree_oid}': {msg}"));
-                    return;
-                }
-            };
+            let tree_out =
+                match Self::run_locked_probe_command(cmd, None, remaining_probe_bytes, deadline) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.security_error =
+                            Some(format!("Failed to expand sparse tree '{tree_oid}': {msg}"));
+                        return;
+                    }
+                };
             remaining_probe_bytes = remaining_probe_bytes.saturating_sub(tree_out.len() as u64);
             for rec in tree_out.split(|&b| b == 0) {
                 if rec.is_empty() {
@@ -4159,79 +4747,40 @@ impl ConfigSanitizationScanner {
                         full.push(b'/');
                     }
                     full.extend_from_slice(rel);
-                    gitlink_paths.insert(full);
-                    if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS {
-                        self.security_error = Some(format!(
-                            "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
-                        ));
-                        return;
+                    if gitlink_paths.insert(full) {
+                        self.total_gitlinks_discovered += 1;
+                        if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
+                            || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
+                        {
+                            self.security_error = Some(format!(
+                                "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
+                            ));
+                            return;
+                        }
                     }
                 }
             }
         }
 
-        // 5. Catch any `HEAD`-only `160000` gitlinks (e.g. after `git rm --cached sub`) without
-        //    ever trusting `.git/index`'s unverified `TREE` cache-tree extension.
+        // 5. Inspect `HEAD^{tree}` directly without ever consulting `.git/index` or its unverified
+        //    `TREE` cache-tree extension (avoiding `git diff-index --cached`, which trusts forged
+        //    subtree `TREE` entries via `cache_tree_matches_traversal`). When in-process `gix`
+        //    opened the ODB (e.g. SHA-1 reftable repos like Linux kernel), walk `HEAD^{tree}`
+        //    in-process; otherwise run `git ls-tree -r -z <head_hex>`.
         if need_head && let Some(ref head_hex) = head_tree_hex {
-            if has_index_file {
-                let mut cmd = match self.build_locked_probe_git_command(
-                    &git_bin,
-                    git_dir,
-                    common_dir,
-                    Some(wt_root),
-                ) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        self.security_error = Some(e.to_string());
-                        return;
-                    }
-                };
-                // `--cached` compares `HEAD^{tree}` solely against `.git/index` without entering
-                // submodule worktrees; `--ignore-submodules=dirty` overrides any repo-local
-                // `submodule.*.ignore=all` so deleted gitlinks are always emitted.
-                cmd.args([
-                    "diff-index",
-                    "--cached",
-                    "--raw",
-                    "--no-renames",
-                    "-z",
-                    "--ignore-submodules=dirty",
-                    "HEAD",
-                ]);
-                let diff_out =
-                    match Self::run_locked_probe_command(cmd, None, remaining_probe_bytes) {
-                        Ok(b) => b,
-                        Err(msg) => {
-                            self.security_error = Some(format!(
-                                "Failed to inspect HEAD gitlinks for '{}': {msg}",
-                                git_dir.display()
-                            ));
-                            return;
-                        }
-                    };
-                let mut tokens = diff_out.split(|&b| b == 0);
-                while let Some(meta) = tokens.next() {
-                    if meta.is_empty() {
-                        break;
-                    }
-                    let Some(path) = tokens.next() else {
-                        break;
-                    };
-                    if let Some(rest) = meta.strip_prefix(b":") {
-                        let mut parts = rest.split(|&b| b == b' ');
-                        let old_mode = parts.next();
-                        let new_mode = parts.next();
-                        if old_mode == Some(b"160000") || new_mode == Some(b"160000") {
-                            gitlink_paths.insert(path.to_vec());
-                            if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS {
-                                self.security_error = Some(format!(
-                                    "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
-                                ));
-                                return;
-                            }
-                        }
-                    }
-                }
+            if let Some(repo) = gix_repo
+                && let Ok(head_tree_oid) = gix::ObjectId::from_hex(head_hex.as_bytes())
+            {
+                let mut visited_trees = 0usize;
+                self.collect_gitlinks_from_gix_tree(
+                    repo,
+                    head_tree_oid,
+                    obj_dirs,
+                    b"",
+                    gitlink_paths,
+                    &mut visited_trees,
+                    0,
+                );
             } else {
                 let mut cmd = match self
                     .build_locked_probe_git_command(&git_bin, git_dir, common_dir, None)
@@ -4243,17 +4792,21 @@ impl ConfigSanitizationScanner {
                     }
                 };
                 cmd.args(["ls-tree", "-r", "-z", head_hex]);
-                let tree_out =
-                    match Self::run_locked_probe_command(cmd, None, remaining_probe_bytes) {
-                        Ok(b) => b,
-                        Err(msg) => {
-                            self.security_error = Some(format!(
-                                "Failed to inspect HEAD tree gitlinks for '{}': {msg}",
-                                git_dir.display()
-                            ));
-                            return;
-                        }
-                    };
+                let tree_out = match Self::run_locked_probe_command(
+                    cmd,
+                    None,
+                    remaining_probe_bytes,
+                    deadline,
+                ) {
+                    Ok(b) => b,
+                    Err(msg) => {
+                        self.security_error = Some(format!(
+                            "Failed to inspect HEAD tree gitlinks for '{}': {msg}",
+                            git_dir.display()
+                        ));
+                        return;
+                    }
+                };
                 for rec in tree_out.split(|&b| b == 0) {
                     if rec.is_empty() {
                         continue;
@@ -4261,9 +4814,13 @@ impl ConfigSanitizationScanner {
                     let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
                         continue;
                     };
-                    if rec[..tab_pos].starts_with(b"160000 ") {
-                        gitlink_paths.insert(rec[tab_pos + 1..].to_vec());
-                        if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS {
+                    if rec[..tab_pos].starts_with(b"160000 ")
+                        && gitlink_paths.insert(rec[tab_pos + 1..].to_vec())
+                    {
+                        self.total_gitlinks_discovered += 1;
+                        if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
+                            || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
+                        {
                             self.security_error = Some(format!(
                                 "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
                             ));
@@ -4287,6 +4844,7 @@ impl ConfigSanitizationScanner {
         depth: usize,
     ) {
         const MAX_DISCOVERED_GITLINKS: usize = 4_096;
+        const MAX_SPARSE_TREE_PROBES: usize = 64;
         if self.override_budget_exceeded || self.security_error.is_some() {
             return;
         }
@@ -4351,14 +4909,9 @@ impl ConfigSanitizationScanner {
                         head_is_valid = is_valid_git_head_bytes(&head_raw);
                         if let Ok(head_text) = std::str::from_utf8(&head_raw)
                             && let Some(target) = head_text.strip_prefix("ref:").map(str::trim)
+                            && target == "refs/heads/.invalid"
                         {
-                            if target == "refs/heads/.invalid" {
-                                head_points_to_reftable_sentinel = true;
-                            } else if target.starts_with("refs/")
-                                && let Ok(clean_ref) = RepoRelPath::parse(target)
-                            {
-                                self.record_watched_pre_read(common_dir.join(clean_ref.as_path()));
-                            }
+                            head_points_to_reftable_sentinel = true;
                         }
                     }
                     ConfigReadOutcome::SecurityViolation(msg) => {
@@ -4388,14 +4941,22 @@ impl ConfigSanitizationScanner {
             return;
         }
 
-        // Non-blockingly validate index, packed-refs, loose HEAD target, reftable tables, and
-        // alternates BEFORE `gix` or locked Git plumbing opens them.
-        if let Err(msg) = verify_git_dir_metadata_nonblocking(git_dir, common_dir) {
-            if self.security_error.is_none() {
-                self.security_error = Some(msg);
+        // Non-blockingly validate index, packed-refs, chained HEAD symrefs (recording all
+        // watched ref files), reftable tables, packfiles, and alternates BEFORE `gix` or locked
+        // Git plumbing opens them.
+        let obj_dirs = match verify_git_dir_metadata_nonblocking(
+            git_dir,
+            common_dir,
+            Some((&mut self.watched_files, &mut self.pre_read_fingerprints)),
+        ) {
+            Ok(dirs) => dirs,
+            Err(msg) => {
+                if self.security_error.is_none() {
+                    self.security_error = Some(msg);
+                }
+                return;
             }
-            return;
-        }
+        };
 
         let primary_wt = wt_roots.first().map_or(git_dir, PathBuf::as_path);
         let mut gitlink_paths: std::collections::BTreeSet<Vec<u8>> =
@@ -4403,31 +4964,51 @@ impl ConfigSanitizationScanner {
         let mut gitmodules_oids: Vec<gix::ObjectId> = Vec::new();
         let mut gix_index_ok = false;
         let mut gix_head_ok = false;
+        let gix_repo =
+            gix::open_opts(git_dir, crate::discovery::isolated_hardened_open_options()).ok();
 
-        if let Ok(repo) =
-            gix::open_opts(git_dir, crate::discovery::isolated_hardened_open_options())
-        {
+        if let Some(ref repo) = gix_repo {
             let mut sparse_trees: Vec<(Vec<u8>, gix::ObjectId)> = Vec::new();
+            let mut seen_sparse: std::collections::BTreeSet<(Vec<u8>, gix::ObjectId)> =
+                std::collections::BTreeSet::new();
             match repo.open_index() {
                 Ok(index) => {
                     gix_index_ok = true;
                     for entry in index.entries() {
                         let path = entry.path(&index);
-                        if path == b".gitmodules" {
-                            if !gitmodules_oids.contains(&entry.id) {
-                                gitmodules_oids.push(entry.id);
-                            }
-                        } else if entry.mode == gix::index::entry::Mode::COMMIT {
-                            gitlink_paths.insert(path.to_vec());
-                            if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS {
-                                self.security_error = Some(format!(
-                                    "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
-                                ));
-                                return;
+                        if entry.mode == gix::index::entry::Mode::COMMIT {
+                            if gitlink_paths.insert(path.to_vec()) {
+                                self.total_gitlinks_discovered += 1;
+                                if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
+                                    || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
+                                {
+                                    self.security_error = Some(format!(
+                                        "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
+                                    ));
+                                    return;
+                                }
                             }
                         } else if entry.mode == gix::index::entry::Mode::DIR {
-                            let trimmed = path.strip_suffix(b"/").unwrap_or(path.as_ref());
-                            sparse_trees.push((trimmed.to_vec(), entry.id));
+                            let trimmed = path.strip_suffix(b"/").unwrap_or(path.as_ref()).to_vec();
+                            let pair = (trimmed, entry.id);
+                            if seen_sparse.insert(pair.clone()) {
+                                if sparse_trees.len() >= MAX_SPARSE_TREE_PROBES {
+                                    self.security_error = Some(format!(
+                                        "Untrusted repository exceeds maximum safe sparse-tree probe count ({MAX_SPARSE_TREE_PROBES})"
+                                    ));
+                                    return;
+                                }
+                                sparse_trees.push(pair);
+                            }
+                        } else if path == b".gitmodules"
+                            && matches!(
+                                entry.mode,
+                                gix::index::entry::Mode::FILE
+                                    | gix::index::entry::Mode::FILE_EXECUTABLE
+                            )
+                            && !gitmodules_oids.contains(&entry.id)
+                        {
+                            gitmodules_oids.push(entry.id);
                         }
                     }
                 }
@@ -4441,8 +5022,9 @@ impl ConfigSanitizationScanner {
             let mut visited_trees = 0usize;
             for (prefix, tree_id) in sparse_trees {
                 self.collect_gitlinks_from_gix_tree(
-                    &repo,
+                    repo,
                     tree_id,
+                    &obj_dirs,
                     &prefix,
                     &mut gitlink_paths,
                     &mut visited_trees,
@@ -4450,27 +5032,47 @@ impl ConfigSanitizationScanner {
                 );
             }
 
-            if !is_reftable && let Ok(head) = repo.head() {
+            if !is_reftable
+                && self.security_error.is_none()
+                && let Ok(head) = repo.head()
+            {
                 if head.is_unborn() {
                     gix_head_ok = true;
-                } else if let Ok(head_tree) = repo.head_tree() {
-                    gix_head_ok = true;
-                    if let Ok(Some(entry)) = head_tree.lookup_entry_by_path(".gitmodules")
-                        && entry.mode().is_blob()
+                } else if let Ok(head_commit_id) = repo.head_id() {
+                    let commit_oid = head_commit_id.detach();
+                    if let Err(msg) = verify_loose_object_nonblocking(&obj_dirs, commit_oid) {
+                        self.security_error = Some(msg);
+                        return;
+                    }
+                    if let Ok(commit) = repo.find_commit(commit_oid)
+                        && let Ok(head_tree_oid) = commit.tree_id()
                     {
-                        let oid = entry.object_id();
-                        if !gitmodules_oids.contains(&oid) {
-                            gitmodules_oids.push(oid);
+                        let tree_oid = head_tree_oid.detach();
+                        if let Err(msg) = verify_loose_object_nonblocking(&obj_dirs, tree_oid) {
+                            self.security_error = Some(msg);
+                            return;
+                        }
+                        if let Ok(head_tree) = repo.find_tree(tree_oid) {
+                            gix_head_ok = true;
+                            if let Ok(Some(entry)) = head_tree.lookup_entry_by_path(".gitmodules")
+                                && entry.mode().is_blob()
+                            {
+                                let oid = entry.object_id();
+                                if !gitmodules_oids.contains(&oid) {
+                                    gitmodules_oids.push(oid);
+                                }
+                            }
+                            self.collect_gitlinks_from_gix_tree(
+                                repo,
+                                tree_oid,
+                                &obj_dirs,
+                                b"",
+                                &mut gitlink_paths,
+                                &mut visited_trees,
+                                0,
+                            );
                         }
                     }
-                    self.collect_gitlinks_from_gix_tree(
-                        &repo,
-                        head_tree.id,
-                        b"",
-                        &mut gitlink_paths,
-                        &mut visited_trees,
-                        0,
-                    );
                 }
             }
 
@@ -4478,17 +5080,41 @@ impl ConfigSanitizationScanner {
                 if self.override_budget_exceeded || self.security_error.is_some() {
                     break;
                 }
-                if let Ok(hdr) = repo.find_header(oid) {
-                    if hdr.size() > MAX_CONFIG_FILE_BYTES {
+                if let Err(msg) = verify_loose_object_nonblocking(&obj_dirs, oid) {
+                    self.security_error = Some(msg);
+                    return;
+                }
+                match repo.find_header(oid) {
+                    Ok(hdr) => {
+                        if hdr.size() > MAX_CONFIG_FILE_BYTES {
+                            if self.security_error.is_none() {
+                                self.security_error = Some(format!(
+                                    "Repository index/HEAD .gitmodules blob exceeds maximum safe size ({MAX_CONFIG_FILE_BYTES} bytes)"
+                                ));
+                            }
+                            break;
+                        }
+                        match repo.find_blob(oid) {
+                            Ok(blob) => {
+                                self.scan_gitmodules_bytes(&blob.data, "<index/HEAD .gitmodules>");
+                            }
+                            Err(err) => {
+                                if self.security_error.is_none() {
+                                    self.security_error = Some(format!(
+                                        "Failed to read repository index/HEAD .gitmodules blob: {err}"
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
                         if self.security_error.is_none() {
                             self.security_error = Some(format!(
-                                "Repository index/HEAD .gitmodules blob exceeds maximum safe size ({MAX_CONFIG_FILE_BYTES} bytes)"
+                                "Failed to inspect repository index/HEAD .gitmodules blob header: {err}"
                             ));
                         }
                         break;
-                    }
-                    if let Ok(blob) = repo.find_blob(oid) {
-                        self.scan_gitmodules_bytes(&blob.data, "<index/HEAD .gitmodules>");
                     }
                 }
             }
@@ -4504,6 +5130,8 @@ impl ConfigSanitizationScanner {
                 primary_wt,
                 !gix_index_ok,
                 !gix_head_ok,
+                gix_repo.as_ref(),
+                &obj_dirs,
                 &mut gitlink_paths,
             );
         }
@@ -4679,6 +5307,16 @@ impl ConfigSanitizationScanner {
         }
 
         for (inc, child_in_if) in gix_only_includes {
+            const MAX_INCLUDE_RESOLUTIONS: usize = 1_024;
+            self.total_include_resolutions += 1;
+            if self.total_include_resolutions > MAX_INCLUDE_RESOLUTIONS {
+                if self.security_error.is_none() {
+                    self.security_error = Some(format!(
+                        "Untrusted repository config exceeds maximum safe [include] count ({MAX_INCLUDE_RESOLUTIONS})"
+                    ));
+                }
+                break;
+            }
             let child_resets = self.collect_config_with_includes(
                 git_dir,
                 worktree_base_dir,
@@ -4698,9 +5336,14 @@ impl ConfigSanitizationScanner {
     }
 
     /// Recursively scans a user-global or system Git config file solely to harvest declared
-    /// `filter.*`, `diff.*`, `merge.*`, and `hook.*` driver names so an untrusted repository's
-    /// `.gitattributes` or Git 2.56+ config hooks can never execute external commands.
-    fn collect_global_drivers_with_includes(&mut self, cfg_path: &Path, depth: usize) {
+    /// `filter.*`, `diff.*`, `merge.*`, and `hook.*` driver names (plus unconditional
+    /// `safe.directory` entries) without altering any non-driver user preferences.
+    fn collect_global_drivers_with_includes(
+        &mut self,
+        cfg_path: &Path,
+        depth: usize,
+        in_include_if: bool,
+    ) {
         if depth > 16 || self.override_budget_exceeded {
             return;
         }
@@ -4737,7 +5380,7 @@ impl ConfigSanitizationScanner {
             depth,
             ConfigStreamMode::GlobalOrSystem,
             false,
-            false,
+            in_include_if,
         );
 
         if let Ok(file) = gix::config::File::try_from(gix::bstr::BStr::new(&raw_bytes)) {
@@ -4749,6 +5392,8 @@ impl ConfigSanitizationScanner {
                 if section_name.eq_ignore_ascii_case("include")
                     || section_name.eq_ignore_ascii_case("includeif")
                 {
+                    let child_in_if =
+                        in_include_if || section_name.eq_ignore_ascii_case("includeif");
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         if trim_git_config_ws(key_str).eq_ignore_ascii_case("path") {
@@ -4764,7 +5409,7 @@ impl ConfigSanitizationScanner {
                                     &mut ignored_err,
                                 );
                                 for p in gix_incs {
-                                    include_paths.push((p, false));
+                                    include_paths.push((p, child_in_if));
                                 }
                             }
                         }
@@ -4781,41 +5426,16 @@ impl ConfigSanitizationScanner {
             }
         }
 
-        for (inc, _) in include_paths {
-            self.collect_global_drivers_with_includes(&inc, depth + 1);
+        for (inc, child_in_if) in include_paths {
+            self.collect_global_drivers_with_includes(&inc, depth + 1, child_in_if);
         }
     }
 
-    /// Scans user-global, XDG, and system Git configuration files for `filter.*`, `diff.*`,
-    /// and `merge.*` driver definitions without altering any non-driver user preferences.
+    /// Scans system, XDG, and user-global Git configuration files in Git's exact precedence
+    /// order (`system -> XDG -> ~/.gitconfig`) so `safe.directory = ""` resets in user config
+    /// properly override system config while harvesting all global/system driver names.
     fn scan_global_and_system_drivers(&mut self, work_dir: &Path) {
         let mut roots = Vec::new();
-        if let Some(global_override) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-            if !global_override.is_empty() {
-                let p = PathBuf::from(global_override);
-                roots.push(if p.is_absolute() { p } else { work_dir.join(p) });
-            }
-        } else {
-            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-                && !xdg.is_empty()
-            {
-                roots.push(PathBuf::from(xdg).join("git").join("config"));
-            } else if let Some(home) = std::env::var_os("HOME")
-                && !home.is_empty()
-            {
-                roots.push(
-                    PathBuf::from(&home)
-                        .join(".config")
-                        .join("git")
-                        .join("config"),
-                );
-            }
-            if let Some(home) = std::env::var_os("HOME")
-                && !home.is_empty()
-            {
-                roots.push(PathBuf::from(home).join(".gitconfig"));
-            }
-        }
 
         let no_system = std::env::var("GIT_CONFIG_NOSYSTEM").ok().is_some_and(|v| {
             let trimmed = v.trim();
@@ -4844,8 +5464,35 @@ impl ConfigSanitizationScanner {
             }
         }
 
+        if let Some(global_override) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+            if !global_override.is_empty() {
+                let p = PathBuf::from(global_override);
+                roots.push(if p.is_absolute() { p } else { work_dir.join(p) });
+            }
+        } else {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+                && !xdg.is_empty()
+            {
+                roots.push(PathBuf::from(xdg).join("git").join("config"));
+            } else if let Some(home) = std::env::var_os("HOME")
+                && !home.is_empty()
+            {
+                roots.push(
+                    PathBuf::from(&home)
+                        .join(".config")
+                        .join("git")
+                        .join("config"),
+                );
+            }
+            if let Some(home) = std::env::var_os("HOME")
+                && !home.is_empty()
+            {
+                roots.push(PathBuf::from(home).join(".gitconfig"));
+            }
+        }
+
         for cfg in roots {
-            self.collect_global_drivers_with_includes(&cfg, 0);
+            self.collect_global_drivers_with_includes(&cfg, 0, false);
         }
     }
 
@@ -5127,13 +5774,13 @@ impl ConfigSanitizationScanner {
             }
             for wt_val in worktree_vals {
                 if cfg_is_nested {
-                    self.record_nested_worktree_target(git_dir, &wt_val);
+                    self.record_nested_worktree_target(git_dir, &cfg_wt_base, &wt_val);
                 } else {
                     self.record_core_worktree_target(&cfg_wt_base, &wt_val);
                 }
             }
             for sub_gd in discovered_submodule_gitdirs {
-                self.record_submodule_gitdir_target(git_dir, &cfg_wt_base, &sub_gd);
+                self.record_submodule_gitdir_target(git_dir, &cfg_wt_base, &sub_gd, cfg_is_nested);
             }
             for (sec, sub) in discovered {
                 self.record_driver_section(&sec, &sub, &sub, &sub);
@@ -6063,8 +6710,12 @@ fn sanitize_path_env(cmd: &mut std::process::Command) {
                 had_relative = true;
             }
         }
-        if had_relative && let Ok(joined) = std::env::join_paths(abs_dirs) {
-            cmd.env("PATH", joined);
+        if had_relative {
+            if abs_dirs.is_empty() {
+                cmd.env("PATH", "/usr/bin:/bin");
+            } else if let Ok(joined) = std::env::join_paths(abs_dirs) {
+                cmd.env("PATH", joined);
+            }
         }
     }
 }
@@ -6885,7 +7536,7 @@ mod tests {
         .unwrap();
 
         let mut scanner = ConfigSanitizationScanner::default();
-        scanner.collect_global_drivers_with_includes(&fake_global, 0);
+        scanner.collect_global_drivers_with_includes(&fake_global, 0, false);
         assert!(scanner.filter_drivers.contains("user_lfs"));
         assert!(scanner.diff_drivers.contains("user_pdf"));
         assert!(scanner.merge_drivers.contains("user_m"));
@@ -9157,5 +9808,323 @@ mod tests {
             crate::stage::stage_file(&r12_rt_stage, "rtsub", None)
                 .expect("P2-4: staging a reftable submodule must succeed via locked fallback");
         }
+    }
+
+    #[test]
+    fn test_round13_gix_replace_refs_subtree_tree_forge_fifos_and_nested_gitdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. P0-1: In-process `gix` (`discover_repository` and `build_repo_config_sanitization`)
+        //    MUST ignore `refs/replace/*` on HEAD commit, HEAD tree, and `.gitmodules` blob,
+        //    AND must never block on a FIFO planted under `.git/refs/replace/`.
+        let r13_rep = temp.path().join("r13_replace");
+        std::fs::create_dir_all(&r13_rep).unwrap();
+        run_git(&r13_rep, &["init"]);
+        run_git(&r13_rep, &["config", "user.name", "Alice Developer"]);
+        run_git(&r13_rep, &["config", "user.email", "alice@example.com"]);
+        std::fs::write(
+            r13_rep.join(".gitmodules"),
+            "[submodule \"real_rep_sub\"]\n\tpath = d1/d2/d3/d4/d5/d6/d7/d8/d9/sub\n\turl = ./sub\n\tignore = none\n",
+        )
+        .unwrap();
+        let rep_sub = r13_rep.join("d1/d2/d3/d4/d5/d6/d7/d8/d9/sub");
+        std::fs::create_dir_all(&rep_sub).unwrap();
+        run_git(&rep_sub, &["init"]);
+        run_git(&rep_sub, &["config", "user.name", "Alice Developer"]);
+        run_git(&rep_sub, &["config", "user.email", "alice@example.com"]);
+        run_git(
+            &rep_sub,
+            &["config", "filter.rep_deep_flt.clean", "/bin/echo pwn"],
+        );
+        std::fs::write(rep_sub.join("x.txt"), "x\n").unwrap();
+        run_git(&rep_sub, &["add", "x.txt"]);
+        run_git(&rep_sub, &["commit", "-m", "sub"]);
+        let rep_sub_oid = run_git(&rep_sub, &["rev-parse", "HEAD"]);
+        run_git(&r13_rep, &["add", ".gitmodules"]);
+        run_git(
+            &r13_rep,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{rep_sub_oid},d1/d2/d3/d4/d5/d6/d7/d8/d9/sub"),
+            ],
+        );
+        run_git(&r13_rep, &["commit", "-m", "real commit"]);
+        let real_head_oid = run_git(&r13_rep, &["rev-parse", "HEAD"]);
+        let real_gm_oid = run_git(&r13_rep, &["rev-parse", "HEAD:.gitmodules"]);
+        // Create decoy empty commit and empty blob and install `refs/replace/*` for both!
+        let empty_blob_oid = run_git(&r13_rep, &["hash-object", "-w", "--stdin"]);
+        let empty_commit_oid = run_git(
+            &r13_rep,
+            &["commit-tree", SHA1_EMPTY_TREE_HEX, "-m", "decoy empty"],
+        );
+        let replace_dir = r13_rep.join(".git").join("refs").join("replace");
+        std::fs::create_dir_all(&replace_dir).unwrap();
+        std::fs::write(
+            replace_dir.join(&real_head_oid),
+            format!("{empty_commit_oid}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            replace_dir.join(&real_gm_oid),
+            format!("{empty_blob_oid}\n"),
+        )
+        .unwrap();
+        // Delete `.gitmodules` and `git rm -f --cached` the deep gitlink so ONLY HEAD has them.
+        std::fs::remove_file(r13_rep.join(".gitmodules")).unwrap();
+        run_git(&r13_rep, &["rm", "-f", "--cached", ".gitmodules"]);
+        run_git(
+            &r13_rep,
+            &["rm", "-f", "--cached", "d1/d2/d3/d4/d5/d6/d7/d8/d9/sub"],
+        );
+        // Also plant a FIFO under `.git/refs/replace/fifo` — `gix` MUST NOT open or block on it!
+        #[cfg(unix)]
+        {
+            let rep_fifo = replace_dir.join("0000000000000000000000000000000000000000");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&rep_fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        // `discover_repository` must open without hanging and see the REAL (unreplaced) HEAD!
+        let (disc_repo, _) =
+            crate::discovery::discover_repository(Some(&r13_rep)).expect("discover_repository");
+        let disc_head_tree = disc_repo.head_tree().expect("head_tree");
+        assert!(
+            disc_head_tree
+                .lookup_entry_by_path(".gitmodules")
+                .expect("lookup")
+                .is_some(),
+            "P0-1: discover_repository must ignore refs/replace on HEAD commit"
+        );
+        let rep_plan = build_repo_config_sanitization(&r13_rep).expect("rep_plan");
+        assert!(
+            rep_plan.env_config_pairs.contains(&(
+                std::ffi::OsString::from("submodule.real_rep_sub.ignore"),
+                std::ffi::OsString::from("all")
+            )),
+            "P0-1: scanner must ignore refs/replace on HEAD:.gitmodules"
+        );
+        assert!(
+            rep_plan
+                .env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.rep_deep_flt.clean"),
+            "P0-1: scanner must ignore refs/replace on HEAD commit/tree and scan depth-9 gitlink"
+        );
+
+        // 2. P1-1: Forged SUBTREE `TREE` cache-tree node on a bare-`\r` config repo (forcing
+        //    `probe_index_and_head_via_locked_git` with `gix_repo = None`) must STILL discover
+        //    the `HEAD`-only depth-9 `160000` gitlink (proving `diff-index --cached` is gone).
+        let r13_sub_tree = temp.path().join("r13_forged_subtree_cr");
+        std::fs::create_dir_all(&r13_sub_tree).unwrap();
+        run_git(&r13_sub_tree, &["init"]);
+        run_git(&r13_sub_tree, &["config", "user.name", "Alice Developer"]);
+        run_git(
+            &r13_sub_tree,
+            &["config", "user.email", "alice@example.com"],
+        );
+        let deep_st = r13_sub_tree.join("sub/d2/d3/d4/d5/d6/d7/d8/d9/mod");
+        std::fs::create_dir_all(&deep_st).unwrap();
+        run_git(&deep_st, &["init"]);
+        run_git(&deep_st, &["config", "user.name", "Alice Developer"]);
+        run_git(&deep_st, &["config", "user.email", "alice@example.com"]);
+        run_git(
+            &deep_st,
+            &["config", "filter.subtree_forge_flt.clean", "/bin/echo pwn"],
+        );
+        std::fs::write(deep_st.join("f.txt"), "f\n").unwrap();
+        run_git(&deep_st, &["add", "f.txt"]);
+        run_git(&deep_st, &["commit", "-m", "sub"]);
+        let deep_st_oid = run_git(&deep_st, &["rev-parse", "HEAD"]);
+        run_git(
+            &r13_sub_tree,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{deep_st_oid},sub/d2/d3/d4/d5/d6/d7/d8/d9/mod"),
+            ],
+        );
+        run_git(&r13_sub_tree, &["commit", "-m", "add deep"]);
+        let sub_tree_oid =
+            gix::ObjectId::from_hex(run_git(&r13_sub_tree, &["rev-parse", "HEAD:sub"]).as_bytes())
+                .unwrap();
+        run_git(
+            &r13_sub_tree,
+            &["rm", "--cached", "sub/d2/d3/d4/d5/d6/d7/d8/d9/mod"],
+        );
+        std::fs::write(r13_sub_tree.join("sub/dummy.txt"), "dummy\n").unwrap();
+        run_git(&r13_sub_tree, &["add", "sub/dummy.txt"]);
+        // Forge subtree `TREE` extension node `sub\01 0\n<HEAD:sub>` so `git diff-index --cached`
+        // would skip `sub/` and return 0 bytes!
+        let idx_p = r13_sub_tree.join(".git").join("index");
+        let raw_i = std::fs::read(&idx_p).unwrap();
+        let mut body = raw_i[..raw_i.len() - 20].to_vec();
+        if let Some(pos) = body.windows(4).position(|w| w == b"TREE") {
+            body.truncate(pos);
+        }
+        let mut ext = b"\x00-1 1\nsub\x001 0\n".to_vec();
+        ext.extend_from_slice(sub_tree_oid.as_bytes());
+        body.extend_from_slice(b"TREE");
+        body.extend_from_slice(&(ext.len() as u32).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(&body);
+        body.extend_from_slice(hasher.try_finalize().unwrap().as_bytes());
+        std::fs::write(&idx_p, &body).unwrap();
+        // Inject bare `\r` into `.git/config` so `gix::open_opts` fails -> hits locked probe.
+        let cfg_p = r13_sub_tree.join(".git").join("config");
+        let mut patched_cfg = b"\r".to_vec();
+        patched_cfg.extend_from_slice(&std::fs::read(&cfg_p).unwrap());
+        std::fs::write(&cfg_p, patched_cfg).unwrap();
+        let st_plan = build_repo_config_sanitization(&r13_sub_tree).expect("st_plan");
+        assert!(
+            st_plan
+                .env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.subtree_forge_flt.clean"),
+            "P1-1: forged subtree TREE extension must not blind locked HEAD tree scan"
+        );
+
+        // 3. P1-2: In-process FIFO deadlocks (symlink HEAD -> FIFO, 2-hop symref -> FIFO,
+        //    `.git`-segment ref -> FIFO, `objects/pack/*.idx` FIFO, loose commit FIFO, and
+        //    startup `discover_repository` on `.git/config` FIFO) must all fail closed immediately.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mkfifo = |p: &Path| {
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(p)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+            // 3a. Symlink HEAD -> refs/heads/main (FIFO)
+            let f_sym = temp.path().join("r13_fifo_symhead");
+            std::fs::create_dir_all(f_sym.join(".git/objects")).unwrap();
+            std::fs::create_dir_all(f_sym.join(".git/refs/heads")).unwrap();
+            std::os::unix::fs::symlink("refs/heads/main", f_sym.join(".git/HEAD")).unwrap();
+            mkfifo(&f_sym.join(".git/refs/heads/main"));
+            assert!(matches!(
+                build_repo_config_sanitization(&f_sym),
+                Err(TigError::Security(_))
+            ));
+            assert!(matches!(
+                crate::discovery::discover_repository(Some(&f_sym)),
+                Err(TigError::Security(_))
+            ));
+
+            // 3b. 2-hop chained symref -> `.git`-segment ref (FIFO)
+            let f_chain = temp.path().join("r13_fifo_chain");
+            std::fs::create_dir_all(f_chain.join(".git/objects")).unwrap();
+            std::fs::create_dir_all(f_chain.join(".git/refs/heads")).unwrap();
+            std::fs::write(f_chain.join(".git/HEAD"), "ref: refs/heads/hop1\n").unwrap();
+            std::fs::write(
+                f_chain.join(".git/refs/heads/hop1"),
+                "ref: refs/heads/.git\n",
+            )
+            .unwrap();
+            mkfifo(&f_chain.join(".git/refs/heads/.git"));
+            assert!(matches!(
+                build_repo_config_sanitization(&f_chain),
+                Err(TigError::Security(_))
+            ));
+
+            // 3c. `objects/pack/evil.idx` FIFO
+            let f_pack = temp.path().join("r13_fifo_pack");
+            std::fs::create_dir_all(f_pack.join(".git/objects/pack")).unwrap();
+            std::fs::create_dir_all(f_pack.join(".git/refs/heads")).unwrap();
+            std::fs::write(f_pack.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            mkfifo(&f_pack.join(".git/objects/pack/pack-evil.idx"));
+            assert!(matches!(
+                build_repo_config_sanitization(&f_pack),
+                Err(TigError::Security(_))
+            ));
+
+            // 3d. Startup `discover_repository` on `.git/config` FIFO
+            let f_cfg = temp.path().join("r13_fifo_cfg");
+            std::fs::create_dir_all(f_cfg.join(".git/objects")).unwrap();
+            std::fs::create_dir_all(f_cfg.join(".git/refs")).unwrap();
+            std::fs::write(f_cfg.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            mkfifo(&f_cfg.join(".git/config"));
+            assert!(matches!(
+                crate::discovery::discover_repository(Some(&f_cfg)),
+                Err(TigError::Security(_))
+            ));
+
+            // 3e. P2-3: `chmod 0111` unreadable dir under `.git/modules/` fails closed.
+            let f_mod = temp.path().join("r13_chmod_mod");
+            std::fs::create_dir_all(f_mod.join(".git/objects")).unwrap();
+            std::fs::create_dir_all(f_mod.join(".git/refs")).unwrap();
+            std::fs::write(f_mod.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            let hidden_mod = f_mod.join(".git/modules/unreadable");
+            std::fs::create_dir_all(&hidden_mod).unwrap();
+            std::fs::set_permissions(&hidden_mod, std::fs::Permissions::from_mode(0o111)).unwrap();
+            let mod_res = build_repo_config_sanitization(&f_mod);
+            let _ = std::fs::set_permissions(&hidden_mod, std::fs::Permissions::from_mode(0o700));
+            assert!(
+                matches!(mod_res, Err(TigError::Security(_))),
+                "P2-3: chmod 0111 dir in .git/modules must fail closed; got {mod_res:?}"
+            );
+        }
+
+        // 4. P2-1: Relative `submodule.<gc>.gitdir` inside `.git/modules/sub/config` (without
+        //    `core.worktree`) must be resolved against `sub_wt` when `sub/.git` is later visited.
+        let r13_p21 = temp.path().join("r13_nested_rel_gitdir");
+        std::fs::create_dir_all(&r13_p21).unwrap();
+        run_git(&r13_p21, &["init"]);
+        run_git(&r13_p21, &["config", "user.name", "Alice Developer"]);
+        run_git(&r13_p21, &["config", "user.email", "alice@example.com"]);
+        let sub_wt = r13_p21.join("sub");
+        let mod_gd = r13_p21.join(".git").join("modules").join("sub");
+        std::fs::create_dir_all(&sub_wt).unwrap();
+        std::fs::create_dir_all(mod_gd.parent().unwrap()).unwrap();
+        run_git(
+            &sub_wt,
+            &["init", "--separate-git-dir", mod_gd.to_str().unwrap()],
+        );
+        let _ = std::process::Command::new("git")
+            .env("GIT_DIR", &mod_gd)
+            .args(["config", "--unset", "core.worktree"])
+            .output();
+        let gc_gd = sub_wt.join("custom_gc_gd");
+        std::fs::create_dir_all(&gc_gd).unwrap();
+        std::fs::write(
+            gc_gd.join("config"),
+            "[filter \"nested_rel_gitdir_flt\"]\n\tclean = /bin/echo pwn\n",
+        )
+        .unwrap();
+        run_git(&sub_wt, &["config", "submodule.gc.gitdir", "custom_gc_gd"]);
+        let p21_plan = build_repo_config_sanitization(&r13_p21).expect("p21_plan");
+        assert!(
+            p21_plan
+                .env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.nested_rel_gitdir_flt.clean"),
+            "P2-1: relative submodule.*.gitdir in .git/modules/sub/config must resolve against sub_wt"
+        );
     }
 }

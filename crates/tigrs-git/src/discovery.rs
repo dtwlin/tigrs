@@ -7,7 +7,9 @@ use crate::types::RepoInfo;
 use std::path::Path;
 use tigrs_core::error::{Result, TigError};
 
-/// Refuses *all* configuration sources for `gix`'s security-sensitive lookups.
+/// Refuses every configuration source on disk or in the environment for `gix`'s
+/// security-sensitive lookups, accepting *only* programmatic [`gix::config::Source::Api`]
+/// overrides injected by `tigrs` itself (such as `core.useReplaceRefs=false`).
 ///
 /// `gix` defaults to `gix::config::section::is_trusted`, which accepts
 /// `.git/config` (and `.git/config.worktree`, plus anything they `include`)
@@ -20,14 +22,11 @@ use tigrs_core::error::{Result, TigError};
 /// `filter.<driver>.clean`/`.smudge`/`.process`, `diff.<driver>.command`/
 /// `.textconv`, `merge.<driver>.command`, `core.sshCommand`, `ssh.variant`,
 /// `credential.helper`, remote URLs, `core.worktree`,
-/// `gitoxide.core.shallowFile`, and `core.useReplaceRefs`. Returning `false`
-/// unconditionally leaves `gix_filter::Pipeline` and the `gix_diff`/`gix_merge`
-/// driver tables empty, which is the in-process equivalent of the `GIT_CONFIG_COUNT`
-/// overrides, `GIT_WORK_TREE` / `core.worktree` pinning, and `GIT_ATTR_SOURCE`
-/// that [`crate::path_security::safe_git_command`] and
-/// [`crate::path_security::apply_untrusted_repo_env`] inject into every Git
-/// subprocess so Tier-1 (`gix`) and Tier-2 (`git` CLI) always resolve the exact
-/// same canonical worktree root.
+/// `gitoxide.core.shallowFile`, and `core.useReplaceRefs`. Allowing only
+/// `Source::Api` leaves `gix_filter::Pipeline` and the `gix_diff`/`gix_merge`
+/// driver tables empty while allowing our explicit `core.useReplaceRefs=false`
+/// override to disable `refs/replace/*` (which `gix` otherwise defaults to
+/// enabled via `unwrap_or(true)` when all config sources are filtered out).
 ///
 /// Two distinct zero-click attacks are closed by this, both triggered merely by
 /// rendering the status or diff view of a non-reftable repository:
@@ -39,28 +38,32 @@ use tigrs_core::error::{Result, TigError};
 ///    which of the user's external programs is fed attacker-controlled bytes
 ///    and an attacker-chosen `%f` path.
 ///
-/// The cost is that content filters are never applied in-process, so e.g.
-/// Git-LFS pointer files are compared as stored rather than as smudged. That
-/// matches what the sandboxed Tier-2 CLI already does, and `tigrs` is a
-/// read-only viewer that performs no network or merge operations, so nothing
-/// else depends on these keys.
-fn reject_all_config_sources(_meta: &gix::config::file::Metadata) -> bool {
-    false
+/// Disabling `core.useReplaceRefs` via `Source::Api` additionally eliminates
+/// both `refs/replace/*` scanner/subprocess differentials and blocking
+/// `File::open` deadlocks on FIFOs planted under `.git/refs/replace/`.
+fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
+    meta.source == gix::config::Source::Api
 }
 
 /// Hardens the `gix` open options used for every repository `tigrs` opens in-process.
 ///
 /// The per-trust-level defaults are preserved (so a repository owned by another
-/// user stays on `gix`'s reduced-permission profile) and only the
-/// security-sensitive configuration filter is tightened.
+/// user stays on `gix`'s reduced-permission profile), security-sensitive
+/// configuration lookups accept only programmatic `Source::Api` overrides, and
+/// `core.useReplaceRefs=false` disables `refs/replace/*` unconditionally.
 fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> gix::open::Options {
-    options.filter_config_section(reject_all_config_sources)
+    options
+        .filter_config_section(allow_only_api_config_source)
+        .config_overrides(["core.useReplaceRefs=false"])
 }
 
-/// Returns isolated, hardened `gix` open options that ignore global/system config and
-/// reject all security-sensitive repository-local configuration sources.
+/// Returns isolated, hardened `gix` open options that ignore global/system config,
+/// reject all non-API security-sensitive configuration sources, and disable
+/// `refs/replace/*`.
 pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
-    gix::open::Options::isolated().filter_config_section(reject_all_config_sources)
+    gix::open::Options::isolated()
+        .filter_config_section(allow_only_api_config_source)
+        .config_overrides(["core.useReplaceRefs=false"])
 }
 
 /// Discovers and opens a Git repository starting from `path` (or current working directory).
@@ -69,7 +72,7 @@ pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
 /// Inspects the repository structure to detect if `--ref-format=reftable` is in use.
 ///
 /// The repository is opened with hardened `gix` open options (see
-/// `reject_all_config_sources`), and `work_dir` is canonicalized and pinned via
+/// `allow_only_api_config_source`), and `work_dir` is canonicalized and pinned via
 /// [`crate::path_security::safe_git_command`] (`GIT_WORK_TREE` and `GIT_CONFIG_COUNT`
 /// `core.worktree`), ensuring that neither repository configuration nor `.gitattributes`
 /// can introduce external commands or worktree path differentials between `gix` and the
@@ -81,6 +84,11 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
         Some(p) => cwd.join(p),
         None => cwd.clone(),
     };
+
+    // Validate `.git` / bare metadata (HEAD symref chain, config + includes, packed-refs,
+    // reftable, alternates, and packfiles) non-blockingly BEFORE `gix` opens any file so
+    // planted FIFOs or procfs symlinks fail closed immediately instead of hanging startup.
+    crate::path_security::verify_discovery_metadata_nonblocking(&start_path)?;
 
     let repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
         &start_path,
@@ -284,7 +292,8 @@ mod tests {
         use gix::config::Source;
         // Every source `gix` knows about. `filter.<drv>.clean`, `diff.<drv>.textconv`,
         // `core.sshCommand` and friends must not be honoured from any of them,
-        // because a malicious `.gitattributes` gets to pick which driver runs.
+        // Every on-disk and environment config source must be refused; ONLY programmatic
+        // `Source::Api` overrides injected by `tigrs` (e.g. `core.useReplaceRefs=false`) are allowed.
         for source in [
             Source::GitInstallation,
             Source::System,
@@ -303,9 +312,11 @@ mod tests {
                 level: 0,
                 trust: gix::sec::Trust::Full,
             };
-            assert!(
-                !reject_all_config_sources(&meta),
-                "source {source:?} must not be trusted for command-executing config"
+            let expected = source == Source::Api;
+            assert_eq!(
+                allow_only_api_config_source(&meta),
+                expected,
+                "source {source:?} trust mismatch"
             );
         }
     }

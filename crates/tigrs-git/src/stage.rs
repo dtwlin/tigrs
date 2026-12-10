@@ -53,7 +53,13 @@ fn reject_directory_containing_nested_git(root: &Path, display_rel: &Path) -> Re
                 display_rel.display()
             ))
         })?;
-        for entry in entries.flatten() {
+        for entry_res in entries {
+            let entry = entry_res.map_err(|err| {
+                TigError::Security(format!(
+                    "Failed to read directory entry under '{}' before staging: {err}",
+                    display_rel.display()
+                ))
+            })?;
             if entry
                 .file_type()
                 .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
