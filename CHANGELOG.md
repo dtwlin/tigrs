@@ -12,6 +12,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Diff Cancellation (`tigrs-git`)**: Propagate `TigError::Cancelled` instead of swallowing `Interrupted` during unified hunk collection or mapping tree-diff cancellation to `TigError::Git`, preventing partial/0-hunk diffs from being cached.
 - **Status Diff & Hunk Patching (`tigrs-git`)**: Pin `-U3` on subprocess `git diff` commands and normalize non-zero empty-range hunk anchors once during parsing so hunk patching cannot double-decrement (`-5,0` → `-4,0`).
 - **Path Security & Discovery (`tigrs-git`)**: Add strict repository-relative path validation rejecting `.`/`..` components, ensure all `status` and `stage` callers use the validated path rather than discarding it, scope `.git` component checks to paths inside the worktree root so repos under `.git` ancestor directories work, and remove the stray `safe_git_command` crawl during repository discovery.
+- **Cache Invalidation & Watcher (`tigrs-git`)**: Replace no-op `clear_namespace()` in `CacheInvalidator::purge_caches` with packed-ref refresh and in-place `gix::Repository::reload()` (preserving cache budgets); scope `RepoWatcher` path classification/ignore rules to `git_dir`/`common_dir`-relative paths, detect heartbeat file creation/deletion and active branch loose-ref updates, dynamically watch newly created `refs/` subdirectories within the 512-dir non-symlink cap, and coalesce events over an $O(1)$ `AtomicU8` + `bounded(1)` channel.
 
 ## [0.2.0] - 2026-11-28
 

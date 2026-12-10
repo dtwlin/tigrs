@@ -1186,6 +1186,12 @@ impl GitEngine {
         }
         self.cache.purge_worktree();
         let generation = self.invalidator.purge_caches(&mut self.repo)?;
+        let profile = self.memory_profile();
+        configure_repo_caches(
+            &mut self.repo,
+            profile.object_cache_bytes(),
+            profile.delta_pack_cache_bytes(),
+        );
         let pack_dir = self.info.common_dir.join("objects").join("pack");
         if !self
             .invalidator

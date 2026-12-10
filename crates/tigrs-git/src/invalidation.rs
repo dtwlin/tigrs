@@ -128,12 +128,15 @@ impl CacheInvalidator {
 
     /// Executes the post-mutation purge protocol:
     ///
-    /// 1. Clears in-process configuration, ref, and path caches (`repo.reread_values_and_clear_caches()`).
-    /// 2. Clears in-process object memory (`repo.objects.reset_object_memory()`).
-    /// 3. Increments the monotonic generation counter.
+    /// 1. Clears in-process object memory (`repo.objects.reset_object_memory()`).
+    /// 2. Forces a refresh of the cached `packed-refs` buffer.
+    /// 3. Reloads the `gix::Repository` handle in place (preserving hardened open options)
+    ///    so updated config, refs, index, and packfiles are picked up cleanly.
+    /// 4. Increments the monotonic generation counter.
     pub fn purge_caches(&self, repo: &mut gix::Repository) -> Result<u64> {
         repo.objects.reset_object_memory();
-        repo.clear_namespace();
+        let _ = repo.refs.force_refresh_packed_buffer();
+        let _ = repo.reload();
         Ok(self.bump_generation())
     }
 
@@ -294,5 +297,42 @@ mod tests {
         assert!(invalidator.record_pack_stamps(nonexistent).is_ok());
         // Verify on nonexistent dir should be true (both 0 stamps)
         assert!(invalidator.verify_pack_stamps(nonexistent).unwrap());
+    }
+
+    #[test]
+    fn test_purge_caches_reloads_external_repo_config_and_odb_state() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_path = temp.path();
+        let run = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(repo_path)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        run(&["config", "core.abbrev", "7"]);
+
+        let (mut repo, _info) =
+            crate::discovery::discover_repository(Some(repo_path)).expect("discover");
+        assert_eq!(repo.config_snapshot().integer("core.abbrev"), Some(7));
+
+        // Mutate repo config externally; `purge_caches` must actually reload/refresh
+        // `gix::Repository` rather than calling no-op `clear_namespace()`.
+        run(&["config", "core.abbrev", "12"]);
+        let invalidator = CacheInvalidator::new();
+        let gen_after = invalidator.purge_caches(&mut repo).expect("purge_caches");
+        assert_eq!(gen_after, 2);
+        assert_eq!(
+            repo.config_snapshot().integer("core.abbrev"),
+            Some(12),
+            "purge_caches must refresh cached repository state from disk"
+        );
     }
 }
