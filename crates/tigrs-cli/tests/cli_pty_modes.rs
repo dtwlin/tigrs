@@ -145,6 +145,19 @@ fn init_comprehensive_repo(dir: &std::path::Path) {
     std::fs::write(dir.join("hello.txt"), "unstaged change\n").expect("modify for status");
 }
 
+fn isolate_tigrs_env(cmd: &mut Command, home: &std::path::Path) {
+    let xdg_config = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let _ = std::fs::create_dir_all(&xdg_config);
+    let _ = std::fs::create_dir_all(&xdg_data);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg_config)
+        .env("XDG_DATA_HOME", xdg_data)
+        .env_remove("TIGRS_CONFIG")
+        .env_remove("TIGRS_HISTORY")
+        .env_remove("TIGRS_FRAME_STATS");
+}
+
 fn test_subcommand_in_pty(args: &[&str], repo_dir: &std::path::Path) {
     if !tool_exists("setsid") || !tool_exists("git") {
         return;
@@ -153,7 +166,9 @@ fn test_subcommand_in_pty(args: &[&str], repo_dir: &std::path::Path) {
         return;
     };
 
+    let fake_home = tempfile::tempdir().expect("temp home");
     let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
     cmd.arg("--wait")
         .arg("--ctty")
         .arg(env!("CARGO_BIN_EXE_tigrs"))
@@ -265,8 +280,11 @@ fn test_pty_piped_mode() {
     };
 
     let dir = tempfile::tempdir().expect("temp dir");
+    let fake_home = tempfile::tempdir().expect("temp home");
 
-    let mut child = Command::new("setsid")
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let mut child = cmd
         .arg("--wait")
         .arg("--ctty")
         .arg("sh")

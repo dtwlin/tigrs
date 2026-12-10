@@ -280,4 +280,54 @@ mod tests {
         ]));
         assert!(CliArgs::is_explicit_subcommand_from(["tigrs", "log"]));
     }
+
+    #[test]
+    fn test_cli_grammar_characterization() {
+        // Bare revision range and +line fallback land in positional `subcommand`
+        // so `run_repository_mode` routes them to MainView.
+        let bare_rev = CliArgs::try_parse_from(["tigrs", "HEAD~5..HEAD"]).expect("bare rev");
+        assert_eq!(bare_rev.subcommand, "HEAD~5..HEAD");
+        assert!(bare_rev.rev_args.is_empty());
+
+        let bare_plus = CliArgs::try_parse_from(["tigrs", "+42"]).expect("bare +line");
+        assert_eq!(bare_plus.subcommand, "+42");
+        assert!(bare_plus.rev_args.is_empty());
+
+        // Short aliases and hidden debug flag
+        let ro_alias = CliArgs::try_parse_from(["tigrs", "--ro", "status"]).expect("--ro alias");
+        assert!(ro_alias.read_only);
+        assert_eq!(ro_alias.subcommand, "status");
+
+        let frame_stats = CliArgs::try_parse_from(["tigrs", "--debug-frame-stats", "log"])
+            .expect("--debug-frame-stats");
+        assert!(frame_stats.debug_frame_stats);
+        assert_eq!(frame_stats.subcommand, "log");
+
+        // Version short flags (-v and -V alias) trigger Clap Version error exit
+        for flag in ["-v", "-V", "--version"] {
+            let err = CliArgs::try_parse_from(["tigrs", flag]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayVersion);
+        }
+
+        // `version` positional subcommand parses normally
+        let ver_sub = CliArgs::try_parse_from(["tigrs", "version"]).expect("version subcommand");
+        assert_eq!(ver_sub.subcommand, "version");
+
+        // Today's parser passes hyphenated rev args only after `--` (Phase 6 will
+        // add `allow_hyphen_values` on subcommand rev_args so `tigrs main --all`
+        // and `tigrs log -n 10` work directly without `--`).
+        let main_dash_all =
+            CliArgs::try_parse_from(["tigrs", "main", "--", "--all"]).expect("main -- --all");
+        assert_eq!(main_dash_all.subcommand, "main");
+        assert_eq!(main_dash_all.rev_args, vec!["--all"]);
+
+        let main_range_path =
+            CliArgs::try_parse_from(["tigrs", "main", "HEAD~5..HEAD", "--", "crates/tigrs-cli"])
+                .expect("main range -- path");
+        assert_eq!(main_range_path.subcommand, "main");
+        assert_eq!(
+            main_range_path.rev_args,
+            vec!["HEAD~5..HEAD", "--", "crates/tigrs-cli"]
+        );
+    }
 }

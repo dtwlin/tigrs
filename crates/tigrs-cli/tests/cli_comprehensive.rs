@@ -30,6 +30,21 @@ const TIGRS_BIN: &str = env!("CARGO_BIN_EXE_tigrs");
 const ALT_SCREEN_ENTER: &str = "\x1b[?1049h";
 const ALT_SCREEN_EXIT: &str = "\x1b[?1049l";
 
+/// Isolates a spawned `tigrs` command from the developer's real `HOME`, XDG
+/// directories, and `TIGRS_*` overrides so tests never read or write host state.
+fn isolate_tigrs_env(cmd: &mut Command, home: &Path) {
+    let xdg_config = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let _ = std::fs::create_dir_all(&xdg_config);
+    let _ = std::fs::create_dir_all(&xdg_data);
+    cmd.env("HOME", home)
+        .env("XDG_CONFIG_HOME", xdg_config)
+        .env("XDG_DATA_HOME", xdg_data)
+        .env_remove("TIGRS_CONFIG")
+        .env_remove("TIGRS_HISTORY")
+        .env_remove("TIGRS_FRAME_STATS");
+}
+
 fn git(dir: &Path, args: &[&str]) {
     let status = Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -103,7 +118,10 @@ fn open_pty() -> Option<Pty> {
 
 #[test]
 fn test_cli_version_and_help_flags() {
-    let out_ver = Command::new(TIGRS_BIN)
+    let fake_home = TempDir::new().expect("temp home");
+    let mut ver_cmd = Command::new(TIGRS_BIN);
+    isolate_tigrs_env(&mut ver_cmd, fake_home.path());
+    let out_ver = ver_cmd
         .arg("--version")
         .output()
         .expect("run tigrs --version");
@@ -115,10 +133,9 @@ fn test_cli_version_and_help_flags() {
     );
 
     for flag in ["-h", "--help"] {
-        let out_help = Command::new(TIGRS_BIN)
-            .arg(flag)
-            .output()
-            .expect("run tigrs help");
+        let mut help_cmd = Command::new(TIGRS_BIN);
+        isolate_tigrs_env(&mut help_cmd, fake_home.path());
+        let out_help = help_cmd.arg(flag).output().expect("run tigrs help");
         assert!(out_help.status.success());
         let stdout_help = String::from_utf8_lossy(&out_help.stdout);
         assert!(
@@ -149,8 +166,11 @@ fn test_cli_version_and_help_flags() {
 
 #[test]
 fn test_cli_completions_and_man_broken_pipe_resilience() {
+    let fake_home = TempDir::new().expect("temp home");
     // 1. Test `tigrs completions bash` with early reader close (`EPIPE`)
-    let mut child_comp = Command::new(TIGRS_BIN)
+    let mut comp_cmd = Command::new(TIGRS_BIN);
+    isolate_tigrs_env(&mut comp_cmd, fake_home.path());
+    let mut child_comp = comp_cmd
         .args(["completions", "bash"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -171,7 +191,9 @@ fn test_cli_completions_and_man_broken_pipe_resilience() {
     );
 
     // 2. Test `tigrs man` with early reader close (`EPIPE`)
-    let mut child_man = Command::new(TIGRS_BIN)
+    let mut man_cmd = Command::new(TIGRS_BIN);
+    isolate_tigrs_env(&mut man_cmd, fake_home.path());
+    let mut child_man = man_cmd
         .arg("man")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -193,8 +215,11 @@ fn test_cli_completions_and_man_broken_pipe_resilience() {
 
 #[test]
 fn test_cli_non_git_directory_graceful_error() {
+    let fake_home = TempDir::new().expect("temp home");
     let non_git_dir = TempDir::new().expect("temp non-git dir");
-    let out = Command::new(TIGRS_BIN)
+    let mut cmd = Command::new(TIGRS_BIN);
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let out = cmd
         .args(["-C", non_git_dir.path().to_str().unwrap(), "status"])
         .output()
         .expect("run tigrs in non-git dir");
@@ -227,7 +252,9 @@ fn test_cli_pty_subcommands_status_refs_stash_reflog_grep() {
         let slave_out = pty.slave.try_clone().unwrap();
         let slave_err = pty.slave;
 
+        let fake_home = TempDir::new().expect("temp home");
         let mut cmd = Command::new(TIGRS_BIN);
+        isolate_tigrs_env(&mut cmd, fake_home.path());
         cmd.arg("-C").arg(repo_dir.path());
         cmd.args(*subcmd);
         cmd.env("TERM", "xterm-256color");
@@ -361,7 +388,9 @@ fn test_cli_pty_shallow_repo_log_and_show_first_commit() {
         let slave_out = pty.slave.try_clone().unwrap();
         let slave_err = pty.slave;
 
+        let fake_home = TempDir::new().expect("temp home");
         let mut cmd = Command::new(TIGRS_BIN);
+        isolate_tigrs_env(&mut cmd, fake_home.path());
         cmd.arg("-C").arg(&shallow);
         cmd.args(subcmd);
         cmd.env("TERM", "xterm-256color");

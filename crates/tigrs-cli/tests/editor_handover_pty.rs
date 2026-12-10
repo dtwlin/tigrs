@@ -185,6 +185,11 @@ fn test_tigrs_survives_the_editor_exiting() {
     };
 
     let dir = tempfile::tempdir().expect("temp dir");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    let xdg_config = fake_home.path().join(".config");
+    let xdg_data = fake_home.path().join(".local/share");
+    std::fs::create_dir_all(&xdg_config).expect("create xdg config");
+    std::fs::create_dir_all(&xdg_data).expect("create xdg data");
     init_repo(dir.path());
     let editor = dir.path().join("fake-editor.sh");
     write_fake_editor(&editor);
@@ -200,6 +205,12 @@ fn test_tigrs_survives_the_editor_exiting() {
         .stdout(pty.slave.try_clone().expect("clone pts"))
         .stderr(pty.slave.try_clone().expect("clone pts"))
         .env("TERM", "xterm-256color")
+        .env("HOME", fake_home.path())
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env_remove("TIGRS_CONFIG")
+        .env_remove("TIGRS_HISTORY")
+        .env_remove("TIGRS_FRAME_STATS")
         // Highest-precedence editor override, so a `core.editor` in the
         // developer's global git config cannot hijack the test.
         .env("TIG_EDITOR", &editor)
