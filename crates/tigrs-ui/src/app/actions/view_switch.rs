@@ -91,10 +91,8 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
             main.set_total_commits(total);
         }
         let (_cancel_src, token) = CancellationToken::new();
-        let spec = tigrs_git::RevwalkSpec {
-            order: app.options.commit_order,
-            ..Default::default()
-        };
+        let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
+        spec.order = app.options.commit_order;
         if let Ok(iter) = engine
             .resolve_spec_tips(spec)
             .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
@@ -144,10 +142,8 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             } else {
                 let (_src, token) = CancellationToken::new();
                 let mut ids = Vec::new();
-                let spec = tigrs_git::RevwalkSpec {
-                    order: app.options.commit_order,
-                    ..Default::default()
-                };
+                let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
+                spec.order = app.options.commit_order;
                 if let Ok(iter) = engine
                     .resolve_spec_tips(spec)
                     .and_then(|s| engine.stream_commits_spec(s, Some(100), token))

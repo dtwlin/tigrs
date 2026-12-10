@@ -6145,3 +6145,60 @@ fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and
         "stale render_key Changes response must never poison changes_diff_cache"
     );
 }
+
+#[test]
+fn test_runtime_commit_order_change_reloads_main_and_log_views() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(dir.path())
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Alice Developer"]);
+    run(&["config", "user.email", "alice@example.com"]);
+    std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "first_commit"]);
+    std::fs::write(dir.path().join("a.txt"), "two\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "second_commit"]);
+
+    let engine = GitEngine::open(Some(dir.path())).expect("open engine");
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    let _ = crate::app::actions::view_switch::handle_view_main(&mut app);
+
+    let main_before: Vec<&str> = app
+        .views
+        .main_view
+        .as_ref()
+        .unwrap()
+        .commits()
+        .iter()
+        .map(|c| c.summary.as_ref())
+        .collect();
+    assert_eq!(main_before, vec!["second_commit", "first_commit"]);
+
+    // Changing commit-order via `:set commit-order = reverse` must reload MainView immediately.
+    let _ = execute_parsed_command(
+        &mut app,
+        ParsedCommand::parse("set commit-order = reverse"),
+        24,
+    );
+    let main_after: Vec<&str> = app
+        .views
+        .main_view
+        .as_ref()
+        .unwrap()
+        .commits()
+        .iter()
+        .map(|c| c.summary.as_ref())
+        .collect();
+    assert_eq!(main_after, vec!["first_commit", "second_commit"]);
+}

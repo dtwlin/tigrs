@@ -89,6 +89,13 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
     let truncated_output = raw_stdout.len() > MAX_GREP_OUTPUT_BYTES;
     if truncated_output {
         raw_stdout.truncate(MAX_GREP_OUTPUT_BYTES);
+        // Trim back to the last complete newline-terminated record so we never decode a
+        // mid-UTF-8 or partially truncated match line.
+        if let Some(last_nl) = raw_stdout.iter().rposition(|&b| b == b'\n') {
+            raw_stdout.truncate(last_nl + 1);
+        } else {
+            raw_stdout.clear();
+        }
     }
 
     let status = child
@@ -103,6 +110,22 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
 
     let stdout = String::from_utf8_lossy(&raw_stdout);
     Ok(parse_git_grep_output(&stdout))
+}
+
+/// Maximum byte length retained per matched line in [`GrepMatch::content`].
+const MAX_GREP_LINE_BYTES: usize = 8 * 1024;
+
+fn sanitize_grep_field(raw: &str, max_bytes: Option<usize>) -> String {
+    let bounded = match max_bytes {
+        Some(limit) if raw.len() > limit => &raw[..raw.floor_char_boundary(limit)],
+        _ => raw,
+    };
+    let clean = tigrs_core::ansi::strip_control_chars(bounded);
+    if clean.contains(['\n', '\r']) {
+        clean.replace(['\n', '\r'], " ")
+    } else {
+        clean.into_owned()
+    }
 }
 
 /// Parses `git grep -n -z` (or colon-delimited `git grep -n`) output into sanitized
@@ -129,10 +152,9 @@ pub fn parse_git_grep_output(stdout: &str) -> Vec<GrepMatch> {
                 && !path.is_empty()
             {
                 matches.push(GrepMatch {
-                    path: tigrs_core::ansi::strip_control_chars(path).replace(['\n', '\r'], " "),
+                    path: sanitize_grep_field(path, None),
                     line_num,
-                    content: tigrs_core::ansi::strip_control_chars(content)
-                        .replace(['\n', '\r'], " "),
+                    content: sanitize_grep_field(content, Some(MAX_GREP_LINE_BYTES)),
                 });
             }
         }
@@ -151,9 +173,9 @@ pub fn parse_git_grep_output(stdout: &str) -> Vec<GrepMatch> {
         let c = parts.next().unwrap_or_default();
         if !p.is_empty() {
             matches.push(GrepMatch {
-                path: tigrs_core::ansi::strip_control_chars(p).replace(['\n', '\r'], " "),
+                path: sanitize_grep_field(p, None),
                 line_num: ln,
-                content: tigrs_core::ansi::strip_control_chars(c).replace(['\n', '\r'], " "),
+                content: sanitize_grep_field(c, Some(MAX_GREP_LINE_BYTES)),
             });
         }
     }
@@ -182,5 +204,11 @@ mod tests {
         assert_eq!(res2[0].path, "src/main.rs");
         assert_eq!(res2[0].line_num, 10);
         assert_eq!(res2[0].content, "fn main() {}");
+
+        // Oversized minified match lines must be bounded to MAX_GREP_LINE_BYTES on a char boundary.
+        let huge = format!("min.js\x001\0{}\n", "é".repeat(MAX_GREP_LINE_BYTES));
+        let res3 = parse_git_grep_output(&huge);
+        assert_eq!(res3.len(), 1);
+        assert!(res3[0].content.len() <= MAX_GREP_LINE_BYTES);
     }
 }

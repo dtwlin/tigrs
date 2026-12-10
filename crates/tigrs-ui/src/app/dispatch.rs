@@ -26,7 +26,7 @@ pub fn open_blame(
     };
 
     if let Some(cached) = engine.get_cached_blame(commit_id, path) {
-        let mut bv = BlameView::from_result_with_options((*cached).clone(), &app.options);
+        let mut bv = BlameView::from_result_with_options(cached, &app.options);
         bv.set_cursor(cursor, visible_height);
         app.views.blame_view = Some(bv);
         app.push_view(ViewKind::Blame);

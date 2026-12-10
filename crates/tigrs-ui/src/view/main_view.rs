@@ -417,6 +417,24 @@ impl MainView {
         self.initial_target_line = Some(line);
     }
 
+    /// Clears streamed commits, DAG graph state, and lookup indices in preparation for
+    /// reloading commit history (for example after changing `commit-order`), while
+    /// preserving branch title, ref badges, local changes, and author/reachability metadata.
+    pub fn clear_for_reload(&mut self) {
+        self.commits.clear();
+        self.highlight_meta.clear();
+        self.authors.clear();
+        self.author_lookup.clear();
+        self.ancestry_cache.borrow_mut().take();
+        self.commit_index_by_id.clear();
+        self.prefix16_heads.fill(u32::MAX);
+        self.prefix16_next.clear();
+        self.graph_rows.clear();
+        self.graph_builder = GraphRowBuilder::new();
+        self.nav = ViewportCursor::new();
+        self.is_loading = true;
+    }
+
     /// Configures the current Git user identity (`user.name` and `user.email`) for `"me"` commit highlighting (`P3`).
     pub fn set_current_user(&mut self, name: impl Into<String>, email: impl Into<String>) {
         self.current_user_name = name.into();

@@ -43,7 +43,7 @@ pub fn parse_for_each_ref_output(stdout: &str) -> Vec<RefEntry> {
     let mut entries = Vec::new();
 
     for line in stdout.lines() {
-        let parts: Vec<&str> = line.split('\0').collect();
+        let parts: Vec<&str> = line.splitn(5, '\0').collect();
         if parts.len() >= 5 {
             let full_name = tigrs_core::ansi::strip_control_chars(parts[0]).into_owned();
             let (kind, short_name) = if let Some(sub) = full_name.strip_prefix("refs/heads/") {
@@ -117,7 +117,7 @@ pub fn parse_stash_list_output(stdout: &str) -> Vec<StashEntry> {
     let mut stashes = Vec::new();
 
     for (idx, line) in stdout.lines().enumerate() {
-        let parts: Vec<&str> = line.split('\0').collect();
+        let parts: Vec<&str> = line.splitn(3, '\0').collect();
         if parts.len() >= 3
             && let Ok(commit_id) = ObjectId::from_hex(parts[0].as_bytes())
         {
@@ -160,7 +160,11 @@ pub fn read_reflog(
     if !is_reftable {
         let collect_from_platform =
             |mut platform: gix::refs::file::log::iter::Platform<'_, '_>| -> Option<Vec<ReflogEntry>> {
-                let rev_iter = platform.rev().ok()??;
+                let rev_iter = match platform.rev() {
+                    Ok(Some(iter)) => iter,
+                    Ok(None) => return Some(Vec::new()),
+                    Err(_) => return None,
+                };
                 let mut entries = Vec::new();
                 for (idx, line_res) in rev_iter.take(200).enumerate() {
                     let Ok(line) = line_res else {
@@ -233,7 +237,7 @@ pub fn parse_reflog_cli_output(stdout: &str, hash_kind: gix::hash::Kind) -> Vec<
     let mut raw_entries = Vec::new();
 
     for line in stdout.lines() {
-        let parts: Vec<&str> = line.split('\0').collect();
+        let parts: Vec<&str> = line.splitn(5, '\0').collect();
         if parts.len() >= 5
             && let Ok(new_id) = ObjectId::from_hex(parts[0].as_bytes())
         {

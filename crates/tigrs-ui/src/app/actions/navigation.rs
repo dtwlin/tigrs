@@ -390,7 +390,7 @@ pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
                 {
                     if let Some(ref mut blame) = app.views.blame_view {
                         blame.navigate_to(parent_id, path, cursor);
-                        blame.apply_blame_result((*cached).clone());
+                        blame.apply_blame_result_with_options(cached, &app.options);
                         blame.set_cursor(cursor, visible_height);
                     }
                     return Flow::Continue;
@@ -470,7 +470,12 @@ pub fn handle_back(app: &mut AppState, visible_height: usize) -> Flow {
                 {
                     if let Some(ref mut blame) = app.views.blame_view {
                         let _ = blame.pop_history();
-                        blame.navigate_back_to(prev, (*cached).clone(), visible_height);
+                        blame.navigate_back_to_with_options(
+                            prev,
+                            cached,
+                            &app.options,
+                            visible_height,
+                        );
                     }
                     return Flow::Continue;
                 }

@@ -25,9 +25,9 @@ pub mod view;
 pub use app::{
     AppState, Flow, PaneLayout, ViewKind, ViewLayout, ViewManager, execute_parsed_command,
     handle_event, handle_event_with_dimensions, parse_git_grep_output, render_active, run_app,
-    run_blame_app, run_blob_app, run_diff_app, run_git_grep, run_grep_app, run_help_app,
-    run_log_app, run_pager_app, run_reflog_app, run_refs_app, run_stash_app, run_status_app,
-    run_tree_app, set_debug_frame_stats,
+    run_app_with_spec, run_blame_app, run_blob_app, run_diff_app, run_git_grep, run_grep_app,
+    run_help_app, run_log_app, run_pager_app, run_reflog_app, run_refs_app, run_stash_app,
+    run_status_app, run_tree_app, set_debug_frame_stats,
 };
 pub use editor::{
     EditRefusal, EditTarget, EditorInvocation, build_editor_command_line, hunk_new_lineno,

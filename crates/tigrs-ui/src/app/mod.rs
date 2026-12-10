@@ -156,6 +156,15 @@ pub struct AppState {
     pub pending_suspend: bool,
     /// Explicit CLI `--read-only` / `--update-mode` override preserved across `:source`.
     pub cli_read_only_override: Option<bool>,
+    /// Active revwalk specification (range, exclusions, pathspecs) preserved when reloading
+    /// commit history on runtime `commit-order` changes.
+    pub active_revwalk_spec: Option<tigrs_git::RevwalkSpec>,
+    /// Coalesced flag indicating commit history views (`MainView`, `LogView`) must reload.
+    pub pending_history_reload: bool,
+    /// True inside [`run_app_with_state`], where history reloads stream asynchronously.
+    pub async_history_reload: bool,
+    /// Cancellation handle for any in-flight history reload worker spawned by the event loop.
+    pub history_reload_cancel: Option<CancellationSource>,
 }
 
 /// Status bar warning displayed when the user attempts a repository-modifying action in Read-Only Mode.
@@ -296,7 +305,113 @@ impl AppState {
                     }
                 }
             }
+            OptionEffect::ReloadHistory => {
+                if self.defer_view_refresh || self.async_history_reload {
+                    self.pending_history_reload = true;
+                } else {
+                    self.reload_history_sync();
+                }
+            }
         }
+    }
+
+    /// Synchronously reloads open history views (`MainView`, `LogView`) using the current
+    /// [`ViewOptions::commit_order`] and [`Self::active_revwalk_spec`].
+    pub fn reload_history_sync(&mut self) {
+        let Some(engine) = self.engine.clone() else {
+            return;
+        };
+        let mut spec = self.active_revwalk_spec.clone().unwrap_or_default();
+        spec.order = self.options.commit_order;
+        let Ok(resolved_spec) = engine.resolve_spec_tips(spec) else {
+            return;
+        };
+
+        if let Some(ref mut main) = self.views.main_view {
+            main.clear_for_reload();
+            let (_src, token) = CancellationToken::new();
+            if let Ok(iter) = engine.stream_commits_spec(resolved_spec.clone(), Some(100), token) {
+                for batch in iter.flatten() {
+                    main.append_commits(batch);
+                }
+            }
+            main.set_finished();
+        }
+
+        if self.views.log_view.is_some() {
+            if self.active_view() == Some(ViewKind::Log) {
+                self.rebuild_log_view_from_order(&engine, &resolved_spec);
+            } else {
+                // Drop stale inactive LogView so next `l` rebuilds from the newly ordered MainView.
+                self.views.log_view = None;
+            }
+        }
+    }
+
+    /// Rebuilds the active `LogView` using the ordered commits from `MainView` or `resolved_spec`.
+    pub(crate) fn rebuild_log_view_from_order(
+        &mut self,
+        engine: &GitEngine,
+        resolved_spec: &tigrs_git::RevwalkSpec,
+    ) {
+        const MAX_LOG_VIEW_WINDOW: usize = 4096;
+        let branch = engine
+            .current_branch()
+            .unwrap_or_else(|_| "HEAD".to_string());
+        let mut log = LogView::new(branch);
+        let commit_ids: Vec<tigrs_git::ObjectId> = if let Some(ref main) = self.views.main_view
+            && main.commit_count() > 0
+        {
+            main.commits()
+                .iter()
+                .take(MAX_LOG_VIEW_WINDOW)
+                .map(|c| c.id)
+                .collect()
+        } else {
+            let (_src, token) = CancellationToken::new();
+            let mut ids = Vec::new();
+            if let Ok(iter) = engine.stream_commits_spec(resolved_spec.clone(), Some(100), token) {
+                'outer: for batch in iter.flatten() {
+                    for c in batch {
+                        ids.push(c.id);
+                        if ids.len() >= MAX_LOG_VIEW_WINDOW {
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            ids
+        };
+
+        let refs_by_commit: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
+            if let Some(ref main) = self.views.main_view
+                && !main.ref_names_by_commit().is_empty()
+            {
+                main.ref_names_by_commit()
+            } else {
+                let refs_list = engine.list_refs().ok().unwrap_or_default();
+                let mut map: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
+                    std::collections::HashMap::new();
+                for r in refs_list {
+                    map.entry(r.commit_id).or_default().push(r.name);
+                }
+                map
+            };
+
+        let eager_count = commit_ids.len().min(20);
+        for &cid in &commit_ids[..eager_count] {
+            let ref_names = refs_by_commit.get(&cid).map(Vec::as_slice);
+            if let Ok(diff) = engine.compute_commit_diff(cid) {
+                log.append_commit_diff(&diff, ref_names);
+            } else {
+                log.append_commit_placeholder(cid, ref_names);
+            }
+        }
+        for &cid in &commit_ids[eager_count..] {
+            let ref_names = refs_by_commit.get(&cid).map(Vec::as_slice);
+            log.append_commit_placeholder(cid, ref_names);
+        }
+        self.views.log_view = Some(log);
     }
 
     /// Flushes any coalesced `RefreshDiff` or `RefreshSyntax` side effects accumulated
@@ -314,6 +429,9 @@ impl AppState {
             if let Some(ref mut blame) = self.views.blame_view {
                 blame.refresh_highlighting(&self.options);
             }
+        }
+        if !self.async_history_reload && std::mem::take(&mut self.pending_history_reload) {
+            self.reload_history_sync();
         }
     }
 
@@ -657,6 +775,9 @@ impl AppState {
         self.diff_task.cancel_in_flight();
         self.blame_task.cancel_in_flight();
         self.log_task.cancel_in_flight();
+        if let Some(ref src) = self.history_reload_cancel {
+            src.cancel();
+        }
         self.cancels.cancel_all();
     }
 
@@ -1025,7 +1146,21 @@ pub fn run_app(
     engine: Option<GitEngine>,
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
+    run_app_with_spec(main_view, commit_rx, cancel_source, engine, config, None)
+}
+
+/// Runs the interactive main view application loop, retaining `active_spec` so runtime
+/// `commit-order` changes preserve the initial revision range and pathspecs.
+pub fn run_app_with_spec(
+    main_view: MainView,
+    commit_rx: &Receiver<Vec<CommitSummary>>,
+    cancel_source: &CancellationSource,
+    engine: Option<GitEngine>,
+    config: Option<&tigrs_core::Config>,
+    active_spec: Option<tigrs_git::RevwalkSpec>,
+) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
+    app.active_revwalk_spec = active_spec;
     app.views.main_view = Some(main_view);
     run_app_with_state(app, commit_rx, cancel_source)
 }
@@ -1519,6 +1654,7 @@ pub fn run_app_with_state(
 
     app.caps = crate::term_cap::TerminalCapabilities::detect();
     app.options = app.options.with_capabilities(&app.caps);
+    app.async_history_reload = true;
     app.ensure_view_stack();
 
     if app.core_editor.is_none()
@@ -1631,6 +1767,51 @@ pub fn run_app_with_state(
         }
         app.defer_view_refresh = false;
         app.flush_deferred_view_refresh();
+
+        if std::mem::take(&mut app.pending_history_reload)
+            && let Some(engine) = app.engine.clone()
+        {
+            if let Some(ref prev_cancel) = app.history_reload_cancel {
+                prev_cancel.cancel();
+            }
+            let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
+            spec.order = app.options.commit_order;
+            if let Ok(resolved_spec) = engine.resolve_spec_tips(spec) {
+                if let Some(ref mut main) = app.views.main_view {
+                    main.clear_for_reload();
+                    let (reload_cancel_src, reload_token) = CancellationToken::new();
+                    app.history_reload_cancel = Some(reload_cancel_src);
+                    let (tx, rx) = bounded::<Vec<CommitSummary>>(64);
+                    active_commit_rx = rx;
+                    is_streaming = true;
+                    let worker_engine = engine.clone();
+                    let worker_spec = resolved_spec.clone();
+                    tigrs_core::global_compute_pool().spawn(move || {
+                        let Ok(stream) = worker_engine.stream_commits_spec(
+                            worker_spec,
+                            None,
+                            reload_token.clone(),
+                        ) else {
+                            return;
+                        };
+                        for batch_res in stream {
+                            let Ok(batch) = batch_res else { break };
+                            if !tigrs_core::send_or_yield(&tx, batch, &reload_token) {
+                                break;
+                            }
+                        }
+                    });
+                }
+                if app.views.log_view.is_some() {
+                    if app.active_view() == Some(ViewKind::Log) {
+                        app.rebuild_log_view_from_order(&engine, &resolved_spec);
+                    } else {
+                        app.views.log_view = None;
+                    }
+                }
+                needs_render = true;
+            }
+        }
 
         if let Some(panic_msg) = tigrs_core::global_compute_pool().take_last_panic() {
             app.status_message = Some(format!("Internal worker error: {panic_msg}"));

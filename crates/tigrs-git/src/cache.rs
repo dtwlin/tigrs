@@ -109,7 +109,8 @@ impl<K: Hash + Eq, V: Clone> ByteBudgetedLru<K, V> {
             return;
         }
         while !lru.is_empty()
-            && (lru.len() >= lru.capacity() || self.used_bytes + entry_bytes > self.max_bytes)
+            && (lru.len() >= lru.capacity()
+                || self.used_bytes.saturating_add(entry_bytes) > self.max_bytes)
         {
             if let Some((_, (_, evicted_bytes))) = lru.pop_back() {
                 self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
@@ -118,7 +119,7 @@ impl<K: Hash + Eq, V: Clone> ByteBudgetedLru<K, V> {
             }
         }
         lru.put(key, (value, entry_bytes));
-        self.used_bytes += entry_bytes;
+        self.used_bytes = self.used_bytes.saturating_add(entry_bytes);
     }
 
     fn reconfigure(&mut self, capacity: usize, max_bytes: usize) {
@@ -184,13 +185,18 @@ fn approx_tree_bytes(tree: &TreeListing) -> usize {
 }
 
 fn approx_blob_bytes(blob: &BlobContent) -> usize {
-    let line_bytes: usize = blob.lines.iter().map(str::len).sum();
-    128 + blob.path.len()
-        + blob.size.max(line_bytes)
-        + blob
-            .lines
-            .len()
-            .saturating_mul(std::mem::size_of::<usize>())
+    let line_bytes = blob.lines.iter().fold(0usize, |acc, s| {
+        acc.saturating_add(s.len()).saturating_add(1)
+    });
+    let offsets = blob
+        .lines
+        .len()
+        .saturating_add(usize::from(!blob.lines.is_empty()))
+        .saturating_mul(std::mem::size_of::<u32>());
+    128usize
+        .saturating_add(blob.path.len())
+        .saturating_add(line_bytes)
+        .saturating_add(offsets)
 }
 
 fn approx_raw_lines_bytes(lines: &[Arc<str>]) -> usize {
@@ -230,8 +236,9 @@ fn approx_blame_bytes(blame: &BlameResult) -> usize {
 
 type TimedLru<V> = CLruCache<ObjectId, (V, usize, u64)>;
 
-/// Shared byte-budgeted cache storing decoded [`BlobContent`] entries, sanitized raw blob lines,
-/// and `(commit, path) -> blob OID` mappings under ONE combined byte ceiling.
+/// Shared byte-budgeted cache storing decoded [`BlobContent`] entries and sanitized raw blob
+/// lines under ONE combined `max_bytes` ceiling, plus an entry-bounded (`4 * capacity`)
+/// `(commit, path) -> blob OID` lookup cache.
 #[derive(Debug)]
 struct SharedBlobCache {
     blobs: Option<TimedLru<Arc<BlobContent>>>,
@@ -890,6 +897,33 @@ mod tests {
         assert!(
             store.get_blob(&oid(1)).is_none(),
             "oldest blob entry must be evicted when raw_lines consumes the shared budget"
+        );
+    }
+
+    #[test]
+    fn test_approx_blob_bytes_handles_usize_max_and_binary_without_overflow_or_eviction() {
+        let mut store = SharedBlobCache::new(16, 4096);
+        let text = blob(&"x".repeat(500));
+        store.put_blob(oid(1), Arc::clone(&text), approx_blob_bytes(&text));
+
+        // Simulate a crafted/huge binary blob whose declared `size` is `usize::MAX`
+        // while its in-memory `lines` buffer holds only a short placeholder.
+        let huge_binary = Arc::new(BlobContent {
+            oid: oid(2),
+            path: "huge.bin".to_string(),
+            size: usize::MAX,
+            is_binary: true,
+            lines: tigrs_core::LineBuffer::from(vec!["[File exceeds 50 MB display limit]".into()]),
+        });
+        let huge_bytes = approx_blob_bytes(&huge_binary);
+        assert!(
+            huge_bytes < 1024,
+            "approx_blob_bytes must charge actual LineBuffer footprint, not declared size; got {huge_bytes}"
+        );
+        store.put_blob(oid(2), huge_binary, huge_bytes);
+        assert!(
+            store.get_blob(&oid(1)).is_some(),
+            "inserting a placeholder binary blob must not spuriously evict cached text blobs"
         );
     }
 }

@@ -151,7 +151,9 @@ impl BlameView {
         options: &crate::options::ViewOptions,
     ) {
         let result = result.into();
-        if result.commit_id != self.commit_oid || result.path != self.path {
+        if result.commit_id != self.commit_oid
+            || tigrs_core::ansi::strip_control_chars(&result.path) != self.path
+        {
             return;
         }
 
@@ -352,7 +354,10 @@ impl BlameView {
     pub fn navigate_to(&mut self, commit_oid: ObjectId, path: String, target_line: usize) {
         self.push_history();
         self.commit_oid = commit_oid;
-        self.path = path;
+        self.path = match tigrs_core::ansi::strip_control_chars(&path) {
+            std::borrow::Cow::Borrowed(_) => path,
+            std::borrow::Cow::Owned(clean) => clean,
+        };
         self.nav = ViewportCursor::with_coordinates(target_line, target_line.saturating_sub(5));
         self.is_loading = true;
         self.clear_status_message();

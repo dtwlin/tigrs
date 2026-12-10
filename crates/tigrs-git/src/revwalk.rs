@@ -285,108 +285,235 @@ pub fn stream_commit_chunks(
 /// no tips yields no commits. Resolving the implicit `HEAD` default is the
 /// caller's responsibility (see [`crate::GitEngine::resolve_spec_tips`]) because
 /// `gix` cannot read `HEAD` from the reftable backend.
+///
+/// Graph traversal is initialized lazily on the first batch with cancellation wired into
+/// `gix`'s traversal predicate so non-default sort modes (`Topo`, `Date`, `AuthorDate`,
+/// `Reverse`) abort promptly on quit or reload.
 pub fn stream_commit_chunks_with_spec(
     repo: &gix::Repository,
     spec: RevwalkSpec,
     chunk_size: usize,
     cancel: CancellationToken,
 ) -> Result<impl Iterator<Item = Result<Vec<CommitSummary>>> + '_> {
-    let sorting = match spec.order {
-        CommitOrder::Default => gix::revision::walk::Sorting::BreadthFirst,
-        CommitOrder::Topo => gix::revision::walk::Sorting::TopoOrder,
-        CommitOrder::Date | CommitOrder::AuthorDate | CommitOrder::Reverse => {
-            gix::revision::walk::Sorting::DateOrder
-        }
-    };
-    let walk_platform = repo.rev_walk(spec.included).sorting(sorting);
-    let walk_platform = if spec.excluded.is_empty() {
-        walk_platform
-    } else {
-        walk_platform.with_hidden(spec.excluded)
-    };
-
-    let walk = walk_platform
-        .all()
-        .map_err(|err| TigError::Git(format!("Revwalk initialization failed: {err}")))?;
-
-    let sync_repo = (!spec.pathspecs.is_empty()).then(|| repo.clone().into_sync());
-    let base = CommitChunkIterator {
+    let pathspecs = spec.pathspecs.clone();
+    let sync_repo = (!pathspecs.is_empty()).then(|| repo.clone().into_sync());
+    let source = CommitIdSource::Pending(Some(spec));
+    Ok(CommitChunkIterator {
         repo,
-        walk,
+        source,
         chunk_size,
         first_batch_yielded: false,
-        cancel: cancel.clone(),
+        cancel,
         finished: false,
         authors: AuthorInterner::default(),
-        pathspecs: spec.pathspecs,
+        pathspecs,
         sync_repo,
         worker_repos: parking_lot::Mutex::new(Vec::new()),
-    };
+    })
+}
 
-    match spec.order {
-        CommitOrder::Default | CommitOrder::Topo | CommitOrder::Date => {
-            Ok(OrderedCommitChunkIterator::Streaming(Box::new(base)))
+type WalkInfoIter<'a> =
+    Box<dyn Iterator<Item = std::result::Result<gix::revision::walk::Info<'a>, gix::Error>> + 'a>;
+
+/// Lazily initialized source of `(ObjectId, ParentIds)` pairs ordered according to [`CommitOrder`].
+///
+/// For `AuthorDate` and `Reverse`, only compact OID/parent metadata is buffered while ordering
+/// (avoiding full `CommitSummary` inflation across the entire history), and `AuthorDate` runs
+/// Kahn's topological sort over the full reachable DAG *before* downstream pathspec filtering so
+/// ancestor-descendant edges across filtered-out commits are never severed.
+enum CommitIdSource<'a> {
+    Pending(Option<RevwalkSpec>),
+    Streaming(WalkInfoIter<'a>),
+    /// Ordered commit IDs stored in reverse pop order so `pop()` yields commits in O(1)
+    /// without reversing or copying into a `VecDeque`.
+    Preordered(Vec<(ObjectId, ParentIds)>),
+}
+
+impl<'a> CommitIdSource<'a> {
+    fn init(
+        repo: &'a gix::Repository,
+        spec: RevwalkSpec,
+        cancel: &CancellationToken,
+    ) -> Result<Self> {
+        cancel.check_cancelled()?;
+        let sorting = match spec.order {
+            CommitOrder::Default | CommitOrder::AuthorDate => {
+                gix::revision::walk::Sorting::BreadthFirst
+            }
+            CommitOrder::Topo => gix::revision::walk::Sorting::TopoOrder,
+            CommitOrder::Date | CommitOrder::Reverse => gix::revision::walk::Sorting::DateOrder,
+        };
+        let walk_platform = repo.rev_walk(spec.included).sorting(sorting);
+        let walk_platform = if spec.excluded.is_empty() {
+            walk_platform
+        } else {
+            walk_platform.with_hidden(spec.excluded)
+        };
+
+        let cancel_pred = cancel.clone();
+        let walk = walk_platform
+            .selected(move |_| !cancel_pred.is_cancelled())
+            .map_err(|err| TigError::Git(format!("Revwalk initialization failed: {err}")))?;
+        cancel.check_cancelled()?;
+
+        match spec.order {
+            CommitOrder::Default | CommitOrder::Topo | CommitOrder::Date => {
+                Ok(Self::Streaming(Box::new(walk)))
+            }
+            CommitOrder::Reverse => {
+                let mut entries: Vec<(ObjectId, ParentIds)> = Vec::new();
+                for (step, item) in walk.enumerate() {
+                    if step.trailing_zeros() >= 10 {
+                        cancel.check_cancelled()?;
+                    }
+                    match item {
+                        Ok(info) => {
+                            let parents: ParentIds =
+                                info.parent_ids().map(gix::Id::detach).collect();
+                            entries.push((info.id, parents));
+                        }
+                        Err(err) => {
+                            return Err(TigError::Git(format!("Revwalk error: {err}")));
+                        }
+                    }
+                }
+                cancel.check_cancelled()?;
+                // `walk` yielded newest-first in `DateOrder`; popping from the back yields
+                // oldest-first (exact reverse topological order) with zero extra copies.
+                Ok(Self::Preordered(entries))
+            }
+            CommitOrder::AuthorDate => {
+                let mut nodes: Vec<(ObjectId, ParentIds, i64)> = Vec::new();
+                for (step, item) in walk.enumerate() {
+                    if step.trailing_zeros() >= 10 {
+                        cancel.check_cancelled()?;
+                    }
+                    match item {
+                        Ok(info) => {
+                            let parents: ParentIds =
+                                info.parent_ids().map(gix::Id::detach).collect();
+                            let obj = repo.find_object(info.id).map_err(|err| {
+                                TigError::Git(format!("Failed to load commit {}: {err}", info.id))
+                            })?;
+                            let author_time = extract_author_time_fast(&obj.data);
+                            nodes.push((info.id, parents, author_time));
+                        }
+                        Err(err) => {
+                            return Err(TigError::Git(format!("Revwalk error: {err}")));
+                        }
+                    }
+                }
+                cancel.check_cancelled()?;
+                let pop_order = sort_nodes_by_author_date_topo(nodes, cancel)?;
+                Ok(Self::Preordered(pop_order))
+            }
         }
-        CommitOrder::AuthorDate => Ok(OrderedCommitChunkIterator::Buffered {
-            base: Some(Box::new(base)),
-            mode: BufferedOrderMode::AuthorDate,
-            ready: std::collections::VecDeque::new(),
-            chunk_size: chunk_size.max(1),
-            cancel,
-            finished: false,
-        }),
-        CommitOrder::Reverse => Ok(OrderedCommitChunkIterator::Buffered {
-            base: Some(Box::new(base)),
-            mode: BufferedOrderMode::Reverse,
-            ready: std::collections::VecDeque::new(),
-            chunk_size: chunk_size.max(1),
-            cancel,
-            finished: false,
-        }),
+    }
+
+    fn next_commit(
+        &mut self,
+        repo: &'a gix::Repository,
+        cancel: &CancellationToken,
+    ) -> Option<Result<(ObjectId, ParentIds)>> {
+        if let Self::Pending(spec_slot) = self {
+            let spec = spec_slot.take()?;
+            match Self::init(repo, spec, cancel) {
+                Ok(ready) => *self = ready,
+                Err(err) => return Some(Err(err)),
+            }
+        }
+
+        match self {
+            Self::Pending(_) => None,
+            Self::Streaming(walk) => match walk.next() {
+                Some(Ok(info)) => {
+                    if cancel.is_cancelled() {
+                        return Some(Err(TigError::Cancelled));
+                    }
+                    let parents: ParentIds = info.parent_ids().map(gix::Id::detach).collect();
+                    Some(Ok((info.id, parents)))
+                }
+                Some(Err(err)) => {
+                    if cancel.is_cancelled() {
+                        Some(Err(TigError::Cancelled))
+                    } else {
+                        Some(Err(TigError::Git(format!("Revwalk error: {err}"))))
+                    }
+                }
+                None => {
+                    if cancel.is_cancelled() {
+                        Some(Err(TigError::Cancelled))
+                    } else {
+                        None
+                    }
+                }
+            },
+            Self::Preordered(stack) => stack.pop().map(Ok),
+        }
     }
 }
 
-#[derive(Clone, Copy)]
-enum BufferedOrderMode {
-    AuthorDate,
-    Reverse,
+/// Fast zero-allocation extractor for `author` Unix timestamp seconds from raw Git commit bytes.
+#[inline]
+fn extract_author_time_fast(raw: &[u8]) -> i64 {
+    let headers = if let Some(pos) = memchr::memmem::find(raw, b"\n\n") {
+        &raw[..pos]
+    } else {
+        raw
+    };
+    let author_line = if headers.starts_with(b"author ") {
+        let end = memchr::memchr(b'\n', headers).unwrap_or(headers.len());
+        Some(&headers[7..end])
+    } else if let Some(pos) = memchr::memmem::find(headers, b"\nauthor ") {
+        let start = pos + 8;
+        let rest = &headers[start..];
+        let end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+        Some(&rest[..end])
+    } else {
+        None
+    };
+    if let Some(line) = author_line
+        && let Some(gt_pos) = memchr::memrchr(b'>', line)
+    {
+        return parse_ascii_i64(&line[gt_pos + 1..]);
+    }
+    0
 }
 
-enum OrderedCommitChunkIterator<'a, I> {
-    Streaming(Box<CommitChunkIterator<'a, I>>),
-    Buffered {
-        base: Option<Box<CommitChunkIterator<'a, I>>>,
-        mode: BufferedOrderMode,
-        ready: std::collections::VecDeque<CommitSummary>,
-        chunk_size: usize,
-        cancel: CancellationToken,
-        finished: bool,
-    },
-}
-
-/// Topologically orders commits so children always precede their parents while prioritizing
-/// commits with newer `author_time_secs` (matching `git log --author-date-order`).
-fn sort_commits_by_author_date_topo(commits: Vec<CommitSummary>) -> Vec<CommitSummary> {
+/// Topologically orders compact commit nodes so children always precede their parents while
+/// prioritizing commits with newer `author_time_secs` (matching `git log --author-date-order`).
+///
+/// Returns `(ObjectId, ParentIds)` in **reverse** pop order so the caller can `pop()` in O(1).
+fn sort_nodes_by_author_date_topo(
+    nodes: Vec<(ObjectId, ParentIds, i64)>,
+    cancel: &CancellationToken,
+) -> Result<Vec<(ObjectId, ParentIds)>> {
     use std::cmp::Reverse;
     use std::collections::BinaryHeap;
 
-    let len = commits.len();
+    let len = nodes.len();
     if len <= 1 {
-        return commits;
+        return Ok(nodes.into_iter().map(|(id, p, _)| (id, p)).collect());
     }
 
     let mut id_to_idx: HashMap<ObjectId, usize> = HashMap::with_capacity(len);
-    for (idx, c) in commits.iter().enumerate() {
-        id_to_idx.insert(c.id, idx);
+    for (idx, (id, _, _)) in nodes.iter().enumerate() {
+        if idx.trailing_zeros() >= 10 {
+            cancel.check_cancelled()?;
+        }
+        id_to_idx.insert(*id, idx);
     }
 
     // Track number of in-graph children (`in_degree`) for each commit; a commit is ready
     // once all of its children have been emitted.
     let mut in_degree = vec![0usize; len];
     let mut parent_indices: Vec<smallvec::SmallVec<[usize; 2]>> = Vec::with_capacity(len);
-    for c in &commits {
+    for (idx, (_, parents, _)) in nodes.iter().enumerate() {
+        if idx.trailing_zeros() >= 10 {
+            cancel.check_cancelled()?;
+        }
         let mut p_idxs = smallvec::SmallVec::<[usize; 2]>::new();
-        for pid in &c.parents {
+        for pid in parents {
             if let Some(&p_idx) = id_to_idx.get(pid)
                 && !p_idxs.contains(&p_idx)
             {
@@ -396,24 +523,32 @@ fn sort_commits_by_author_date_topo(commits: Vec<CommitSummary>) -> Vec<CommitSu
         }
         parent_indices.push(p_idxs);
     }
+    drop(id_to_idx);
 
     let mut heap: BinaryHeap<(i64, Reverse<usize>)> = BinaryHeap::new();
     for (idx, &deg) in in_degree.iter().enumerate() {
         if deg == 0 {
-            heap.push((commits[idx].author_time_secs, Reverse(idx)));
+            heap.push((nodes[idx].2, Reverse(idx)));
         }
     }
 
     let mut order = Vec::with_capacity(len);
+    let mut popped = 0usize;
     while let Some((_, Reverse(idx))) = heap.pop() {
+        if popped.trailing_zeros() >= 10 {
+            cancel.check_cancelled()?;
+        }
+        popped += 1;
         order.push(idx);
         for &p_idx in &parent_indices[idx] {
             in_degree[p_idx] = in_degree[p_idx].saturating_sub(1);
             if in_degree[p_idx] == 0 {
-                heap.push((commits[p_idx].author_time_secs, Reverse(p_idx)));
+                heap.push((nodes[p_idx].2, Reverse(p_idx)));
             }
         }
     }
+    drop(parent_indices);
+    drop(in_degree);
 
     // Defensive fallback if a corrupt repository contains a commit cycle: emit remaining nodes.
     if order.len() < len {
@@ -428,77 +563,15 @@ fn sort_commits_by_author_date_topo(commits: Vec<CommitSummary>) -> Vec<CommitSu
         }
     }
 
-    let mut slots: Vec<Option<CommitSummary>> = commits.into_iter().map(Some).collect();
-    let mut out = Vec::with_capacity(len);
-    for idx in order {
-        if let Some(c) = slots[idx].take() {
-            out.push(c);
+    let mut slots: Vec<Option<(ObjectId, ParentIds)>> =
+        nodes.into_iter().map(|(id, p, _)| Some((id, p))).collect();
+    let mut pop_stack = Vec::with_capacity(len);
+    for idx in order.into_iter().rev() {
+        if let Some(entry) = slots[idx].take() {
+            pop_stack.push(entry);
         }
     }
-    out
-}
-
-impl<'a, I> Iterator for OrderedCommitChunkIterator<'a, I>
-where
-    I: Iterator<Item = std::result::Result<gix::revision::walk::Info<'a>, gix::Error>>,
-{
-    type Item = Result<Vec<CommitSummary>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Streaming(inner) => inner.next(),
-            Self::Buffered {
-                base,
-                mode,
-                ready,
-                chunk_size,
-                cancel,
-                finished,
-            } => {
-                if *finished {
-                    return None;
-                }
-                if cancel.is_cancelled() {
-                    *finished = true;
-                    return Some(Err(TigError::Cancelled));
-                }
-                if let Some(mut inner) = base.take() {
-                    let mut all = Vec::new();
-                    for batch_res in inner.by_ref() {
-                        match batch_res {
-                            Ok(mut batch) => all.append(&mut batch),
-                            Err(err) => {
-                                *finished = true;
-                                return Some(Err(err));
-                            }
-                        }
-                        if cancel.is_cancelled() {
-                            *finished = true;
-                            return Some(Err(TigError::Cancelled));
-                        }
-                    }
-                    match *mode {
-                        BufferedOrderMode::Reverse => all.reverse(),
-                        BufferedOrderMode::AuthorDate => {
-                            all = sort_commits_by_author_date_topo(all);
-                        }
-                    }
-                    ready.extend(all);
-                }
-
-                if ready.is_empty() {
-                    *finished = true;
-                    return None;
-                }
-                let take_n = (*chunk_size).min(ready.len());
-                let chunk: Vec<CommitSummary> = ready.drain(..take_n).collect();
-                if ready.is_empty() {
-                    *finished = true;
-                }
-                Some(Ok(chunk))
-            }
-        }
-    }
+    Ok(pop_stack)
 }
 
 /// Deduplicates author names across a revwalk.
@@ -540,9 +613,9 @@ impl Drop for BorrowedWorkerRepo<'_> {
     }
 }
 
-struct CommitChunkIterator<'a, I> {
+struct CommitChunkIterator<'a> {
     repo: &'a gix::Repository,
-    walk: I,
+    source: CommitIdSource<'a>,
     chunk_size: usize,
     first_batch_yielded: bool,
     cancel: CancellationToken,
@@ -674,10 +747,7 @@ fn parse_commit_raw(
     )))
 }
 
-impl<'a, I> Iterator for CommitChunkIterator<'a, I>
-where
-    I: Iterator<Item = std::result::Result<gix::revision::walk::Info<'a>, gix::Error>>,
-{
+impl Iterator for CommitChunkIterator<'_> {
     type Item = Result<Vec<CommitSummary>>;
 
     fn next(&mut self) -> Option<Self::Item> {
@@ -713,35 +783,30 @@ where
                     return Some(Err(TigError::Cancelled));
                 }
 
-                match self.walk.next() {
-                    Some(Ok(info)) => {
-                        let commit_id = info.id;
-                        let parents: ParentIds = info.parent_ids().map(gix::Id::detach).collect();
-
-                        match self.repo.find_object(commit_id) {
-                            Ok(obj) => {
-                                let (raw_author, author_time_secs, summary) =
-                                    extract_commit_metadata_fast(&obj.data, None);
-                                let author_name = self.authors.intern(raw_author);
-                                chunk.push(CommitSummary {
-                                    id: commit_id,
-                                    parents,
-                                    author_name,
-                                    author_time_secs,
-                                    summary,
-                                });
-                            }
-                            Err(err) => {
-                                self.finished = true;
-                                return Some(Err(TigError::Git(format!(
-                                    "Failed to load commit {commit_id}: {err}"
-                                ))));
-                            }
+                match self.source.next_commit(self.repo, &self.cancel) {
+                    Some(Ok((commit_id, parents))) => match self.repo.find_object(commit_id) {
+                        Ok(obj) => {
+                            let (raw_author, author_time_secs, summary) =
+                                extract_commit_metadata_fast(&obj.data, None);
+                            let author_name = self.authors.intern(raw_author);
+                            chunk.push(CommitSummary {
+                                id: commit_id,
+                                parents,
+                                author_name,
+                                author_time_secs,
+                                summary,
+                            });
                         }
-                    }
+                        Err(err) => {
+                            self.finished = true;
+                            return Some(Err(TigError::Git(format!(
+                                "Failed to load commit {commit_id}: {err}"
+                            ))));
+                        }
+                    },
                     Some(Err(err)) => {
                         self.finished = true;
-                        return Some(Err(TigError::Git(format!("Revwalk error: {err}"))));
+                        return Some(Err(err));
                     }
                     None => {
                         self.finished = true;
@@ -759,7 +824,7 @@ where
 
         // Parallel Rayon pathspec-filtered revwalk (`Phase C`)
         let batch_target = 512;
-        while chunk.len() < self.chunk_size {
+        while chunk.len() < target_chunk_size {
             if self.cancel.is_cancelled() {
                 self.finished = true;
                 if !chunk.is_empty() {
@@ -770,15 +835,11 @@ where
 
             let mut candidates: Vec<(ObjectId, ParentIds)> = Vec::with_capacity(batch_target);
             for _ in 0..batch_target {
-                match self.walk.next() {
-                    Some(Ok(info)) => {
-                        let commit_id = info.id;
-                        let parents: ParentIds = info.parent_ids().map(gix::Id::detach).collect();
-                        candidates.push((commit_id, parents));
-                    }
+                match self.source.next_commit(self.repo, &self.cancel) {
+                    Some(Ok(entry)) => candidates.push(entry),
                     Some(Err(err)) => {
                         self.finished = true;
-                        return Some(Err(TigError::Git(format!("Revwalk error: {err}"))));
+                        return Some(Err(err));
                     }
                     None => {
                         self.finished = true;
@@ -1417,5 +1478,95 @@ mod tests {
         assert_eq!(topo.len(), 5);
         assert_eq!(topo.first().map(String::as_str), Some("merge_b"));
         assert_eq!(topo.last().map(String::as_str), Some("root"));
+    }
+
+    #[test]
+    fn test_author_date_with_pathspecs_preserves_topological_order_and_zero_chunk_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let run_dated = |args: &[&str], author_date: Option<&str>| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(path)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args);
+            if let Some(d) = author_date {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            assert!(cmd.status().unwrap().success(), "git {args:?} failed");
+        };
+
+        run_dated(&["init", "-b", "main"], None);
+        run_dated(&["config", "user.name", "Alice Developer"], None);
+        run_dated(&["config", "user.email", "alice@example.com"], None);
+
+        // C1 (foo.txt, author_time=100) <- C2 (bar.txt, author_time=200) <- C3 (foo.txt, author_time=50).
+        // Filtering to `foo.txt` MUST still emit descendant C3 before ancestor C1!
+        std::fs::write(path.join("foo.txt"), "v1\n").unwrap();
+        run_dated(&["add", "foo.txt"], None);
+        run_dated(&["commit", "-m", "c1_foo"], Some("1700000100 +0000"));
+
+        std::fs::write(path.join("bar.txt"), "v1\n").unwrap();
+        run_dated(&["add", "bar.txt"], None);
+        run_dated(&["commit", "-m", "c2_bar"], Some("1700000200 +0000"));
+
+        std::fs::write(path.join("foo.txt"), "v2\n").unwrap();
+        run_dated(&["add", "foo.txt"], None);
+        run_dated(&["commit", "-m", "c3_foo"], Some("1700000050 +0000"));
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+
+        // 1. AuthorDate + pathspecs preserves ancestor-descendant order (`c3_foo` before `c1_foo`).
+        let (_src, cancel) = CancellationToken::new();
+        let spec = RevwalkSpec {
+            included: vec![head],
+            pathspecs: vec!["foo.txt".to_string()],
+            order: CommitOrder::AuthorDate,
+            ..Default::default()
+        };
+        let summaries: Vec<String> = stream_commit_chunks_with_spec(&repo, spec, 2, cancel)
+            .unwrap()
+            .flat_map(|r| r.unwrap())
+            .map(|c| c.summary.into_string())
+            .collect();
+        assert_eq!(summaries, vec!["c3_foo", "c1_foo"]);
+
+        // 2. chunk_size == 0 with pathspecs must clamp to >= 1 instead of silently yielding 0 commits.
+        let (_src2, cancel2) = CancellationToken::new();
+        let spec2 = RevwalkSpec {
+            included: vec![head],
+            pathspecs: vec!["foo.txt".to_string()],
+            order: CommitOrder::Default,
+            ..Default::default()
+        };
+        let summaries2: Vec<String> = stream_commit_chunks_with_spec(&repo, spec2, 0, cancel2)
+            .unwrap()
+            .flat_map(|r| r.unwrap())
+            .map(|c| c.summary.into_string())
+            .collect();
+        assert_eq!(summaries2, vec!["c3_foo", "c1_foo"]);
+
+        // 3. Pre-cancelled AuthorDate / Reverse revwalks must return Err(Cancelled) on first next().
+        for order in [
+            CommitOrder::AuthorDate,
+            CommitOrder::Reverse,
+            CommitOrder::Topo,
+        ] {
+            let (src, cancel) = CancellationToken::new();
+            src.cancel();
+            let spec_c = RevwalkSpec {
+                included: vec![head],
+                order,
+                ..Default::default()
+            };
+            let mut iter = stream_commit_chunks_with_spec(&repo, spec_c, 2, cancel).unwrap();
+            let first = iter.next();
+            assert!(
+                matches!(first, Some(Err(TigError::Cancelled))),
+                "order {order:?} must return Err(Cancelled), got {first:?}"
+            );
+        }
     }
 }

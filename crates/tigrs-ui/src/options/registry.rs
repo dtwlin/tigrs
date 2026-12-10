@@ -20,6 +20,8 @@ pub enum OptionEffect {
     RefreshDiff,
     /// Refresh syntax highlighting across code views (`DiffView`, `BlobView`, `BlameView`).
     RefreshSyntax,
+    /// Reload commit history revwalk (`MainView`, `LogView`) when ordering changes (`commit-order`).
+    ReloadHistory,
 }
 
 /// Strongly-typed identifier for toggleable options in `ViewOptions`.
@@ -423,7 +425,7 @@ pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
         toml_section: "view",
         toml_key: "commit_order",
         description: "Commit sorting order in main log view",
-        effect: OptionEffect::None,
+        effect: OptionEffect::ReloadHistory,
         invalidates_screen: false,
         toggle: ViewOptions::toggle_commit_order,
         prev: ViewOptions::prev_commit_order,

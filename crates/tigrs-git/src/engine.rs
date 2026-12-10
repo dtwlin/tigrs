@@ -80,18 +80,18 @@ pub struct GitEngine {
 
 impl Clone for GitEngine {
     fn clone(&self) -> Self {
-        let current_epoch = self.pool_epoch.load(std::sync::atomic::Ordering::Acquire);
         let profile = *self.memory_profile.lock();
-        let warm = {
+        let (warm, current_epoch) = {
             let mut pool = self.worker_repo_pool.lock();
+            let epoch = self.pool_epoch.load(std::sync::atomic::Ordering::Acquire);
             let mut found = None;
             while let Some((entry_epoch, candidate)) = pool.pop() {
-                if entry_epoch == current_epoch {
+                if entry_epoch == epoch {
                     found = Some(candidate);
                     break;
                 }
             }
-            found
+            (found, epoch)
         };
         let (repo, repo_pool_epoch) = if let Some(warm_repo) = warm {
             (warm_repo, current_epoch)
@@ -218,13 +218,22 @@ impl GitEngine {
 
     /// Updates the [`tigrs_core::MemoryProfile`] at runtime, resizing LRU budgets and object/pack caches.
     pub fn set_memory_profile(&mut self, profile: tigrs_core::MemoryProfile) {
-        *self.memory_profile.lock() = profile;
+        {
+            let mut guard = self.memory_profile.lock();
+            if *guard == profile {
+                return;
+            }
+            *guard = profile;
+        }
         self.cache.reconfigure(profile);
         let epoch = self
             .pool_epoch
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         self.repo_pool_epoch = epoch;
+        // Foreground cache budgets can be much larger than worker budgets, so do not
+        // recycle this handle back into `worker_repo_pool` on drop.
+        self.is_pooled_clone = false;
         self.worker_repo_pool.lock().clear();
         let budget = crate::cache::GitMemoryBudget::for_profile(profile);
         configure_repo_caches(
@@ -897,14 +906,19 @@ impl GitEngine {
         cancel: &CancellationToken,
     ) -> Result<Arc<crate::tree::TreeListing>> {
         cancel.check_cancelled()?;
-        if let Some(cached) = self.cache.get_tree(&commit_oid, path) {
+        let clean_path = crate::path_security::verify_relative_path(path)?;
+        if let Some(cached) = self.cache.get_tree(&commit_oid, &clean_path) {
             return Ok(cached);
         }
 
         let tree = Arc::new(crate::tree::read_tree_at_path_cancellable(
-            &self.repo, commit_oid, path, cancel,
+            &self.repo,
+            commit_oid,
+            &clean_path,
+            cancel,
         )?);
-        self.cache.insert_tree(commit_oid, path, Arc::clone(&tree));
+        self.cache
+            .insert_tree(commit_oid, &clean_path, Arc::clone(&tree));
         Ok(tree)
     }
 
@@ -969,9 +983,10 @@ impl GitEngine {
             }));
         }
 
+        let blob = self.read_blob(oid, &clean_path)?;
         self.cache
             .insert_commit_blob_oid(commit_oid, &clean_path, oid);
-        self.read_blob(oid, &clean_path)
+        Ok(blob)
     }
 
     /// Reads a blob object by its OID and returns raw decoded lines for diff context expansion.
@@ -1007,7 +1022,11 @@ impl GitEngine {
         commit_oid: ObjectId,
         path: &str,
     ) -> Option<Arc<crate::blame::BlameResult>> {
-        self.cache.get_blame(&commit_oid, path)
+        let clean_path = crate::path_security::verify_relative_path(path).ok()?;
+        if clean_path.is_empty() {
+            return None;
+        }
+        self.cache.get_blame(&commit_oid, &clean_path)
     }
 
     /// Computes blame annotation for a file at a specific commit, returning a cached `Arc`.
@@ -1026,17 +1045,22 @@ impl GitEngine {
         path: &str,
         cancel: &CancellationToken,
     ) -> Result<Arc<crate::blame::BlameResult>> {
-        if let Some(cached) = self.cache.get_blame(&commit_oid, path) {
+        cancel.check_cancelled()?;
+        let clean_path = crate::path_security::RepoRelPath::parse(path)?;
+        if let Some(cached) = self.cache.get_blame(&commit_oid, clean_path.as_str()) {
             return Ok(cached);
         }
         let res = Arc::new(crate::blame::compute_blame_cancellable(
             &self.repo,
             Some(self.work_dir()),
             commit_oid,
-            path,
+            clean_path.as_str(),
             cancel,
         )?);
-        self.cache.insert_blame(commit_oid, path, Arc::clone(&res));
+        if !self.repo.is_shallow().unwrap_or(false) {
+            self.cache
+                .insert_blame(commit_oid, clean_path.as_str(), Arc::clone(&res));
+        }
         Ok(res)
     }
 
@@ -1057,9 +1081,7 @@ impl GitEngine {
     pub fn purge_worktree_caches(&mut self) -> Result<u64> {
         if self.info.is_reftable {
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
-            if let Ok(head) = resolve_head_state_via_cli(dir) {
-                *self.cached_head.write() = Some(head);
-            }
+            *self.cached_head.write() = resolve_head_state_via_cli(dir).ok();
         }
         self.cache.purge_worktree();
         let generation = self.invalidator.purge_caches(&mut self.repo)?;
@@ -1078,6 +1100,7 @@ impl GitEngine {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
             + 1;
         self.repo_pool_epoch = epoch;
+        self.is_pooled_clone = false;
         self.worker_repo_pool.lock().clear();
 
         let pack_dir = self.info.common_dir.join("objects").join("pack");

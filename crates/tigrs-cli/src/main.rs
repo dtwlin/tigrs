@@ -25,14 +25,17 @@ use tigrs_core::cancel::CancellationToken;
 use tigrs_core::error::TigError;
 #[cfg(test)]
 use tigrs_git::parse_git_grep_output;
-use tigrs_git::{CommitSummary, GitEngine, GrepMatch, run_git_grep};
+use tigrs_git::{CommitSummary, GitEngine};
+#[cfg(test)]
+use tigrs_git::{GrepMatch, run_git_grep};
 use tigrs_ui::{
     BlameView, BlobView, DiffView, GrepView, LogView, MainView, PagerView, ReflogView, RefsView,
-    StashView, StatusView, TreeView, run_app, run_blame_app, run_blob_app, run_diff_app,
+    StashView, StatusView, TreeView, run_app_with_spec, run_blame_app, run_blob_app, run_diff_app,
     run_grep_app, run_log_app, run_pager_app, run_reflog_app, run_refs_app, run_stash_app,
     run_status_app, run_tree_app,
 };
 
+#[cfg(test)]
 fn run_cli_grep(
     pattern: &str,
     work_dir: Option<&std::path::Path>,
@@ -464,7 +467,7 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
     if args.subcommand == "grep" {
         let (rev_args, initial_line) = extract_plus_line_arg(&args.rev_args);
         let pattern = rev_args.first().cloned().unwrap_or_default();
-        let matches = match run_cli_grep(&pattern, engine.info().work_dir.as_deref()) {
+        let matches = match engine.grep(&pattern) {
             Ok(m) => m,
             Err(err) => {
                 eprintln!("tigrs: {err}");
@@ -624,6 +627,7 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
     // reported after the TUI has been torn down.
     let walk_error = Arc::new(Mutex::new(None::<String>));
 
+    let spec_for_ui = spec.clone();
     let engine_worker = engine.clone();
     let worker_error = Arc::clone(&walk_error);
     let worker = thread::spawn(move || {
@@ -669,7 +673,14 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         }
     });
 
-    let result = run_app(view, &rx, &cancel_src, Some(engine), Some(&config));
+    let result = run_app_with_spec(
+        view,
+        &rx,
+        &cancel_src,
+        Some(engine),
+        Some(&config),
+        Some(spec_for_ui),
+    );
 
     // Order matters: cancel first, then hang up the channel so any parked send
     // fails immediately rather than waiting out its poll interval.

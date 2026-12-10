@@ -42,6 +42,7 @@ pub fn estimate_pack_commit_count(common_dir: &Path, hash_len: u64) -> Option<us
 }
 
 /// Reads up to `buf.len()` bytes at `offset`, retrying on `EINTR` and continuing across short reads.
+#[cfg(unix)]
 fn read_at_prefix(file: &std::fs::File, buf: &mut [u8], mut offset: u64) -> Option<usize> {
     use std::os::unix::fs::FileExt as _;
     let mut filled = 0usize;
@@ -59,8 +60,32 @@ fn read_at_prefix(file: &std::fs::File, buf: &mut [u8], mut offset: u64) -> Opti
     Some(filled)
 }
 
+#[cfg(not(unix))]
+pub(crate) fn estimate_single_pack_commits(_idx_path: &Path, _hash_len: u64) -> Option<usize> {
+    None
+}
+
+/// Decodes a Git `OBJ_OFS_DELTA` variable-length negative offset from `slice` starting at the
+/// first delta-offset byte (immediately after the object type/size varint), using checked
+/// arithmetic so corrupt continuation chains never overflow or wrap.
+fn decode_ofs_delta_rel(slice: &[u8], start_idx: usize) -> Option<u64> {
+    let mut i = start_idx;
+    let mut b = *slice.get(i)?;
+    let mut base_rel = u64::from(b & 0x7f);
+    while b & 0x80 != 0 {
+        i += 1;
+        b = *slice.get(i)?;
+        base_rel = base_rel
+            .checked_add(1)?
+            .checked_mul(128)?
+            .checked_add(u64::from(b & 0x7f))?;
+    }
+    (base_rel > 0).then_some(base_rel)
+}
+
 /// Estimates the commit count in a single `pack-*.idx` file using `.rev` (if present) or sorted
 /// `.idx` offset sampling.
+#[cfg(unix)]
 pub(crate) fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Option<usize> {
     use std::os::unix::fs::FileExt as _;
 
@@ -85,6 +110,9 @@ pub(crate) fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Op
     let mut fanout = [0u32; 256];
     for (slot, chunk) in fanout.iter_mut().zip(fanout_raw.as_chunks::<4>().0) {
         *slot = u32::from_be_bytes(*chunk);
+    }
+    if !fanout.windows(2).all(|w| w[0] <= w[1]) {
+        return None;
     }
     let n = fanout[255];
     if n == 0 {
@@ -152,14 +180,7 @@ pub(crate) fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Op
                     while *slice.get(i)? & 0x80 != 0 {
                         i += 1;
                     }
-                    i += 1;
-                    let mut b = *slice.get(i)?;
-                    let mut base_rel = u64::from(b & 0x7f);
-                    while b & 0x80 != 0 {
-                        i += 1;
-                        b = *slice.get(i)?;
-                        base_rel = ((base_rel + 1) << 7) | u64::from(b & 0x7f);
-                    }
+                    let base_rel = decode_ofs_delta_rel(slice, i + 1)?;
                     pack_ofs = pack_ofs.checked_sub(base_rel)?;
                 }
                 7 => {
@@ -258,10 +279,10 @@ pub(crate) fn estimate_contiguous_commits(
     let mut probes = Vec::with_capacity(80);
     let front_limit = (total / 20).max(16).min(total);
     for i in 0..16 {
-        probes.push(i * front_limit / 16);
+        probes.push(((i as u64) * (front_limit as u64) / 16) as usize);
     }
     for i in 0..64 {
-        probes.push(i * total / 64);
+        probes.push(((i as u64) * (total as u64) / 64) as usize);
     }
     probes.sort_unstable();
     probes.dedup();
@@ -312,4 +333,24 @@ pub(crate) fn estimate_contiguous_commits(
     let end_pos = lo;
 
     Some(end_pos.saturating_sub(start_pos))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_ofs_delta_rel_rejects_overflow_and_zero() {
+        // 12 continuation bytes (`0xff`) would overflow `u64` with unchecked `((base_rel + 1) << 7)`.
+        let overflow_chain = [0xffu8; 16];
+        assert_eq!(decode_ofs_delta_rel(&overflow_chain, 0), None);
+
+        // Zero relative delta offset is invalid (self-referential loop).
+        assert_eq!(decode_ofs_delta_rel(&[0x00], 0), None);
+
+        // Valid 1-byte and 2-byte Git OFS_DELTA offsets.
+        assert_eq!(decode_ofs_delta_rel(&[0x10], 0), Some(16));
+        // (1 + 1) * 128 + 3 = 259
+        assert_eq!(decode_ofs_delta_rel(&[0x81, 0x03], 0), Some(259));
+    }
 }
