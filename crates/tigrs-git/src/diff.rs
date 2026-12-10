@@ -1056,9 +1056,7 @@ pub fn compute_commit_diff_cancellable(
                             } else {
                                 // A symlink/file swap needs both blobs verbatim so
                                 // the delete/add pair can be rebuilt below.
-                                if matches!((old_mode, new_mode), (Some(o), Some(n))
-                                        if (o & 0o170_000) != (n & 0o170_000))
-                                {
+                                if is_type_change {
                                     type_change_buffers =
                                         Some((old_buf.to_vec(), new_buf.to_vec()));
                                 }

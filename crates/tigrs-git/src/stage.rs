@@ -92,6 +92,16 @@ pub fn stage_file_os(
 
     // Build the hardened command FIRST so `ConfigSanitizationScanner` runs all non-blocking
     // FIFO/device/procfs guards before any in-process `gix` open or subprocess spawn.
+    crate::path_security::verify_worktree_gitignores_for_rel_path_nonblocking(
+        work_dir,
+        clean_path.as_path(),
+    )?;
+    if let Some(ref old) = clean_old {
+        crate::path_security::verify_worktree_gitignores_for_rel_path_nonblocking(
+            work_dir,
+            old.as_path(),
+        )?;
+    }
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
 
     // Never pass a submodule / embedded-gitlink directory to `git add`, because Git's
@@ -348,6 +358,10 @@ pub fn discard_file_changes(work_dir: &Path, path: &str, old_path: Option<&str>)
 pub fn discard_untracked_file_os(work_dir: &Path, path: &std::ffi::OsStr) -> Result<()> {
     let clean_path = crate::path_security::RepoRelOsPath::parse(path)?;
     let _ = clean_path.verify_in_worktree(work_dir)?;
+    crate::path_security::verify_worktree_gitignores_for_rel_path_nonblocking(
+        work_dir,
+        clean_path.as_path(),
+    )?;
 
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args(["clean", "-f", "-d", "--"])

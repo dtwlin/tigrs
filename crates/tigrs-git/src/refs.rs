@@ -18,14 +18,21 @@ use tigrs_core::error::{Result, TigError};
 ///
 /// Returns [`TigError::Git`] if `git for-each-ref` fails or cannot be executed.
 pub fn list_refs(work_dir: &Path) -> Result<Vec<RefEntry>> {
-    let output = crate::path_security::safe_git_command(work_dir)?
-        .args([
-            "for-each-ref",
-            "--sort=-creatordate",
-            "--format=%(refname)%00%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)%00%(if)%(creatordate:raw)%(then)%(creatordate:raw)%(else)%(*committerdate:raw)%(end)%00%(if)%(taggername)%(then)%(taggername)%(else)%(if)%(authorname)%(then)%(authorname)%(else)%(*authorname)%(end)%(end)%00%(subject)",
-        ])
-        .output()
-        .map_err(|e| TigError::Git(format!("Failed to run 'git for-each-ref': {e}")))?;
+    crate::path_security::verify_work_dir_refs_and_logs_nonblocking(work_dir)?;
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args([
+        "for-each-ref",
+        "--sort=-creatordate",
+        "--format=%(refname)%00%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)%00%(if)%(creatordate:raw)%(then)%(creatordate:raw)%(else)%(*committerdate:raw)%(end)%00%(if)%(taggername)%(then)%(taggername)%(else)%(if)%(authorname)%(then)%(authorname)%(else)%(*authorname)%(end)%(end)%00%(subject)",
+    ]);
+    let output = crate::status::run_command_cancellable(
+        &mut cmd,
+        &tigrs_core::cancel::CancellationToken::none(),
+    )
+    .map_err(|e| match e {
+        TigError::Security(_) => e,
+        other => TigError::Git(format!("Failed to run 'git for-each-ref': {other}")),
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -92,15 +99,22 @@ pub fn parse_for_each_ref_output(stdout: &str) -> Vec<RefEntry> {
 ///
 /// Returns [`TigError::Git`] if `git stash list` cannot be executed.
 pub fn list_stashes(work_dir: &Path) -> Result<Vec<StashEntry>> {
-    let output = crate::path_security::safe_git_command(work_dir)?
-        .args([
-            "stash",
-            "list",
-            "--no-show-signature",
-            "--pretty=format:%H%x00%ct%x00%gs",
-        ])
-        .output()
-        .map_err(|e| TigError::Git(format!("Failed to run 'git stash list': {e}")))?;
+    crate::path_security::verify_work_dir_refs_and_logs_nonblocking(work_dir)?;
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args([
+        "stash",
+        "list",
+        "--no-show-signature",
+        "--pretty=format:%H%x00%ct%x00%gs",
+    ]);
+    let output = crate::status::run_command_cancellable(
+        &mut cmd,
+        &tigrs_core::cancel::CancellationToken::none(),
+    )
+    .map_err(|e| match e {
+        TigError::Security(_) => e,
+        other => TigError::Git(format!("Failed to run 'git stash list': {other}")),
+    })?;
 
     if !output.status.success() {
         return Ok(Vec::new());
@@ -155,6 +169,8 @@ pub fn read_reflog(
         )));
     }
 
+    crate::path_security::verify_git_refs_and_logs_nonblocking(repo.git_dir(), repo.common_dir())?;
+
     // Tier 1: read reflog records directly via `gix` on `files`-backend repos,
     // preserving exact recorded `old_id`, committer identity, and reflog timestamp.
     if !is_reftable {
@@ -205,21 +221,27 @@ pub fn read_reflog(
 
     // Tier 2: reftable repos or fallback via `git log -g`. Fetch up to 201 contiguous
     // entries to derive `old_id` from entry `idx + 1` (with null OID at the base).
-    let output = crate::path_security::safe_git_command(work_dir)?
-        .args([
-            "log",
-            "-g",
-            "-n",
-            "201",
-            "--no-show-signature",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--pretty=format:%H%x00%ct%x00%gn%x00%an%x00%gs",
-            "--end-of-options",
-            ref_name,
-        ])
-        .output()
-        .map_err(|e| TigError::Git(format!("Failed to run 'git log -g': {e}")))?;
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args([
+        "log",
+        "-g",
+        "-n",
+        "201",
+        "--no-show-signature",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--pretty=format:%H%x00%ct%x00%gn%x00%an%x00%gs",
+        "--end-of-options",
+        ref_name,
+    ]);
+    let output = crate::status::run_command_cancellable(
+        &mut cmd,
+        &tigrs_core::cancel::CancellationToken::none(),
+    )
+    .map_err(|e| match e {
+        TigError::Security(_) => e,
+        other => TigError::Git(format!("Failed to run 'git log -g': {other}")),
+    })?;
 
     if !output.status.success() {
         return Ok(Vec::new());

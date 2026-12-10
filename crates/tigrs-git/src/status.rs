@@ -209,7 +209,8 @@ pub fn scan_status(
     let work_dir = info.work_dir.as_deref().unwrap_or(&info.git_dir);
 
     let (mut staged, mut unstaged, mut untracked, mut unmerged) = if info.is_reftable {
-        crate::path_security::verify_worktree_status_files_nonblocking(work_dir, None)?;
+        let idx = repo.open_index().ok();
+        crate::path_security::verify_worktree_status_files_nonblocking(work_dir, idx.as_ref())?;
         scan_status_cli(work_dir, cancel)?
     } else {
         match scan_status_gix(repo, cancel) {
@@ -217,7 +218,11 @@ pub fn scan_status(
             Err(err @ TigError::Security(_)) => return Err(err),
             Err(_) => {
                 cancel.check_cancelled()?;
-                crate::path_security::verify_worktree_status_files_nonblocking(work_dir, None)?;
+                let idx = repo.open_index().ok();
+                crate::path_security::verify_worktree_status_files_nonblocking(
+                    work_dir,
+                    idx.as_ref(),
+                )?;
                 scan_status_cli(work_dir, cancel)?
             }
         }

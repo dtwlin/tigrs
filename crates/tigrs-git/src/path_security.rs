@@ -2630,11 +2630,304 @@ pub(crate) fn resolve_head_commit_oid_nonblocking(
     ))
 }
 
+/// Returns `true` if `name` is a non-empty ASCII uppercase Git root pseudoref name
+/// (e.g. `HEAD`, `ORIG_HEAD`, `FETCH_HEAD`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `AUTO_MERGE`).
+fn is_git_root_ref_name(name: &std::ffi::OsStr) -> bool {
+    let bytes = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt as _;
+            name.as_bytes()
+        }
+        #[cfg(not(unix))]
+        {
+            name.to_str().map_or(&[][..], str::as_bytes)
+        }
+    };
+    !bytes.is_empty()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_uppercase() || *b == b'_' || *b == b'-')
+}
+
+/// Recursively validates every file under a Git metadata tree (`refs/` or `logs/`),
+/// failing closed on unreadable/`chmod 0111` directories, FIFOs/devices, procfs/fd symlinks,
+/// oversized files, or excessive depth/count.
+fn verify_git_tree_files_nonblocking(
+    root: &Path,
+    label: &str,
+    max_file_bytes: u64,
+    mut watched_out: Option<WatchedPreReads<'_>>,
+) -> std::result::Result<(), String> {
+    const MAX_META_TREE_DIRS: usize = 4_096;
+    const MAX_META_TREE_FILES: usize = 65_536;
+    const MAX_META_TREE_DEPTH: usize = 32;
+
+    let lmeta = match std::fs::symlink_metadata(root) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect repository {label} root '{}': {e}",
+                root.display()
+            ));
+        }
+    };
+    if is_forbidden_magic_include_path("", root) {
+        return Err(format!(
+            "Untrusted repository {label} root '{}' resolves through forbidden procfs/fd path",
+            root.display()
+        ));
+    }
+    if lmeta.is_symlink() {
+        match std::fs::metadata(root) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return verify_regular_git_metadata_file(root, Some(max_file_bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => {
+                return Err(format!(
+                    "Failed to resolve repository {label} symlink '{}': {e}",
+                    root.display()
+                ));
+            }
+        }
+    } else if !lmeta.is_dir() {
+        return verify_regular_git_metadata_file(root, Some(max_file_bytes));
+    }
+
+    #[cfg(unix)]
+    let mut visited_dirs: std::collections::HashSet<(u64, u64)> = std::collections::HashSet::new();
+    #[cfg(not(unix))]
+    let mut visited_dirs: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0));
+    let mut dirs_visited = 0usize;
+    let mut files_checked = 0usize;
+
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > MAX_META_TREE_DEPTH {
+            return Err(format!(
+                "Untrusted repository {label} directory depth exceeds maximum safe limit ({MAX_META_TREE_DEPTH})"
+            ));
+        }
+        let dir_meta = match std::fs::metadata(&dir) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(format!(
+                    "Failed to inspect repository {label} directory '{}': {e}",
+                    dir.display()
+                ));
+            }
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            if !visited_dirs.insert((dir_meta.dev(), dir_meta.ino())) {
+                continue;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let key = dir
+                .canonicalize()
+                .unwrap_or_else(|_| normalize_lexical_path(&dir));
+            if !visited_dirs.insert(key) {
+                continue;
+            }
+        }
+        dirs_visited += 1;
+        if dirs_visited > MAX_META_TREE_DIRS {
+            return Err(format!(
+                "Untrusted repository {label} directory count exceeds maximum safe limit ({MAX_META_TREE_DIRS})"
+            ));
+        }
+        if let Some((ref mut w, ref mut pr)) = watched_out {
+            record_metadata_pre_read(dir.clone(), w, pr);
+        }
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            format!(
+                "Failed to read repository {label} directory '{}' (possible chmod 0111 evasion): {e}",
+                dir.display()
+            )
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                format!(
+                    "Failed to read repository {label} entry under '{}': {e}",
+                    dir.display()
+                )
+            })?;
+            let ep = entry.path();
+            if is_forbidden_magic_include_path("", &ep) {
+                return Err(format!(
+                    "Untrusted repository {label} path '{}' resolves through forbidden procfs/fd path",
+                    ep.display()
+                ));
+            }
+            let entry_lmeta = std::fs::symlink_metadata(&ep).map_err(|e| {
+                format!(
+                    "Failed to inspect repository {label} entry '{}': {e}",
+                    ep.display()
+                )
+            })?;
+            if entry_lmeta.is_symlink() {
+                match std::fs::metadata(&ep) {
+                    Ok(tmeta) if tmeta.is_dir() => {
+                        queue.push_back((ep, depth + 1));
+                    }
+                    Ok(_) => {
+                        files_checked += 1;
+                        if files_checked > MAX_META_TREE_FILES {
+                            return Err(format!(
+                                "Untrusted repository {label} file count exceeds maximum safe limit ({MAX_META_TREE_FILES})"
+                            ));
+                        }
+                        verify_regular_git_metadata_file(&ep, Some(max_file_bytes))?;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!(
+                            "Failed to inspect repository {label} symlink target '{}': {e}",
+                            ep.display()
+                        ));
+                    }
+                }
+            } else if entry_lmeta.is_dir() {
+                queue.push_back((ep, depth + 1));
+            } else {
+                files_checked += 1;
+                if files_checked > MAX_META_TREE_FILES {
+                    return Err(format!(
+                        "Untrusted repository {label} file count exceeds maximum safe limit ({MAX_META_TREE_FILES})"
+                    ));
+                }
+                if !(entry_lmeta.is_file() && entry_lmeta.len() <= max_file_bytes) {
+                    verify_regular_git_metadata_file(&ep, Some(max_file_bytes))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates top-level pseudorefs/files, `refs/**`, and `logs/**` under a single Git metadata
+/// directory (`git_dir` or `common_dir`), failing closed on FIFOs, devices, procfs/fd symlinks,
+/// oversized ref/reflog files, or unreadable/`chmod 0111` directories.
+fn verify_git_refs_and_logs_for_dir_nonblocking(
+    base: &Path,
+    mut watched_out: Option<WatchedPreReads<'_>>,
+) -> std::result::Result<(), String> {
+    const MAX_INDEX_OR_TABLE_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_PACKED_REFS_BYTES: u64 = 64 * 1024 * 1024;
+
+    match std::fs::symlink_metadata(base) {
+        Ok(m)
+            if m.is_dir()
+                || (m.is_symlink() && std::fs::metadata(base).is_ok_and(|t| t.is_dir())) => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(format!(
+                "Failed to inspect git directory '{}': {e}",
+                base.display()
+            ));
+        }
+    }
+
+    let entries = std::fs::read_dir(base).map_err(|e| {
+        format!(
+            "Failed to read git directory '{}' for ref/metadata validation: {e}",
+            base.display()
+        )
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            format!(
+                "Failed to read git directory entry under '{}': {e}",
+                base.display()
+            )
+        })?;
+        let fname = entry.file_name();
+        let ep = entry.path();
+        let Ok(lmeta) = std::fs::symlink_metadata(&ep) else {
+            continue;
+        };
+        if lmeta.is_dir() {
+            continue;
+        }
+        if lmeta.is_symlink() && std::fs::metadata(&ep).is_ok_and(|m| m.is_dir()) {
+            continue;
+        }
+        if os_eq_ignore_ascii_case(&fname, "index")
+            || os_starts_with_ignore_ascii_case(&fname, "sharedindex.")
+        {
+            verify_regular_git_metadata_file(&ep, Some(MAX_INDEX_OR_TABLE_BYTES))?;
+        } else if is_git_root_ref_name(&fname) {
+            verify_regular_git_metadata_file(&ep, Some(MAX_PACKED_REFS_BYTES))?;
+        } else {
+            verify_regular_git_metadata_file(&ep, None)?;
+        }
+    }
+
+    if let Some((ref mut w, ref mut pr)) = watched_out {
+        verify_git_tree_files_nonblocking(
+            &base.join("refs"),
+            "refs",
+            MAX_CONFIG_FILE_BYTES,
+            Some((w, pr)),
+        )?;
+        verify_git_tree_files_nonblocking(
+            &base.join("logs"),
+            "logs",
+            MAX_PACKED_REFS_BYTES,
+            Some((w, pr)),
+        )?;
+    } else {
+        verify_git_tree_files_nonblocking(&base.join("refs"), "refs", MAX_CONFIG_FILE_BYTES, None)?;
+        verify_git_tree_files_nonblocking(&base.join("logs"), "logs", MAX_PACKED_REFS_BYTES, None)?;
+    }
+    Ok(())
+}
+
+/// Validates loose refs, reflogs, and root pseudorefs across `git_dir` and `common_dir`
+/// (including NFC-precomposed siblings) before in-process `gix` or CLI ref/reflog queries.
+pub(crate) fn verify_git_refs_and_logs_nonblocking(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Result<()> {
+    let mut dirs = Vec::with_capacity(2);
+    dirs.push(common_dir.to_path_buf());
+    if git_dir != common_dir {
+        dirs.push(git_dir.to_path_buf());
+    }
+    for dir in expand_with_precomposed_paths(&dirs) {
+        verify_git_refs_and_logs_for_dir_nonblocking(&dir, None).map_err(TigError::Security)?;
+    }
+    Ok(())
+}
+
+/// Discovers active `.git` metadata directories for `work_dir` and validates their loose refs,
+/// reflogs, and root pseudorefs non-blockingly before CLI ref/stash queries.
+pub(crate) fn verify_work_dir_refs_and_logs_nonblocking(work_dir: &Path) -> Result<()> {
+    let mut security_error = None;
+    let meta = discover_git_metadata_dirs_with_watched(work_dir, &mut security_error);
+    if let Some(msg) = security_error {
+        return Err(TigError::Security(msg));
+    }
+    for dir in expand_with_precomposed_paths(&meta.dirs) {
+        verify_git_refs_and_logs_for_dir_nonblocking(&dir, None).map_err(TigError::Security)?;
+    }
+    Ok(())
+}
+
 /// Non-blockingly verifies Git metadata files (`gitdir`, `index`, `sharedindex.*`, `packed-refs`,
 /// `shallow`, `info/{exclude,attributes,sparse-checkout}`, chained `HEAD` symrefs + DWIM probes,
-/// `reftable/tables.list` + raw byte table names, `objects/pack/*` + `multi-pack-index` PNAM,
-/// `objects/info/*`, and recursive `objects/info/alternates`) and returns reachable `objects/`
-/// dirs for per-OID loose-object validation.
+/// `refs/**`, `logs/**`, root pseudorefs, `reftable/tables.list` + raw byte table names,
+/// `objects/pack/*` + `multi-pack-index` PNAM, `objects/info/*`, and recursive
+/// `objects/info/alternates`) and returns reachable `objects/` dirs for per-OID loose-object
+/// validation.
 fn verify_git_dir_metadata_nonblocking(
     git_dir: &Path,
     common_dir: &Path,
@@ -2669,7 +2962,12 @@ fn verify_git_dir_metadata_nonblocking(
             }
         }
     }
-    for base in [common_dir, git_dir] {
+    let bases: Vec<&Path> = if common_dir == git_dir {
+        vec![common_dir]
+    } else {
+        vec![common_dir, git_dir]
+    };
+    for base in bases {
         verify_regular_git_metadata_file(&base.join("packed-refs"), Some(MAX_PACKED_REFS_BYTES))?;
         verify_regular_git_metadata_file(&base.join("shallow"), Some(MAX_PACKED_REFS_BYTES))?;
         // Defense-in-depth: validate `.gitattributes` / `.gitignore` directly inside `.git/` so
@@ -2679,6 +2977,11 @@ fn verify_git_dir_metadata_nonblocking(
             Some(MAX_CONFIG_FILE_BYTES),
         )?;
         verify_regular_git_metadata_file(&base.join(".gitignore"), Some(MAX_CONFIG_FILE_BYTES))?;
+        if let Some((ref mut w, ref mut pr)) = watched_out {
+            verify_git_refs_and_logs_for_dir_nonblocking(base, Some((w, pr)))?;
+        } else {
+            verify_git_refs_and_logs_for_dir_nonblocking(base, None)?;
+        }
         let info_dir = base.join("info");
         verify_regular_git_metadata_file(&info_dir.join("exclude"), Some(MAX_CONFIG_FILE_BYTES))?;
         verify_regular_git_metadata_file(
@@ -3284,6 +3587,211 @@ fn raw_path_has_dot_git_segment_ignore_case(raw: &[u8]) -> bool {
 /// checks every index entry for canonical Git modes, forbidden `.git` path components, and
 /// tracked `Mode::FILE_EXECUTABLE` (`100755`) FIFOs/devices/sockets so crafted static indexes
 /// cannot hang `gix::Repository::status` or `git status`.
+/// Validates that a raw `.git/index` entry path is strictly canonical and worktree-relative:
+/// rejects empty paths, NUL bytes, backslashes, leading/trailing slashes (allowing a single
+/// trailing `/` only on sparse-index `Mode::DIR` entries), empty segments (`//`), `.`, `..`,
+/// root/prefix components, and `.git` / APFS case-folded `.git` components.
+fn verify_raw_index_entry_safety(
+    wt_roots: &[PathBuf],
+    raw_path: &[u8],
+    is_dir_entry: bool,
+) -> std::result::Result<(), String> {
+    if raw_path.is_empty() || raw_path.contains(&0) || raw_path.contains(&b'\\') {
+        return Err(format!(
+            "Untrusted repository index entry '{}' contains forbidden path characters",
+            String::from_utf8_lossy(raw_path)
+        ));
+    }
+    let trimmed = if is_dir_entry {
+        raw_path.strip_suffix(b"/").unwrap_or(raw_path)
+    } else {
+        raw_path
+    };
+    if trimmed.is_empty()
+        || trimmed
+            .split(|&b| b == b'/')
+            .any(|seg| seg.is_empty() || seg == b"." || seg == b"..")
+    {
+        return Err(format!(
+            "Untrusted repository index entry '{}' contains forbidden traversal or absolute path component",
+            String::from_utf8_lossy(raw_path)
+        ));
+    }
+    if raw_path_has_dot_git_segment_ignore_case(raw_path) {
+        let pre = gix::utils::str::precompose_bstr(std::borrow::Cow::Borrowed(
+            gix::bstr::BStr::new(raw_path),
+        ));
+        let mut variants: Vec<&[u8]> = Vec::with_capacity(2);
+        variants.push(raw_path);
+        if pre.as_ref() != raw_path {
+            variants.push(pre.as_ref());
+        }
+        for v in variants {
+            let pb = raw_bytes_to_path_buf(v);
+            for root in wt_roots {
+                let mut cur = root.clone();
+                for comp in pb.components() {
+                    match comp {
+                        std::path::Component::Normal(seg) => {
+                            if seg == ".git"
+                                || (os_eq_ignore_ascii_case(seg, ".git")
+                                    && is_same_existing_path(&cur.join(seg), &cur.join(".git")))
+                            {
+                                return Err(format!(
+                                    "Untrusted repository index entry '{}' traverses forbidden .git path component",
+                                    String::from_utf8_lossy(raw_path)
+                                ));
+                            }
+                            cur.push(seg);
+                        }
+                        std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                        | std::path::Component::CurDir => {
+                            return Err(format!(
+                                "Untrusted repository index entry '{}' contains forbidden traversal or absolute path component",
+                                String::from_utf8_lossy(raw_path)
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates root, ancestor, and (if `rel_path` is a directory) descendant `.gitignore` files
+/// for `rel_path` inside `work_dir`, failing closed on FIFOs, devices, oversized files, or
+/// searchable-but-unreadable (`chmod 0111`) directories before `git add`/`git clean` runs.
+pub(crate) fn verify_worktree_gitignores_for_rel_path_nonblocking(
+    work_dir: &Path,
+    rel_path: &Path,
+) -> Result<()> {
+    const MAX_SCAN_DIRS: usize = 4_096;
+    const MAX_SCAN_DEPTH: usize = 32;
+
+    let check_dir_gitignores = |dir: &Path| -> Result<()> {
+        verify_regular_git_metadata_file(&dir.join(".gitignore"), Some(MAX_CONFIG_FILE_BYTES))
+            .map_err(TigError::Security)?;
+        match std::fs::read_dir(dir) {
+            Ok(entries) => {
+                for entry_res in entries {
+                    let Ok(entry) = entry_res else {
+                        continue;
+                    };
+                    if os_eq_ignore_ascii_case(&entry.file_name(), ".gitignore") {
+                        verify_regular_git_metadata_file(
+                            &entry.path(),
+                            Some(MAX_CONFIG_FILE_BYTES),
+                        )
+                        .map_err(TigError::Security)?;
+                    }
+                }
+            }
+            Err(e) if is_searchable_dir(dir) => {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository worktree directory '{}' is searchable but unreadable (possible chmod 0111 evasion): {e}",
+                    dir.display()
+                )));
+            }
+            Err(_) => {}
+        }
+        Ok(())
+    };
+
+    for root in expand_with_precomposed_paths(&[work_dir.to_path_buf()]) {
+        let mut cur = root.clone();
+        check_dir_gitignores(&cur)?;
+        let comps: Vec<_> = rel_path.components().collect();
+        for comp in comps.iter().take(comps.len().saturating_sub(1)) {
+            if let std::path::Component::Normal(seg) = comp {
+                cur.push(seg);
+                if cur
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+                {
+                    check_dir_gitignores(&cur)?;
+                }
+            }
+        }
+        let target = root.join(rel_path);
+        if target
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_dir() && !m.is_symlink())
+        {
+            let mut queue = std::collections::VecDeque::new();
+            queue.push_back((target, 0usize));
+            let mut visited = 0usize;
+            while let Some((dir, depth)) = queue.pop_front() {
+                if depth > MAX_SCAN_DEPTH || visited >= MAX_SCAN_DIRS {
+                    return Err(TigError::Security(format!(
+                        "Directory '{}' exceeds safe nesting/size limit while validating .gitignore files",
+                        rel_path.display()
+                    )));
+                }
+                visited += 1;
+                check_dir_gitignores(&dir)?;
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(e) if is_searchable_dir(&dir) => {
+                        return Err(TigError::Security(format!(
+                            "Untrusted repository worktree directory '{}' is searchable but unreadable (possible chmod 0111 evasion): {e}",
+                            dir.display()
+                        )));
+                    }
+                    Err(_) => continue,
+                };
+                for entry_res in entries {
+                    let Ok(entry) = entry_res else {
+                        continue;
+                    };
+                    if entry.file_name() == ".git" {
+                        continue;
+                    }
+                    if let Ok(ft) = entry.file_type()
+                        && ft.is_dir()
+                        && !ft.is_symlink()
+                    {
+                        queue.push_back((entry.path(), depth + 1));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates every entry in `idx` (canonical mode + strictly relative, non-`.git` path)
+/// without walking the worktree, used before Tier-2 `git diff` section operations.
+pub(crate) fn verify_index_file_entries_nonblocking(
+    wd: &Path,
+    idx: &gix::index::File,
+) -> Result<()> {
+    use gix::index::entry::Mode;
+    let wd_candidates = expand_with_precomposed_paths(&[wd.to_path_buf()]);
+    for entry in idx.entries() {
+        let mode = entry.mode;
+        if mode != Mode::FILE
+            && mode != Mode::FILE_EXECUTABLE
+            && mode != Mode::SYMLINK
+            && mode != Mode::COMMIT
+            && mode != Mode::DIR
+        {
+            return Err(TigError::Security(format!(
+                "Untrusted repository index entry '{}' has non-canonical mode 0o{:06o}",
+                entry.path(idx),
+                mode.bits()
+            )));
+        }
+        verify_raw_index_entry_safety(&wd_candidates, entry.path(idx).as_ref(), mode == Mode::DIR)
+            .map_err(TigError::Security)?;
+    }
+    Ok(())
+}
+
+/// Validates worktree `.gitignore`/`.gitattributes`/`.gitmodules` files, index entry modes and
+/// paths, and every regular/special file under `wd` before `gix` or `git` status scanning runs.
 pub(crate) fn verify_worktree_status_files_nonblocking(
     wd: &Path,
     index: Option<&gix::index::File>,
@@ -3298,6 +3806,7 @@ pub(crate) fn verify_worktree_status_files_nonblocking(
         }
         if let Some(idx) = index {
             use gix::index::entry::Mode;
+            let root_slice = std::slice::from_ref(root);
             for entry in idx.entries() {
                 let mode = entry.mode;
                 if mode != Mode::FILE
@@ -3313,46 +3822,8 @@ pub(crate) fn verify_worktree_status_files_nonblocking(
                     )));
                 }
                 let raw_path: &[u8] = entry.path(idx).as_ref();
-                if raw_path_has_dot_git_segment_ignore_case(raw_path) {
-                    let pre = gix::utils::str::precompose_bstr(std::borrow::Cow::Borrowed(
-                        gix::bstr::BStr::new(raw_path),
-                    ));
-                    let mut variants: Vec<&[u8]> = Vec::with_capacity(2);
-                    variants.push(raw_path);
-                    if pre.as_ref() != raw_path {
-                        variants.push(pre.as_ref());
-                    }
-                    for v in variants {
-                        let pb = raw_bytes_to_path_buf(v);
-                        let mut cur = root.clone();
-                        for comp in pb.components() {
-                            match comp {
-                                std::path::Component::Normal(seg) => {
-                                    if seg == ".git"
-                                        || (os_eq_ignore_ascii_case(seg, ".git")
-                                            && is_same_existing_path(
-                                                &cur.join(seg),
-                                                &cur.join(".git"),
-                                            ))
-                                    {
-                                        return Err(TigError::Security(format!(
-                                            "Untrusted repository index entry '{}' traverses forbidden .git path component",
-                                            entry.path(idx)
-                                        )));
-                                    }
-                                    cur.push(seg);
-                                }
-                                std::path::Component::ParentDir => {
-                                    return Err(TigError::Security(format!(
-                                        "Untrusted repository index entry '{}' contains forbidden '..' traversal component",
-                                        entry.path(idx)
-                                    )));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
+                verify_raw_index_entry_safety(root_slice, raw_path, mode == Mode::DIR)
+                    .map_err(TigError::Security)?;
                 if mode != Mode::FILE_EXECUTABLE {
                     continue;
                 }
@@ -6897,6 +7368,23 @@ impl ConfigSanitizationScanner {
                 let Some(oid_bytes) = parts.next() else {
                     continue;
                 };
+                if !matches!(
+                    mode,
+                    b"100644" | b"100755" | b"120000" | b"160000" | b"040000"
+                ) {
+                    self.security_error = Some(format!(
+                        "Untrusted repository index entry '{}' has non-canonical mode '{}'",
+                        String::from_utf8_lossy(path),
+                        String::from_utf8_lossy(mode)
+                    ));
+                    return;
+                }
+                if let Err(msg) =
+                    verify_raw_index_entry_safety(&[wt_root.to_path_buf()], path, mode == b"040000")
+                {
+                    self.security_error = Some(msg);
+                    return;
+                }
                 if mode == b"160000" {
                     if gitlink_paths.insert(path.to_vec()) {
                         self.total_gitlinks_discovered += 1;
@@ -7258,9 +7746,32 @@ impl ConfigSanitizationScanner {
             match repo.open_index() {
                 Ok(index) => {
                     gix_index_ok = true;
+                    let wt_scan_roots = expand_with_precomposed_paths(wt_roots);
                     for entry in index.entries() {
+                        let mode = entry.mode;
+                        if mode != gix::index::entry::Mode::FILE
+                            && mode != gix::index::entry::Mode::FILE_EXECUTABLE
+                            && mode != gix::index::entry::Mode::SYMLINK
+                            && mode != gix::index::entry::Mode::COMMIT
+                            && mode != gix::index::entry::Mode::DIR
+                        {
+                            self.security_error = Some(format!(
+                                "Untrusted repository index entry '{}' has non-canonical mode 0o{:06o}",
+                                entry.path(&index),
+                                mode.bits()
+                            ));
+                            return;
+                        }
                         let path = entry.path(&index);
-                        if entry.mode == gix::index::entry::Mode::COMMIT {
+                        if let Err(msg) = verify_raw_index_entry_safety(
+                            &wt_scan_roots,
+                            path.as_ref(),
+                            mode == gix::index::entry::Mode::DIR,
+                        ) {
+                            self.security_error = Some(msg);
+                            return;
+                        }
+                        if mode == gix::index::entry::Mode::COMMIT {
                             if gitlink_paths.insert(path.to_vec()) {
                                 self.total_gitlinks_discovered += 1;
                                 if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
@@ -8752,7 +9263,7 @@ fn compute_files_metadata_fingerprint(files: &[PathBuf]) -> u64 {
     hasher.finish()
 }
 
-/// Collects `.gitattributes` files and any nested `<subdir>/.git` entries (for untracked
+/// Collects `.gitattributes`, `.gitignore`, and any nested `<subdir>/.git` entries (for untracked
 /// embedded repositories, matching ASCII case-insensitively for macOS APFS parity) across
 /// `work_dir` and its non-symlink subdirectories using zero-lstat `d_type` traversal (parallelized
 /// via Rayon on large worktrees) and failing closed if directory depth (>64) or count (>131,072)
@@ -8760,13 +9271,15 @@ fn compute_files_metadata_fingerprint(files: &[PathBuf]) -> u64 {
 fn collect_worktree_gitattributes_and_nested_gits(
     work_dir: &Path,
     attr_out: &mut Vec<PathBuf>,
+    gitignore_out: &mut Vec<PathBuf>,
     nested_gits_out: &mut Vec<(PathBuf, PathBuf)>,
 ) -> std::result::Result<(), String> {
     const MAX_WT_DIR_SCAN: usize = 131_072;
     const MAX_WT_DIR_DEPTH: usize = 64;
-    type SubtreeWalkResult = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
+    type SubtreeWalkResult = (Vec<PathBuf>, Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
 
     attr_out.push(work_dir.join(".gitattributes"));
+    gitignore_out.push(work_dir.join(".gitignore"));
     let root_entries = match std::fs::read_dir(work_dir) {
         Ok(e) => e,
         Err(e) if is_searchable_dir(work_dir) => {
@@ -8795,6 +9308,8 @@ fn collect_worktree_gitattributes_and_nested_gits(
             nested_gits_out.push((work_dir.to_path_buf(), ep.clone()));
         } else if os_eq_ignore_ascii_case(&fname, ".gitattributes") && !attr_out.contains(&ep) {
             attr_out.push(ep.clone());
+        } else if os_eq_ignore_ascii_case(&fname, ".gitignore") && !gitignore_out.contains(&ep) {
+            gitignore_out.push(ep.clone());
         }
         if let Ok(ft) = entry.file_type()
             && ft.is_dir()
@@ -8808,6 +9323,7 @@ fn collect_worktree_gitattributes_and_nested_gits(
     let scan_subtree = |start: PathBuf| -> std::result::Result<SubtreeWalkResult, String> {
         use std::sync::atomic::Ordering;
         let mut local_attrs = Vec::new();
+        let mut local_ignores = Vec::new();
         let mut local_nested = Vec::new();
         let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
             std::collections::VecDeque::new();
@@ -8846,6 +9362,8 @@ fn collect_worktree_gitattributes_and_nested_gits(
                     }
                 } else if os_eq_ignore_ascii_case(&fname, ".gitattributes") {
                     local_attrs.push(ep.clone());
+                } else if os_eq_ignore_ascii_case(&fname, ".gitignore") {
+                    local_ignores.push(ep.clone());
                 }
                 if let Ok(ft) = entry.file_type()
                     && ft.is_dir()
@@ -8855,29 +9373,34 @@ fn collect_worktree_gitattributes_and_nested_gits(
                 }
             }
         }
-        Ok((local_attrs, local_nested))
+        Ok((local_attrs, local_ignores, local_nested))
     };
 
     let mut found_attrs = Vec::new();
+    let mut found_ignores = Vec::new();
     let mut found_nested = Vec::new();
     if top_dirs.len() >= 4 {
         use rayon::prelude::*;
         let results: std::result::Result<Vec<_>, String> =
             top_dirs.into_par_iter().map(scan_subtree).collect();
-        for (a, n) in results? {
+        for (a, gi, n) in results? {
             found_attrs.extend(a);
+            found_ignores.extend(gi);
             found_nested.extend(n);
         }
     } else {
         for dir in top_dirs {
-            let (a, n) = scan_subtree(dir)?;
+            let (a, gi, n) = scan_subtree(dir)?;
             found_attrs.extend(a);
+            found_ignores.extend(gi);
             found_nested.extend(n);
         }
     }
     found_attrs.sort();
+    found_ignores.sort();
     found_nested.sort();
     attr_out.extend(found_attrs);
+    gitignore_out.extend(found_ignores);
     nested_gits_out.extend(found_nested);
     Ok(())
 }
@@ -8939,11 +9462,13 @@ fn build_repo_config_sanitization_with_pre_reads(
     }
     if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
         let mut attr_files = Vec::new();
+        let mut gitignore_files = Vec::new();
         let mut nested_gits = Vec::new();
         for scan_root in expand_with_precomposed_paths(std::slice::from_ref(&active_wt_root)) {
             if let Err(msg) = collect_worktree_gitattributes_and_nested_gits(
                 &scan_root,
                 &mut attr_files,
+                &mut gitignore_files,
                 &mut nested_gits,
             ) {
                 scanner.security_error = Some(msg);
@@ -8955,11 +9480,24 @@ fn build_repo_config_sanitization_with_pre_reads(
                 if let Err(msg) = collect_worktree_gitattributes_and_nested_gits(
                     &scan_root,
                     &mut attr_files,
+                    &mut gitignore_files,
                     &mut nested_gits,
                 ) {
                     scanner.security_error = Some(msg);
                     break;
                 }
+            }
+        }
+        for gi_file in gitignore_files {
+            if scanner.override_budget_exceeded || scanner.security_error.is_some() {
+                break;
+            }
+            scanner.record_watched_pre_read(gi_file.clone());
+            if let Err(msg) =
+                verify_regular_git_metadata_file(&gi_file, Some(MAX_CONFIG_FILE_BYTES))
+            {
+                scanner.security_error = Some(msg);
+                break;
             }
         }
         for (sub_wt, sub_dot_git) in nested_gits {
@@ -12325,18 +12863,6 @@ mod tests {
             &r13_rep,
             &["rm", "-f", "--cached", "d1/d2/d3/d4/d5/d6/d7/d8/d9/sub"],
         );
-        // Also plant a FIFO under `.git/refs/replace/fifo` — `gix` MUST NOT open or block on it!
-        #[cfg(unix)]
-        {
-            let rep_fifo = replace_dir.join("0000000000000000000000000000000000000000");
-            assert!(
-                std::process::Command::new("mkfifo")
-                    .arg(&rep_fifo)
-                    .status()
-                    .unwrap()
-                    .success()
-            );
-        }
         // `discover_repository` must open without hanging and see the REAL (unreplaced) HEAD!
         let (disc_repo, _) =
             crate::discovery::discover_repository(Some(&r13_rep)).expect("discover_repository");
@@ -12363,6 +12889,33 @@ mod tests {
                 .any(|(k, _)| k == "filter.rep_deep_flt.clean"),
             "P0-1: scanner must ignore refs/replace on HEAD commit/tree and scan depth-9 gitlink"
         );
+        // Also plant a FIFO under `.git/refs/replace/` — Round 21 rejects any FIFO under
+        // `.git/refs/**` non-blockingly so neither `gix` nor `git for-each-ref` can ever hang.
+        #[cfg(unix)]
+        {
+            let rep_fifo = replace_dir.join("0000000000000000000000000000000000000000");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&rep_fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(
+                matches!(
+                    crate::discovery::discover_repository(Some(&r13_rep)),
+                    Err(TigError::Security(_))
+                ),
+                "refs/replace FIFO must fail closed non-blockingly in discover_repository"
+            );
+            assert!(
+                matches!(
+                    build_repo_config_sanitization(&r13_rep),
+                    Err(TigError::Security(_))
+                ),
+                "refs/replace FIFO must fail closed non-blockingly in build_repo_config_sanitization"
+            );
+        }
 
         // 2. P1-1: Forged SUBTREE `TREE` cache-tree node on a bare-`\r` config repo (forcing
         //    `probe_index_and_head_via_locked_git` with `gix_repo = None`) must STILL discover
@@ -14248,6 +14801,248 @@ mod tests {
         assert!(
             matches!(disc_res, Err(TigError::Security(_))),
             "R20 P0-3: chmod 0111 .git/objects must fail closed in discover_repository"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round21_refs_logs_index_traversal_and_gitignore_fifo() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::TempDir::new().unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let mkfifo = |path: &Path| {
+            let st = std::process::Command::new("mkfifo")
+                .arg(path)
+                .status()
+                .expect("mkfifo");
+            assert!(st.success(), "mkfifo failed at {}", path.display());
+        };
+        let write_crafted_v2_index = |index_path: &Path, entry_path: &[u8]| {
+            let mut buf = Vec::new();
+            buf.extend_from_slice(b"DIRC");
+            buf.extend_from_slice(&2u32.to_be_bytes());
+            buf.extend_from_slice(&1u32.to_be_bytes());
+            buf.extend_from_slice(&0u32.to_be_bytes()); // ctime_s
+            buf.extend_from_slice(&0u32.to_be_bytes()); // ctime_ns
+            buf.extend_from_slice(&0u32.to_be_bytes()); // mtime_s
+            buf.extend_from_slice(&0u32.to_be_bytes()); // mtime_ns
+            buf.extend_from_slice(&0u32.to_be_bytes()); // dev
+            buf.extend_from_slice(&0u32.to_be_bytes()); // ino
+            buf.extend_from_slice(&0o100_644u32.to_be_bytes()); // mode
+            buf.extend_from_slice(&0u32.to_be_bytes()); // uid
+            buf.extend_from_slice(&0u32.to_be_bytes()); // gid
+            buf.extend_from_slice(&5u32.to_be_bytes()); // size
+            buf.extend_from_slice(&[0x11u8; 20]); // sha1
+            let flags = (entry_path.len().min(0x0fff)) as u16;
+            buf.extend_from_slice(&flags.to_be_bytes());
+            buf.extend_from_slice(entry_path);
+            let entry_len = 62 + entry_path.len();
+            let pad = 8 - (entry_len % 8);
+            buf.extend(std::iter::repeat_n(0u8, pad));
+            // Compute SHA-1 trailing checksum via gix::hash::hasher
+            let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+            hasher.update(&buf);
+            let digest = hasher.try_finalize().unwrap();
+            buf.extend_from_slice(digest.as_bytes());
+            std::fs::write(index_path, buf).unwrap();
+        };
+
+        // 1. P0-1: Unvalidated `.git/refs/**` and `.git/logs/**` FIFOs + `chmod 0111` refs dir.
+        let r1 = temp.path().join("r21_p0_1_refs_logs");
+        std::fs::create_dir_all(&r1).unwrap();
+        run_git(
+            &r1,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r1.join("a.txt"), "hello\n").unwrap();
+        run_git(&r1, &["add", "a.txt"]);
+        run_git(
+            &r1,
+            &[
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        );
+        let eng1 = crate::engine::GitEngine::open(Some(&r1)).unwrap();
+
+        // Plant non-HEAD loose ref FIFO after open:
+        let trap_ref = r1.join(".git/refs/heads/trap");
+        mkfifo(&trap_ref);
+        assert!(
+            matches!(
+                crate::discovery::discover_repository(Some(&r1)),
+                Err(TigError::Security(_))
+            ),
+            "R21 P0-1a: loose ref FIFO must fail closed in discover_repository"
+        );
+        assert!(
+            matches!(eng1.list_refs(), Err(TigError::Security(_))),
+            "R21 P0-1b: loose ref FIFO must fail closed in list_refs"
+        );
+        assert!(
+            matches!(eng1.resolve_revision("trap"), Err(TigError::Security(_))),
+            "R21 P0-1c: loose ref FIFO must fail closed in resolve_revision"
+        );
+        std::fs::remove_file(&trap_ref).unwrap();
+
+        // Plant `.git/logs/HEAD` FIFO after open:
+        let log_head = r1.join(".git/logs/HEAD");
+        let saved_log = std::fs::read(&log_head).unwrap();
+        std::fs::remove_file(&log_head).unwrap();
+        mkfifo(&log_head);
+        assert!(
+            matches!(eng1.read_reflog("HEAD"), Err(TigError::Security(_))),
+            "R21 P0-1d: .git/logs/HEAD FIFO must fail closed in read_reflog"
+        );
+        std::fs::remove_file(&log_head).unwrap();
+        std::fs::write(&log_head, saved_log).unwrap();
+
+        // Plant `.git/refs/stash` FIFO after open:
+        let stash_ref = r1.join(".git/refs/stash");
+        mkfifo(&stash_ref);
+        assert!(
+            matches!(eng1.list_stashes(), Err(TigError::Security(_))),
+            "R21 P0-1e: .git/refs/stash FIFO must fail closed in list_stashes"
+        );
+        std::fs::remove_file(&stash_ref).unwrap();
+
+        // Plant `chmod 0111` `.git/refs/heads` hiding a FIFO:
+        mkfifo(&trap_ref);
+        std::fs::set_permissions(
+            r1.join(".git/refs/heads"),
+            std::fs::Permissions::from_mode(0o111),
+        )
+        .unwrap();
+        let rev_res = eng1.resolve_revision("trap");
+        let disc_res = crate::discovery::discover_repository(Some(&r1));
+        std::fs::set_permissions(
+            r1.join(".git/refs/heads"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        std::fs::remove_file(&trap_ref).unwrap();
+        assert!(
+            matches!(rev_res, Err(TigError::Security(_))),
+            "R21 P0-1f: chmod 0111 .git/refs/heads must fail closed in resolve_revision"
+        );
+        assert!(
+            matches!(disc_res, Err(TigError::Security(_))),
+            "R21 P0-1g: chmod 0111 .git/refs/heads must fail closed in discover_repository"
+        );
+
+        // 2. P1-1: Crafted `.git/index` traversal (`../secret.txt`) and absolute path (`/etc/passwd`)
+        //    must be rejected in both `files` and `reftable` repos across `load_status`,
+        //    `compute_status_section_diff`, and `build_repo_config_sanitization`.
+        std::fs::write(temp.path().join("outside_secret.txt"), "TOP_SECRET\n").unwrap();
+        for (name, ref_fmt, evil_entry) in [
+            (
+                "r21_p1_1_files_parent",
+                "files",
+                &b"../outside_secret.txt"[..],
+            ),
+            ("r21_p1_1_files_abs", "files", &b"/etc/passwd"[..]),
+            (
+                "r21_p1_1_reftable_parent",
+                "reftable",
+                &b"../outside_secret.txt"[..],
+            ),
+        ] {
+            let repo_dir = temp.path().join(name);
+            std::fs::create_dir_all(&repo_dir).unwrap();
+            run_git(
+                &repo_dir,
+                &[
+                    "init",
+                    &format!("--ref-format={ref_fmt}"),
+                    "--initial-branch=main",
+                ],
+            );
+            let eng = crate::engine::GitEngine::open(Some(&repo_dir)).unwrap();
+            write_crafted_v2_index(&repo_dir.join(".git/index"), evil_entry);
+            assert!(
+                matches!(
+                    eng.load_status(&tigrs_core::CancellationToken::none()),
+                    Err(TigError::Security(_))
+                ),
+                "R21 P1-1 ({name}): crafted index must fail closed in load_status"
+            );
+            assert!(
+                matches!(
+                    eng.compute_status_section_diff(crate::status::StatusSection::Unstaged, &[]),
+                    Err(TigError::Security(_))
+                ),
+                "R21 P1-1 ({name}): crafted index must fail closed in compute_status_section_diff"
+            );
+            assert!(
+                matches!(
+                    build_repo_config_sanitization(&repo_dir),
+                    Err(TigError::Security(_))
+                ),
+                "R21 P1-1 ({name}): crafted index must fail closed in build_repo_config_sanitization"
+            );
+        }
+
+        // 3. P1-2: Root & nested worktree `.gitignore` FIFOs must fail closed in
+        //    `build_repo_config_sanitization`, `apply_untrusted_repo_env`, `stage_file`,
+        //    and `discard_untracked_file`.
+        let r3 = temp.path().join("r21_p1_2_gitignore_fifo");
+        std::fs::create_dir_all(r3.join("sub")).unwrap();
+        run_git(
+            &r3,
+            &["init", "--ref-format=files", "--initial-branch=main"],
+        );
+        std::fs::write(r3.join("sub/file.txt"), "ok\n").unwrap();
+        let _eng3 = crate::engine::GitEngine::open(Some(&r3)).unwrap();
+        mkfifo(&r3.join("sub/.gitignore"));
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&r3),
+                Err(TigError::Security(_))
+            ),
+            "R21 P1-2a: nested .gitignore FIFO must fail closed in build_repo_config_sanitization"
+        );
+        let mut dummy_cmd = std::process::Command::new("true");
+        assert!(
+            matches!(
+                apply_untrusted_repo_env(&mut dummy_cmd, &r3),
+                Err(TigError::Security(_))
+            ),
+            "R21 P1-2b: nested .gitignore FIFO must fail closed in apply_untrusted_repo_env"
+        );
+        assert!(
+            matches!(
+                crate::stage::stage_file(&r3, "sub/file.txt", None),
+                Err(TigError::Security(_))
+            ),
+            "R21 P1-2c: nested .gitignore FIFO must fail closed in stage_file"
+        );
+        assert!(
+            matches!(
+                crate::stage::discard_untracked_file(&r3, "sub/file.txt"),
+                Err(TigError::Security(_))
+            ),
+            "R21 P1-2d: nested .gitignore FIFO must fail closed in discard_untracked_file"
         );
     }
 }
