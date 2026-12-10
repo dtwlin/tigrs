@@ -2459,7 +2459,7 @@ fn test_headless_edit_in_status_view() {
 #[test]
 fn test_headless_edit_in_diff_view() {
     let (_dir, engine, _older, newer) = two_commit_repo();
-    let diff_data = engine.compute_commit_diff_cached(newer).expect("diff");
+    let diff_data = engine.compute_commit_diff(newer).expect("diff");
     let mut diff_view = DiffView::new((*diff_data).clone());
     // Move to first hunk
     diff_view.next_hunk(24);
@@ -2589,7 +2589,7 @@ fn test_headless_edit_refusals() {
 #[test]
 fn test_headless_edit_line_number_disabled() {
     let (_dir, engine, _older, newer) = two_commit_repo();
-    let diff_data = engine.compute_commit_diff_cached(newer).expect("diff");
+    let diff_data = engine.compute_commit_diff(newer).expect("diff");
     let mut diff_view = DiffView::new((*diff_data).clone());
     diff_view.next_hunk(24);
 

@@ -57,7 +57,8 @@ pub struct GitEngine {
     info: RepoInfo,
     /// Resolved once at open time for reftable repositories, where every ref
     /// lookup costs a process spawn. `None` for the in-process `gix` path.
-    cached_head: Option<HeadState>,
+    /// Shared across worker clones so [`Self::purge_worktree_caches`] refreshes all handles.
+    cached_head: Arc<RwLock<Option<HeadState>>>,
     invalidator: crate::invalidation::CacheInvalidator,
     graph_table: Arc<RwLock<Option<crate::graph_table::GraphOidTable>>>,
     cache: Arc<crate::cache::GitLruCache>,
@@ -107,7 +108,7 @@ impl Clone for GitEngine {
         Self {
             repo: PooledRepo(Some(repo)),
             info: self.info.clone(),
-            cached_head: self.cached_head.clone(),
+            cached_head: Arc::clone(&self.cached_head),
             invalidator: self.invalidator.clone(),
             graph_table: Arc::clone(&self.graph_table),
             cache: Arc::clone(&self.cache),
@@ -178,7 +179,7 @@ impl GitEngine {
         Ok(Self {
             repo: PooledRepo(Some(repo)),
             info,
-            cached_head,
+            cached_head: Arc::new(RwLock::new(cached_head)),
             invalidator,
             graph_table,
             cache,
@@ -275,7 +276,7 @@ impl GitEngine {
     /// Callers that can render an empty history should prefer this over
     /// [`Self::head_commit_id`], which treats a commit-less repository as an error.
     pub fn head_commit_id_opt(&self) -> Result<Option<ObjectId>> {
-        if let Some(head) = &self.cached_head {
+        if let Some(ref head) = *self.cached_head.read() {
             return Ok(head.commit);
         }
 
@@ -289,7 +290,7 @@ impl GitEngine {
 
     /// Resolves the human-readable branch or ref name currently checked out.
     pub fn current_branch(&self) -> Result<String> {
-        if let Some(head) = &self.cached_head {
+        if let Some(ref head) = *self.cached_head.read() {
             return Ok(head.branch.clone());
         }
 
@@ -379,42 +380,7 @@ impl GitEngine {
     /// commit-graph it costs a full history traversal. Run it on a background
     /// thread and let the result arrive whenever it is ready.
     pub fn count_commits_for_spec(&self, spec: &crate::RevwalkSpec) -> Result<usize> {
-        // An empty tip list walks nothing, and `git rev-list` with no revision
-        // arguments is an error rather than an empty walk.
-        if spec.included.is_empty() {
-            return Ok(0);
-        }
-
-        let mut cmd = crate::path_security::safe_git_command(self.work_dir())?;
-        cmd.args(["rev-list", "--count"]);
-        for id in &spec.included {
-            cmd.arg(id.to_string());
-        }
-        for id in &spec.excluded {
-            cmd.arg(format!("^{id}"));
-        }
-        if !spec.pathspecs.is_empty() {
-            cmd.arg("--");
-            for path in &spec.pathspecs {
-                cmd.arg(path);
-            }
-        }
-
-        let output = cmd
-            .output()
-            .map_err(|e| TigError::Git(format!("Failed to run 'git rev-list --count': {e}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(TigError::Git(format!(
-                "git rev-list --count failed: {stderr}"
-            )));
-        }
-
-        String::from_utf8_lossy(&output.stdout)
-            .trim()
-            .parse::<usize>()
-            .map_err(|e| TigError::Git(format!("Unparseable 'git rev-list --count' output: {e}")))
+        crate::revwalk::count_commits_for_spec(self.work_dir(), spec)
     }
 
     /// Returns how many commits the commit-graph holds, if one is in use.
@@ -452,32 +418,8 @@ impl GitEngine {
     /// span, and scales by `total_objects / sample_size` (`~99.3%` accuracy).
     #[must_use]
     pub fn estimate_pack_commit_count(&self) -> Option<usize> {
-        let pack_dir = self.info.common_dir.join("objects").join("pack");
-        let entries = std::fs::read_dir(&pack_dir).ok()?;
         let hash_len = self.repo.object_hash().len_in_bytes() as u64;
-
-        let mut total_commits = 0usize;
-        let mut inspected_any = false;
-
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if !name.starts_with("pack-")
-                || !std::path::Path::new(name)
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("idx"))
-            {
-                continue;
-            }
-            if let Some(pack_commits) = estimate_single_pack_commits(&path, hash_len) {
-                total_commits = total_commits.saturating_add(pack_commits);
-                inspected_any = true;
-            }
-        }
-
-        (inspected_any && total_commits > 0).then_some(total_commits)
+        crate::pack_stats::estimate_pack_commit_count(&self.info.common_dir, hash_len)
     }
 
     /// Peels an annotated tag (or chain of tags) to its target commit `ObjectId`,
@@ -590,47 +532,20 @@ impl GitEngine {
             excluded,
             pathspecs,
             display_title,
+            order: tigrs_core::CommitOrder::Default,
         })
     }
 
-    /// Computes the complete diff for the specified commit against its parent.
+    /// Computes and returns an `Arc<CommitDiff>` for the specified commit against its parent.
     ///
-    /// Results are cached in an in-memory LRU cache to make historical backtracking instant.
-    pub fn compute_commit_diff(&self, commit_id: ObjectId) -> Result<crate::diff::CommitDiff> {
+    /// Results are cached in an in-memory LRU cache to make historical backtracking instant
+    /// with zero cloning on cache hits.
+    pub fn compute_commit_diff(&self, commit_id: ObjectId) -> Result<Arc<crate::diff::CommitDiff>> {
         self.compute_commit_diff_cancellable(commit_id, &CancellationToken::none())
     }
 
     /// Cancellable variant of [`Self::compute_commit_diff`].
     pub fn compute_commit_diff_cancellable(
-        &self,
-        commit_id: ObjectId,
-        cancel: &CancellationToken,
-    ) -> Result<crate::diff::CommitDiff> {
-        cancel.check_cancelled()?;
-        if let Some(cached) = self.cache.get_diff(&commit_id) {
-            return Ok((*cached).clone());
-        }
-
-        let diff = crate::diff::compute_commit_diff_cancellable(&self.repo, commit_id, cancel)?;
-        // Shallow boundary diffs depend on `.git/shallow` and become stale if the
-        // repository is deepened or unshallowed while open; avoid pinning them in
-        // the immutable commit-diff cache (they are cheap metadata-only structs).
-        if !diff.is_shallow {
-            self.cache.insert_diff(commit_id, Arc::new(diff.clone()));
-        }
-        Ok(diff)
-    }
-
-    /// Computes and returns an `Arc<CommitDiff>`, reusing the LRU cache without cloning.
-    pub fn compute_commit_diff_cached(
-        &self,
-        commit_id: ObjectId,
-    ) -> Result<Arc<crate::diff::CommitDiff>> {
-        self.compute_commit_diff_cached_cancellable(commit_id, &CancellationToken::none())
-    }
-
-    /// Cancellable variant of [`Self::compute_commit_diff_cached`].
-    pub fn compute_commit_diff_cached_cancellable(
         &self,
         commit_id: ObjectId,
         cancel: &CancellationToken,
@@ -643,8 +558,11 @@ impl GitEngine {
         let diff = Arc::new(crate::diff::compute_commit_diff_cancellable(
             &self.repo, commit_id, cancel,
         )?);
+        // Shallow boundary diffs depend on `.git/shallow` and become stale if the
+        // repository is deepened or unshallowed while open; avoid pinning them in
+        // the immutable commit-diff cache (they are cheap metadata-only structs).
         if !diff.is_shallow {
-            self.cache.insert_diff(commit_id, diff.clone());
+            self.cache.insert_diff(commit_id, Arc::clone(&diff));
         }
         Ok(diff)
     }
@@ -658,7 +576,7 @@ impl GitEngine {
     /// Resolves a revision specification (e.g. "HEAD", "HEAD~1", branch name, or commit hash) to an `ObjectId`.
     pub fn resolve_revision(&self, rev: &str) -> Result<ObjectId> {
         if (rev == "HEAD" || rev == "@")
-            && let Some(ref head) = self.cached_head
+            && let Some(ref head) = *self.cached_head.read()
             && let Some(oid) = head.commit
         {
             return Ok(oid);
@@ -676,227 +594,22 @@ impl GitEngine {
 
     /// Lists all branches (local and remote) and tags in the repository.
     pub fn list_refs(&self) -> Result<Vec<crate::RefEntry>> {
-        let output = crate::path_security::safe_git_command(self.work_dir())?
-            .args([
-                "for-each-ref",
-                "--sort=-creatordate",
-                "--format=%(refname)%00%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)%00%(if)%(creatordate:raw)%(then)%(creatordate:raw)%(else)%(*committerdate:raw)%(end)%00%(if)%(taggername)%(then)%(taggername)%(else)%(if)%(authorname)%(then)%(authorname)%(else)%(*authorname)%(end)%(end)%00%(subject)",
-            ])
-            .output()
-            .map_err(|e| TigError::Git(format!("Failed to run 'git for-each-ref': {e}")))?;
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(TigError::Git(format!("git for-each-ref failed: {stderr}")));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut entries = Vec::new();
-
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() >= 5 {
-                let full_name = tigrs_core::ansi::strip_control_chars(parts[0]).into_owned();
-                let (kind, short_name) = if let Some(sub) = full_name.strip_prefix("refs/heads/") {
-                    (crate::RefKind::LocalBranch, sub.to_string())
-                } else if let Some(sub) = full_name.strip_prefix("refs/remotes/") {
-                    (crate::RefKind::RemoteBranch, sub.to_string())
-                } else if let Some(sub) = full_name.strip_prefix("refs/tags/") {
-                    (crate::RefKind::Tag, sub.to_string())
-                } else if full_name == "refs/stash" {
-                    (crate::RefKind::Stash, "stash".to_string())
-                } else {
-                    continue;
-                };
-
-                let Ok(commit_id) = ObjectId::from_hex(parts[1].as_bytes()) else {
-                    continue;
-                };
-
-                let time_secs = parts[2]
-                    .split_whitespace()
-                    .next()
-                    .and_then(|s| s.parse::<i64>().ok())
-                    .unwrap_or(0);
-
-                let author_name = tigrs_core::ansi::strip_control_chars(parts[3]).into_owned();
-                let summary = tigrs_core::ansi::strip_control_chars(parts[4]).into_owned();
-
-                entries.push(crate::RefEntry {
-                    full_name,
-                    name: short_name,
-                    kind,
-                    commit_id,
-                    summary,
-                    author_name,
-                    author_time_secs: time_secs,
-                });
-            }
-        }
-
-        Ok(entries)
+        crate::refs::list_refs(self.work_dir())
     }
 
     /// Lists stashes from `refs/stash` in descending order (`stash@{0}`, etc.).
     pub fn list_stashes(&self) -> Result<Vec<crate::StashEntry>> {
-        let output = crate::path_security::safe_git_command(self.work_dir())?
-            .args([
-                "stash",
-                "list",
-                "--no-show-signature",
-                "--pretty=format:%H%x00%ct%x00%gs",
-            ])
-            .output()
-            .map_err(|e| TigError::Git(format!("Failed to run 'git stash list': {e}")))?;
-
-        if !output.status.success() {
-            return Ok(Vec::new());
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut stashes = Vec::new();
-
-        for (idx, line) in stdout.lines().enumerate() {
-            let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() >= 3
-                && let Ok(commit_id) = ObjectId::from_hex(parts[0].as_bytes())
-            {
-                let time_secs = parts[1].parse::<i64>().unwrap_or(0);
-                let summary = tigrs_core::ansi::strip_control_chars(parts[2]).into_owned();
-                stashes.push(crate::StashEntry {
-                    index: idx,
-                    commit_id,
-                    summary,
-                    time_secs,
-                });
-            }
-        }
-
-        Ok(stashes)
+        crate::refs::list_stashes(self.work_dir())
     }
 
     /// Reads reflog entries for `ref_name` (e.g. "HEAD" or branch name).
     pub fn read_reflog(&self, ref_name: &str) -> Result<Vec<crate::ReflogEntry>> {
-        use gix::bstr::ByteSlice as _;
+        crate::refs::read_reflog(&self.repo, self.work_dir(), self.info.is_reftable, ref_name)
+    }
 
-        if ref_name.starts_with('-') {
-            return Err(TigError::Security(format!(
-                "Ref name cannot start with dash: '{ref_name}'"
-            )));
-        }
-
-        // Tier 1: read reflog records directly via `gix` on `files`-backend repos,
-        // preserving exact recorded `old_id`, committer identity, and reflog timestamp.
-        if !self.info.is_reftable {
-            let collect_from_platform = |mut platform: gix::refs::file::log::iter::Platform<
-                '_,
-                '_,
-            >|
-             -> Option<Vec<crate::ReflogEntry>> {
-                let rev_iter = platform.rev().ok()??;
-                let mut entries = Vec::new();
-                for (idx, line_res) in rev_iter.take(200).enumerate() {
-                    let Ok(line) = line_res else {
-                        continue;
-                    };
-                    let committer_name =
-                        tigrs_core::ansi::strip_control_chars(&line.signature.name.to_str_lossy())
-                            .into_owned();
-                    let time_secs = line.signature.time.seconds;
-                    let message =
-                        tigrs_core::ansi::strip_control_chars(&line.message.to_str_lossy())
-                            .into_owned();
-                    entries.push(crate::ReflogEntry {
-                        index: idx,
-                        old_id: line.previous_oid,
-                        new_id: line.new_oid,
-                        committer_name,
-                        time_secs,
-                        message,
-                    });
-                }
-                Some(entries)
-            };
-
-            let tier1_entries = if ref_name == "HEAD" {
-                self.repo
-                    .head()
-                    .ok()
-                    .and_then(|head| collect_from_platform(head.log_iter()))
-            } else {
-                self.repo
-                    .find_reference(ref_name)
-                    .ok()
-                    .and_then(|reference| collect_from_platform(reference.log_iter()))
-            };
-            if let Some(entries) = tier1_entries {
-                return Ok(entries);
-            }
-        }
-
-        // Tier 2: reftable repos or fallback via `git log -g`. Git's format placeholders do not
-        // expose a native previous-OID field or raw reflog Unix epoch without parsing `%(gd:unix)`,
-        // so we fetch up to 201 contiguous entries (deriving `old_id` from entry `idx + 1`, with
-        // null OID at the base) and fall back to the commit timestamp `%ct`.
-        let output = crate::path_security::safe_git_command(self.work_dir())?
-            .args([
-                "log",
-                "-g",
-                "-n",
-                "201",
-                "--no-show-signature",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--pretty=format:%H%x00%ct%x00%gn%x00%an%x00%gs",
-                "--end-of-options",
-                ref_name,
-            ])
-            .output()
-            .map_err(|e| TigError::Git(format!("Failed to run 'git log -g': {e}")))?;
-
-        if !output.status.success() {
-            return Ok(Vec::new());
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut raw_entries = Vec::new();
-
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() >= 5
-                && let Ok(new_id) = ObjectId::from_hex(parts[0].as_bytes())
-            {
-                let time_secs = parts[1].parse::<i64>().unwrap_or(0);
-                let raw_name = if parts[2].is_empty() {
-                    parts[3]
-                } else {
-                    parts[2]
-                };
-                let committer_name = tigrs_core::ansi::strip_control_chars(raw_name).into_owned();
-                let message = tigrs_core::ansi::strip_control_chars(parts[4]).into_owned();
-                raw_entries.push((new_id, time_secs, committer_name, message));
-            }
-        }
-
-        let null_oid = ObjectId::null(self.repo.object_hash());
-        let count = raw_entries.len().min(200);
-        let mut entries = Vec::with_capacity(count);
-        for idx in 0..count {
-            let old_id = raw_entries
-                .get(idx + 1)
-                .map_or(null_oid, |(prev_new_id, ..)| *prev_new_id);
-            let (new_id, time_secs, ref committer_name, ref message) = raw_entries[idx];
-            entries.push(crate::ReflogEntry {
-                index: idx,
-                old_id,
-                new_id,
-                committer_name: committer_name.clone(),
-                time_secs,
-                message: message.clone(),
-            });
-        }
-
-        Ok(entries)
+    /// Runs a sandboxed `git grep` for `pattern` in this repository.
+    pub fn grep(&self, pattern: &str) -> Result<Vec<crate::grep::GrepMatch>> {
+        crate::grep::run_git_grep(pattern, Some(self.work_dir()))
     }
 
     /// Loads repository status (staged, unstaged, untracked, unmerged) using
@@ -1149,8 +862,12 @@ impl GitEngine {
         self.unstage_lines(file, hunk, &[line_idx])
     }
 
-    /// Reads a directory tree at the specified subpath for a given commit.
-    pub fn read_tree(&self, commit_oid: ObjectId, path: &str) -> Result<crate::tree::TreeListing> {
+    /// Reads a directory tree at the specified subpath for a given commit, returning a cached `Arc`.
+    pub fn read_tree(
+        &self,
+        commit_oid: ObjectId,
+        path: &str,
+    ) -> Result<Arc<crate::tree::TreeListing>> {
         self.read_tree_cancellable(commit_oid, path, &CancellationToken::none())
     }
 
@@ -1160,39 +877,83 @@ impl GitEngine {
         commit_oid: ObjectId,
         path: &str,
         cancel: &CancellationToken,
-    ) -> Result<crate::tree::TreeListing> {
+    ) -> Result<Arc<crate::tree::TreeListing>> {
         cancel.check_cancelled()?;
         if let Some(cached) = self.cache.get_tree(&commit_oid, path) {
-            return Ok((*cached).clone());
+            return Ok(cached);
         }
 
-        let tree =
-            crate::tree::read_tree_at_path_cancellable(&self.repo, commit_oid, path, cancel)?;
-        self.cache
-            .insert_tree(commit_oid, path, Arc::new(tree.clone()));
+        let tree = Arc::new(crate::tree::read_tree_at_path_cancellable(
+            &self.repo, commit_oid, path, cancel,
+        )?);
+        self.cache.insert_tree(commit_oid, path, Arc::clone(&tree));
         Ok(tree)
     }
 
-    /// Reads a blob object by its OID.
-    pub fn read_blob(&self, oid: ObjectId, path: &str) -> Result<crate::tree::BlobContent> {
+    /// Reads a blob object by its OID, returning a cached `Arc` when the path matches.
+    pub fn read_blob(&self, oid: ObjectId, path: &str) -> Result<Arc<crate::tree::BlobContent>> {
         if let Some(cached) = self.cache.get_blob(&oid) {
+            if cached.path == path {
+                return Ok(cached);
+            }
             let mut content = (*cached).clone();
             content.path = path.to_string();
-            return Ok(content);
+            return Ok(Arc::new(content));
         }
 
-        let blob = crate::tree::read_blob(&self.repo, oid, path)?;
-        self.cache.insert_blob(oid, Arc::new(blob.clone()));
+        let blob = Arc::new(crate::tree::read_blob(&self.repo, oid, path)?);
+        self.cache.insert_blob(oid, Arc::clone(&blob));
         Ok(blob)
     }
 
-    /// Reads a blob object at a specific path and commit.
+    /// Reads a blob object at a specific path and commit, caching both the `(commit, path)` OID
+    /// lookup and the decoded blob contents.
     pub fn read_blob_at_commit_path(
         &self,
         commit_oid: ObjectId,
         path: &str,
-    ) -> Result<crate::tree::BlobContent> {
-        crate::tree::read_blob_at_commit_path(&self.repo, commit_oid, path)
+    ) -> Result<Arc<crate::tree::BlobContent>> {
+        let clean_path = crate::path_security::verify_relative_path(path)?;
+        if let Some(blob_oid) = self.cache.get_commit_blob_oid(&commit_oid, &clean_path) {
+            return self.read_blob(blob_oid, &clean_path);
+        }
+
+        let commit = self
+            .repo
+            .find_object(commit_oid)
+            .map_err(|e| TigError::Git(format!("Failed to find object {commit_oid}: {e}")))?
+            .peel_to_kind(gix::object::Kind::Commit)
+            .map_err(|e| {
+                TigError::Git(format!(
+                    "Object {commit_oid} does not peel to a commit: {e}"
+                ))
+            })?
+            .try_into_commit()
+            .map_err(|_| TigError::Git(format!("Object {commit_oid} is not a commit")))?;
+
+        let tree = commit
+            .tree()
+            .map_err(|e| TigError::Git(format!("Failed to read tree: {e}")))?;
+
+        let entry = tree
+            .lookup_entry_by_path(&clean_path)
+            .map_err(|e| TigError::Git(format!("Failed looking up path '{clean_path}': {e}")))?
+            .ok_or_else(|| TigError::Git(format!("Path '{clean_path}' not found in commit")))?;
+
+        let oid = entry.id().detach();
+        if entry.mode().is_commit() {
+            return Ok(Arc::new(crate::tree::BlobContent {
+                oid,
+                path: clean_path,
+                size: 0,
+                is_binary: false,
+                lines: tigrs_core::LineBuffer::from(vec![format!("Subproject commit {oid}")]),
+            }));
+        }
+
+        self.cache
+            .insert_commit_blob_oid(commit_oid, &clean_path, oid);
+        self.read_blob(oid, &clean_path)
     }
 
     /// Reads a blob object by its OID and returns raw decoded lines for diff context expansion.
@@ -1231,12 +992,12 @@ impl GitEngine {
         self.cache.get_blame(&commit_oid, path)
     }
 
-    /// Computes blame annotation for a file at a specific commit.
+    /// Computes blame annotation for a file at a specific commit, returning a cached `Arc`.
     pub fn blame_file(
         &self,
         commit_oid: ObjectId,
         path: &str,
-    ) -> Result<crate::blame::BlameResult> {
+    ) -> Result<Arc<crate::blame::BlameResult>> {
         self.blame_file_cancellable(commit_oid, path, &CancellationToken::none())
     }
 
@@ -1246,19 +1007,18 @@ impl GitEngine {
         commit_oid: ObjectId,
         path: &str,
         cancel: &CancellationToken,
-    ) -> Result<crate::blame::BlameResult> {
+    ) -> Result<Arc<crate::blame::BlameResult>> {
         if let Some(cached) = self.cache.get_blame(&commit_oid, path) {
-            return Ok((*cached).clone());
+            return Ok(cached);
         }
-        let res = crate::blame::compute_blame_cancellable(
+        let res = Arc::new(crate::blame::compute_blame_cancellable(
             &self.repo,
             Some(self.work_dir()),
             commit_oid,
             path,
             cancel,
-        )?;
-        self.cache
-            .insert_blame(commit_oid, path, Arc::new(res.clone()));
+        )?);
+        self.cache.insert_blame(commit_oid, path, Arc::clone(&res));
         Ok(res)
     }
 
@@ -1280,7 +1040,7 @@ impl GitEngine {
         if self.info.is_reftable {
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
             if let Ok(head) = resolve_head_state_via_cli(dir) {
-                self.cached_head = Some(head);
+                *self.cached_head.write() = Some(head);
             }
         }
         self.cache.purge_worktree();
@@ -1345,278 +1105,6 @@ impl GitEngine {
     pub fn shrink_object_cache(&mut self, limit_bytes: usize) {
         self.repo.object_cache_size(limit_bytes);
     }
-}
-
-/// Reads up to `buf.len()` bytes at `offset`, retrying on `EINTR` and continuing across short reads.
-fn read_at_prefix(file: &std::fs::File, buf: &mut [u8], mut offset: u64) -> Option<usize> {
-    use std::os::unix::fs::FileExt as _;
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match file.read_at(&mut buf[filled..], offset) {
-            Ok(0) => break,
-            Ok(n) => {
-                filled += n;
-                offset = offset.checked_add(n as u64)?;
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
-        }
-    }
-    Some(filled)
-}
-
-/// Estimates the commit count in a single `pack-*.idx` file using `.rev` (if present) or sorted `.idx` offset sampling.
-fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Option<usize> {
-    use std::os::unix::fs::FileExt as _;
-
-    let hash_len_usize = usize::try_from(hash_len).ok()?;
-    if hash_len_usize == 0 || hash_len_usize > 32 {
-        return None;
-    }
-
-    let idx_file = std::fs::File::open(idx_path).ok()?;
-    let pack_file = std::fs::File::open(idx_path.with_extension("pack")).ok()?;
-
-    let mut hdr = [0u8; 8];
-    idx_file.read_exact_at(&mut hdr, 0).ok()?;
-    if hdr[0..4] != [0xff, 0x74, 0x4f, 0x63]
-        || u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) != 2
-    {
-        return None;
-    }
-
-    let mut fanout_raw = [0u8; 1024];
-    idx_file.read_exact_at(&mut fanout_raw, 8).ok()?;
-    let mut fanout = [0u32; 256];
-    for (slot, chunk) in fanout.iter_mut().zip(fanout_raw.as_chunks::<4>().0) {
-        *slot = u32::from_be_bytes(*chunk);
-    }
-    let n = fanout[255];
-    if n == 0 {
-        return Some(0);
-    }
-
-    let ofs4_base = 1032u64 + u64::from(n) * (hash_len + 4);
-    let ofs8_base = ofs4_base + u64::from(n) * 4;
-
-    let read_idx_offset = |idx_pos: u32| -> Option<u64> {
-        if idx_pos >= n {
-            return None;
-        }
-        let mut buf4 = [0u8; 4];
-        idx_file
-            .read_exact_at(&mut buf4, ofs4_base + u64::from(idx_pos) * 4)
-            .ok()?;
-        let v = u32::from_be_bytes(buf4);
-        if v & 0x8000_0000 == 0 {
-            Some(u64::from(v))
-        } else {
-            let large_idx = u64::from(v & 0x7fff_ffff);
-            let mut buf8 = [0u8; 8];
-            idx_file
-                .read_exact_at(&mut buf8, ofs8_base + large_idx * 8)
-                .ok()?;
-            Some(u64::from_be_bytes(buf8))
-        }
-    };
-
-    let lookup_idx_offset = |oid: &[u8]| -> Option<u64> {
-        let first = usize::from(*oid.first()?);
-        let mut lo = if first == 0 { 0 } else { fanout[first - 1] };
-        let mut hi = fanout[first];
-        let mut probe = [0u8; 32];
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            idx_file
-                .read_exact_at(
-                    &mut probe[..hash_len_usize],
-                    1032 + u64::from(mid) * hash_len,
-                )
-                .ok()?;
-            match probe[..hash_len_usize].cmp(oid) {
-                std::cmp::Ordering::Equal => return read_idx_offset(mid),
-                std::cmp::Ordering::Less => lo = mid + 1,
-                std::cmp::Ordering::Greater => hi = mid,
-            }
-        }
-        None
-    };
-
-    let is_commit_at_pack_ofs = |mut pack_ofs: u64| -> Option<bool> {
-        for _ in 0..64 {
-            let mut buf = [0u8; 48];
-            let n_read = read_at_prefix(&pack_file, &mut buf, pack_ofs)?;
-            let slice = buf.get(..n_read)?;
-            if slice.is_empty() {
-                return None;
-            }
-            match (slice[0] >> 4) & 0x07 {
-                1 => return Some(true),
-                6 => {
-                    let mut i = 0usize;
-                    while *slice.get(i)? & 0x80 != 0 {
-                        i += 1;
-                    }
-                    i += 1;
-                    let mut b = *slice.get(i)?;
-                    let mut base_rel = u64::from(b & 0x7f);
-                    while b & 0x80 != 0 {
-                        i += 1;
-                        b = *slice.get(i)?;
-                        base_rel = ((base_rel + 1) << 7) | u64::from(b & 0x7f);
-                    }
-                    pack_ofs = pack_ofs.checked_sub(base_rel)?;
-                }
-                7 => {
-                    let mut i = 0usize;
-                    while *slice.get(i)? & 0x80 != 0 {
-                        i += 1;
-                    }
-                    i += 1;
-                    let base_oid = slice.get(i..i + hash_len_usize)?;
-                    let Some(base_ofs) = lookup_idx_offset(base_oid) else {
-                        return Some(false);
-                    };
-                    pack_ofs = base_ofs;
-                }
-                _ => return Some(false),
-            }
-        }
-        Some(false)
-    };
-
-    // Method A: Use `pack-*.rev` reverse index when available (`~99.9%` accuracy).
-    let rev_path = idx_path.with_extension("rev");
-    if let Ok(rev_file) = std::fs::File::open(&rev_path)
-        && let Ok(meta) = rev_file.metadata()
-        && meta.len() >= 12 + u64::from(n) * 4
-    {
-        let mut rev_hdr = [0u8; 12];
-        if rev_file.read_exact_at(&mut rev_hdr, 0).is_ok()
-            && &rev_hdr[0..4] == b"RIDX"
-            && u32::from_be_bytes([rev_hdr[4], rev_hdr[5], rev_hdr[6], rev_hdr[7]]) == 1
-        {
-            let is_commit_rev = |pos: usize| -> Option<bool> {
-                let mut idx_buf = [0u8; 4];
-                rev_file
-                    .read_exact_at(&mut idx_buf, 12 + (pos as u64) * 4)
-                    .ok()?;
-                let idx_pos = u32::from_be_bytes(idx_buf);
-                let pack_ofs = read_idx_offset(idx_pos)?;
-                is_commit_at_pack_ofs(pack_ofs)
-            };
-            if let Some(commits) = estimate_contiguous_commits(n as usize, is_commit_rev) {
-                return Some(commits);
-            }
-        }
-    }
-
-    // Method B: Fallback when no `.rev` file exists — sample and sort up to 16,384 `.idx` offsets (`~99.3%` accuracy).
-    let sample_len = (n as usize).min(16_384);
-    let mut raw_ofs4 = vec![0u8; sample_len * 4];
-    idx_file.read_exact_at(&mut raw_ofs4, ofs4_base).ok()?;
-    let mut ofs_list = Vec::with_capacity(sample_len);
-    for &chunk in raw_ofs4.as_chunks::<4>().0 {
-        let v = u32::from_be_bytes(chunk);
-        let pack_ofs = if v & 0x8000_0000 == 0 {
-            u64::from(v)
-        } else {
-            let large_idx = u64::from(v & 0x7fff_ffff);
-            let mut buf8 = [0u8; 8];
-            idx_file
-                .read_exact_at(&mut buf8, ofs8_base + large_idx * 8)
-                .ok()?;
-            u64::from_be_bytes(buf8)
-        };
-        ofs_list.push(pack_ofs);
-    }
-    ofs_list.sort_unstable();
-
-    let is_commit_sample = |pos: usize| -> Option<bool> {
-        let pack_ofs = *ofs_list.get(pos)?;
-        is_commit_at_pack_ofs(pack_ofs)
-    };
-    let sample_commits = estimate_contiguous_commits(sample_len, is_commit_sample)?;
-    let scaled = ((sample_commits as u64) * u64::from(n) / (sample_len as u64)) as usize;
-    Some(scaled)
-}
-
-/// Counts `OBJ_COMMIT` entries across `0..total` in pack-offset order using exact scan for small packs
-/// and two-sided binary search over the contiguous commit region for large packs.
-fn estimate_contiguous_commits(
-    total: usize,
-    is_commit: impl Fn(usize) -> Option<bool>,
-) -> Option<usize> {
-    if total == 0 {
-        return Some(0);
-    }
-    if total <= 256 {
-        let mut count = 0usize;
-        for pos in 0..total {
-            if is_commit(pos)? {
-                count += 1;
-            }
-        }
-        return Some(count);
-    }
-
-    let mut probes = Vec::with_capacity(80);
-    let front_limit = (total / 20).max(16).min(total);
-    for i in 0..16 {
-        probes.push(i * front_limit / 16);
-    }
-    for i in 0..64 {
-        probes.push(i * total / 64);
-    }
-    probes.sort_unstable();
-    probes.dedup();
-
-    let mut first_hit_idx = None;
-    let mut last_hit_idx = None;
-    for (idx, &p) in probes.iter().enumerate() {
-        if is_commit(p)? {
-            if first_hit_idx.is_none() {
-                first_hit_idx = Some(idx);
-            }
-            last_hit_idx = Some(idx);
-        } else if first_hit_idx.is_some() {
-            break;
-        }
-    }
-
-    let (Some(fi), Some(li)) = (first_hit_idx, last_hit_idx) else {
-        return Some(0);
-    };
-
-    let mut lo = if fi > 0 { probes[fi - 1] + 1 } else { 0 };
-    let mut hi = probes[fi];
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if is_commit(mid)? {
-            hi = mid;
-        } else {
-            lo = mid + 1;
-        }
-    }
-    let start_pos = lo;
-
-    let mut lo = probes[li] + 1;
-    let mut hi = if li + 1 < probes.len() {
-        probes[li + 1]
-    } else {
-        total
-    };
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        if is_commit(mid)? {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    let end_pos = lo;
-
-    Some(end_pos.saturating_sub(start_pos))
 }
 
 #[cfg(test)]
@@ -1815,24 +1303,26 @@ mod tests {
     fn test_estimate_contiguous_commits_binary_search() {
         // Commit region at the very start of the pack: 0..1_850 out of 10_000 objects
         assert_eq!(
-            estimate_contiguous_commits(10_000, |pos| Some(pos < 1_850)),
+            crate::pack_stats::estimate_contiguous_commits(10_000, |pos| Some(pos < 1_850)),
             Some(1_850)
         );
         // Commit region preceded by incremental trees/deltas: 420..2_420 out of 10_000 objects
         assert_eq!(
-            estimate_contiguous_commits(10_000, |pos| Some((420..2_420).contains(&pos))),
+            crate::pack_stats::estimate_contiguous_commits(10_000, |pos| {
+                Some((420..2_420).contains(&pos))
+            }),
             Some(2_000)
         );
         // Primary commit region (100..1_600) followed by blobs/deltas and a secondary commit island (7_500..7_900)
         assert_eq!(
-            estimate_contiguous_commits(10_000, |pos| {
+            crate::pack_stats::estimate_contiguous_commits(10_000, |pos| {
                 Some((100..1_600).contains(&pos) || (7_500..7_900).contains(&pos))
             }),
             Some(1_500)
         );
         // Empty commit region
         assert_eq!(
-            estimate_contiguous_commits(10_000, |_| Some(false)),
+            crate::pack_stats::estimate_contiguous_commits(10_000, |_| Some(false)),
             Some(0)
         );
     }
@@ -2221,29 +1711,58 @@ mod tests {
     #[test]
     fn test_git_engine_lru_cache_hit_and_purge() {
         let repo_dir = create_test_repo();
+        std::fs::write(repo_dir.path().join("note.txt"), "hello cache\n").unwrap();
+        for args in [&["add", "note.txt"][..], &["commit", "-m", "add note"][..]] {
+            let st = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(repo_dir.path())
+                .status()
+                .unwrap();
+            assert!(st.success());
+        }
         let mut engine = GitEngine::open(Some(repo_dir.path())).expect("open repo");
         let head_id = engine.head_commit_id().expect("head id");
 
         // First call computes diff and caches it
-        let diff1 = engine.compute_commit_diff_cached(head_id).expect("diff 1");
+        let diff1 = engine.compute_commit_diff(head_id).expect("diff 1");
 
         // Second call should return identical Arc pointer from cache
-        let diff2 = engine.compute_commit_diff_cached(head_id).expect("diff 2");
+        let diff2 = engine.compute_commit_diff(head_id).expect("diff 2");
         assert!(Arc::ptr_eq(&diff1, &diff2));
 
         // Worktree purge advances generation but preserves content-addressed commit diff (P3-27)
         let _ = engine.purge_worktree_caches().expect("purge worktree");
         let diff_after_worktree = engine
-            .compute_commit_diff_cached(head_id)
+            .compute_commit_diff(head_id)
             .expect("diff after worktree");
         assert!(Arc::ptr_eq(&diff1, &diff_after_worktree));
 
         // Full purge clears in-memory LRU
         let _ = engine.purge_caches().expect("purge");
-        let diff3 = engine.compute_commit_diff_cached(head_id).expect("diff 3");
+        let diff3 = engine.compute_commit_diff(head_id).expect("diff 3");
         assert_eq!(*diff1, *diff3);
         // After full purge, a fresh Arc is produced
         assert!(!Arc::ptr_eq(&diff1, &diff3));
+
+        // Verify read_blob_at_commit_path caches both OID lookup and Arc<BlobContent>
+        let b1 = engine
+            .read_blob_at_commit_path(head_id, "note.txt")
+            .expect("blob 1");
+        let b2 = engine
+            .read_blob_at_commit_path(head_id, "note.txt")
+            .expect("blob 2");
+        assert!(Arc::ptr_eq(&b1, &b2));
+
+        // Verify read_tree and blame_file return shared Arc hits
+        let t1 = engine.read_tree(head_id, "").expect("tree 1");
+        let t2 = engine.read_tree(head_id, "").expect("tree 2");
+        assert!(Arc::ptr_eq(&t1, &t2));
+        let bl1 = engine.blame_file(head_id, "note.txt").expect("blame 1");
+        let bl2 = engine.blame_file(head_id, "note.txt").expect("blame 2");
+        assert!(Arc::ptr_eq(&bl1, &bl2));
     }
 
     #[test]

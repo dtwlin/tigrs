@@ -6,6 +6,7 @@
 use super::ViewportCursor;
 use std::fmt::Write as _;
 use std::io::Write;
+use std::sync::Arc;
 use tigrs_core::ansi::truncate_display_width;
 use tigrs_core::error::Result;
 use tigrs_git::{ObjectId, TreeEntry, TreeListing};
@@ -61,8 +62,9 @@ pub struct TreeView {
 }
 
 impl TreeView {
-    /// Creates a new `TreeView` from a `TreeListing`.
-    pub fn new(listing: TreeListing) -> Self {
+    /// Creates a new `TreeView` from a `TreeListing` or `Arc<TreeListing>`.
+    pub fn new(listing: impl Into<Arc<TreeListing>>) -> Self {
+        let listing = listing.into();
         let mut view = Self {
             commit_oid: listing.commit_oid,
             current_path: String::new(),
@@ -75,20 +77,22 @@ impl TreeView {
     }
 
     /// Updates the tree listing (e.g. when descending into a folder or ascending to parent).
-    pub fn set_listing(&mut self, listing: TreeListing) {
+    pub fn set_listing(&mut self, listing: impl Into<Arc<TreeListing>>) {
+        let listing = listing.into();
         self.commit_oid = listing.commit_oid;
         self.current_path = tigrs_core::ansi::strip_control_chars(&listing.path).into_owned();
         self.parent_path = listing
             .parent_path
-            .map(|p| tigrs_core::ansi::strip_control_chars(&p).into_owned());
+            .as_deref()
+            .map(|p| tigrs_core::ansi::strip_control_chars(p).into_owned());
 
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(listing.entries.len() + 1);
         // If not in root directory, add ".." parent entry at the top
         if !self.current_path.is_empty() {
             rows.push(TreeRow::ParentDir);
         }
-        for entry in listing.entries {
-            rows.push(TreeRow::Entry(entry));
+        for entry in &listing.entries {
+            rows.push(TreeRow::Entry(entry.clone()));
         }
 
         self.rows = rows;

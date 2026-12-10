@@ -27,12 +27,12 @@ pub struct BlameHistoryEntry {
 /// View displaying file annotations with line-by-line commit information.
 #[derive(Debug)]
 pub struct BlameView {
-    /// Active commit ID being blamed.
+    /// Active commit ID being blamed (may advance ahead of `result` during parent navigation).
     commit_oid: ObjectId,
-    /// Path of the file relative to repository root.
+    /// Shared blame result payload.
+    result: Arc<BlameResult>,
+    /// Sanitized path of the file relative to repository root.
     path: String,
-    /// All blamed lines in order.
-    lines: Vec<BlameLine>,
     /// Incremental highlighter, None if binary or all lines highlighted or exceeds max.
     highlighter: Mutex<Option<IncrementalHighlighter>>,
     /// Syntax-highlighted lines (ANSI `TrueColor` escaped).
@@ -41,8 +41,6 @@ pub struct BlameView {
     nav: ViewportCursor,
     /// Whether background blame calculation is still running.
     is_loading: bool,
-    /// Whether the file is binary.
-    is_binary: bool,
     /// Transient status message displayed in status bar.
     status_message: Option<String>,
     /// Navigation history stack for parent jumping (`,`) and jumping back.
@@ -53,25 +51,27 @@ pub struct BlameView {
 }
 
 impl BlameView {
-    /// Creates a `BlameView` directly from a finished `BlameResult` using default display options.
-    pub fn from_result(result: BlameResult) -> Self {
+    /// Creates a `BlameView` directly from a finished `BlameResult` (or `Arc<BlameResult>`) using default display options.
+    pub fn from_result(result: impl Into<Arc<BlameResult>>) -> Self {
         Self::from_result_with_options(result, &crate::options::ViewOptions::default())
     }
 
-    /// Creates a `BlameView` directly from a finished `BlameResult`, highlighting once using `options`.
+    /// Creates a `BlameView` directly from a finished `BlameResult` (or `Arc<BlameResult>`), highlighting once using `options`.
     pub fn from_result_with_options(
-        result: BlameResult,
+        result: impl Into<Arc<BlameResult>>,
         options: &crate::options::ViewOptions,
     ) -> Self {
+        let result = result.into();
+        let commit_oid = result.commit_id;
+        let path = tigrs_core::ansi::strip_control_chars(&result.path).into_owned();
         let mut view = Self {
-            commit_oid: result.commit_id,
-            path: tigrs_core::ansi::strip_control_chars(&result.path).into_owned(),
-            lines: result.lines,
+            commit_oid,
+            result,
+            path,
             highlighter: Mutex::new(None),
             highlighted_lines: Mutex::new(Vec::new()),
             nav: ViewportCursor::new(),
             is_loading: false,
-            is_binary: result.is_binary,
             status_message: None,
             history: Vec::new(),
             #[cfg(test)]
@@ -81,10 +81,10 @@ impl BlameView {
         view
     }
 
-    /// Creates an immediate placeholder `BlameView` from file `BlobContent`
+    /// Creates an immediate placeholder `BlameView` from file `BlobContent` (or `Arc<BlobContent>`)
     /// while background blame computes, using default display options.
-    #[allow(clippy::needless_pass_by_value)]
-    pub fn from_blob(commit_oid: ObjectId, blob: BlobContent) -> Self {
+    pub fn from_blob(commit_oid: ObjectId, blob: impl Into<Arc<BlobContent>>) -> Self {
+        let blob = blob.into();
         Self::from_blob_with_options(commit_oid, &blob, &crate::options::ViewOptions::default())
     }
 
@@ -116,15 +116,20 @@ impl BlameView {
             })
             .collect();
 
+        let result = Arc::new(BlameResult {
+            commit_id: commit_oid,
+            path: path.clone(),
+            is_binary,
+            lines: placeholder_lines,
+        });
         let mut view = Self {
             commit_oid,
+            result,
             path,
-            lines: placeholder_lines,
             highlighter: Mutex::new(None),
             highlighted_lines: Mutex::new(Vec::new()),
             nav: ViewportCursor::new(),
             is_loading: true,
-            is_binary,
             status_message: None,
             history: Vec::new(),
             #[cfg(test)]
@@ -135,32 +140,29 @@ impl BlameView {
     }
 
     /// Applies computed blame results to the view using default display options.
-    pub fn apply_blame_result(&mut self, result: BlameResult) {
+    pub fn apply_blame_result(&mut self, result: impl Into<Arc<BlameResult>>) {
         self.apply_blame_result_with_options(result, &crate::options::ViewOptions::default());
     }
 
     /// Applies computed blame results to the view, highlighting once according to `options`.
     pub fn apply_blame_result_with_options(
         &mut self,
-        result: BlameResult,
+        result: impl Into<Arc<BlameResult>>,
         options: &crate::options::ViewOptions,
     ) {
+        let result = result.into();
         if result.commit_id != self.commit_oid || result.path != self.path {
             return;
         }
 
-        self.is_binary = result.is_binary;
         self.is_loading = false;
+        self.result = result;
 
-        if !result.is_binary {
-            self.lines = result.lines;
-        }
-
-        if self.lines.is_empty() {
+        if self.result.lines.is_empty() {
             self.nav.cursor = 0;
             self.nav.scroll_offset = 0;
         } else {
-            let max_idx = self.lines.len().saturating_sub(1);
+            let max_idx = self.result.lines.len().saturating_sub(1);
             self.nav.cursor = self.nav.cursor.min(max_idx);
             self.nav.scroll_offset = self.nav.scroll_offset.min(self.nav.cursor);
         }
@@ -170,9 +172,9 @@ impl BlameView {
 
     /// Rebuilds syntax highlighting for all visible lines when `syntax_highlighting` or `syntax_theme` changes.
     pub fn refresh_highlighting(&mut self, options: &crate::options::ViewOptions) {
-        let total = self.lines.len();
+        let total = self.result.lines.len();
         if !options.syntax_highlighting
-            || self.is_binary
+            || self.result.is_binary
             || total == 0
             || total > MAX_HIGHLIGHT_LINES
         {
@@ -191,7 +193,7 @@ impl BlameView {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let initial_count = (self.scroll_offset() + 128).min(total);
         let mut hl = Vec::with_capacity(total);
-        for line in &self.lines[..initial_count] {
+        for line in &self.result.lines[..initial_count] {
             hl.push(inc.highlight_next(&line.content));
         }
         let hl_opt = if initial_count < total {
@@ -223,16 +225,16 @@ impl BlameView {
         };
 
         let current_count = lines_guard.len();
-        let target = target_line.min(self.lines.len());
+        let target = target_line.min(self.result.lines.len());
         if current_count >= target {
             return;
         }
 
-        for line in &self.lines[current_count..target] {
+        for line in &self.result.lines[current_count..target] {
             lines_guard.push(highlighter.highlight_next(&line.content));
         }
 
-        if lines_guard.len() >= self.lines.len() {
+        if lines_guard.len() >= self.result.lines.len() {
             *highlighter_guard = None;
         }
     }
@@ -262,7 +264,7 @@ impl BlameView {
 
     /// Returns the slice of blame lines.
     pub fn lines(&self) -> &[BlameLine] {
-        &self.lines
+        &self.result.lines
     }
 
     /// Returns the file path being blamed.
@@ -277,12 +279,12 @@ impl BlameView {
 
     /// Returns whether the file is binary.
     pub fn is_binary(&self) -> bool {
-        self.is_binary
+        self.result.is_binary
     }
 
     /// Returns total lines count.
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        self.result.lines.len()
     }
 
     /// Returns active cursor index (0-indexed).
@@ -292,7 +294,7 @@ impl BlameView {
 
     /// Returns the currently selected `BlameLine`, if any.
     pub fn selected_line(&self) -> Option<&BlameLine> {
-        self.lines.get(self.nav.cursor())
+        self.result.lines.get(self.nav.cursor())
     }
 
     /// Returns the commit ID responsible for the currently selected line.
@@ -338,7 +340,7 @@ impl BlameView {
     /// Sets cursor line index directly, clamping to valid line bounds.
     pub fn set_cursor(&mut self, cursor: usize, visible_height: usize) {
         self.nav
-            .set_cursor(cursor, self.lines.len(), visible_height);
+            .set_cursor(cursor, self.result.lines.len(), visible_height);
     }
 
     /// Returns true if there are prior entries in navigation history.
@@ -360,7 +362,7 @@ impl BlameView {
     pub fn navigate_back_to(
         &mut self,
         prev: BlameHistoryEntry,
-        result: BlameResult,
+        result: impl Into<Arc<BlameResult>>,
         visible_height: usize,
     ) {
         self.navigate_back_to_with_options(
@@ -375,7 +377,7 @@ impl BlameView {
     pub fn navigate_back_to_with_options(
         &mut self,
         prev: BlameHistoryEntry,
-        result: BlameResult,
+        result: impl Into<Arc<BlameResult>>,
         options: &crate::options::ViewOptions,
         visible_height: usize,
     ) {
@@ -402,13 +404,14 @@ impl BlameView {
     /// Moves cursor down by one line.
     pub fn move_down(&mut self, visible_height: usize) {
         self.clear_status_message();
-        self.nav.move_down(self.lines.len(), visible_height);
+        self.nav.move_down(self.result.lines.len(), visible_height);
     }
 
     /// Moves cursor down by `n` lines and adjusts scroll.
     pub fn move_down_by(&mut self, n: usize, visible_height: usize) {
         self.clear_status_message();
-        self.nav.move_down_by(n, self.lines.len(), visible_height);
+        self.nav
+            .move_down_by(n, self.result.lines.len(), visible_height);
     }
 
     /// Moves cursor up by one page.
@@ -420,7 +423,7 @@ impl BlameView {
     /// Moves cursor down by one page.
     pub fn page_down(&mut self, visible_height: usize) {
         self.clear_status_message();
-        self.nav.page_down(self.lines.len(), visible_height);
+        self.nav.page_down(self.result.lines.len(), visible_height);
     }
 
     /// Moves cursor to top of file.
@@ -432,7 +435,8 @@ impl BlameView {
     /// Moves cursor to bottom of file.
     pub fn move_to_bottom(&mut self, visible_height: usize) {
         self.clear_status_message();
-        self.nav.scroll_bottom(self.lines.len(), visible_height);
+        self.nav
+            .scroll_bottom(self.result.lines.len(), visible_height);
     }
 
     /// Returns the current vertical scroll offset.
@@ -446,7 +450,7 @@ impl BlameView {
     pub fn scroll_line_down(&mut self, n: usize, visible_height: usize) {
         self.clear_status_message();
         self.nav
-            .scroll_line_down(n, self.lines.len(), visible_height);
+            .scroll_line_down(n, self.result.lines.len(), visible_height);
     }
 
     /// Scrolls the viewport up by `n` lines, keeping cursor within the viewport.
@@ -484,9 +488,9 @@ impl BlameView {
         let short_oid = self.commit_oid.to_hex_with_len(7).to_string();
 
         // 1. Header bar (Row 1)
-        let total_lines = self.lines.len();
+        let total_lines = self.result.lines.len();
         let loading_str = if self.is_loading { " (loading...)" } else { "" };
-        let title_raw = if self.is_binary {
+        let title_raw = if self.result.is_binary {
             format!("[blame] {short_oid}:{} (binary){loading_str}", self.path)
         } else {
             format!(
@@ -499,7 +503,7 @@ impl BlameView {
         write!(writer, "\x1b[1;1H\x1b[7m\x1b[1m{title_padded}\x1b[0m")?;
 
         // 2. Body rows (Row 2 .. height - 1)
-        if self.is_binary {
+        if self.result.is_binary {
             write!(
                 writer,
                 "\x1b[2;1H\x1b[2K\x1b[33m[Binary file: cannot display blame annotations]\x1b[0m"
@@ -508,7 +512,7 @@ impl BlameView {
                 let term_row = row_idx + 2;
                 write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
             }
-        } else if self.lines.is_empty() {
+        } else if self.result.lines.is_empty() {
             let msg = if self.is_loading {
                 "  Loading blame annotations..."
             } else {
@@ -542,8 +546,8 @@ impl BlameView {
                 let term_row = row_idx + 2;
                 let line_idx = self.scroll_offset() + row_idx;
 
-                if line_idx < self.lines.len() {
-                    let line = &self.lines[line_idx];
+                if line_idx < self.result.lines.len() {
+                    let line = &self.result.lines[line_idx];
                     let line_num = line.line_number;
                     let is_cursor = line_idx == self.cursor();
 
@@ -607,13 +611,13 @@ impl BlameView {
         }
 
         // 3. Status bar (Row height)
-        let total = self.lines.len();
+        let total = self.result.lines.len();
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
 
         let status_left = if let Some(msg) = &self.status_message {
             format!("[blame] {msg} [q: back]")
-        } else if self.is_binary {
+        } else if self.result.is_binary {
             format!("[blame] binary - {} [q: back]", self.path)
         } else {
             let summary = self.selected_line().map_or("", |l| &l.summary);

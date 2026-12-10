@@ -11,9 +11,12 @@ pub mod diff;
 pub mod discovery;
 pub mod engine;
 pub mod graph_table;
+pub mod grep;
 pub mod invalidation;
+pub mod pack_stats;
 pub mod patch;
 pub mod path_security;
+pub mod refs;
 pub mod reftable;
 pub mod revwalk;
 pub mod stage;
@@ -37,6 +40,9 @@ pub use diff::{
 pub use engine::GitEngine;
 pub use gix::ObjectId;
 pub use graph_table::GraphOidTable;
+pub use grep::{
+    GrepMatch, MAX_GREP_MATCHES, MAX_GREP_OUTPUT_BYTES, parse_git_grep_output, run_git_grep,
+};
 pub use invalidation::{CacheInvalidator, PackFileStamp, RepoGeneration};
 pub use patch::{IndexAbbrev, format_patch};
 pub use path_security::{

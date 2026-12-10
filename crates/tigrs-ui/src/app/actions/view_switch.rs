@@ -13,6 +13,7 @@ use crate::view::{
     BlobView, DiffView, HelpView, LogView, MainView, ReflogView, RefsView, StashView, StatusView,
     TreeRow, TreeView, View,
 };
+use std::sync::Arc;
 use tigrs_core::cancel::CancellationToken;
 use tigrs_git::ObjectId;
 
@@ -90,7 +91,14 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
             main.set_total_commits(total);
         }
         let (_cancel_src, token) = CancellationToken::new();
-        if let Ok(iter) = engine.stream_commits(None, Some(100), token) {
+        let spec = tigrs_git::RevwalkSpec {
+            order: app.options.commit_order,
+            ..Default::default()
+        };
+        if let Ok(iter) = engine
+            .resolve_spec_tips(spec)
+            .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
+        {
             for commits in iter.flatten() {
                 main.append_commits(commits);
             }
@@ -136,7 +144,14 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             } else {
                 let (_src, token) = CancellationToken::new();
                 let mut ids = Vec::new();
-                if let Ok(iter) = engine.stream_commits(None, Some(100), token) {
+                let spec = tigrs_git::RevwalkSpec {
+                    order: app.options.commit_order,
+                    ..Default::default()
+                };
+                if let Ok(iter) = engine
+                    .resolve_spec_tips(spec)
+                    .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
+                {
                     'outer: for batch in iter.flatten() {
                         for c in batch {
                             ids.push(c.id);
@@ -180,7 +195,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             for (idx, &id) in commit_ids.iter().enumerate() {
                 let ref_names = refs_by_commit.get(&id).map(Vec::as_slice);
                 if !app.log_task.has_sender() || (idx >= sync_start && idx <= sync_end) {
-                    if let Ok(diff) = engine.compute_commit_diff_cached(id) {
+                    if let Ok(diff) = engine.compute_commit_diff(id) {
                         log.append_commit_diff(&diff, ref_names);
                     } else {
                         log.append_commit_placeholder(id, ref_names);
@@ -212,9 +227,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                                     return;
                                 }
                                 let ref_names = refs_by_commit.get(&id).cloned();
-                                if let Ok(diff) =
-                                    eng.compute_commit_diff_cached_cancellable(id, &token)
-                                {
+                                if let Ok(diff) = eng.compute_commit_diff_cancellable(id, &token) {
                                     batch.push((diff, ref_names));
                                 }
                             }
@@ -288,7 +301,7 @@ pub fn handle_view_diff(app: &mut AppState) -> Flow {
         ) => {
             let commit_id = app.view_ref(kind).and_then(View::selected_commit_id);
             if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff_cached(commit_id) {
+                match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
                         app.views.diff_view = Some(app.create_diff_view(diff_data));
                         app.push_view(ViewKind::Diff);
@@ -508,7 +521,7 @@ pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
             let commit_id = app.views.tree_view.as_ref().map(TreeView::commit_oid);
             if let (Some(entry), Some(commit_id), Some(engine)) = (entry, commit_id, &app.engine) {
                 let blob_res = if entry.kind == tigrs_git::TreeEntryKind::Commit {
-                    Ok(tigrs_git::BlobContent {
+                    Ok(Arc::new(tigrs_git::BlobContent {
                         oid: entry.oid,
                         path: entry.path.clone(),
                         size: 0,
@@ -517,7 +530,7 @@ pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
                             "Subproject commit {}",
                             entry.oid
                         )]),
-                    })
+                    }))
                 } else {
                     engine.read_blob(entry.oid, &entry.path)
                 };

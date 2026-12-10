@@ -2820,7 +2820,7 @@ fn test_split_view_async_debounced_diff_sync() {
     assert_eq!(req_id, app.diff_task.active_request_id);
 
     // Simulate worker thread completing the diff
-    let diff_result = engine.compute_commit_diff(c1_id).map(std::sync::Arc::new);
+    let diff_result = engine.compute_commit_diff(c1_id);
     app.diff_task
         .tx
         .as_ref()
@@ -3093,7 +3093,7 @@ fn test_speculative_diff_prefetch_lifecycle() {
     assert_eq!(oid, head_id);
 
     // Pre-compute the diff into engine's LRU cache
-    let _ = engine.compute_commit_diff_cached(head_id).unwrap();
+    let _ = engine.compute_commit_diff(head_id).unwrap();
 
     // Now schedule again: since it's already in the cache, no prefetch should be scheduled!
     schedule_speculative_diff_prefetch_if_idle(&mut app);
@@ -4838,7 +4838,7 @@ fn test_diff_document_cache_instant_relayout_and_toggle_roundtrip() {
     let engine = GitEngine::open(Some(p)).unwrap();
     let c1_id = engine.head_commit_id().unwrap();
     let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
-    let diff = std::sync::Arc::new(engine.compute_commit_diff(c1_id).unwrap());
+    let diff = engine.compute_commit_diff(c1_id).unwrap();
 
     // First build populates DiffDocumentCache for Unified layout
     let view_unified = app.create_diff_view(std::sync::Arc::clone(&diff));
@@ -5226,6 +5226,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
             source_line_number: 1,
         }],
     };
+    let blame_res = std::sync::Arc::new(blame_res);
     assert!(!on_blame_result(
         &mut app,
         BlameWorkerResponse {
@@ -5233,7 +5234,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
             path: "src/lib.rs".to_string(),
             request_id: 8,
             nav: BlameNavKind::Initial,
-            result: Ok(blame_res.clone()),
+            result: Ok(std::sync::Arc::clone(&blame_res)),
         }
     ));
     assert!(app.views.blame_view.as_ref().unwrap().is_loading());
@@ -5909,7 +5910,7 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
             path: "src/main.rs".to_string(),
             request_id: 1,
             nav: BlameNavKind::Initial,
-            result: Ok(make_res()),
+            result: Ok(std::sync::Arc::new(make_res())),
         },
     ));
     assert_eq!(
@@ -5937,7 +5938,7 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
             path: "src/main.rs".to_string(),
             request_id: 2,
             nav: BlameNavKind::Initial,
-            result: Ok(make_res()),
+            result: Ok(std::sync::Arc::new(make_res())),
         },
     ));
     assert_eq!(

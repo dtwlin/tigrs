@@ -114,7 +114,7 @@ pub struct BlameWorkerResponse {
     /// Navigation context (initial, parent, or back).
     pub nav: BlameNavKind,
     /// Resulting blame or engine error.
-    pub result: Result<tigrs_git::BlameResult>,
+    pub result: Result<Arc<tigrs_git::BlameResult>>,
 }
 
 /// Result batch from asynchronous `LogView` diffstat streaming.

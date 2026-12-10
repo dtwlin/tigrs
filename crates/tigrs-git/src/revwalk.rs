@@ -10,7 +10,9 @@ use crate::types::{CommitSummary, ParentIds};
 use gix::ObjectId;
 use gix::bstr::ByteSlice;
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::Arc;
+use tigrs_core::CommitOrder;
 use tigrs_core::ansi::strip_control_chars;
 use tigrs_core::cancel::CancellationToken;
 use tigrs_core::error::{Result, TigError};
@@ -30,6 +32,53 @@ pub struct RevwalkSpec {
     pub pathspecs: Vec<String>,
     /// Human-readable title for the view header (e.g. "main..feature", "HEAD -- src/").
     pub display_title: String,
+    /// Commit traversal ordering (`Default`, `Topo`, `Date`, `AuthorDate`, `Reverse`).
+    pub order: CommitOrder,
+}
+
+/// Counts the commits a walk over `spec` will yield via `git rev-list --count`.
+///
+/// # Errors
+///
+/// Returns [`TigError::Git`] or [`TigError::Security`] if the hardened `git rev-list`
+/// invocation fails or returns unparseable output.
+pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usize> {
+    // An empty tip list walks nothing, and `git rev-list` with no revision
+    // arguments is an error rather than an empty walk.
+    if spec.included.is_empty() {
+        return Ok(0);
+    }
+
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args(["rev-list", "--count"]);
+    for id in &spec.included {
+        cmd.arg(id.to_string());
+    }
+    for id in &spec.excluded {
+        cmd.arg(format!("^{id}"));
+    }
+    if !spec.pathspecs.is_empty() {
+        cmd.arg("--");
+        for path in &spec.pathspecs {
+            cmd.arg(path);
+        }
+    }
+
+    let output = cmd
+        .output()
+        .map_err(|e| TigError::Git(format!("Failed to run 'git rev-list --count': {e}")))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(TigError::Git(format!(
+            "git rev-list --count failed: {stderr}"
+        )));
+    }
+
+    String::from_utf8_lossy(&output.stdout)
+        .trim()
+        .parse::<usize>()
+        .map_err(|e| TigError::Git(format!("Unparseable 'git rev-list --count' output: {e}")))
 }
 
 impl RevwalkSpec {
@@ -224,11 +273,13 @@ pub fn stream_commit_chunks(
         excluded: Vec::new(),
         pathspecs: Vec::new(),
         display_title: start_id.to_hex().to_string(),
+        order: CommitOrder::Default,
     };
     stream_commit_chunks_with_spec(repo, spec, chunk_size, cancel)
 }
 
-/// Streams commits adhering to a complete [`RevwalkSpec`] (ranges, exclusions, pathspecs).
+/// Streams commits adhering to a complete [`RevwalkSpec`] (ranges, exclusions, pathspecs,
+/// and [`CommitOrder`]).
 ///
 /// The walk starts from exactly the tips named in `spec.included`; a spec with
 /// no tips yields no commits. Resolving the implicit `HEAD` default is the
@@ -240,7 +291,14 @@ pub fn stream_commit_chunks_with_spec(
     chunk_size: usize,
     cancel: CancellationToken,
 ) -> Result<impl Iterator<Item = Result<Vec<CommitSummary>>> + '_> {
-    let walk_platform = repo.rev_walk(spec.included);
+    let sorting = match spec.order {
+        CommitOrder::Default => gix::revision::walk::Sorting::BreadthFirst,
+        CommitOrder::Topo => gix::revision::walk::Sorting::TopoOrder,
+        CommitOrder::Date | CommitOrder::AuthorDate | CommitOrder::Reverse => {
+            gix::revision::walk::Sorting::DateOrder
+        }
+    };
+    let walk_platform = repo.rev_walk(spec.included).sorting(sorting);
     let walk_platform = if spec.excluded.is_empty() {
         walk_platform
     } else {
@@ -251,16 +309,196 @@ pub fn stream_commit_chunks_with_spec(
         .all()
         .map_err(|err| TigError::Git(format!("Revwalk initialization failed: {err}")))?;
 
-    Ok(CommitChunkIterator {
+    let sync_repo = (!spec.pathspecs.is_empty()).then(|| repo.clone().into_sync());
+    let base = CommitChunkIterator {
         repo,
         walk,
         chunk_size,
         first_batch_yielded: false,
-        cancel,
+        cancel: cancel.clone(),
         finished: false,
         authors: AuthorInterner::default(),
         pathspecs: spec.pathspecs,
-    })
+        sync_repo,
+        worker_repos: parking_lot::Mutex::new(Vec::new()),
+    };
+
+    match spec.order {
+        CommitOrder::Default | CommitOrder::Topo | CommitOrder::Date => {
+            Ok(OrderedCommitChunkIterator::Streaming(Box::new(base)))
+        }
+        CommitOrder::AuthorDate => Ok(OrderedCommitChunkIterator::Buffered {
+            base: Some(Box::new(base)),
+            mode: BufferedOrderMode::AuthorDate,
+            ready: std::collections::VecDeque::new(),
+            chunk_size: chunk_size.max(1),
+            cancel,
+            finished: false,
+        }),
+        CommitOrder::Reverse => Ok(OrderedCommitChunkIterator::Buffered {
+            base: Some(Box::new(base)),
+            mode: BufferedOrderMode::Reverse,
+            ready: std::collections::VecDeque::new(),
+            chunk_size: chunk_size.max(1),
+            cancel,
+            finished: false,
+        }),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BufferedOrderMode {
+    AuthorDate,
+    Reverse,
+}
+
+enum OrderedCommitChunkIterator<'a, I> {
+    Streaming(Box<CommitChunkIterator<'a, I>>),
+    Buffered {
+        base: Option<Box<CommitChunkIterator<'a, I>>>,
+        mode: BufferedOrderMode,
+        ready: std::collections::VecDeque<CommitSummary>,
+        chunk_size: usize,
+        cancel: CancellationToken,
+        finished: bool,
+    },
+}
+
+/// Topologically orders commits so children always precede their parents while prioritizing
+/// commits with newer `author_time_secs` (matching `git log --author-date-order`).
+fn sort_commits_by_author_date_topo(commits: Vec<CommitSummary>) -> Vec<CommitSummary> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    let len = commits.len();
+    if len <= 1 {
+        return commits;
+    }
+
+    let mut id_to_idx: HashMap<ObjectId, usize> = HashMap::with_capacity(len);
+    for (idx, c) in commits.iter().enumerate() {
+        id_to_idx.insert(c.id, idx);
+    }
+
+    // Track number of in-graph children (`in_degree`) for each commit; a commit is ready
+    // once all of its children have been emitted.
+    let mut in_degree = vec![0usize; len];
+    let mut parent_indices: Vec<smallvec::SmallVec<[usize; 2]>> = Vec::with_capacity(len);
+    for c in &commits {
+        let mut p_idxs = smallvec::SmallVec::<[usize; 2]>::new();
+        for pid in &c.parents {
+            if let Some(&p_idx) = id_to_idx.get(pid)
+                && !p_idxs.contains(&p_idx)
+            {
+                in_degree[p_idx] += 1;
+                p_idxs.push(p_idx);
+            }
+        }
+        parent_indices.push(p_idxs);
+    }
+
+    let mut heap: BinaryHeap<(i64, Reverse<usize>)> = BinaryHeap::new();
+    for (idx, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            heap.push((commits[idx].author_time_secs, Reverse(idx)));
+        }
+    }
+
+    let mut order = Vec::with_capacity(len);
+    while let Some((_, Reverse(idx))) = heap.pop() {
+        order.push(idx);
+        for &p_idx in &parent_indices[idx] {
+            in_degree[p_idx] = in_degree[p_idx].saturating_sub(1);
+            if in_degree[p_idx] == 0 {
+                heap.push((commits[p_idx].author_time_secs, Reverse(p_idx)));
+            }
+        }
+    }
+
+    // Defensive fallback if a corrupt repository contains a commit cycle: emit remaining nodes.
+    if order.len() < len {
+        let mut emitted = vec![false; len];
+        for &idx in &order {
+            emitted[idx] = true;
+        }
+        for (idx, was_emitted) in emitted.into_iter().enumerate() {
+            if !was_emitted {
+                order.push(idx);
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<CommitSummary>> = commits.into_iter().map(Some).collect();
+    let mut out = Vec::with_capacity(len);
+    for idx in order {
+        if let Some(c) = slots[idx].take() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+impl<'a, I> Iterator for OrderedCommitChunkIterator<'a, I>
+where
+    I: Iterator<Item = std::result::Result<gix::revision::walk::Info<'a>, gix::Error>>,
+{
+    type Item = Result<Vec<CommitSummary>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Streaming(inner) => inner.next(),
+            Self::Buffered {
+                base,
+                mode,
+                ready,
+                chunk_size,
+                cancel,
+                finished,
+            } => {
+                if *finished {
+                    return None;
+                }
+                if cancel.is_cancelled() {
+                    *finished = true;
+                    return Some(Err(TigError::Cancelled));
+                }
+                if let Some(mut inner) = base.take() {
+                    let mut all = Vec::new();
+                    for batch_res in inner.by_ref() {
+                        match batch_res {
+                            Ok(mut batch) => all.append(&mut batch),
+                            Err(err) => {
+                                *finished = true;
+                                return Some(Err(err));
+                            }
+                        }
+                        if cancel.is_cancelled() {
+                            *finished = true;
+                            return Some(Err(TigError::Cancelled));
+                        }
+                    }
+                    match *mode {
+                        BufferedOrderMode::Reverse => all.reverse(),
+                        BufferedOrderMode::AuthorDate => {
+                            all = sort_commits_by_author_date_topo(all);
+                        }
+                    }
+                    ready.extend(all);
+                }
+
+                if ready.is_empty() {
+                    *finished = true;
+                    return None;
+                }
+                let take_n = (*chunk_size).min(ready.len());
+                let chunk: Vec<CommitSummary> = ready.drain(..take_n).collect();
+                if ready.is_empty() {
+                    *finished = true;
+                }
+                Some(Ok(chunk))
+            }
+        }
+    }
 }
 
 /// Deduplicates author names across a revwalk.
@@ -284,6 +522,24 @@ impl AuthorInterner {
     }
 }
 
+/// RAII handle returning a warmed thread-local `gix::Repository` to the revwalk worker pool
+/// when a Rayon batch finishes so subsequent batches reuse warm pack/tree caches.
+struct BorrowedWorkerRepo<'pool> {
+    pool: &'pool parking_lot::Mutex<Vec<gix::Repository>>,
+    repo: Option<gix::Repository>,
+}
+
+impl Drop for BorrowedWorkerRepo<'_> {
+    fn drop(&mut self) {
+        if let Some(repo) = self.repo.take() {
+            let mut pool = self.pool.lock();
+            if pool.len() < 32 {
+                pool.push(repo);
+            }
+        }
+    }
+}
+
 struct CommitChunkIterator<'a, I> {
     repo: &'a gix::Repository,
     walk: I,
@@ -293,6 +549,10 @@ struct CommitChunkIterator<'a, I> {
     finished: bool,
     authors: AuthorInterner,
     pathspecs: Vec<String>,
+    /// Shared thread-safe repository handle used to materialize pathspec worker repos once.
+    sync_repo: Option<gix::ThreadSafeRepository>,
+    /// Pool of warmed Rayon worker repositories reused across pathspec batches.
+    worker_repos: parking_lot::Mutex<Vec<gix::Repository>>,
 }
 
 /// Parses an ASCII integer timestamp from raw commit header bytes.
@@ -532,7 +792,11 @@ where
             }
 
             if candidates.len() >= 16 {
-                let sync_repo = self.repo.clone().into_sync();
+                let sync_repo = self
+                    .sync_repo
+                    .get_or_insert_with(|| self.repo.clone().into_sync());
+                let sync_repo_ref: &gix::ThreadSafeRepository = sync_repo;
+                let worker_pool = &self.worker_repos;
                 let pathspecs = &self.pathspecs;
                 let cancel = &self.cancel;
 
@@ -542,21 +806,31 @@ where
                             .into_par_iter()
                             .map_init(
                                 || {
-                                    let mut tl_repo = sync_repo.to_thread_local();
-                                    tl_repo.object_cache_size_if_unset(32 * 1024 * 1024);
-                                    tl_repo.objects.set_pack_cache(|| {
-                                        Box::new(
-                                            gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
-                                                32 * 1024 * 1024,
-                                            ),
-                                        )
+                                    let repo = worker_pool.lock().pop().unwrap_or_else(|| {
+                                        let mut tl_repo = sync_repo_ref.to_thread_local();
+                                        tl_repo.object_cache_size_if_unset(16 * 1024 * 1024);
+                                        tl_repo.objects.set_pack_cache(|| {
+                                            Box::new(
+                                                gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
+                                                    16 * 1024 * 1024,
+                                                ),
+                                            )
+                                        });
+                                        tl_repo
                                     });
-                                    tl_repo
+                                    BorrowedWorkerRepo {
+                                        pool: worker_pool,
+                                        repo: Some(repo),
+                                    }
                                 },
-                                |tl_repo, (cid, parents)| {
+                                |borrowed, (cid, parents)| {
                                     if cancel.is_cancelled() {
                                         return Ok(None);
                                     }
+                                    let tl_repo = borrowed
+                                        .repo
+                                        .as_ref()
+                                        .expect("worker repository present during map");
                                     parse_commit_raw(tl_repo, cid, parents, pathspecs)
                                 },
                             )
@@ -789,6 +1063,7 @@ mod tests {
             excluded: Vec::new(),
             pathspecs: vec!["src/".to_string()],
             display_title: "HEAD -- src/".to_string(),
+            order: CommitOrder::Default,
         };
 
         let iter = stream_commit_chunks_with_spec(&repo, spec_src, 50, cancel.clone()).unwrap();
@@ -805,6 +1080,7 @@ mod tests {
             excluded: Vec::new(),
             pathspecs: vec!["docs/".to_string()],
             display_title: "HEAD -- docs/".to_string(),
+            order: CommitOrder::Default,
         };
 
         let iter_docs = stream_commit_chunks_with_spec(&repo, spec_docs, 50, cancel).unwrap();
@@ -828,6 +1104,7 @@ mod tests {
             excluded: Vec::new(),
             pathspecs: Vec::new(),
             display_title: "HEAD".to_string(),
+            order: CommitOrder::Default,
         };
 
         let mut iter = stream_commit_chunks_with_spec(&repo, spec, 1, cancel).unwrap();
@@ -943,6 +1220,7 @@ mod tests {
             excluded: Vec::new(),
             pathspecs: Vec::new(),
             display_title: "HEAD".to_string(),
+            order: CommitOrder::Default,
         };
         let chunk_lengths: Vec<usize> = stream_commit_chunks_with_spec(&repo, spec1, 100, cancel1)
             .expect("stream with chunk_size 100")
@@ -957,6 +1235,7 @@ mod tests {
             excluded: Vec::new(),
             pathspecs: Vec::new(),
             display_title: "HEAD".to_string(),
+            order: CommitOrder::Default,
         };
         let small_lengths: Vec<usize> = stream_commit_chunks_with_spec(&repo, spec2, 10, cancel2)
             .expect("stream with chunk_size 10")
@@ -1017,6 +1296,7 @@ mod tests {
             excluded: Vec::new(),
             pathspecs: vec!["side.txt".to_string()],
             display_title: "HEAD -- side.txt".to_string(),
+            order: CommitOrder::Default,
         };
         let commits: Vec<CommitSummary> = stream_commit_chunks_with_spec(&repo, spec, 50, cancel)
             .unwrap()
@@ -1024,5 +1304,118 @@ mod tests {
             .collect();
         assert_eq!(commits.len(), 1);
         assert_eq!(&*commits[0].summary, "side commit");
+    }
+
+    #[test]
+    fn test_revwalk_honors_all_commit_order_modes() {
+        use std::fs;
+        use std::process::Command;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run_dated = |args: &[&str], author_date: Option<&str>, commit_date: Option<&str>| {
+            let mut cmd = Command::new("git");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path);
+            if let Some(ad) = author_date {
+                cmd.env("GIT_AUTHOR_DATE", ad);
+            }
+            if let Some(cd) = commit_date {
+                cmd.env("GIT_COMMITTER_DATE", cd);
+            }
+            let st = cmd.status().unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run_dated(&["init", "-b", "main"], None, None);
+        run_dated(&["config", "user.name", "Alice Developer"], None, None);
+        run_dated(&["config", "user.email", "alice@example.com"], None, None);
+
+        // Build a diamond where branch_a has NEWER committer date but OLDER author date
+        // than branch_b so Date, AuthorDate, Topo, and Reverse produce distinguishable orders.
+        fs::write(path.join("root.txt"), "root\n").unwrap();
+        run_dated(&["add", "root.txt"], None, None);
+        run_dated(
+            &["commit", "-m", "root"],
+            Some("1700000000 +0000"),
+            Some("1700000000 +0000"),
+        );
+
+        run_dated(&["checkout", "-b", "branch_a"], None, None);
+        fs::write(path.join("a.txt"), "a1\n").unwrap();
+        run_dated(&["add", "a.txt"], None, None);
+        run_dated(
+            &["commit", "-m", "a1"],
+            Some("1700000100 +0000"),
+            Some("1700000500 +0000"),
+        );
+
+        run_dated(&["checkout", "main"], None, None);
+        run_dated(&["checkout", "-b", "branch_b"], None, None);
+        fs::write(path.join("b.txt"), "b1\n").unwrap();
+        run_dated(&["add", "b.txt"], None, None);
+        run_dated(
+            &["commit", "-m", "b1"],
+            Some("1700000400 +0000"),
+            Some("1700000200 +0000"),
+        );
+
+        run_dated(&["checkout", "main"], None, None);
+        run_dated(
+            &["merge", "--no-ff", "branch_a", "-m", "merge_a"],
+            Some("1700000600 +0000"),
+            Some("1700000600 +0000"),
+        );
+        run_dated(
+            &["merge", "--no-ff", "branch_b", "-m", "merge_b"],
+            Some("1700000700 +0000"),
+            Some("1700000700 +0000"),
+        );
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+        let walk = |order: CommitOrder| -> Vec<String> {
+            let (_src, cancel) = CancellationToken::new();
+            let spec = RevwalkSpec {
+                included: vec![head],
+                order,
+                ..Default::default()
+            };
+            stream_commit_chunks_with_spec(&repo, spec, 2, cancel)
+                .unwrap()
+                .flat_map(|r| r.unwrap())
+                .map(|c| c.summary.into_string())
+                .collect()
+        };
+
+        let rev = walk(CommitOrder::Reverse);
+        assert_eq!(rev.first().map(String::as_str), Some("root"));
+        assert_eq!(rev.last().map(String::as_str), Some("merge_b"));
+
+        let by_date = walk(CommitOrder::Date);
+        let first_branch_date_pos = by_date.iter().position(|s| s == "a1").unwrap();
+        let second_branch_date_pos = by_date.iter().position(|s| s == "b1").unwrap();
+        assert!(
+            first_branch_date_pos < second_branch_date_pos,
+            "DateOrder must prefer newer committer date (a1 before b1), got {by_date:?}"
+        );
+
+        let by_author = walk(CommitOrder::AuthorDate);
+        assert_eq!(by_author.first().map(String::as_str), Some("merge_b"));
+        assert_eq!(by_author.last().map(String::as_str), Some("root"));
+        let first_branch_author_pos = by_author.iter().position(|s| s == "a1").unwrap();
+        let second_branch_author_pos = by_author.iter().position(|s| s == "b1").unwrap();
+        assert!(
+            second_branch_author_pos < first_branch_author_pos,
+            "AuthorDate must prefer newer author date (b1 before a1), got {by_author:?}"
+        );
+
+        let topo = walk(CommitOrder::Topo);
+        assert_eq!(topo.len(), 5);
+        assert_eq!(topo.first().map(String::as_str), Some("merge_b"));
+        assert_eq!(topo.last().map(String::as_str), Some("root"));
     }
 }

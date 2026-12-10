@@ -23,14 +23,14 @@ use std::time::Duration;
 use tigrs_core::ansi::filter_sgr_only;
 use tigrs_core::cancel::CancellationToken;
 use tigrs_core::error::TigError;
-use tigrs_git::{CommitSummary, GitEngine};
 #[cfg(test)]
-use tigrs_ui::parse_git_grep_output;
+use tigrs_git::parse_git_grep_output;
+use tigrs_git::{CommitSummary, GitEngine, GrepMatch, run_git_grep};
 use tigrs_ui::{
-    BlameView, BlobView, DiffView, GrepMatch, GrepView, LogView, MainView, PagerView, ReflogView,
-    RefsView, StashView, StatusView, TreeView, run_app, run_blame_app, run_blob_app, run_diff_app,
-    run_git_grep, run_grep_app, run_log_app, run_pager_app, run_reflog_app, run_refs_app,
-    run_stash_app, run_status_app, run_tree_app,
+    BlameView, BlobView, DiffView, GrepView, LogView, MainView, PagerView, ReflogView, RefsView,
+    StashView, StatusView, TreeView, run_app, run_blame_app, run_blob_app, run_diff_app,
+    run_grep_app, run_log_app, run_pager_app, run_reflog_app, run_refs_app, run_stash_app,
+    run_status_app, run_tree_app,
 };
 
 fn run_cli_grep(
@@ -489,13 +489,14 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
     if args.subcommand == "log" && CliArgs::is_explicit_subcommand_from(std::env::args_os()) {
         let (raw_args, initial_line) = extract_plus_line_arg(&args.rev_args);
 
-        let spec = match engine.parse_rev_args(&raw_args) {
+        let mut spec = match engine.parse_rev_args(&raw_args) {
             Ok(spec) => spec,
             Err(err) => {
                 eprintln!("tigrs: {err}");
                 return 1;
             }
         };
+        spec.order = config.view.commit_order;
         let spec = match engine.resolve_spec_tips(spec) {
             Ok(spec) => spec,
             Err(err) => {
@@ -530,7 +531,7 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
                         break;
                     }
                     let ref_names = refs_by_commit.get(&c.id).map(Vec::as_slice);
-                    if let Ok(diff) = engine.compute_commit_diff_cached(c.id) {
+                    if let Ok(diff) = engine.compute_commit_diff(c.id) {
                         log_view.append_commit_diff(&diff, ref_names);
                     } else {
                         log_view.append_commit_placeholder(c.id, ref_names);
@@ -562,13 +563,14 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
     raw_args.extend(args.rev_args.iter().cloned());
     let (raw_args, initial_line) = extract_plus_line_arg(&raw_args);
 
-    let spec = match engine.parse_rev_args(&raw_args) {
+    let mut spec = match engine.parse_rev_args(&raw_args) {
         Ok(spec) => spec,
         Err(err) => {
             eprintln!("tigrs: {err}");
             return 1;
         }
     };
+    spec.order = config.view.commit_order;
 
     // Resolve the implicit HEAD tip before the TUI takes over the terminal, so a
     // repository whose HEAD cannot be read reports why instead of rendering an

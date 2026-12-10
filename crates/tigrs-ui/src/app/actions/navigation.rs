@@ -7,6 +7,7 @@ use crate::app::dispatch::{open_diff_for_main_selection, refresh_diff_for_main_s
 use crate::app::layout::ViewKind;
 use crate::app::{AppState, Flow};
 use crate::view::{BlameView, BlobView, LogView, TreeRow, TreeView};
+use std::sync::Arc;
 
 /// Handles the `Enter` action: drilling down into commits, diffs, directories, or blobs.
 pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
@@ -130,7 +131,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                             let is_commit_entry = entry.kind == tigrs_git::TreeEntryKind::Commit;
                             if let Some(engine) = &app.engine {
                                 let blob_res = if is_commit_entry {
-                                    Ok(tigrs_git::BlobContent {
+                                    Ok(Arc::new(tigrs_git::BlobContent {
                                         oid,
                                         path: file_path,
                                         size: 0,
@@ -138,7 +139,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                                         lines: tigrs_core::LineBuffer::from(vec![format!(
                                             "Subproject commit {oid}"
                                         )]),
-                                    })
+                                    }))
                                 } else {
                                     engine.read_blob(oid, &file_path)
                                 };
@@ -164,7 +165,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                 .as_ref()
                 .and_then(BlameView::current_commit_id);
             if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff_cached(commit_id) {
+                match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
                         app.views.diff_view = Some(app.create_diff_view(diff_data));
                         app.push_view(ViewKind::Diff);
@@ -183,7 +184,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                 .as_ref()
                 .and_then(|r| r.selected_ref().map(|re| re.commit_id));
             if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff_cached(commit_id) {
+                match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
                         app.views.diff_view = Some(app.create_diff_view(diff_data));
                         app.push_view(ViewKind::Diff);
@@ -202,7 +203,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                 .as_ref()
                 .and_then(|s| s.selected_stash().map(|se| se.commit_id));
             if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff_cached(commit_id) {
+                match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
                         app.views.diff_view = Some(app.create_diff_view(diff_data));
                         app.push_view(ViewKind::Diff);
@@ -221,7 +222,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                 .as_ref()
                 .and_then(|r| r.selected_entry().map(|re| re.new_id));
             if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff_cached(commit_id) {
+                match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
                         app.views.diff_view = Some(app.create_diff_view(diff_data));
                         app.push_view(ViewKind::Diff);
@@ -240,7 +241,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                 .as_ref()
                 .and_then(LogView::selected_commit_id);
             if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff_cached(commit_id) {
+                match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
                         app.views.diff_view = Some(app.create_diff_view(diff_data));
                         app.push_view(ViewKind::Diff);
@@ -321,7 +322,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                             !oid.is_null() && *oid != tigrs_git::ObjectId::empty_tree(oid.kind())
                         });
                         let blob_res = if is_worktree_status {
-                            engine.read_worktree_blob(&path).or_else(|_| {
+                            engine.read_worktree_blob(&path).map(Arc::new).or_else(|_| {
                                 if let Some(oid) = non_empty_oid {
                                     engine.read_blob(oid, &path).or_else(|_| {
                                         engine.read_blob_at_commit_path(target_commit, &path)
@@ -337,7 +338,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                         } else {
                             engine
                                 .read_blob_at_commit_path(target_commit, &path)
-                                .or_else(|_| engine.read_worktree_blob(&path))
+                                .or_else(|_| engine.read_worktree_blob(&path).map(Arc::new))
                         };
                         if let Ok(blob) = blob_res {
                             let mut bv =

@@ -237,7 +237,7 @@ pub fn request_commit_diff(app: &mut AppState, commit_id: tigrs_git::ObjectId) {
     }
 
     app.pending_diff_target = None;
-    match engine.compute_commit_diff_cached(commit_id) {
+    match engine.compute_commit_diff(commit_id) {
         Ok(diff_data) => {
             app.views.diff_view = Some(app.create_diff_view(diff_data));
         }
@@ -284,7 +284,7 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
         }
         let diff = match engine.get_cached_diff(&commit_id) {
             Some(cached) => Ok(cached),
-            None => engine.compute_commit_diff_cached(commit_id),
+            None => engine.compute_commit_diff(commit_id),
         };
         match diff {
             Ok(diff_data) => {
@@ -586,13 +586,13 @@ pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
         return;
     };
     let blob_res = if entry_kind == tigrs_git::TreeEntryKind::Commit {
-        Ok(tigrs_git::BlobContent {
+        Ok(std::sync::Arc::new(tigrs_git::BlobContent {
             oid: entry_oid,
             path: entry_path,
             size: 0,
             is_binary: false,
             lines: tigrs_core::LineBuffer::from(vec![format!("Subproject commit {entry_oid}")]),
-        })
+        }))
     } else {
         engine.read_blob(entry_oid, &entry_path)
     };

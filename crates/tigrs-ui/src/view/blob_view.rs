@@ -6,7 +6,7 @@
 use super::ViewportCursor;
 use crate::highlight::{IncrementalHighlighter, MAX_HIGHLIGHT_LINES};
 use std::io::Write;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use tigrs_core::ansi::truncate_display_width;
 use tigrs_core::error::Result;
 use tigrs_git::{BlobContent, ObjectId, format_human_size};
@@ -16,16 +16,10 @@ use tigrs_git::{BlobContent, ObjectId, format_human_size};
 pub struct BlobView {
     /// Commit ID the file was loaded from.
     commit_oid: ObjectId,
-    /// Path of the file relative to repository root.
+    /// Sanitized path of the file relative to repository root.
     path: String,
-    /// Blob object ID.
-    blob_oid: ObjectId,
-    /// Size in bytes.
-    size: usize,
-    /// Whether the file is binary.
-    is_binary: bool,
-    /// Zero-allocation contiguous line buffer of text.
-    raw_lines: tigrs_core::LineBuffer,
+    /// Shared decoded blob payload (OID, size, binary flag, contiguous line buffer).
+    blob: Arc<BlobContent>,
     /// Incremental highlighter, None if binary or all lines highlighted or exceeds max.
     highlighter: Mutex<Option<IncrementalHighlighter>>,
     /// Syntax-highlighted lines (ANSI `TrueColor` escaped).
@@ -35,17 +29,18 @@ pub struct BlobView {
 }
 
 impl BlobView {
-    /// Creates a new `BlobView` from a `BlobContent` object and associated commit OID.
-    pub fn new(commit_oid: ObjectId, blob: BlobContent) -> Self {
+    /// Creates a new `BlobView` from a `BlobContent` (or `Arc<BlobContent>`) and commit OID.
+    pub fn new(commit_oid: ObjectId, blob: impl Into<Arc<BlobContent>>) -> Self {
         Self::new_with_options(commit_oid, blob, &crate::options::ViewOptions::default())
     }
 
     /// Creates a new `BlobView` using explicit `ViewOptions` (for syntax highlighting and theme).
     pub fn new_with_options(
         commit_oid: ObjectId,
-        blob: BlobContent,
+        blob: impl Into<Arc<BlobContent>>,
         options: &crate::options::ViewOptions,
     ) -> Self {
+        let blob = blob.into();
         let total = blob.lines.len();
         let (highlighter, highlighted_lines) = if !options.syntax_highlighting
             || blob.is_binary
@@ -68,13 +63,11 @@ impl BlobView {
             (hl_opt, hl)
         };
 
+        let path = tigrs_core::ansi::strip_control_chars(&blob.path).into_owned();
         Self {
             commit_oid,
-            path: tigrs_core::ansi::sanitize_string(blob.path),
-            blob_oid: blob.oid,
-            size: blob.size,
-            is_binary: blob.is_binary,
-            raw_lines: blob.lines,
+            path,
+            blob,
             highlighter: Mutex::new(highlighter),
             highlighted_lines: Mutex::new(highlighted_lines),
             nav: ViewportCursor::new(),
@@ -83,9 +76,9 @@ impl BlobView {
 
     /// Rebuilds syntax highlighting for all visible lines when `syntax_highlighting` or `syntax_theme` changes.
     pub fn refresh_highlighting(&mut self, options: &crate::options::ViewOptions) {
-        let total = self.raw_lines.len();
+        let total = self.blob.lines.len();
         if !options.syntax_highlighting
-            || self.is_binary
+            || self.blob.is_binary
             || total == 0
             || total > MAX_HIGHLIGHT_LINES
         {
@@ -102,7 +95,7 @@ impl BlobView {
         let initial_count = (self.scroll_offset() + 128).min(total);
         let mut hl = Vec::with_capacity(total);
         for idx in 0..initial_count {
-            hl.push(inc.highlight_next(&self.raw_lines[idx]));
+            hl.push(inc.highlight_next(&self.blob.lines[idx]));
         }
         let hl_opt = if initial_count < total {
             Some(inc)
@@ -133,16 +126,16 @@ impl BlobView {
         };
 
         let current_count = lines_guard.len();
-        let target = target_line.min(self.raw_lines.len());
+        let target = target_line.min(self.blob.lines.len());
         if current_count >= target {
             return;
         }
 
         for idx in current_count..target {
-            lines_guard.push(highlighter.highlight_next(&self.raw_lines[idx]));
+            lines_guard.push(highlighter.highlight_next(&self.blob.lines[idx]));
         }
 
-        if lines_guard.len() >= self.raw_lines.len() {
+        if lines_guard.len() >= self.blob.lines.len() {
             *highlighter_guard = None;
         }
     }
@@ -165,22 +158,22 @@ impl BlobView {
 
     /// Returns the blob OID.
     pub fn blob_oid(&self) -> ObjectId {
-        self.blob_oid
+        self.blob.oid
     }
 
     /// Returns the file size in bytes.
     pub fn size(&self) -> usize {
-        self.size
+        self.blob.size
     }
 
     /// Returns whether the file is binary.
     pub fn is_binary(&self) -> bool {
-        self.is_binary
+        self.blob.is_binary
     }
 
     /// Returns total line count.
     pub fn line_count(&self) -> usize {
-        self.raw_lines.len()
+        self.blob.lines.len()
     }
 
     /// Returns current cursor line index.
@@ -190,7 +183,7 @@ impl BlobView {
 
     /// Returns the zero-allocation contiguous line buffer of raw text lines.
     pub fn raw_lines(&self) -> &tigrs_core::LineBuffer {
-        &self.raw_lines
+        &self.blob.lines
     }
 
     /// Moves cursor up by one line.
@@ -205,13 +198,13 @@ impl BlobView {
 
     /// Moves cursor down by one line.
     pub fn move_down(&mut self, visible_height: usize) {
-        self.nav.move_down(self.raw_lines.len(), visible_height);
+        self.nav.move_down(self.blob.lines.len(), visible_height);
     }
 
     /// Moves cursor down by `n` lines and adjusts scroll.
     pub fn move_down_by(&mut self, n: usize, visible_height: usize) {
         self.nav
-            .move_down_by(n, self.raw_lines.len(), visible_height);
+            .move_down_by(n, self.blob.lines.len(), visible_height);
     }
 
     /// Moves cursor up by a page.
@@ -221,7 +214,7 @@ impl BlobView {
 
     /// Moves cursor down by a page.
     pub fn page_down(&mut self, visible_height: usize) {
-        self.nav.page_down(self.raw_lines.len(), visible_height);
+        self.nav.page_down(self.blob.lines.len(), visible_height);
     }
 
     /// Moves cursor to top of file.
@@ -231,13 +224,14 @@ impl BlobView {
 
     /// Moves cursor to bottom of file.
     pub fn move_to_bottom(&mut self, visible_height: usize) {
-        self.nav.scroll_bottom(self.raw_lines.len(), visible_height);
+        self.nav
+            .scroll_bottom(self.blob.lines.len(), visible_height);
     }
 
     /// Sets cursor position with bounds checking.
     pub fn set_cursor(&mut self, cursor: usize, visible_height: usize) {
         self.nav
-            .set_cursor(cursor, self.raw_lines.len(), visible_height);
+            .set_cursor(cursor, self.blob.lines.len(), visible_height);
     }
 
     /// Returns the current vertical scroll offset.
@@ -250,7 +244,7 @@ impl BlobView {
     /// Scrolls the viewport down by `n` lines, keeping cursor within the viewport.
     pub fn scroll_line_down(&mut self, n: usize, visible_height: usize) {
         self.nav
-            .scroll_line_down(n, self.raw_lines.len(), visible_height);
+            .scroll_line_down(n, self.blob.lines.len(), visible_height);
     }
 
     /// Scrolls the viewport up by `n` lines, keeping cursor within the viewport.
@@ -285,11 +279,11 @@ impl BlobView {
 
         let visible_height = h.saturating_sub(2);
         let short_oid = self.commit_oid.to_hex_with_len(7).to_string();
-        let formatted_sz = format_human_size(self.size as u64);
+        let formatted_sz = format_human_size(self.blob.size as u64);
 
         // 1. Header bar (Row 1)
-        let total_lines = self.raw_lines.len();
-        let title_raw = if self.is_binary {
+        let total_lines = self.blob.lines.len();
+        let title_raw = if self.blob.is_binary {
             format!("[blob] {short_oid}:{} (binary, {formatted_sz})", self.path)
         } else {
             format!(
@@ -302,11 +296,11 @@ impl BlobView {
         write!(writer, "\x1b[1;1H\x1b[7m\x1b[1m{title_padded}\x1b[0m")?;
 
         // 2. Body rows (Row 2 .. height - 1)
-        if self.is_binary {
+        if self.blob.is_binary {
             write!(
                 writer,
                 "\x1b[2;1H\x1b[2K\x1b[33m[Binary file: {} bytes - cannot display]\x1b[0m",
-                self.size
+                self.blob.size
             )?;
             for row_idx in 1..visible_height {
                 let term_row = row_idx + 2;
@@ -330,15 +324,15 @@ impl BlobView {
                 let term_row = row_idx + 2;
                 let line_idx = self.scroll_offset() + row_idx;
 
-                if line_idx < self.raw_lines.len() {
+                if line_idx < self.blob.lines.len() {
                     let line_num = line_idx + 1;
                     let is_cursor = line_idx == self.cursor();
                     let raw_line = if options.syntax_highlighting {
                         highlighted
                             .get(line_idx)
-                            .map_or(&self.raw_lines[line_idx], String::as_str)
+                            .map_or(&self.blob.lines[line_idx], String::as_str)
                     } else {
-                        &self.raw_lines[line_idx]
+                        &self.blob.lines[line_idx]
                     };
                     let expanded = crate::diff::expand_tabs(raw_line, options.tab_size);
                     let line_content =
@@ -371,11 +365,11 @@ impl BlobView {
         }
 
         // 3. Status bar (Row height)
-        let total = self.raw_lines.len();
+        let total = self.blob.lines.len();
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
 
-        let status_left = if self.is_binary {
+        let status_left = if self.blob.is_binary {
             format!("[blob] binary ({formatted_sz}) - {} [q: back]", self.path)
         } else {
             format!(

@@ -11,16 +11,7 @@ use std::io::Write;
 use tigrs_core::error::Result;
 use unicode_width::UnicodeWidthStr;
 
-/// A single grep match entry.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrepMatch {
-    /// Repository-relative path of the matched file.
-    pub path: String,
-    /// 1-based line number of the match.
-    pub line_num: usize,
-    /// Text content of the matched line.
-    pub content: String,
-}
+pub use tigrs_git::GrepMatch;
 
 /// Interactive grep view component.
 #[derive(Debug)]

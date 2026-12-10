@@ -1787,7 +1787,7 @@ pub fn run_app_with_state(
                         }
                         let res = match &target {
                             DiffRequestTarget::Commit(oid) => {
-                                eng.compute_commit_diff_cached_cancellable(*oid, &token)
+                                eng.compute_commit_diff_cancellable(*oid, &token)
                             }
                             DiffRequestTarget::Changes(_kind) => {
                                 let Some((_, sec, items)) = changes_items else {
@@ -1925,7 +1925,7 @@ pub fn run_app_with_state(
                             if token.is_cancelled() {
                                 return;
                             }
-                            let res = eng.compute_commit_diff_cached_cancellable(oid, &token);
+                            let res = eng.compute_commit_diff_cancellable(oid, &token);
                             if token.is_cancelled() {
                                 return;
                             }

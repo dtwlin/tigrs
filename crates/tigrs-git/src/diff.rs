@@ -1743,7 +1743,7 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         //    must expose the real parent and diff without restarting the engine.
         let mut engine = crate::GitEngine::open(Some(&shallow)).expect("open shallow engine");
         let cached_boundary = engine
-            .compute_commit_diff_cached(boundary_oid)
+            .compute_commit_diff(boundary_oid)
             .expect("cached shallow boundary diff");
         assert!(cached_boundary.is_shallow);
         assert!(cached_boundary.files.is_empty());
@@ -1759,7 +1759,7 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         );
         let _ = engine.purge_worktree_caches();
         let unshallowed = engine
-            .compute_commit_diff_cached(boundary_oid)
+            .compute_commit_diff(boundary_oid)
             .expect("commit diff after unshallow");
         assert!(!unshallowed.is_shallow);
         assert_eq!(unshallowed.parent_ids.len(), 1);
@@ -1894,7 +1894,7 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
                 cancel_src.cancel();
             });
 
-            let res = engine.compute_commit_diff_cached_cancellable(head_oid, &token);
+            let res = engine.compute_commit_diff_cancellable(head_oid, &token);
             let _ = canceller.join();
 
             match res {
@@ -1903,7 +1903,7 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
                     // Subsequent uncancelled cached lookup must return the full diff,
                     // never a poisoned 0-hunk entry.
                     let after = engine
-                        .compute_commit_diff_cached(head_oid)
+                        .compute_commit_diff(head_oid)
                         .expect("uncancelled diff after cancel");
                     assert_eq!(after.files.len(), 1);
                     assert_eq!(after.stats.insertions, 1_200);
