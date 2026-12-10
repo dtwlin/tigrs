@@ -84,6 +84,21 @@ fn decode_ofs_delta_rel(slice: &[u8], start_idx: usize) -> Option<u64> {
     (base_rel > 0).then_some(base_rel)
 }
 
+/// Opens `path` non-blockingly and verifies it is a regular file so a planted FIFO or
+/// device node inside `.git/objects/pack/` can never stall commit-count estimation.
+#[cfg(unix)]
+fn open_regular_nonblocking(path: &Path) -> Option<std::fs::File> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(fd);
+    let meta = file.metadata().ok()?;
+    meta.is_file().then_some(file)
+}
+
 /// Estimates the commit count in a single `pack-*.idx` file using `.rev` (if present) or sorted
 /// `.idx` offset sampling.
 #[cfg(unix)]
@@ -95,8 +110,8 @@ pub(crate) fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Op
         return None;
     }
 
-    let idx_file = std::fs::File::open(idx_path).ok()?;
-    let pack_file = std::fs::File::open(idx_path.with_extension("pack")).ok()?;
+    let idx_file = open_regular_nonblocking(idx_path)?;
+    let pack_file = open_regular_nonblocking(&idx_path.with_extension("pack"))?;
 
     let mut hdr = [0u8; 8];
     idx_file.read_exact_at(&mut hdr, 0).ok()?;
@@ -204,7 +219,7 @@ pub(crate) fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Op
 
     // Method A: Use `pack-*.rev` reverse index when available (`~99.9%` accuracy).
     let rev_path = idx_path.with_extension("rev");
-    if let Ok(rev_file) = std::fs::File::open(&rev_path)
+    if let Some(rev_file) = open_regular_nonblocking(&rev_path)
         && let Ok(meta) = rev_file.metadata()
         && meta.len() >= 12 + u64::from(n) * 4
     {
@@ -353,5 +368,18 @@ mod tests {
         assert_eq!(decode_ofs_delta_rel(&[0x10], 0), Some(16));
         // (1 + 1) * 128 + 3 = 259
         assert_eq!(decode_ofs_delta_rel(&[0x81, 0x03], 0), Some(259));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_estimate_single_pack_commits_skips_fifo_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo_idx = dir.path().join("pack-0000.idx");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo_idx)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success(), "mkfifo failed");
+        assert_eq!(estimate_single_pack_commits(&fifo_idx, 20), None);
     }
 }

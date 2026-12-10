@@ -4,7 +4,7 @@
 //! Sandboxed `git grep` execution and bounded output parsing.
 //!
 //! Pins all output-shaping flags (`--no-color`, `--no-heading`, `--no-break`,
-//! `--no-column`, `--no-textconv`, `-n`, `-I`, `-z`) so user Git config cannot alter
+//! `--no-column`, `--no-textconv`, `--no-recurse-submodules`, `-n`, `-I`, `-z`) so user Git config cannot alter
 //! the wire format, bounds stdout at 16 MiB and 20,000 matches, and strips terminal
 //! control characters from matched paths and line text.
 
@@ -44,6 +44,7 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
         "--no-break",
         "--no-column",
         "--no-textconv",
+        "--no-recurse-submodules",
         "--full-name",
         "-n",
         "-I",

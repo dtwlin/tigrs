@@ -551,7 +551,14 @@ pub(crate) fn scan_status_cli(
     cancel: &CancellationToken,
 ) -> Result<StatusBuckets> {
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
-    cmd.args(["status", "--porcelain=v2", "-z", "-uall", "--renames"]);
+    cmd.args([
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "-uall",
+        "--renames",
+        "--ignore-submodules=dirty",
+    ]);
     let output = run_command_cancellable(&mut cmd, cancel)?;
 
     if !output.status.success() {
@@ -742,6 +749,7 @@ pub fn compute_status_item_diff_cancellable(
                 "-U3",
                 "--inter-hunk-context=0",
                 "--submodule=short",
+                "--ignore-submodules=dirty",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -788,6 +796,7 @@ pub fn compute_status_item_diff_cancellable(
                 "-U3",
                 "--inter-hunk-context=0",
                 "--submodule=short",
+                "--ignore-submodules=dirty",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -1009,6 +1018,7 @@ pub fn compute_status_section_diff_cancellable(
                 "-U3",
                 "--inter-hunk-context=0",
                 "--submodule=short",
+                "--ignore-submodules=dirty",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",

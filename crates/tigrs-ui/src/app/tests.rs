@@ -6346,3 +6346,37 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         "background MainView reload must never clobber an active (Status, Diff) split"
     );
 }
+
+#[test]
+fn test_piped_mode_external_command_applies_untrusted_repo_env() {
+    let mut app = AppState::default();
+    assert!(app.engine.is_none());
+
+    let mut cmd = commands::build_shell_command("true");
+    commands::harden_external_command(&app, &mut cmd)
+        .expect("piped-mode command hardening must succeed");
+    assert!(
+        cmd.get_envs().any(|(k, v)| k == "GIT_CONFIG_COUNT"
+            && v.and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<usize>().ok())
+                .is_some_and(|n| n > 0)),
+        "piped-mode external commands must still inject GIT_CONFIG_COUNT"
+    );
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == "GIT_NO_LAZY_FETCH" && v == Some(std::ffi::OsStr::new("1"))),
+        "piped-mode external commands must still inject GIT_NO_LAZY_FETCH=1"
+    );
+
+    let run = crate::keymap::RunCommand {
+        flags: crate::keymap::RunFlags::ECHO,
+        command: "printf '%s:%s' \"$GIT_NO_LAZY_FETCH\" \"$GIT_CONFIG_COUNT\"".to_string(),
+    };
+    let flow = commands::execute_run_command(&mut app, &run.command, &run);
+    assert_eq!(flow, Flow::Continue);
+    let msg = app.status_message.as_deref().unwrap_or("");
+    assert!(
+        msg.starts_with("1:") && msg[2..].parse::<usize>().is_ok_and(|n| n > 0),
+        "RunFlags::ECHO in piped mode must execute with hardened Git env, got: {msg:?}"
+    );
+}

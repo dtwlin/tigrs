@@ -1512,12 +1512,9 @@ fn process_ui_event(
 
     if let Some((cmd_line, run_cmd)) = app.pending_handover.take() {
         let mut shell_cmd = commands::build_shell_command(&cmd_line);
-        if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
-            shell_cmd.current_dir(&work_dir);
-            if let Err(err) = tigrs_git::apply_untrusted_repo_env(&mut shell_cmd, &work_dir) {
-                app.status_message = Some(format!("Command blocked: {err}"));
-                return Flow::Continue;
-            }
+        if let Err(err) = commands::harden_external_command(app, &mut shell_cmd) {
+            app.status_message = Some(format!("Command blocked: {err}"));
+            return Flow::Continue;
         }
         let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
             Ok(g) => g,
@@ -1588,17 +1585,13 @@ fn process_ui_event(
         };
 
         let mut cmd = commands::build_shell_command(&inv.command_line);
-        if let Some(ref eng) = app.engine {
-            let work_dir = eng.work_dir();
-            cmd.current_dir(work_dir);
-            if let Err(err) = tigrs_git::apply_untrusted_repo_env(&mut cmd, work_dir) {
-                let _ = guard.reclaim();
-                drop(guard);
-                after_handover(tty, signals, (width, height));
-                app.status_message = Some(format!("Editor blocked: {err}"));
-                *needs_render = true;
-                return Flow::Continue;
-            }
+        if let Err(err) = commands::harden_external_command(app, &mut cmd) {
+            let _ = guard.reclaim();
+            drop(guard);
+            after_handover(tty, signals, (width, height));
+            app.status_message = Some(format!("Editor blocked: {err}"));
+            *needs_render = true;
+            return Flow::Continue;
         }
 
         let res = guard.execute_command(cmd);

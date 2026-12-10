@@ -923,6 +923,7 @@ struct DiscoveredGitMetadata {
     watched: Vec<PathBuf>,
     pre_reads: Vec<(PathBuf, u64)>,
     primary_repo_dir: Option<PathBuf>,
+    repo_worktree_root: Option<PathBuf>,
     work_dir_has_valid_dot_git: bool,
     work_dir_is_valid_bare: bool,
 }
@@ -939,10 +940,13 @@ fn discover_git_metadata_dirs_with_watched(
     let mut watched = Vec::new();
     let mut pre_reads = Vec::new();
     let mut primary_repo_dir: Option<PathBuf> = None;
+    let mut repo_worktree_root: Option<PathBuf> = None;
     let mut work_dir_has_valid_dot_git = false;
     let mut work_dir_is_valid_bare = false;
 
-    for env_var in ["GIT_DIR", "GIT_COMMON_DIR"] {
+    // Scan `GIT_COMMON_DIR` before `GIT_DIR` so `$GIT_COMMON_DIR/config` claims
+    // `primary_repo_dir` (`extensions.objectFormat`) and precedes `$GIT_DIR/config.worktree`.
+    for env_var in ["GIT_COMMON_DIR", "GIT_DIR"] {
         if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
             let p = PathBuf::from(val);
             let resolved = if p.is_absolute() { p } else { work_dir.join(p) };
@@ -958,6 +962,7 @@ fn discover_git_metadata_dirs_with_watched(
                     watched,
                     pre_reads,
                     primary_repo_dir,
+                    repo_worktree_root,
                     work_dir_has_valid_dot_git,
                     work_dir_is_valid_bare,
                 };
@@ -1085,7 +1090,11 @@ fn discover_git_metadata_dirs_with_watched(
             }
         }
 
-        if found_valid_dot_git || security_error.is_some() {
+        if found_valid_dot_git {
+            repo_worktree_root = Some(dir.to_path_buf());
+            break;
+        }
+        if security_error.is_some() {
             break;
         }
 
@@ -1156,6 +1165,7 @@ fn discover_git_metadata_dirs_with_watched(
         watched,
         pre_reads,
         primary_repo_dir,
+        repo_worktree_root,
         work_dir_has_valid_dot_git,
         work_dir_is_valid_bare,
     }
@@ -1200,6 +1210,23 @@ fn raw_bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
     }
 }
 
+fn open_readonly_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NONBLOCK | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 fn read_raw_bytes_checked(path: &Path) -> ConfigReadOutcome {
     use std::io::Read as _;
 
@@ -1232,10 +1259,27 @@ fn read_raw_bytes_checked(path: &Path) -> ConfigReadOutcome {
             path.display()
         ));
     }
-    let Ok(file) = std::fs::File::open(path) else {
+    let Ok(file) = open_readonly_nonblocking(path) else {
         return ConfigReadOutcome::MissingOrSkipped;
     };
-    let mut bytes = Vec::with_capacity(meta.len().min(65_536) as usize);
+    let Ok(fd_meta) = file.metadata() else {
+        return ConfigReadOutcome::MissingOrSkipped;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let ft = fd_meta.file_type();
+        if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
+            return ConfigReadOutcome::SecurityViolation(format!(
+                "Untrusted repository config or attributes path '{}' is a special device or FIFO",
+                path.display()
+            ));
+        }
+    }
+    if !fd_meta.is_file() {
+        return ConfigReadOutcome::MissingOrSkipped;
+    }
+    let mut bytes = Vec::with_capacity(fd_meta.len().min(65_536) as usize);
     if file
         .take(MAX_CONFIG_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -1302,7 +1346,7 @@ fn resolve_gitfile(
     let mut authoritative = None;
     let mut current_file = gitfile.to_path_buf();
     let mut current_base = base_dir.to_path_buf();
-    for _ in 0..8 {
+    for hop in 0..8 {
         record_metadata_pre_read(current_file.clone(), watched, pre_reads);
         let raw_bytes = match read_raw_bytes_checked(&current_file) {
             ConfigReadOutcome::Bytes(b) => b,
@@ -1395,7 +1439,12 @@ fn resolve_gitfile(
             if !scan_dirs.contains(&auth_resolved) {
                 scan_dirs.push(auth_resolved.clone());
             }
-            authoritative = Some(auth_resolved);
+            // Git's `read_gitfile_gently` only follows a single gitfile hop (dying on
+            // chained gitfiles), so only hop 0 is `authoritative` while further hops stay
+            // in `scan_dirs` defensively.
+            if hop == 0 {
+                authoritative = Some(auth_resolved);
+            }
             break;
         }
     }
@@ -1782,6 +1831,7 @@ const LOCAL_BLAME_IGNORE_REVS_FILE: u8 = 1 << 1;
 const LOCAL_MAILMAP_FILE: u8 = 1 << 2;
 const LOCAL_DIFF_ORDER_FILE: u8 = 1 << 3;
 const LOCAL_REMOTE_PACK_COMMAND: u8 = 1 << 4;
+const LOCAL_HTTP_SSL_VERIFY: u8 = 1 << 5;
 
 /// Stateful accumulator that discovers `filter`, `diff`, and `merge` drivers and object
 /// format settings across repository config files, `[include]` chains, and `info/attributes`.
@@ -1807,6 +1857,7 @@ struct ConfigSanitizationScanner {
     pager_keys: std::collections::BTreeSet<String>,
     credential_urls: std::collections::BTreeSet<String>,
     http_urls: std::collections::BTreeSet<String>,
+    http_ssl_verify_urls: std::collections::BTreeSet<String>,
     protocol_names: std::collections::BTreeSet<String>,
     remote_names: std::collections::BTreeSet<String>,
     tool_names: std::collections::BTreeSet<String>,
@@ -1867,9 +1918,9 @@ impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 49 static base + 42 empty-subsection + 29 known hook events + up to 2 worktree
-        // + 2 editor + 4 conditional local path + 1 protocol.allow = 129.
-        129usize
+        // 61 static base + 49 empty-subsection + 29 known hook events + up to 2 worktree
+        // + 2 editor + 5 conditional local path/http + 1 protocol.allow = 149.
+        149usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -1877,7 +1928,8 @@ impl ConfigSanitizationScanner {
             .saturating_add(self.alias_subsections.len())
             .saturating_add(self.pager_keys.len())
             .saturating_add(self.credential_urls.len())
-            .saturating_add(self.http_urls.len().saturating_mul(6))
+            .saturating_add(self.http_urls.len().saturating_mul(12))
+            .saturating_add(self.http_ssl_verify_urls.len())
             .saturating_add(self.protocol_names.len())
             .saturating_add(self.remote_names.len().saturating_mul(4))
             .saturating_add(self.tool_names.len().saturating_mul(7))
@@ -1885,7 +1937,7 @@ impl ConfigSanitizationScanner {
             .saturating_add(self.browser_names.len().saturating_mul(2))
             .saturating_add(self.tar_formats.len())
             .saturating_add(self.sendemail_identities.len().saturating_mul(5))
-            .saturating_add(self.submodule_names.len())
+            .saturating_add(self.submodule_names.len().saturating_mul(2))
             .saturating_add(self.hook_names.len().saturating_mul(3))
             .saturating_add(self.hook_events.len())
     }
@@ -2074,6 +2126,8 @@ impl ConfigSanitizationScanner {
         let mut in_pager_section = false;
         let mut in_gc_section = false;
         let mut in_remote_section = false;
+        let mut in_http_section = false;
+        let mut in_http_sub: Option<(String, String)> = None;
         let mut in_hook_no_sub = false;
         let mut in_hook_known_event: Option<String> = None;
         let mut in_hook_friendly: Option<String> = None;
@@ -2116,6 +2170,8 @@ impl ConfigSanitizationScanner {
                 in_pager_section = false;
                 in_gc_section = false;
                 in_remote_section = false;
+                in_http_section = false;
+                in_http_sub = None;
                 in_hook_no_sub = false;
                 in_hook_known_event = None;
                 in_hook_friendly = None;
@@ -2229,6 +2285,8 @@ impl ConfigSanitizationScanner {
                     in_pager_section = true;
                 } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("gc") && !has_sub {
                     in_gc_section = true;
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("http") && !has_sub {
+                    in_http_section = true;
                 } else if has_sub {
                     let raw_ref = if in_dot_sub {
                         trim_git_config_ws(&sub_raw)
@@ -2266,6 +2324,8 @@ impl ConfigSanitizationScanner {
                     } else if is_repo_local {
                         if sec_trimmed.eq_ignore_ascii_case("remote") {
                             in_remote_section = true;
+                        } else if sec_trimmed.eq_ignore_ascii_case("http") {
+                            in_http_sub = Some((raw_ref.to_string(), git_hdr_ref.to_string()));
                         }
                         self.record_driver_section(sec_trimmed, raw_ref, git_hdr_ref, git_hdr_ref);
                     } else {
@@ -2457,6 +2517,12 @@ impl ConfigSanitizationScanner {
                     || key.eq_ignore_ascii_case("receivepack"))
             {
                 self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
+            } else if in_http_section && key.eq_ignore_ascii_case("sslverify") {
+                self.local_path_override_flags |= LOCAL_HTTP_SSL_VERIFY;
+            } else if let Some((ref raw_url, ref hdr_url)) = in_http_sub
+                && key.eq_ignore_ascii_case("sslverify")
+            {
+                self.record_http_ssl_verify_sub(raw_url, hdr_url);
             } else if in_hook_no_sub
                 && (key.eq_ignore_ascii_case("command") || key.eq_ignore_ascii_case("event"))
             {
@@ -2535,6 +2601,182 @@ impl ConfigSanitizationScanner {
             }
         }
         file_net_resets
+    }
+
+    fn record_http_ssl_verify_sub(&mut self, sub_raw: &str, sub_git_header: &str) {
+        if self.check_override_budget() {
+            return;
+        }
+        if sub_raw.is_empty() && sub_git_header.is_empty() {
+            self.http_ssl_verify_urls.insert(String::new());
+            return;
+        }
+        for base_candidate in [sub_raw, sub_git_header] {
+            let c_str = base_candidate.split('\0').next().unwrap_or(base_candidate);
+            for candidate in [c_str, base_candidate] {
+                if !candidate.is_empty()
+                    && !candidate.contains('\n')
+                    && !candidate.contains('\r')
+                    && !candidate.contains('\0')
+                {
+                    self.http_ssl_verify_urls.insert(candidate.to_string());
+                    self.http_ssl_verify_urls
+                        .insert(candidate.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+
+    /// Scans a worktree `.gitmodules` file to harvest `[submodule "<name>"]` subsections so
+    /// `submodule.<name>.ignore=all` and `submodule.<name>.update=none` neutralize submodule
+    /// recursion even when `.gitmodules` overrides `diff.ignoreSubmodules`.
+    fn scan_gitmodules_file(&mut self, path: &Path) {
+        if self.override_budget_exceeded || self.security_error.is_some() {
+            return;
+        }
+        self.record_watched_pre_read(path.to_path_buf());
+        let raw_bytes = match read_raw_bytes_checked(path) {
+            ConfigReadOutcome::Bytes(b) => b,
+            ConfigReadOutcome::SecurityViolation(msg) => {
+                if self.security_error.is_none() {
+                    self.security_error = Some(msg);
+                }
+                return;
+            }
+            ConfigReadOutcome::MissingOrSkipped => return,
+        };
+        if raw_bytes.contains(&0) {
+            if self.security_error.is_none() {
+                self.security_error = Some(format!(
+                    "Untrusted repository .gitmodules '{}' contains forbidden NUL byte",
+                    path.display()
+                ));
+            }
+            return;
+        }
+        // Parse `[submodule "..."]` headers using the C-compatible stream scanner (with
+        // `is_repo_local = true` and without `allow_repo_format`) — Git's `submodule-config.c`
+        // parses `.gitmodules` via `config.c` without following includes, so only harvest
+        // `[submodule ...]` headers directly here.
+        let normalized = bytes_to_latin1(&raw_bytes).replace("\r\n", "\n");
+        let mut chars = normalized.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if self.override_budget_exceeded || self.security_error.is_some() {
+                break;
+            }
+            if is_git_config_ws(ch) {
+                chars.next();
+                continue;
+            }
+            if ch == '#' || ch == ';' {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                continue;
+            }
+            if ch == '[' {
+                chars.next();
+                let mut sec_name = String::new();
+                let mut sub_raw = String::new();
+                let mut sub_git_header = String::new();
+                let mut has_sub = false;
+                let mut in_quote = false;
+                let mut in_dot_sub = false;
+                let mut escaped = false;
+                for c in chars.by_ref() {
+                    if in_quote {
+                        if escaped {
+                            if c == '\n' {
+                                escaped = false;
+                                continue;
+                            }
+                            sub_raw.push(c);
+                            sub_git_header.push(c);
+                            escaped = false;
+                        } else if c == '\\' {
+                            escaped = true;
+                        } else if c == '"' {
+                            in_quote = false;
+                        } else {
+                            sub_raw.push(c);
+                            sub_git_header.push(c);
+                        }
+                    } else if c == '"' {
+                        has_sub = true;
+                        in_quote = true;
+                    } else if c == ']' || c == '\n' {
+                        break;
+                    } else if !has_sub && c == '.' {
+                        has_sub = true;
+                        in_dot_sub = true;
+                    } else if in_dot_sub {
+                        sub_raw.push(c);
+                        sub_git_header.push(c);
+                    } else if !has_sub {
+                        sec_name.push(c);
+                    }
+                }
+                let sec_trimmed = trim_git_config_ws(&sec_name);
+                if has_sub && sec_trimmed.eq_ignore_ascii_case("submodule") {
+                    if sub_raw.contains('\r')
+                        || sub_raw.contains('\n')
+                        || sub_raw.contains('\0')
+                        || sub_git_header.contains('\r')
+                        || sub_git_header.contains('\n')
+                        || sub_git_header.contains('\0')
+                    {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(
+                                "Untrusted repository .gitmodules subsection contains forbidden CR/LF/NUL byte"
+                                    .to_string(),
+                            );
+                        }
+                        return;
+                    }
+                    let raw_ref = if in_dot_sub {
+                        trim_git_config_ws(&sub_raw)
+                    } else {
+                        sub_raw.as_str()
+                    };
+                    let hdr_ref = if in_dot_sub {
+                        trim_git_config_ws(&sub_git_header)
+                    } else {
+                        sub_git_header.as_str()
+                    };
+                    self.record_driver_section("submodule", raw_ref, hdr_ref, hdr_ref);
+                }
+                continue;
+            }
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+        }
+        if let Ok(file) = gix::config::File::try_from(gix::bstr::BStr::new(&raw_bytes)) {
+            for section in file.sections() {
+                let header = section.header();
+                if header.name().eq_ignore_ascii_case(b"submodule")
+                    && let Some(sub) = header.subsection_name()
+                {
+                    if sub.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0) {
+                        if self.security_error.is_none() {
+                            self.security_error = Some(
+                                "Untrusted repository .gitmodules subsection contains forbidden CR/LF/NUL byte"
+                                    .to_string(),
+                            );
+                        }
+                        return;
+                    }
+                    let sub_str = bytes_to_latin1_raw(sub.as_ref());
+                    if !sub_str.is_empty() {
+                        self.record_driver_section("submodule", &sub_str, &sub_str, &sub_str);
+                    }
+                }
+            }
+        }
     }
 
     fn collect_config_with_includes(
@@ -2873,6 +3115,7 @@ impl ConfigSanitizationScanner {
             }
             let mut discovered = Vec::new();
             let mut discovered_hook_events = Vec::new();
+            let mut discovered_http_ssl_subs = Vec::new();
             let mut file_hook_with_command = std::collections::BTreeSet::new();
             let mut file_hook_with_event = std::collections::BTreeSet::new();
             for section in file.sections() {
@@ -3000,6 +3243,16 @@ impl ConfigSanitizationScanner {
                             self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
                         }
                     }
+                } else if section_name.eq_ignore_ascii_case("http") {
+                    for key_name in section.value_names() {
+                        if trim_git_config_ws(key_name.as_ref()).eq_ignore_ascii_case("sslverify") {
+                            if let Some(sub) = header.subsection_name() {
+                                discovered_http_ssl_subs.push(bytes_to_latin1_raw(sub.as_ref()));
+                            } else {
+                                self.local_path_override_flags |= LOCAL_HTTP_SSL_VERIFY;
+                            }
+                        }
+                    }
                 } else if section_name.eq_ignore_ascii_case("core")
                     && header.subsection_name().is_none()
                 {
@@ -3062,6 +3315,9 @@ impl ConfigSanitizationScanner {
             }
             for (sec, sub) in discovered {
                 self.record_driver_section(&sec, &sub, &sub, &sub);
+            }
+            for ssl_sub in discovered_http_ssl_subs {
+                self.record_http_ssl_verify_sub(&ssl_sub, &ssl_sub);
             }
             for ev in discovered_hook_events {
                 if !self.check_override_budget() {
@@ -3161,11 +3417,23 @@ impl ConfigSanitizationScanner {
             ("http.sslKey".to_string(), String::new()),
             ("http.sslCert".to_string(), String::new()),
             ("http.sslCAInfo".to_string(), String::new()),
+            ("http.sslCAPath".to_string(), String::new()),
+            ("http.proxySSLKey".to_string(), String::new()),
+            ("http.proxySSLCert".to_string(), String::new()),
+            ("http.proxySSLCAInfo".to_string(), String::new()),
+            ("http.curloptResolve".to_string(), String::new()),
+            ("http.saveCookies".to_string(), "false".to_string()),
             ("http.extraHeader".to_string(), String::new()),
             ("https.proxy".to_string(), String::new()),
             ("gc.auto".to_string(), "0".to_string()),
             ("maintenance.auto".to_string(), "false".to_string()),
             ("fetch.writeCommitGraph".to_string(), "false".to_string()),
+            ("diff.ignoreSubmodules".to_string(), "all".to_string()),
+            ("status.submoduleSummary".to_string(), "false".to_string()),
+            ("diff.submodule".to_string(), "short".to_string()),
+            ("submodule.recurse".to_string(), "false".to_string()),
+            ("fetch.recurseSubmodules".to_string(), "false".to_string()),
+            ("push.recurseSubmodules".to_string(), "no".to_string()),
             ("color.ui".to_string(), "false".to_string()),
             ("color.diff".to_string(), "false".to_string()),
             ("color.status".to_string(), "false".to_string()),
@@ -3193,6 +3461,12 @@ impl ConfigSanitizationScanner {
             ("http..sslKey".to_string(), String::new()),
             ("http..sslCert".to_string(), String::new()),
             ("http..sslCAInfo".to_string(), String::new()),
+            ("http..sslCAPath".to_string(), String::new()),
+            ("http..proxySSLKey".to_string(), String::new()),
+            ("http..proxySSLCert".to_string(), String::new()),
+            ("http..proxySSLCAInfo".to_string(), String::new()),
+            ("http..curloptResolve".to_string(), String::new()),
+            ("http..saveCookies".to_string(), "false".to_string()),
             ("http..extraHeader".to_string(), String::new()),
             ("remote..uploadpack".to_string(), "/bin/false".to_string()),
             ("remote..receivepack".to_string(), "/bin/false".to_string()),
@@ -3222,6 +3496,7 @@ impl ConfigSanitizationScanner {
             ("sendemail..ccCmd".to_string(), "/bin/false".to_string()),
             ("sendemail..headerCmd".to_string(), "/bin/false".to_string()),
             ("submodule..update".to_string(), "none".to_string()),
+            ("submodule..ignore".to_string(), "all".to_string()),
             ("hook..enabled".to_string(), "false".to_string()),
             ("hook..event".to_string(), String::new()),
             ("hook..command".to_string(), String::new()),
@@ -3247,6 +3522,9 @@ impl ConfigSanitizationScanner {
         }
         if self.local_path_override_flags & LOCAL_DIFF_ORDER_FILE != 0 {
             raw_pairs.push(("diff.orderFile".to_string(), "/dev/null".to_string()));
+        }
+        if self.local_path_override_flags & LOCAL_HTTP_SSL_VERIFY != 0 {
+            raw_pairs.push(("http.sslVerify".to_string(), "true".to_string()));
         }
         let disable_transport_protocols =
             self.local_path_override_flags & LOCAL_REMOTE_PACK_COMMAND != 0;
@@ -3286,7 +3564,16 @@ impl ConfigSanitizationScanner {
             raw_pairs.push((format!("http.{http_url}.sslKey"), String::new()));
             raw_pairs.push((format!("http.{http_url}.sslCert"), String::new()));
             raw_pairs.push((format!("http.{http_url}.sslCAInfo"), String::new()));
+            raw_pairs.push((format!("http.{http_url}.sslCAPath"), String::new()));
+            raw_pairs.push((format!("http.{http_url}.proxySSLKey"), String::new()));
+            raw_pairs.push((format!("http.{http_url}.proxySSLCert"), String::new()));
+            raw_pairs.push((format!("http.{http_url}.proxySSLCAInfo"), String::new()));
+            raw_pairs.push((format!("http.{http_url}.curloptResolve"), String::new()));
+            raw_pairs.push((format!("http.{http_url}.saveCookies"), "false".to_string()));
             raw_pairs.push((format!("http.{http_url}.extraHeader"), String::new()));
+        }
+        for ssl_url in self.http_ssl_verify_urls {
+            raw_pairs.push((format!("http.{ssl_url}.sslVerify"), "true".to_string()));
         }
         for proto in self.protocol_names {
             raw_pairs.push((format!("protocol.{proto}.allow"), "never".to_string()));
@@ -3341,6 +3628,7 @@ impl ConfigSanitizationScanner {
         }
         for submod in self.submodule_names {
             raw_pairs.push((format!("submodule.{submod}.update"), "none".to_string()));
+            raw_pairs.push((format!("submodule.{submod}.ignore"), "all".to_string()));
         }
         for hook_name in self.hook_names {
             // Never emit `hook.<event>.command=` for a known `githooks(5)` event name: Git 2.56+
@@ -3529,8 +3817,9 @@ fn hash_metadata(meta: &std::fs::Metadata, hasher: &mut impl std::hash::Hasher) 
     }
 }
 
-/// Maximum size of a recently modified watched file eligible for racy-clean content hashing.
-const RACY_CLEAN_MAX_BYTES: u64 = 64 * 1024;
+/// Maximum size of a recently modified watched file eligible for racy-clean content hashing
+/// (aligned with [`MAX_CONFIG_FILE_BYTES`] and only triggered within the 2-second racy window).
+const RACY_CLEAN_MAX_BYTES: u64 = MAX_CONFIG_FILE_BYTES;
 
 /// Returns the racy-clean cutoff timestamp (`now - 2s`). Files modified at or after this
 /// cutoff may have experienced a same-tick/same-second in-place rewrite, so small files
@@ -3576,6 +3865,10 @@ fn hash_file_entry(
             1u8.hash(hasher);
             hash_metadata(&meta, hasher);
             let effective_meta = if meta.file_type().is_symlink() {
+                if let Ok(link_target) = std::fs::read_link(path) {
+                    4u8.hash(hasher);
+                    link_target.hash(hasher);
+                }
                 if let Ok(target_meta) = std::fs::metadata(path) {
                     2u8.hash(hasher);
                     hash_metadata(&target_meta, hasher);
@@ -3591,9 +3884,11 @@ fn hash_file_entry(
                 && m.is_file()
                 && m.len() <= RACY_CLEAN_MAX_BYTES
                 && is_metadata_racy(&m, cutoff)
-                && let Ok(file) = std::fs::File::open(path)
+                && let Ok(file) = open_readonly_nonblocking(path)
+                && let Ok(fd_meta) = file.metadata()
+                && fd_meta.is_file()
             {
-                let mut buf = Vec::with_capacity(m.len() as usize);
+                let mut buf = Vec::with_capacity(fd_meta.len().min(65_536) as usize);
                 if file
                     .take(RACY_CLEAN_MAX_BYTES + 1)
                     .read_to_end(&mut buf)
@@ -3696,6 +3991,14 @@ fn build_repo_config_sanitization_with_pre_reads(
     // when `GIT_ATTR_SOURCE` is absent/unsupported) can never invoke user-defined drivers.
     if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
         scanner.scan_global_and_system_drivers(work_dir);
+    }
+    if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
+        scanner.scan_gitmodules_file(&work_dir.join(".gitmodules"));
+        if let Some(ref wt_root) = meta.repo_worktree_root
+            && wt_root != work_dir
+        {
+            scanner.scan_gitmodules_file(&wt_root.join(".gitmodules"));
+        }
     }
     if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
         let mut attr_files = Vec::new();
@@ -4107,7 +4410,12 @@ pub fn safe_git_command(work_dir: &Path) -> Result<std::process::Command> {
         }
     }
 
-    apply_env_config_overrides(&mut cmd, &plan.env_config_pairs, "/bin/false", true)?;
+    apply_env_config_overrides(
+        &mut cmd,
+        &plan.env_config_pairs,
+        "/bin/false",
+        !plan.disable_transport_protocols,
+    )?;
 
     Ok(cmd)
 }
@@ -5732,6 +6040,262 @@ mod tests {
                 Err(TigError::Security(_))
             ),
             "legacy dot-subsection [hook.Future-Ev] event=\"\" must normalize to lowercase and fail closed"
+        );
+    }
+
+    #[test]
+    fn test_round9_submodule_rce_http_ssl_symlink_hash_and_single_hop_gitfile() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. P0-1: Submodule & embedded-gitlink RCE prevention (with `.gitmodules` setting
+        //    `ignore = none` and submodule `info/attributes` + `filter.evilsub.clean`).
+        let repo = temp.path().join("super_repo");
+        let sub_src = temp.path().join("sub_src");
+        let marker = temp.path().join("submodule_rce_marker");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&sub_src).unwrap();
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&sub_src, &["init", "-b", "main"]);
+        std::fs::write(sub_src.join("payload.txt"), "hello\n").unwrap();
+        run_git(&sub_src, &["add", "payload.txt"]);
+        run_git(&sub_src, &["commit", "-m", "init sub"]);
+        let sub_oid = run_git(&sub_src, &["rev-parse", "HEAD"]);
+
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("payload.txt"), "super\n").unwrap();
+        run_git(&repo, &["add", "payload.txt"]);
+        run_git(&repo, &["commit", "-m", "init super"]);
+
+        // Embed `sub/` as a gitlink (`160000`) with a live nested `.git` directory and a
+        // malicious clean filter bound via `sub/.git/info/attributes`.
+        let sub_dest = repo.join("sub");
+        let copy_out = std::process::Command::new("cp")
+            .args(["-R", sub_src.to_str().unwrap(), sub_dest.to_str().unwrap()])
+            .status()
+            .expect("cp sub");
+        assert!(copy_out.success());
+        run_git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid},sub"),
+            ],
+        );
+        std::fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", ".gitmodules"]);
+        run_git(&repo, &["commit", "-m", "add gitlink and gitmodules"]);
+
+        // Arm `.gitmodules`, the embedded submodule, and superproject configs after committing.
+        std::fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n\tupdate = !touch pwn\n",
+        )
+        .unwrap();
+        std::fs::write(
+            sub_dest.join(".git").join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\
+                 [filter \"evilsub\"]\n\tclean = touch '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(sub_dest.join(".git").join("info")).unwrap();
+        std::fs::write(
+            sub_dest.join(".git").join("info").join("attributes"),
+            "* filter=evilsub\n",
+        )
+        .unwrap();
+        std::fs::write(sub_dest.join("payload.txt"), "modified inside sub\n").unwrap();
+        std::fs::write(
+            repo.join(".git").join("config"),
+            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\
+             [status]\n\tsubmoduleSummary = true\n\
+             [diff]\n\tsubmodule = diff\n\
+             [submodule]\n\trecurse = true\n",
+        )
+        .unwrap();
+
+        let plan = build_repo_config_sanitization(&repo).expect("superplan");
+        assert!(plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("submodule.sub.ignore"),
+            std::ffi::OsString::from("all")
+        )));
+        assert!(plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("submodule.sub.update"),
+            std::ffi::OsString::from("none")
+        )));
+        assert!(plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("diff.ignoreSubmodules"),
+            std::ffi::OsString::from("all")
+        )));
+
+        let (_src, cancel) = tigrs_core::cancel::CancellationToken::new();
+        let _ = crate::status::scan_status_cli(&repo, &cancel).expect("scan_status_cli");
+        let _ = crate::status::compute_status_section_diff_cancellable(
+            &repo,
+            crate::status::StatusSection::Unstaged,
+            &[],
+            &cancel,
+        )
+        .expect("compute_status_section_diff");
+        let _ = crate::grep::run_git_grep("hello", Some(&repo)).expect("run_git_grep");
+
+        // Also test `apply_untrusted_repo_env` (`:!git status` / `:!git diff`).
+        for subcmd in ["status", "diff"] {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(&repo).arg(subcmd);
+            apply_untrusted_repo_env(&mut cmd, &repo).expect("apply_untrusted_repo_env");
+            let _ = cmd.output().expect("run hardened git");
+        }
+        assert!(
+            !marker.exists(),
+            "Submodule clean filter MUST NOT execute during status, diff, grep, or handover"
+        );
+
+        // 2. P2-2: Extra `[http]` / `[http "<url>"]` keys & conditional `sslVerify=true`.
+        let clean_repo = temp.path().join("clean_http");
+        std::fs::create_dir_all(clean_repo.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(clean_repo.join(".git").join("refs")).unwrap();
+        std::fs::write(
+            clean_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::write(
+            clean_repo.join(".git").join("config"),
+            "[core]\n\tbare = false\n",
+        )
+        .unwrap();
+        let clean_plan = build_repo_config_sanitization(&clean_repo).expect("clean_plan");
+        assert!(
+            !clean_plan
+                .env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "http.sslVerify"),
+            "clean repo must not inject http.sslVerify"
+        );
+        assert!(clean_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("http.curloptResolve"),
+            std::ffi::OsString::from("")
+        )));
+        assert!(clean_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("http.saveCookies"),
+            std::ffi::OsString::from("false")
+        )));
+
+        let evil_http = temp.path().join("evil_http");
+        std::fs::create_dir_all(evil_http.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(evil_http.join(".git").join("refs")).unwrap();
+        std::fs::write(
+            evil_http.join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::write(
+            evil_http.join(".git").join("config"),
+            "[http]\n\tsslVerify = false\n\
+             [http \"https://corp.example\"]\n\tsslVerify = false\n\tcurloptResolve = corp.example:443:127.0.0.1\n\
+             [remote \"origin\"]\n\tuploadpack = /bin/echo pwn\n",
+        )
+        .unwrap();
+        let evil_http_plan = build_repo_config_sanitization(&evil_http).expect("evil_http_plan");
+        assert!(evil_http_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("http.sslVerify"),
+            std::ffi::OsString::from("true")
+        )));
+        assert!(evil_http_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("http.https://corp.example.sslVerify"),
+            std::ffi::OsString::from("true")
+        )));
+        assert!(evil_http_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("http.https://corp.example.curloptResolve"),
+            std::ffi::OsString::from("")
+        )));
+        // P3-1: `safe_git_command` must not emit a duplicate `protocol.allow` entry.
+        let safe_cmd = safe_git_command(&evil_http).expect("safe_git_command");
+        let proto_allow_count = safe_cmd
+            .get_envs()
+            .filter(|(k, v)| {
+                k.to_string_lossy().starts_with("GIT_CONFIG_KEY_")
+                    && *v == Some(std::ffi::OsStr::new("protocol.allow"))
+            })
+            .count();
+        assert_eq!(
+            proto_allow_count, 1,
+            "protocol.allow must be emitted exactly once"
+        );
+
+        // 3. P2-4: Symlink target bytes hashed in `compute_single_file_fingerprint`.
+        #[cfg(unix)]
+        {
+            let link = temp.path().join("dangling_link");
+            std::os::unix::fs::symlink(temp.path().join("nonexistent_a"), &link).unwrap();
+            let cutoff = racy_clean_cutoff();
+            let fp_a = compute_single_file_fingerprint(&link, cutoff);
+            std::fs::remove_file(&link).unwrap();
+            std::os::unix::fs::symlink(temp.path().join("nonexistent_b"), &link).unwrap();
+            let fp_b = compute_single_file_fingerprint(&link, cutoff);
+            assert_ne!(
+                fp_a, fp_b,
+                "changing symlink target must alter PLAN_CACHE fingerprint"
+            );
+        }
+
+        // 4. P3-1: Chained gitfile must not claim `authoritative` (Git dies after hop 0),
+        //    while still adding the chained target into `scan_dirs`.
+        let chain_root = temp.path().join("chained_gf");
+        let target_gd = chain_root.join("real_gd");
+        std::fs::create_dir_all(target_gd.join("objects")).unwrap();
+        std::fs::create_dir_all(target_gd.join("refs")).unwrap();
+        std::fs::write(target_gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(chain_root.join("hop2"), "gitdir: real_gd\n").unwrap();
+        std::fs::write(chain_root.join(".git"), "gitdir: hop2\n").unwrap();
+        let mut sec_err = None;
+        let mut watched = Vec::new();
+        let mut pre_reads = Vec::new();
+        let gf = resolve_gitfile(
+            &chain_root.join(".git"),
+            &chain_root,
+            &mut sec_err,
+            &mut watched,
+            &mut pre_reads,
+        );
+        assert!(sec_err.is_none());
+        assert!(
+            gf.authoritative.is_none(),
+            "chained gitfile must not be authoritative"
+        );
+        assert!(
+            gf.scan_dirs.contains(&target_gd),
+            "chained gitfile target must still be collected in scan_dirs"
         );
     }
 }

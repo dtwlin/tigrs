@@ -140,6 +140,23 @@ pub(crate) fn build_shell_command(command_line: &str) -> std::process::Command {
     cmd
 }
 
+/// Resolves the target directory for an external command or editor invocation
+/// (falling back to the current working directory in piped / repo-less mode)
+/// and unconditionally applies untrusted-repository Git environment hardening.
+pub(crate) fn harden_external_command(
+    app: &AppState,
+    cmd: &mut std::process::Command,
+) -> std::result::Result<(), String> {
+    let dir = if let Some(ref eng) = app.engine {
+        let wd = eng.work_dir().to_path_buf();
+        cmd.current_dir(&wd);
+        wd
+    } else {
+        std::env::current_dir().map_err(|e| format!("Failed to resolve working directory: {e}"))?
+    };
+    tigrs_git::apply_untrusted_repo_env(cmd, &dir).map_err(|e| e.to_string())
+}
+
 /// Executes an external shell or internal command.
 pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunCommand) -> Flow {
     if cmd.flags.contains(RunFlags::INTERNAL) {
@@ -162,12 +179,9 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
-        if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
-            child_cmd.current_dir(&work_dir);
-            if let Err(err) = tigrs_git::apply_untrusted_repo_env(&mut child_cmd, &work_dir) {
-                app.status_message = Some(format!("Command blocked: {err}"));
-                return Flow::Continue;
-            }
+        if let Err(err) = harden_external_command(app, &mut child_cmd) {
+            app.status_message = Some(format!("Command blocked: {err}"));
+            return Flow::Continue;
         }
         match child_cmd.spawn() {
             Ok(mut child) => {
@@ -183,12 +197,9 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
     } else if cmd.flags.contains(RunFlags::ECHO) {
         let mut child_cmd = build_shell_command(command_line);
         child_cmd.stdin(std::process::Stdio::null());
-        if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
-            child_cmd.current_dir(&work_dir);
-            if let Err(err) = tigrs_git::apply_untrusted_repo_env(&mut child_cmd, &work_dir) {
-                app.status_message = Some(format!("Command blocked: {err}"));
-                return Flow::Continue;
-            }
+        if let Err(err) = harden_external_command(app, &mut child_cmd) {
+            app.status_message = Some(format!("Command blocked: {err}"));
+            return Flow::Continue;
         }
         let output = child_cmd.output();
         match output {

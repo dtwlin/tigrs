@@ -893,11 +893,18 @@ fn test_shell_handover_sites_apply_untrusted_repo_env() {
     // Guard against a future refactor silently dropping the hardening at any of
     // the shell-spawning call sites.
     let ui_src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    for relative in ["app/mod.rs", "app/commands.rs", "diff/formatter.rs"] {
+    for (relative, required_tokens) in [
+        (
+            "app/mod.rs",
+            &["apply_untrusted_repo_env", "harden_external_command"][..],
+        ),
+        ("app/commands.rs", &["apply_untrusted_repo_env"][..]),
+        ("diff/formatter.rs", &["apply_untrusted_repo_env"][..]),
+    ] {
         let path = ui_src.join(relative);
         let source = fs::read_to_string(&path).expect("read ui source");
         assert!(
-            source.contains("apply_untrusted_repo_env"),
+            required_tokens.iter().any(|tok| source.contains(tok)),
             "{relative} spawns child processes and must harden their environment"
         );
     }
