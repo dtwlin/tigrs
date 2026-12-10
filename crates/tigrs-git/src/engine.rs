@@ -96,10 +96,11 @@ impl Clone for GitEngine {
             (warm_repo, current_epoch)
         } else {
             let mut fresh = (*self.repo).clone();
+            let budget = crate::cache::GitMemoryBudget::for_profile(profile);
             configure_repo_caches(
                 &mut fresh,
-                profile.worker_object_cache_bytes(),
-                profile.worker_delta_pack_cache_bytes(),
+                budget.worker_object_cache_bytes,
+                budget.worker_delta_pack_cache_bytes,
             );
             (fresh, self.repo_pool_epoch)
         };
@@ -149,10 +150,11 @@ impl GitEngine {
     ) -> Result<Self> {
         let (mut repo, info) = discover_repository(path)?;
 
+        let budget = crate::cache::GitMemoryBudget::for_profile(profile);
         configure_repo_caches(
             &mut repo,
-            profile.object_cache_bytes(),
-            profile.delta_pack_cache_bytes(),
+            budget.object_cache_bytes,
+            budget.delta_pack_cache_bytes,
         );
 
         // Reftable repositories must shell out for ref resolution. Doing it once
@@ -223,10 +225,11 @@ impl GitEngine {
             + 1;
         self.repo_pool_epoch = epoch;
         self.worker_repo_pool.lock().clear();
+        let budget = crate::cache::GitMemoryBudget::for_profile(profile);
         configure_repo_caches(
             &mut self.repo,
-            profile.object_cache_bytes(),
-            profile.delta_pack_cache_bytes(),
+            budget.object_cache_bytes,
+            budget.delta_pack_cache_bytes,
         );
     }
 
@@ -325,7 +328,9 @@ impl GitEngine {
             Some(id) => id,
             None => self.head_commit_id()?,
         };
-        let batch_size = chunk_size.unwrap_or_else(|| self.memory_profile().revwalk_chunk_size());
+        let batch_size = chunk_size.unwrap_or_else(|| {
+            crate::cache::GitMemoryBudget::for_profile(self.memory_profile()).revwalk_chunk_size
+        });
         crate::revwalk::stream_commit_chunks(&self.repo, root_id, batch_size, cancel)
     }
 
@@ -355,7 +360,9 @@ impl GitEngine {
         cancel: CancellationToken,
     ) -> Result<impl Iterator<Item = Result<Vec<CommitSummary>>> + '_> {
         let spec = self.resolve_spec_tips(spec)?;
-        let batch_size = chunk_size.unwrap_or_else(|| self.memory_profile().revwalk_chunk_size());
+        let batch_size = chunk_size.unwrap_or_else(|| {
+            crate::cache::GitMemoryBudget::for_profile(self.memory_profile()).revwalk_chunk_size
+        });
         crate::revwalk::stream_commit_chunks_with_spec(&self.repo, spec, batch_size, cancel)
     }
 
@@ -1311,10 +1318,11 @@ impl GitEngine {
         self.cache.purge_worktree();
         let generation = self.invalidator.purge_caches(&mut self.repo)?;
         let profile = self.memory_profile();
+        let budget = crate::cache::GitMemoryBudget::for_profile(profile);
         configure_repo_caches(
             &mut self.repo,
-            profile.object_cache_bytes(),
-            profile.delta_pack_cache_bytes(),
+            budget.object_cache_bytes,
+            budget.delta_pack_cache_bytes,
         );
         // Unconditionally invalidate pooled worker repos whenever `self.repo` is reloaded so
         // recycled handles never carry stale refs, config, index, or shallow-boundary state, and

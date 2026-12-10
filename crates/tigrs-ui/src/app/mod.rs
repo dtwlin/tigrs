@@ -1887,7 +1887,9 @@ pub fn run_app_with_state(
             if now >= deadline {
                 app.pending_speculative_prefetch = None;
                 let render_key = app.current_diff_render_key();
-                let radius = app.options.memory_profile.prefetch_window_radius();
+                let radius =
+                    crate::options::UiMemoryBudget::for_profile(app.options.memory_profile)
+                        .prefetch_window_radius;
                 let mut prefetch_oids = Vec::with_capacity(radius * 2 + 1);
                 {
                     let mut doc_cache = app.diff_document_cache.borrow_mut();
@@ -2006,7 +2008,9 @@ pub fn run_app_with_state(
             },
 
             recv(eff_commit_rx) -> msg => if let Ok(batch) = msg {
-                let absorb_limit = app.options.memory_profile.revwalk_absorb_batches();
+                let absorb_limit =
+                    crate::options::UiMemoryBudget::for_profile(app.options.memory_profile)
+                        .revwalk_absorb_batches;
                 if let Some(ref mut main) = app.views.main_view {
                     main.append_commits(batch);
                     // Absorb up to a bounded number of batches per tick,

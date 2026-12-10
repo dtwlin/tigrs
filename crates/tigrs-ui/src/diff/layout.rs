@@ -1403,12 +1403,12 @@ pub fn build_diff_document_cancellable_with_state(
     // --- 3. Per-File Diff Generation ---
     let is_global_expanded =
         opts.diff_context > 3 || opts.is_full_context() || !hunk_extra_context.is_empty();
+    let highlight_limit = crate::options::UiMemoryBudget::for_profile(opts.memory_profile)
+        .max_diff_highlight_total_lines;
     let mut remaining_highlight_budget = if is_global_expanded && diff.files.len() <= 2 {
-        opts.memory_profile
-            .max_diff_highlight_total_lines()
-            .max(4_000)
+        highlight_limit.max(4_000)
     } else {
-        opts.memory_profile.max_diff_highlight_total_lines()
+        highlight_limit
     };
     let mut remaining_word_diff_budget = crate::highlight::MAX_DIFF_WORD_DIFF_TOTAL_LINES;
     let mut remaining_full_context_budget = if diff.files.len() > 2 {

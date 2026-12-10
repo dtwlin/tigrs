@@ -197,6 +197,91 @@ impl Default for GitLruCache {
     }
 }
 
+/// Git engine and LRU cache sizing derived from [`MemoryProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct GitMemoryBudget {
+    /// Foreground `gix` decoded-object cache limit in bytes.
+    pub object_cache_bytes: usize,
+    /// Foreground `gix` pack delta-base cache limit in bytes.
+    pub delta_pack_cache_bytes: usize,
+    /// Per-worker pooled `gix` decoded-object cache limit in bytes.
+    pub worker_object_cache_bytes: usize,
+    /// Per-worker pooled `gix` pack delta-base cache limit in bytes.
+    pub worker_delta_pack_cache_bytes: usize,
+    /// Entry capacity for `GitLruCache` commit diffs.
+    pub diff_cache_capacity: usize,
+    /// Byte budget for `GitLruCache` commit diffs.
+    pub diff_cache_byte_budget: usize,
+    /// Entry capacity for `GitLruCache` tree listings.
+    pub tree_cache_capacity: usize,
+    /// Byte budget for `GitLruCache` tree listings.
+    pub tree_cache_byte_budget: usize,
+    /// Entry capacity for `GitLruCache` decoded blobs and raw lines.
+    pub blob_cache_capacity: usize,
+    /// Byte budget for `GitLruCache` decoded blobs and raw lines.
+    pub blob_cache_byte_budget: usize,
+    /// Entry capacity for `GitLruCache` blame results (`0` disables caching in `lean`).
+    pub blame_cache_capacity: usize,
+    /// Byte budget for `GitLruCache` blame results.
+    pub blame_cache_byte_budget: usize,
+    /// Batch size for streaming commit history revwalk chunks.
+    pub revwalk_chunk_size: usize,
+}
+
+impl GitMemoryBudget {
+    /// Resolves Git-layer cache capacities and byte budgets for `profile`.
+    #[must_use]
+    pub(crate) const fn for_profile(profile: MemoryProfile) -> Self {
+        match profile {
+            MemoryProfile::Lean => Self {
+                object_cache_bytes: 64 * 1024 * 1024,
+                delta_pack_cache_bytes: 32 * 1024 * 1024,
+                worker_object_cache_bytes: 16 * 1024 * 1024,
+                worker_delta_pack_cache_bytes: 16 * 1024 * 1024,
+                diff_cache_capacity: 64,
+                diff_cache_byte_budget: 32 * 1024 * 1024,
+                tree_cache_capacity: 64,
+                tree_cache_byte_budget: 16 * 1024 * 1024,
+                blob_cache_capacity: 32,
+                blob_cache_byte_budget: 64 * 1024 * 1024,
+                blame_cache_capacity: 0,
+                blame_cache_byte_budget: 0,
+                revwalk_chunk_size: 250,
+            },
+            MemoryProfile::Balanced => Self {
+                object_cache_bytes: 256 * 1024 * 1024,
+                delta_pack_cache_bytes: 256 * 1024 * 1024,
+                worker_object_cache_bytes: 64 * 1024 * 1024,
+                worker_delta_pack_cache_bytes: 64 * 1024 * 1024,
+                diff_cache_capacity: 512,
+                diff_cache_byte_budget: 128 * 1024 * 1024,
+                tree_cache_capacity: 512,
+                tree_cache_byte_budget: 64 * 1024 * 1024,
+                blob_cache_capacity: 256,
+                blob_cache_byte_budget: 128 * 1024 * 1024,
+                blame_cache_capacity: 32,
+                blame_cache_byte_budget: 64 * 1024 * 1024,
+                revwalk_chunk_size: 512,
+            },
+            MemoryProfile::Greedy => Self {
+                object_cache_bytes: 1024 * 1024 * 1024,
+                delta_pack_cache_bytes: 1024 * 1024 * 1024,
+                worker_object_cache_bytes: 128 * 1024 * 1024,
+                worker_delta_pack_cache_bytes: 128 * 1024 * 1024,
+                diff_cache_capacity: 2048,
+                diff_cache_byte_budget: 512 * 1024 * 1024,
+                tree_cache_capacity: 2048,
+                tree_cache_byte_budget: 128 * 1024 * 1024,
+                blob_cache_capacity: 512,
+                blob_cache_byte_budget: 256 * 1024 * 1024,
+                blame_cache_capacity: 128,
+                blame_cache_byte_budget: 256 * 1024 * 1024,
+                revwalk_chunk_size: 512,
+            },
+        }
+    }
+}
+
 impl GitLruCache {
     /// Creates a new `GitLruCache` initialized with baseline capacities (`DEFAULT_*_CACHE_CAPACITY`).
     #[must_use]
@@ -207,52 +292,49 @@ impl GitLruCache {
     /// Creates a new `GitLruCache` sized according to `profile`.
     #[must_use]
     pub fn with_profile(profile: MemoryProfile) -> Self {
+        let budget = GitMemoryBudget::for_profile(profile);
         Self {
             diffs: Mutex::new(ByteBudgetedLru::new(
-                profile.diff_cache_capacity(),
-                profile.diff_cache_byte_budget(),
+                budget.diff_cache_capacity,
+                budget.diff_cache_byte_budget,
             )),
             trees: Mutex::new(ByteBudgetedLru::new(
-                profile.tree_cache_capacity(),
-                profile.tree_cache_byte_budget(),
+                budget.tree_cache_capacity,
+                budget.tree_cache_byte_budget,
             )),
             blobs: Mutex::new(ByteBudgetedLru::new(
-                profile.blob_cache_capacity(),
-                profile.blob_cache_byte_budget(),
+                budget.blob_cache_capacity,
+                budget.blob_cache_byte_budget,
             )),
             raw_blob_lines: Mutex::new(ByteBudgetedLru::new(
-                profile.blob_cache_capacity(),
-                profile.blob_cache_byte_budget(),
+                budget.blob_cache_capacity,
+                budget.blob_cache_byte_budget,
             )),
             blames: Mutex::new(ByteBudgetedLru::new(
-                profile.blame_cache_capacity(),
-                profile.blame_cache_byte_budget(),
+                budget.blame_cache_capacity,
+                budget.blame_cache_byte_budget,
             )),
         }
     }
 
     /// Reconfigures capacities and byte budgets in-place for a new [`MemoryProfile`].
     pub fn reconfigure(&self, profile: MemoryProfile) {
-        self.diffs.lock().reconfigure(
-            profile.diff_cache_capacity(),
-            profile.diff_cache_byte_budget(),
-        );
-        self.trees.lock().reconfigure(
-            profile.tree_cache_capacity(),
-            profile.tree_cache_byte_budget(),
-        );
-        self.blobs.lock().reconfigure(
-            profile.blob_cache_capacity(),
-            profile.blob_cache_byte_budget(),
-        );
-        self.raw_blob_lines.lock().reconfigure(
-            profile.blob_cache_capacity(),
-            profile.blob_cache_byte_budget(),
-        );
-        self.blames.lock().reconfigure(
-            profile.blame_cache_capacity(),
-            profile.blame_cache_byte_budget(),
-        );
+        let budget = GitMemoryBudget::for_profile(profile);
+        self.diffs
+            .lock()
+            .reconfigure(budget.diff_cache_capacity, budget.diff_cache_byte_budget);
+        self.trees
+            .lock()
+            .reconfigure(budget.tree_cache_capacity, budget.tree_cache_byte_budget);
+        self.blobs
+            .lock()
+            .reconfigure(budget.blob_cache_capacity, budget.blob_cache_byte_budget);
+        self.raw_blob_lines
+            .lock()
+            .reconfigure(budget.blob_cache_capacity, budget.blob_cache_byte_budget);
+        self.blames
+            .lock()
+            .reconfigure(budget.blame_cache_capacity, budget.blame_cache_byte_budget);
     }
 
     /// Retrieves a cached `CommitDiff` if available.
@@ -354,7 +436,7 @@ mod tests {
     #[test]
     fn test_cache_evicts_least_recently_used_entry() {
         let cache = GitLruCache::new();
-        let cap = MemoryProfile::Lean.blob_cache_capacity();
+        let cap = GitMemoryBudget::for_profile(MemoryProfile::Lean).blob_cache_capacity;
 
         for i in 0..cap {
             cache.insert_blob(oid(u8::try_from(i).unwrap()), blob("x"));

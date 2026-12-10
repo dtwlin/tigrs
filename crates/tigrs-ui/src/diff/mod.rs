@@ -178,26 +178,29 @@ impl DiffDocumentCache {
         Self {
             lru: CLruCache::new(cap),
             used_bytes: 0,
-            max_bytes: MemoryProfile::Greedy.diff_document_cache_byte_budget(),
+            max_bytes: crate::options::UiMemoryBudget::for_profile(MemoryProfile::Greedy)
+                .diff_document_cache_byte_budget,
         }
     }
 
     /// Creates a new [`DiffDocumentCache`] sized according to `profile`.
     #[must_use]
     pub fn with_profile(profile: MemoryProfile) -> Self {
-        let cap = NonZeroUsize::new(profile.diff_document_cache_capacity().max(1))
+        let budget = crate::options::UiMemoryBudget::for_profile(profile);
+        let cap = NonZeroUsize::new(budget.diff_document_cache_capacity.max(1))
             .expect("non-zero capacity");
         Self {
             lru: CLruCache::new(cap),
             used_bytes: 0,
-            max_bytes: profile.diff_document_cache_byte_budget(),
+            max_bytes: budget.diff_document_cache_byte_budget,
         }
     }
 
     /// Reconfigures the capacity and byte budget for a new [`MemoryProfile`].
     pub fn reconfigure(&mut self, profile: MemoryProfile) {
-        let cap = profile.diff_document_cache_capacity().max(1);
-        self.max_bytes = profile.diff_document_cache_byte_budget();
+        let budget = crate::options::UiMemoryBudget::for_profile(profile);
+        let cap = budget.diff_document_cache_capacity.max(1);
+        self.max_bytes = budget.diff_document_cache_byte_budget;
         while !self.lru.is_empty() && (self.lru.len() > cap || self.used_bytes > self.max_bytes) {
             if let Some((_, (_, _, evicted_bytes))) = self.lru.pop_back() {
                 self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);

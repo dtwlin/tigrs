@@ -621,7 +621,6 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
     // The walker cannot draw on the terminal, so any failure is recorded here and
     // reported after the TUI has been torn down.
     let walk_error = Arc::new(Mutex::new(None::<String>));
-    let chunk_size = config.performance.memory_profile.revwalk_chunk_size();
 
     let engine_worker = engine.clone();
     let worker_error = Arc::clone(&walk_error);
@@ -632,8 +631,7 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
             }
         };
 
-        let stream = match engine_worker.stream_commits_spec(spec, Some(chunk_size), token.clone())
-        {
+        let stream = match engine_worker.stream_commits_spec(spec, None, token.clone()) {
             Ok(stream) => stream,
             Err(err) => {
                 record(err);

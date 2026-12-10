@@ -198,6 +198,52 @@ impl Default for ViewOptions {
     }
 }
 
+/// UI-layer cache, syntax highlighting, revwalk absorption, and prefetch budgets
+/// derived from [`MemoryProfile`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct UiMemoryBudget {
+    /// Entry capacity for `DiffDocumentCache`.
+    pub diff_document_cache_capacity: usize,
+    /// Byte budget for `DiffDocumentCache`.
+    pub diff_document_cache_byte_budget: usize,
+    /// Maximum cumulative syntax-highlighted lines across a single `CommitDiff`.
+    pub max_diff_highlight_total_lines: usize,
+    /// Maximum extra revwalk batches absorbed per UI tick when no input is pending.
+    pub revwalk_absorb_batches: usize,
+    /// Speculative diff prefetch radius (`±N` commits around the cursor).
+    pub prefetch_window_radius: usize,
+}
+
+impl UiMemoryBudget {
+    /// Resolves UI-layer budgets for `profile`.
+    #[must_use]
+    pub(crate) const fn for_profile(profile: MemoryProfile) -> Self {
+        match profile {
+            MemoryProfile::Lean => Self {
+                diff_document_cache_capacity: 32,
+                diff_document_cache_byte_budget: 64 * 1024 * 1024,
+                max_diff_highlight_total_lines: 2_500,
+                revwalk_absorb_batches: 2,
+                prefetch_window_radius: 1,
+            },
+            MemoryProfile::Balanced => Self {
+                diff_document_cache_capacity: 256,
+                diff_document_cache_byte_budget: 128 * 1024 * 1024,
+                max_diff_highlight_total_lines: 2_500,
+                revwalk_absorb_batches: 16,
+                prefetch_window_radius: 8,
+            },
+            MemoryProfile::Greedy => Self {
+                diff_document_cache_capacity: 1024,
+                diff_document_cache_byte_budget: 512 * 1024 * 1024,
+                max_diff_highlight_total_lines: 2_500,
+                revwalk_absorb_batches: 32,
+                prefetch_window_radius: 16,
+            },
+        }
+    }
+}
+
 /// Sentinel value indicating full-file context expansion.
 pub const DIFF_CONTEXT_FULL: usize = usize::MAX;
 

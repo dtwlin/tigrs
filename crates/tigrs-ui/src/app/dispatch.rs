@@ -648,7 +648,8 @@ pub fn schedule_speculative_diff_prefetch_if_idle(app: &mut AppState) {
         return;
     }
     if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-        let radius = app.options.memory_profile.prefetch_window_radius();
+        let radius = crate::options::UiMemoryBudget::for_profile(app.options.memory_profile)
+            .prefetch_window_radius;
         if radius == 0 {
             app.pending_speculative_prefetch = None;
             return;
