@@ -728,6 +728,7 @@ pub fn compute_commit_diff_cancellable(
             gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
         )
     } else {
+        crate::path_security::verify_git_index_and_shared_indexes_nonblocking(repo.git_dir())?;
         let index = repo
             .index_or_empty()
             .map_err(|e| TigError::Git(format!("Failed to read index: {e}")))?;

@@ -265,6 +265,7 @@ impl<'repo> DriverResolver<'repo> {
             let id = repo.attributes_only(&empty_index, Source::IdMapping).ok();
             (wt, id)
         } else {
+            crate::path_security::verify_git_index_and_shared_indexes_nonblocking(repo.git_dir())?;
             let id = repo
                 .index_or_empty()
                 .ok()

@@ -170,6 +170,11 @@ pub fn read_reflog(
     }
 
     crate::path_security::verify_git_refs_and_logs_nonblocking(repo.git_dir(), repo.common_dir())?;
+    crate::path_security::verify_single_ref_spec_nonblocking(
+        repo.git_dir(),
+        repo.common_dir(),
+        ref_name,
+    )?;
 
     // Tier 1: read reflog records directly via `gix` on `files`-backend repos,
     // preserving exact recorded `old_id`, committer identity, and reflog timestamp.

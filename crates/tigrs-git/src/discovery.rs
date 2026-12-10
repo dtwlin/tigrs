@@ -64,6 +64,7 @@ fn guard_related_repository(
             .config_overrides([
                 "core.useReplaceRefs=false",
                 "gitoxide.objects.allocLimit=134217728",
+                "index.threads=1",
             ]),
     ))
 }
@@ -83,19 +84,22 @@ fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> 
         .config_overrides([
             "core.useReplaceRefs=false",
             "gitoxide.objects.allocLimit=134217728",
+            "index.threads=1",
         ])
         .configure_related_repository(guard_related_repository)
 }
 
 /// Returns isolated, hardened `gix` open options that ignore global/system config,
 /// reject all non-API security-sensitive configuration sources, disable `refs/replace/*`,
-/// bound `gix` object/index/pack allocations to 128 MiB, and guard related repository opens.
+/// bound `gix` object/index/pack allocations to 128 MiB, pin `index.threads=1` to eliminate
+/// `IEOT` multi-threaded parser differentials, and guard related repository opens.
 pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
     gix::open::Options::isolated()
         .filter_config_section(allow_only_api_config_source)
         .config_overrides([
             "core.useReplaceRefs=false",
             "gitoxide.objects.allocLimit=134217728",
+            "index.threads=1",
         ])
         .configure_related_repository(guard_related_repository)
 }

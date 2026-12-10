@@ -608,6 +608,11 @@ impl GitEngine {
             &self.info.git_dir,
             &self.info.common_dir,
         )?;
+        crate::path_security::verify_single_ref_spec_nonblocking(
+            &self.info.git_dir,
+            &self.info.common_dir,
+            rev,
+        )?;
         if self.info.is_reftable {
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
             crate::reftable::resolve_rev_via_cli(dir, rev)
@@ -700,10 +705,13 @@ impl GitEngine {
         items: &[crate::status::StatusItem],
         cancel: &CancellationToken,
     ) -> Result<crate::diff::CommitDiff> {
-        if section != crate::status::StatusSection::Untracked
-            && let Ok(idx) = self.repo.open_index()
-        {
-            crate::path_security::verify_index_file_entries_nonblocking(self.work_dir(), &idx)?;
+        if section != crate::status::StatusSection::Untracked {
+            crate::path_security::verify_git_index_and_shared_indexes_nonblocking(
+                self.repo.git_dir(),
+            )?;
+            if let Ok(idx) = self.repo.open_index() {
+                crate::path_security::verify_index_file_entries_nonblocking(self.work_dir(), &idx)?;
+            }
         }
         let mut diff = crate::status::compute_status_section_diff_cancellable(
             self.work_dir(),

@@ -182,6 +182,7 @@ where
     let clean_path = clean_rel.as_str().to_string();
     let bpath = clean_path.as_bytes().as_bstr();
 
+    crate::path_security::verify_git_index_and_shared_indexes_nonblocking(repo.git_dir())?;
     let cache = repo
         .commit_graph_if_enabled()
         .map_err(|e| TigError::Git(format!("gix blame commit-graph failed: {e}")))?;
