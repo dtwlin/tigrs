@@ -769,40 +769,56 @@ fn test_backtick_macro_interpolation_blocks_command_substitution() {
         ..Default::default()
     };
 
-    let templates_and_expected = [
-        // 1. Unquoted backtick + inner Unquoted
+    // Legacy backticks, double-quoted `${...}`, ANSI-C `$'...'`, comments, and `case` inside `$(...)`
+    // MUST fail closed during macro expansion so two-pass/exotic shell grammar cannot bypass quoting.
+    let rejected_templates = [
+        "x=`printf '%s' %(branch)`; printf '%s' \"$x\"",
+        "x=`printf '%s' 'pre:%(branch):post'`; printf '%s' \"$x\"",
+        "x=`printf '%s' \"pre:%(branch):post\"`; printf '%s' \"$x\"",
+        "x=\"`printf '%s' %(branch)`\"; printf '%s' \"$x\"",
+        "x=\"`printf '%s' 'pre:%(branch):post'`\"; printf '%s' \"$x\"",
+        "x=\"`printf '%s' \\\"pre:%(branch):post\\\"`\"; printf '%s' \"$x\"",
+        "echo `echo foo\\%(branch)`",
+        "echo `echo \\\\' %(branch) \\\\'`",
+        "echo `echo 'foo\\' %(branch) 'end'`",
+        "printf '%s' \"${X:-%(branch)}\"",
+        "printf '%s' $'a\\' %(branch) \\''",
+        "# comment %(branch)",
+        "echo \"$(case a in a) printf '%s' \"%(branch)\";; esac)\"",
+    ];
+
+    for tpl in rejected_templates {
+        assert!(
+            ctx.expand(tpl, |_| None).is_err(),
+            "hostile shell context template must fail closed: {tpl}"
+        );
+    }
+
+    // Modern `$(...)` command substitutions and stale-`$` sequences must expand safely and pass sh -c.
+    let safe_templates = [
         (
-            "x=`printf '%s' %(branch)`; printf '%s' \"$x\"",
+            "x=$(printf '%s' %(branch)); printf '%s' \"$x\"",
             evil_branch.clone(),
         ),
-        // 2. Unquoted backtick + inner SingleQuoted
         (
-            "x=`printf '%s' 'pre:%(branch):post'`; printf '%s' \"$x\"",
+            "x=$(printf '%s' 'pre:%(branch):post'); printf '%s' \"$x\"",
             format!("pre:{evil_branch}:post"),
         ),
-        // 3. Unquoted backtick + inner DoubleQuoted
         (
-            "x=`printf '%s' \"pre:%(branch):post\"`; printf '%s' \"$x\"",
+            "x=$(printf '%s' \"pre:%(branch):post\"); printf '%s' \"$x\"",
             format!("pre:{evil_branch}:post"),
         ),
-        // 4. DoubleQuoted backtick + inner Unquoted
         (
-            "x=\"`printf '%s' %(branch)`\"; printf '%s' \"$x\"",
+            "x=\"$(printf '%s' \"%(branch)\")\"; printf '%s' \"$x\"",
             evil_branch.clone(),
         ),
-        // 5. DoubleQuoted backtick + inner SingleQuoted
         (
-            "x=\"`printf '%s' 'pre:%(branch):post'`\"; printf '%s' \"$x\"",
-            format!("pre:{evil_branch}:post"),
-        ),
-        // 6. DoubleQuoted backtick + inner DoubleQuoted
-        (
-            "x=\"`printf '%s' \\\"pre:%(branch):post\\\"`\"; printf '%s' \"$x\"",
-            format!("pre:{evil_branch}:post"),
+            "printf '%s' \"$%(branch)(%(branch))\"",
+            format!("${evil_branch}({evil_branch})"),
         ),
     ];
 
-    for (tpl, expected) in templates_and_expected {
+    for (tpl, expected) in safe_templates {
         let cmd = ctx.expand(tpl, |_| None).unwrap();
         assert!(
             tigrs_core::quote::verify_shell_safety(&cmd).is_ok(),
@@ -812,7 +828,7 @@ fn test_backtick_macro_interpolation_blocks_command_substitution() {
         assert!(out.status.success(), "sh failed for {tpl}: {cmd}");
         assert!(
             !marker.exists(),
-            "backtick command substitution executed payload for template {tpl}"
+            "command substitution executed payload for template {tpl}"
         );
         assert_eq!(
             String::from_utf8_lossy(&out.stdout),

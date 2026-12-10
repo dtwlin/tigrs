@@ -25,7 +25,6 @@ thiserror.workspace = true
 unicode-width.workspace = true
 rayon.workspace = true
 crossbeam-channel.workspace = true
-shlex.workspace = true
 memchr.workspace = true
 indexmap = { workspace = true, features = ["serde"] }
 itoa.workspace = true

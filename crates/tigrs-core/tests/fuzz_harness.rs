@@ -55,9 +55,10 @@ impl SimpleRng {
         let len = self.next_range(0, max_len);
         let mut s = String::with_capacity(len);
         let candidates = [
-            'a', 'b', 'c', '1', '2', ' ', '-', '_', '/', '.', '\\', '\'', '"', '`', '$', ';', '&',
-            '|', '<', '>', '(', ')', '\n', '\r', '\t', '\x1b', '[', ']', 'm', '0', '7', ';', '?',
-            '\0',
+            'a', 'b', 'c', '1', '2', ' ', '-', '_', '/', '.', '\\', '\'', '"', '`', '$', '%', '#',
+            '{', '}', ';', '&', '|', '<', '>', '(', ')', '\n', '\r', '\t', '\x1b', '[', ']', 'm',
+            '0', '7', '?', 'P', '^', 'X', '\0', '\x7f', '\u{009b}', '\u{202e}', '\u{2066}', '─',
+            '©',
         ];
         for _ in 0..len {
             let idx = (self.next_u64() as usize) % candidates.len();
@@ -84,13 +85,31 @@ fn test_fuzz_shell_quoting_and_safety_invariant() {
             "shell_quote output failed verify_shell_safety: raw={raw:?}, quoted={quoted:?}"
         );
 
-        // Invariant 3: MacroContext::expand never panics on arbitrary templates
+        // Invariant 3: MacroContext::expand never panics on arbitrary templates, and
+        // structured valid templates expanded with arbitrary payloads ALWAYS pass verify_shell_safety.
         let ctx = MacroContext {
             commit: Some(raw.clone()),
-            branch: Some(quoted),
+            branch: Some(raw.clone()),
+            file: Some(raw.clone()),
             ..Default::default()
         };
         let _ = ctx.expand(&raw, |_| Some(raw.clone()));
+        for tmpl in [
+            "echo %(branch)",
+            "echo \"%(branch)\"",
+            "echo '%(branch)'",
+            "echo \"$%(branch)(%(file))\"",
+            "echo $(printf '%s' \"%(branch)\")",
+            "echo $(printf '%s' '%(commit)')",
+        ] {
+            let expanded = ctx
+                .expand(tmpl, |_| None)
+                .unwrap_or_else(|e| panic!("expand failed for `{tmpl}` with raw={raw:?}: {e}"));
+            assert!(
+                verify_shell_safety(&expanded).is_ok(),
+                "expanded `{tmpl}` failed verify_shell_safety: raw={raw:?}, expanded={expanded:?}"
+            );
+        }
     }
 }
 

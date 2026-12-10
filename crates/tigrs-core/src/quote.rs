@@ -9,618 +9,755 @@
 
 use crate::error::{Result, TigError};
 
-/// Tracks the inner subshell quoting state inside a backtick command substitution (`` `...` ``).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum InnerQuote {
-    /// Outside any inner quotes within the backtick subshell.
-    #[default]
-    Unquoted,
-    /// Inside single quotes `'...'` within the backtick subshell.
-    SingleQuoted,
-    /// Inside double quotes `"..."` within the backtick subshell.
-    DoubleQuoted,
-}
+/// Maximum supported nesting depth for `$(...)`, `${...}`, `( ... )`, and nested backticks.
+const MAX_LEXER_DEPTH: usize = 64;
 
-impl InnerQuote {
-    const fn toggle_single(self) -> Self {
-        match self {
-            Self::Unquoted => Self::SingleQuoted,
-            Self::SingleQuoted => Self::Unquoted,
-            Self::DoubleQuoted => Self::DoubleQuoted,
-        }
-    }
-
-    const fn toggle_double(self) -> Self {
-        match self {
-            Self::Unquoted => Self::DoubleQuoted,
-            Self::DoubleQuoted => Self::Unquoted,
-            Self::SingleQuoted => Self::SingleQuoted,
-        }
-    }
-}
-
-/// Tracks the POSIX shell quoting state at a given position in a command template.
+/// Safe quoting contexts where a `%(...)` macro value can be interpolated without ambiguity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum QuoteState {
-    /// Outside any quotes.
+pub(crate) enum MacroQuoteContext {
+    /// Outside any quotes and not immediately following an unescaped `$`.
     Unquoted,
-    /// Outside any quotes, immediately after an unescaped `$`.
-    UnquotedDollar,
+    /// Outside any quotes, immediately following an unescaped `$`.
+    UnquotedAfterDollar,
     /// Inside single quotes `'...'`.
     SingleQuoted,
     /// Inside double quotes `"..."`.
     DoubleQuoted,
-    /// Inside double quotes `"..."`, immediately after an unescaped `$`.
-    DoubleQuotedDollar,
-    /// Inside a `$(...)` command substitution (either unquoted or inside double quotes),
-    /// where POSIX shell resets the quoting context independently of any outer `"..."`.
-    CommandSub {
-        /// Whether the outermost `$(...)` was opened inside `"..."`.
-        outer_double_quoted: bool,
-        /// Current parenthesis nesting depth (`>= 1`).
-        depth: u32,
-        /// Bitmask stack of enclosing `InnerQuote` states (`1` = `DoubleQuoted`, `0` = `Unquoted`)
-        /// for each nested `(` / `$(` level so closing `)` restores the exact enclosing quote state.
-        parent_double_mask: u64,
-        /// Inner quote state if the cursor is currently inside a backtick `` `...` `` within the subshell.
-        in_backtick: Option<InnerQuote>,
-        /// Active quote state inside the current `$(...)` subshell level (outside any backtick).
-        inner: InnerQuote,
-        /// Whether the immediately preceding character inside the subshell was an unescaped `$`.
-        inner_dollar: bool,
-    },
-    /// Inside unquoted backtick command substitution `` `...` `` with inner subshell quote state.
-    Backtick(InnerQuote),
-    /// Inside backtick command substitution within double quotes `` "`...`" `` with inner subshell quote state.
-    DoubleQuotedBacktick(InnerQuote),
 }
 
-/// Output emitted by a single transition of [`ShellLexer`].
-enum LexOutput {
-    /// No output yet (pending backslash escape or `$` lookahead).
-    Deferred,
-    /// Single outer-level character.
-    Outer(char),
-    /// Two outer-level characters (e.g. flushed `$` + char, or `\` + escaped char).
-    OuterTwo(char, char),
-    /// Entered a top-level `$(...)` command substitution.
-    SubshellStart,
-    /// Ordinary character inside a top-level `$(...)` subshell.
-    SubshellChar(char),
-    /// Backslash-escaped character inside a top-level `$(...)` subshell.
-    SubshellEscaped(char),
-    /// Closed a top-level `$(...)` command substitution.
-    SubshellEnd,
-    /// Entered a top-level `` `...` `` backtick substitution.
-    BacktickStart,
-    /// Flushed a pending `$` to outer output and entered a top-level `` `...` `` substitution.
-    DollarThenBacktickStart,
-    /// Ordinary character inside a top-level backtick substitution.
-    BacktickChar(char),
-    /// Escaped character inside an unquoted backtick substitution.
-    BacktickUnquotedEscaped(char),
-    /// Escaped character inside a double-quoted backtick substitution.
-    BacktickDoubleQuotedEscaped(char),
-    /// Closed a top-level backtick substitution.
-    BacktickEnd { double_quoted: bool },
-    /// Unescaped `"` encountered inside a double-quoted backtick substitution.
-    UnescapedDoubleQuoteInBacktick,
-}
-
-/// Single-pass POSIX shell lexer shared by macro template expansion and [`verify_shell_safety`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShellLexer {
-    state: QuoteState,
+enum FrameKind {
+    /// Top-level command string.
+    Root,
+    /// `$(...)` command substitution.
+    CommandSub {
+        /// Number of open unquoted `(` subshells/groups inside this `$(...)`.
+        paren_depth: usize,
+        /// Number of open `case ... esac` blocks inside this `$(...)`.
+        case_depth: usize,
+    },
+    /// `${...}` parameter expansion.
+    ParamExpansion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameQuote {
+    Unquoted {
+        /// Whether the next `#` begins a shell comment (start of command/word).
+        word_start: bool,
+        /// Whether the next unquoted word is in command position (can introduce `case`).
+        cmd_pos: bool,
+        /// Immediately after an unescaped `$`.
+        dollar: bool,
+    },
+    SingleQuoted,
+    AnsiCQuoted,
+    DoubleQuoted {
+        /// Immediately after an unescaped `$` inside `"..."`.
+        dollar: bool,
+        /// Immediately after a literal `'` inside `"..."` (detects `"'$(` or double-quoted `'` + backtick).
+        prev_single_quote: bool,
+    },
+    Backtick {
+        /// Whether this backtick substitution was opened inside `"..."`.
+        double_quoted: bool,
+    },
+    Comment,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LexFrame {
+    kind: FrameKind,
+    quote: FrameQuote,
     escaped: bool,
+    /// Small buffer for tracking unquoted ASCII keywords (`case`, `esac`, `then`, `do`, `else`, `elif`, `{`, `!`, `time`).
+    word_buf: [u8; 5],
+    word_len: usize,
+    word_overflow: bool,
+    word_started_at_cmd_pos: bool,
+}
+
+impl LexFrame {
+    const fn new(kind: FrameKind) -> Self {
+        Self {
+            kind,
+            quote: FrameQuote::Unquoted {
+                word_start: true,
+                cmd_pos: true,
+                dollar: false,
+            },
+            escaped: false,
+            word_buf: [0; 5],
+            word_len: 0,
+            word_overflow: false,
+            word_started_at_cmd_pos: true,
+        }
+    }
+
+    fn push_word_char(&mut self, ch: char, cmd_pos: bool) {
+        if self.word_len == 0 && !self.word_overflow {
+            self.word_started_at_cmd_pos = cmd_pos;
+        }
+        if ch.is_ascii() && self.word_len < self.word_buf.len() {
+            self.word_buf[self.word_len] = ch as u8;
+            self.word_len += 1;
+        } else {
+            self.word_overflow = true;
+        }
+    }
+
+    fn mark_non_keyword_word(&mut self, cmd_pos: bool) {
+        if self.word_len == 0 && !self.word_overflow {
+            self.word_started_at_cmd_pos = cmd_pos;
+        }
+        self.word_overflow = true;
+    }
+
+    fn finish_word(&mut self, delimiter: char) -> bool {
+        let had_word = self.word_len > 0 || self.word_overflow;
+        let word = if !self.word_overflow && self.word_len > 0 {
+            Some(&self.word_buf[..self.word_len])
+        } else {
+            None
+        };
+
+        if let FrameKind::CommandSub { case_depth, .. } = &mut self.kind {
+            if word == Some(b"case")
+                && self.word_started_at_cmd_pos
+                && matches!(delimiter, ' ' | '\t' | '\n')
+            {
+                *case_depth = case_depth.saturating_add(1);
+            } else if word == Some(b"esac") && *case_depth > 0 {
+                *case_depth -= 1;
+            }
+        }
+
+        let in_case =
+            matches!(self.kind, FrameKind::CommandSub { case_depth, .. } if case_depth > 0);
+        let next_cmd_pos = match delimiter {
+            ';' | '&' | '|' | '\n' | '(' => true,
+            ')' => in_case,
+            ' ' | '\t' => {
+                if !had_word {
+                    match self.quote {
+                        FrameQuote::Unquoted { cmd_pos, .. } => cmd_pos,
+                        _ => false,
+                    }
+                } else if self.word_started_at_cmd_pos {
+                    matches!(
+                        word,
+                        Some(b"then" | b"do" | b"else" | b"elif" | b"{" | b"!" | b"time")
+                    )
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        };
+
+        self.word_len = 0;
+        self.word_overflow = false;
+        self.word_started_at_cmd_pos = next_cmd_pos;
+        next_cmd_pos
+    }
+}
+
+/// Single-pass stack-based POSIX shell lexer shared by macro template expansion
+/// and [`verify_shell_safety`].
+#[derive(Clone, Debug)]
+pub(crate) struct ShellLexer {
+    frames: Vec<LexFrame>,
+    /// Active POSIX-unescaped buffer for the currently open backtick substitution (if any).
+    active_backtick: Option<String>,
+    /// Completed backtick subshells extracted during scanning, for recursive verification.
+    completed_backticks: Vec<(String, bool)>,
+    depth_exceeded: bool,
+    unescaped_dq_in_backtick: bool,
+    unsafe_dq_subshell: bool,
 }
 
 impl ShellLexer {
     #[must_use]
-    pub(crate) const fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
-            state: QuoteState::Unquoted,
-            escaped: false,
+            frames: vec![LexFrame::new(FrameKind::Root)],
+            active_backtick: None,
+            completed_backticks: Vec::new(),
+            depth_exceeded: false,
+            unescaped_dq_in_backtick: false,
+            unsafe_dq_subshell: false,
         }
     }
 
-    #[must_use]
-    pub(crate) const fn state(&self) -> QuoteState {
-        self.state
+    fn top(&self) -> &LexFrame {
+        self.frames
+            .last()
+            .expect("ShellLexer always maintains at least the Root frame")
     }
 
-    /// Advances the lexer across a template substring prefix prior to macro interpolation.
+    fn top_mut(&mut self) -> &mut LexFrame {
+        self.frames
+            .last_mut()
+            .expect("ShellLexer always maintains at least the Root frame")
+    }
+
+    /// Advances the lexer across a literal template slice before macro interpolation.
     pub(crate) fn advance(&mut self, s: &str) {
-        self.escaped = false;
+        self.top_mut().escaped = false;
         for ch in s.chars() {
-            let _ = self.step(ch);
+            self.step(ch);
         }
-        // Any trailing odd backslash before an interpolated macro is neutralized by
-        // `append_quoted_in_context`, leaving escape state clean for the next slice.
-        self.escaped = false;
     }
 
-    fn step(&mut self, ch: char) -> LexOutput {
-        if self.escaped {
-            self.escaped = false;
-            return match self.state {
-                QuoteState::Unquoted | QuoteState::DoubleQuoted => LexOutput::OuterTwo('\\', ch),
-                QuoteState::UnquotedDollar => {
-                    self.state = QuoteState::Unquoted;
-                    LexOutput::OuterTwo('\\', ch)
-                }
-                QuoteState::DoubleQuotedDollar => {
-                    self.state = QuoteState::DoubleQuoted;
-                    LexOutput::OuterTwo('\\', ch)
-                }
-                QuoteState::CommandSub {
-                    outer_double_quoted,
-                    depth,
-                    parent_double_mask,
-                    in_backtick,
-                    inner,
-                    ..
-                } => {
-                    let next_bt = match in_backtick {
-                        Some(bt_inner) if inner == InnerQuote::DoubleQuoted && ch == '"' => {
-                            Some(bt_inner.toggle_double())
-                        }
-                        other => other,
-                    };
-                    self.state = QuoteState::CommandSub {
-                        outer_double_quoted,
-                        depth,
-                        parent_double_mask,
-                        in_backtick: next_bt,
-                        inner,
-                        inner_dollar: false,
-                    };
-                    LexOutput::SubshellEscaped(ch)
-                }
-                QuoteState::Backtick(_) => LexOutput::BacktickUnquotedEscaped(ch),
-                QuoteState::DoubleQuotedBacktick(inner) => {
-                    if ch == '"' {
-                        // Inside `"`...`"`, `\"` escapes `"` for the outer double quote and
-                        // delivers a literal `"` to the inner backtick subshell.
-                        self.state = QuoteState::DoubleQuotedBacktick(inner.toggle_double());
-                    }
-                    LexOutput::BacktickDoubleQuotedEscaped(ch)
-                }
-                QuoteState::SingleQuoted => unreachable!("single quotes cannot enter escape state"),
-            };
-        }
-
-        match self.state {
-            QuoteState::Unquoted => match ch {
-                '\\' => {
-                    self.escaped = true;
-                    LexOutput::Deferred
-                }
-                '\'' => {
-                    self.state = QuoteState::SingleQuoted;
-                    LexOutput::Outer(ch)
-                }
-                '"' => {
-                    self.state = QuoteState::DoubleQuoted;
-                    LexOutput::Outer(ch)
-                }
-                '$' => {
-                    self.state = QuoteState::UnquotedDollar;
-                    LexOutput::Deferred
-                }
-                '`' => {
-                    self.state = QuoteState::Backtick(InnerQuote::Unquoted);
-                    LexOutput::BacktickStart
-                }
-                _ => LexOutput::Outer(ch),
-            },
-            QuoteState::UnquotedDollar => match ch {
-                '(' => {
-                    self.state = QuoteState::CommandSub {
-                        outer_double_quoted: false,
-                        depth: 1,
-                        parent_double_mask: 0,
-                        in_backtick: None,
-                        inner: InnerQuote::Unquoted,
-                        inner_dollar: false,
-                    };
-                    LexOutput::SubshellStart
-                }
-                '\\' => {
-                    self.state = QuoteState::Unquoted;
-                    self.escaped = true;
-                    LexOutput::Outer('$')
-                }
-                '\'' => {
-                    self.state = QuoteState::SingleQuoted;
-                    LexOutput::OuterTwo('$', ch)
-                }
-                '"' => {
-                    self.state = QuoteState::DoubleQuoted;
-                    LexOutput::OuterTwo('$', ch)
-                }
-                '$' => LexOutput::Outer('$'),
-                '`' => {
-                    self.state = QuoteState::Backtick(InnerQuote::Unquoted);
-                    LexOutput::DollarThenBacktickStart
-                }
-                _ => {
-                    self.state = QuoteState::Unquoted;
-                    LexOutput::OuterTwo('$', ch)
-                }
-            },
-            QuoteState::SingleQuoted => {
-                if ch == '\'' {
-                    self.state = QuoteState::Unquoted;
-                }
-                LexOutput::Outer(ch)
-            }
-            QuoteState::DoubleQuoted => match ch {
-                '\\' => {
-                    self.escaped = true;
-                    LexOutput::Deferred
-                }
-                '"' => {
-                    self.state = QuoteState::Unquoted;
-                    LexOutput::Outer(ch)
-                }
-                '$' => {
-                    self.state = QuoteState::DoubleQuotedDollar;
-                    LexOutput::Deferred
-                }
-                '`' => {
-                    self.state = QuoteState::DoubleQuotedBacktick(InnerQuote::Unquoted);
-                    LexOutput::BacktickStart
-                }
-                _ => LexOutput::Outer(ch),
-            },
-            QuoteState::DoubleQuotedDollar => match ch {
-                '(' => {
-                    self.state = QuoteState::CommandSub {
-                        outer_double_quoted: true,
-                        depth: 1,
-                        parent_double_mask: 0,
-                        in_backtick: None,
-                        inner: InnerQuote::Unquoted,
-                        inner_dollar: false,
-                    };
-                    LexOutput::SubshellStart
-                }
-                '\\' => {
-                    self.state = QuoteState::DoubleQuoted;
-                    self.escaped = true;
-                    LexOutput::Outer('$')
-                }
-                '"' => {
-                    self.state = QuoteState::Unquoted;
-                    LexOutput::OuterTwo('$', ch)
-                }
-                '$' => LexOutput::Outer('$'),
-                '`' => {
-                    self.state = QuoteState::DoubleQuotedBacktick(InnerQuote::Unquoted);
-                    LexOutput::DollarThenBacktickStart
-                }
-                _ => {
-                    self.state = QuoteState::DoubleQuoted;
-                    LexOutput::OuterTwo('$', ch)
-                }
-            },
-            QuoteState::CommandSub {
-                outer_double_quoted,
-                depth,
-                parent_double_mask,
-                in_backtick,
-                inner,
-                inner_dollar,
+    /// Notifies the lexer that a shell-quoted macro value was just emitted at the current position,
+    /// clearing any transient `$` lookahead or pending backslash escape so subsequent template
+    /// characters (such as `(` or `#`) are lexed accurately.
+    pub(crate) fn after_macro_value(&mut self) {
+        let frame = self.top_mut();
+        frame.escaped = false;
+        match &mut frame.quote {
+            FrameQuote::Unquoted {
+                word_start,
+                cmd_pos,
+                dollar,
             } => {
-                if in_backtick.is_none() && inner == InnerQuote::Unquoted && ch == ')' && depth <= 1
-                {
-                    self.state = if outer_double_quoted {
-                        QuoteState::DoubleQuoted
-                    } else {
-                        QuoteState::Unquoted
-                    };
-                    return LexOutput::SubshellEnd;
-                }
-
-                if let Some(bt_inner) = in_backtick {
-                    return match ch {
-                        '\\' => {
-                            self.escaped = true;
-                            LexOutput::Deferred
-                        }
-                        '`' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '\'' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: Some(bt_inner.toggle_single()),
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '"' => {
-                            self.state = if inner == InnerQuote::DoubleQuoted {
-                                QuoteState::CommandSub {
-                                    outer_double_quoted,
-                                    depth,
-                                    parent_double_mask,
-                                    in_backtick: None,
-                                    inner: InnerQuote::Unquoted,
-                                    inner_dollar: false,
-                                }
-                            } else {
-                                QuoteState::CommandSub {
-                                    outer_double_quoted,
-                                    depth,
-                                    parent_double_mask,
-                                    in_backtick: Some(bt_inner.toggle_double()),
-                                    inner,
-                                    inner_dollar: false,
-                                }
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        _ => LexOutput::SubshellChar(ch),
-                    };
-                }
-
-                if inner_dollar && ch == '(' && inner != InnerQuote::SingleQuoted {
-                    let parent_bit = u64::from(inner == InnerQuote::DoubleQuoted);
-                    self.state = QuoteState::CommandSub {
-                        outer_double_quoted,
-                        depth: depth.saturating_add(1),
-                        parent_double_mask: (parent_double_mask << 1) | parent_bit,
-                        in_backtick: None,
-                        inner: InnerQuote::Unquoted,
-                        inner_dollar: false,
-                    };
-                    return LexOutput::SubshellChar(ch);
-                }
-
-                match inner {
-                    InnerQuote::Unquoted => match ch {
-                        '\\' => {
-                            self.escaped = true;
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::Deferred
-                        }
-                        '`' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: Some(InnerQuote::Unquoted),
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '\'' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner: InnerQuote::SingleQuoted,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '"' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner: InnerQuote::DoubleQuoted,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '$' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: true,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '(' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth: depth.saturating_add(1),
-                                parent_double_mask: parent_double_mask << 1,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        ')' => {
-                            let restored_inner = if (parent_double_mask & 1) != 0 {
-                                InnerQuote::DoubleQuoted
-                            } else {
-                                InnerQuote::Unquoted
-                            };
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth: depth - 1,
-                                parent_double_mask: parent_double_mask >> 1,
-                                in_backtick: None,
-                                inner: restored_inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        _ => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                    },
-                    InnerQuote::SingleQuoted => {
-                        if ch == '\'' {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner: InnerQuote::Unquoted,
-                                inner_dollar: false,
-                            };
-                        }
-                        LexOutput::SubshellChar(ch)
-                    }
-                    InnerQuote::DoubleQuoted => match ch {
-                        '\\' => {
-                            self.escaped = true;
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::Deferred
-                        }
-                        '`' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: Some(InnerQuote::Unquoted),
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '"' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner: InnerQuote::Unquoted,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        '$' => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: true,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                        _ => {
-                            self.state = QuoteState::CommandSub {
-                                outer_double_quoted,
-                                depth,
-                                parent_double_mask,
-                                in_backtick: None,
-                                inner,
-                                inner_dollar: false,
-                            };
-                            LexOutput::SubshellChar(ch)
-                        }
-                    },
-                }
+                let cur_cmd_pos = *cmd_pos;
+                *word_start = false;
+                *dollar = false;
+                frame.mark_non_keyword_word(cur_cmd_pos);
             }
-            QuoteState::Backtick(inner) => match ch {
-                '\\' => {
-                    self.escaped = true;
-                    LexOutput::Deferred
-                }
-                '`' => {
-                    self.state = QuoteState::Unquoted;
-                    LexOutput::BacktickEnd {
-                        double_quoted: false,
-                    }
-                }
-                '\'' => {
-                    self.state = QuoteState::Backtick(inner.toggle_single());
-                    LexOutput::BacktickChar(ch)
-                }
-                '"' => {
-                    self.state = QuoteState::Backtick(inner.toggle_double());
-                    LexOutput::BacktickChar(ch)
-                }
-                _ => LexOutput::BacktickChar(ch),
-            },
-            QuoteState::DoubleQuotedBacktick(inner) => match ch {
-                '\\' => {
-                    self.escaped = true;
-                    LexOutput::Deferred
-                }
-                '`' => {
-                    self.state = QuoteState::DoubleQuoted;
-                    LexOutput::BacktickEnd {
-                        double_quoted: true,
-                    }
-                }
-                '"' => {
-                    self.state = QuoteState::Unquoted;
-                    LexOutput::UnescapedDoubleQuoteInBacktick
-                }
-                '\'' => {
-                    self.state = QuoteState::DoubleQuotedBacktick(inner.toggle_single());
-                    LexOutput::BacktickChar(ch)
-                }
-                _ => LexOutput::BacktickChar(ch),
-            },
+            FrameQuote::DoubleQuoted {
+                dollar,
+                prev_single_quote,
+            } => {
+                *dollar = false;
+                *prev_single_quote = false;
+            }
+            FrameQuote::SingleQuoted
+            | FrameQuote::AnsiCQuoted
+            | FrameQuote::Backtick { .. }
+            | FrameQuote::Comment => {}
         }
     }
-}
 
-fn push_backtick_escaped(
-    result: &mut String,
-    quoted: &str,
-    inner: InnerQuote,
-    outer_double_quoted: bool,
-) {
-    let subshell_fragment = match inner {
-        InnerQuote::Unquoted => quoted.to_string(),
-        InnerQuote::SingleQuoted => format!("'{quoted}'"),
-        InnerQuote::DoubleQuoted => format!("\"{quoted}\""),
-    };
-    for ch in subshell_fragment.chars() {
-        if matches!(ch, '\\' | '$' | '`') || (outer_double_quoted && ch == '"') {
-            result.push('\\');
+    /// Validates that the current lexer position is a safe POSIX context for macro interpolation
+    /// and returns the corresponding [`MacroQuoteContext`].
+    pub(crate) fn macro_context(&self) -> Result<MacroQuoteContext> {
+        if self.depth_exceeded {
+            return Err(TigError::Command(format!(
+                "Command nesting depth exceeds maximum limit ({MAX_LEXER_DEPTH})"
+            )));
         }
-        result.push(ch);
+        if self.unescaped_dq_in_backtick {
+            return Err(TigError::Command(
+                "Unescaped double quote inside double-quoted backtick subshell".to_string(),
+            ));
+        }
+
+        for frame in &self.frames {
+            if matches!(frame.kind, FrameKind::ParamExpansion) {
+                return Err(TigError::Command(
+                    "Macro expansion is not supported inside parameter expansion (${...}); move the macro outside ${...}"
+                        .to_string(),
+                ));
+            }
+            if matches!(frame.kind, FrameKind::CommandSub { case_depth, .. } if case_depth > 0) {
+                return Err(TigError::Command(
+                    "Macro expansion is not supported inside shell 'case' statements within command substitutions"
+                        .to_string(),
+                ));
+            }
+            if matches!(frame.quote, FrameQuote::Backtick { .. }) {
+                return Err(TigError::Command(
+                    "Macro expansion is not supported inside backticks (`...`); use $(...) instead"
+                        .to_string(),
+                ));
+            }
+        }
+
+        match self.top().quote {
+            FrameQuote::Unquoted { dollar: false, .. } => Ok(MacroQuoteContext::Unquoted),
+            FrameQuote::Unquoted { dollar: true, .. } => Ok(MacroQuoteContext::UnquotedAfterDollar),
+            FrameQuote::SingleQuoted => Ok(MacroQuoteContext::SingleQuoted),
+            FrameQuote::DoubleQuoted { .. } => Ok(MacroQuoteContext::DoubleQuoted),
+            FrameQuote::AnsiCQuoted => Err(TigError::Command(
+                "Macro expansion is not supported inside ANSI-C quoting ($'...')".to_string(),
+            )),
+            FrameQuote::Backtick { .. } => Err(TigError::Command(
+                "Macro expansion is not supported inside backticks (`...`); use $(...) instead"
+                    .to_string(),
+            )),
+            FrameQuote::Comment => Err(TigError::Command(
+                "Macro expansion is not supported inside shell comments".to_string(),
+            )),
+        }
+    }
+
+    fn push_frame(&mut self, kind: FrameKind) {
+        if self.frames.len() >= MAX_LEXER_DEPTH {
+            self.depth_exceeded = true;
+            return;
+        }
+        self.frames.push(LexFrame::new(kind));
+    }
+
+    fn step(&mut self, ch: char) {
+        if self.top().escaped {
+            self.top_mut().escaped = false;
+            match self.top().quote {
+                FrameQuote::Unquoted { cmd_pos, .. } => {
+                    let frame = self.top_mut();
+                    frame.quote = FrameQuote::Unquoted {
+                        word_start: false,
+                        cmd_pos,
+                        dollar: false,
+                    };
+                    frame.mark_non_keyword_word(cmd_pos);
+                }
+                FrameQuote::DoubleQuoted { .. } => {
+                    self.top_mut().quote = FrameQuote::DoubleQuoted {
+                        dollar: false,
+                        prev_single_quote: false,
+                    };
+                }
+                FrameQuote::AnsiCQuoted => {}
+                FrameQuote::Backtick { double_quoted } => {
+                    if let Some(buf) = self.active_backtick.as_mut() {
+                        let strip_bs = if double_quoted {
+                            matches!(ch, '\\' | '$' | '`' | '"')
+                        } else {
+                            matches!(ch, '\\' | '$' | '`')
+                        };
+                        if !strip_bs {
+                            buf.push('\\');
+                        }
+                        buf.push(ch);
+                    }
+                }
+                FrameQuote::SingleQuoted | FrameQuote::Comment => {
+                    unreachable!("single quotes and comments never set escaped = true")
+                }
+            }
+            return;
+        }
+
+        let top_kind = self.top().kind;
+        let top_quote = self.top().quote;
+
+        match top_quote {
+            FrameQuote::Comment => {
+                if ch == '\n' {
+                    let frame = self.top_mut();
+                    frame.quote = FrameQuote::Unquoted {
+                        word_start: true,
+                        cmd_pos: true,
+                        dollar: false,
+                    };
+                    frame.word_len = 0;
+                    frame.word_overflow = false;
+                    frame.word_started_at_cmd_pos = true;
+                }
+            }
+            FrameQuote::SingleQuoted => {
+                if ch == '\'' {
+                    let frame = self.top_mut();
+                    frame.quote = FrameQuote::Unquoted {
+                        word_start: false,
+                        cmd_pos: frame.word_started_at_cmd_pos,
+                        dollar: false,
+                    };
+                }
+            }
+            FrameQuote::AnsiCQuoted => match ch {
+                '\\' => self.top_mut().escaped = true,
+                '\'' => {
+                    let frame = self.top_mut();
+                    frame.quote = FrameQuote::Unquoted {
+                        word_start: false,
+                        cmd_pos: frame.word_started_at_cmd_pos,
+                        dollar: false,
+                    };
+                }
+                _ => {}
+            },
+            FrameQuote::Backtick { double_quoted } => match ch {
+                '\\' => self.top_mut().escaped = true,
+                '`' => {
+                    if let Some(buf) = self.active_backtick.take() {
+                        self.completed_backticks.push((buf, double_quoted));
+                    }
+                    let frame = self.top_mut();
+                    frame.quote = if double_quoted {
+                        FrameQuote::DoubleQuoted {
+                            dollar: false,
+                            prev_single_quote: false,
+                        }
+                    } else {
+                        FrameQuote::Unquoted {
+                            word_start: false,
+                            cmd_pos: frame.word_started_at_cmd_pos,
+                            dollar: false,
+                        }
+                    };
+                }
+                '"' if double_quoted => {
+                    self.unescaped_dq_in_backtick = true;
+                    let _ = self.active_backtick.take();
+                    self.top_mut().quote = FrameQuote::Unquoted {
+                        word_start: false,
+                        cmd_pos: false,
+                        dollar: false,
+                    };
+                }
+                _ => {
+                    if let Some(buf) = self.active_backtick.as_mut() {
+                        buf.push(ch);
+                    }
+                }
+            },
+            FrameQuote::DoubleQuoted {
+                dollar,
+                prev_single_quote,
+            } => {
+                if dollar {
+                    match ch {
+                        '(' => {
+                            if prev_single_quote {
+                                self.unsafe_dq_subshell = true;
+                            }
+                            self.top_mut().quote = FrameQuote::DoubleQuoted {
+                                dollar: false,
+                                prev_single_quote: false,
+                            };
+                            self.push_frame(FrameKind::CommandSub {
+                                paren_depth: 0,
+                                case_depth: 0,
+                            });
+                            return;
+                        }
+                        '{' => {
+                            self.top_mut().quote = FrameQuote::DoubleQuoted {
+                                dollar: false,
+                                prev_single_quote: false,
+                            };
+                            self.push_frame(FrameKind::ParamExpansion);
+                            return;
+                        }
+                        '\\' => {
+                            let frame = self.top_mut();
+                            frame.quote = FrameQuote::DoubleQuoted {
+                                dollar: false,
+                                prev_single_quote: false,
+                            };
+                            frame.escaped = true;
+                            return;
+                        }
+                        '"' => {
+                            let frame = self.top_mut();
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos: frame.word_started_at_cmd_pos,
+                                dollar: false,
+                            };
+                            return;
+                        }
+                        '$' => {
+                            self.top_mut().quote = FrameQuote::DoubleQuoted {
+                                dollar: true,
+                                prev_single_quote: false,
+                            };
+                            return;
+                        }
+                        '`' => {
+                            if prev_single_quote {
+                                self.unsafe_dq_subshell = true;
+                            }
+                            self.top_mut().quote = FrameQuote::Backtick {
+                                double_quoted: true,
+                            };
+                            self.active_backtick = Some(String::new());
+                            return;
+                        }
+                        _ => {
+                            self.top_mut().quote = FrameQuote::DoubleQuoted {
+                                dollar: false,
+                                prev_single_quote: ch == '\'',
+                            };
+                            return;
+                        }
+                    }
+                }
+
+                match ch {
+                    '\\' => {
+                        let frame = self.top_mut();
+                        frame.escaped = true;
+                        frame.quote = FrameQuote::DoubleQuoted {
+                            dollar: false,
+                            prev_single_quote: false,
+                        };
+                    }
+                    '"' => {
+                        let frame = self.top_mut();
+                        frame.quote = FrameQuote::Unquoted {
+                            word_start: false,
+                            cmd_pos: frame.word_started_at_cmd_pos,
+                            dollar: false,
+                        };
+                    }
+                    '$' => {
+                        self.top_mut().quote = FrameQuote::DoubleQuoted {
+                            dollar: true,
+                            prev_single_quote,
+                        };
+                    }
+                    '`' => {
+                        if prev_single_quote {
+                            self.unsafe_dq_subshell = true;
+                        }
+                        self.top_mut().quote = FrameQuote::Backtick {
+                            double_quoted: true,
+                        };
+                        self.active_backtick = Some(String::new());
+                    }
+                    '\'' => {
+                        self.top_mut().quote = FrameQuote::DoubleQuoted {
+                            dollar: false,
+                            prev_single_quote: true,
+                        };
+                    }
+                    _ => {
+                        self.top_mut().quote = FrameQuote::DoubleQuoted {
+                            dollar: false,
+                            prev_single_quote: false,
+                        };
+                    }
+                }
+            }
+            FrameQuote::Unquoted {
+                word_start,
+                cmd_pos,
+                dollar,
+            } => {
+                if dollar {
+                    match ch {
+                        '(' => {
+                            let frame = self.top_mut();
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos,
+                                dollar: false,
+                            };
+                            frame.mark_non_keyword_word(cmd_pos);
+                            self.push_frame(FrameKind::CommandSub {
+                                paren_depth: 0,
+                                case_depth: 0,
+                            });
+                            return;
+                        }
+                        '{' => {
+                            let frame = self.top_mut();
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos,
+                                dollar: false,
+                            };
+                            frame.mark_non_keyword_word(cmd_pos);
+                            self.push_frame(FrameKind::ParamExpansion);
+                            return;
+                        }
+                        '\'' => {
+                            let frame = self.top_mut();
+                            frame.mark_non_keyword_word(cmd_pos);
+                            frame.quote = FrameQuote::AnsiCQuoted;
+                            return;
+                        }
+                        '"' => {
+                            let frame = self.top_mut();
+                            frame.mark_non_keyword_word(cmd_pos);
+                            frame.quote = FrameQuote::DoubleQuoted {
+                                dollar: false,
+                                prev_single_quote: false,
+                            };
+                            return;
+                        }
+                        '\\' => {
+                            let frame = self.top_mut();
+                            frame.mark_non_keyword_word(cmd_pos);
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos,
+                                dollar: false,
+                            };
+                            frame.escaped = true;
+                            return;
+                        }
+                        '$' => {
+                            let frame = self.top_mut();
+                            frame.mark_non_keyword_word(cmd_pos);
+                            return;
+                        }
+                        '`' => {
+                            let frame = self.top_mut();
+                            frame.mark_non_keyword_word(cmd_pos);
+                            frame.quote = FrameQuote::Backtick {
+                                double_quoted: false,
+                            };
+                            self.active_backtick = Some(String::new());
+                            return;
+                        }
+                        _ => {
+                            let frame = self.top_mut();
+                            frame.mark_non_keyword_word(cmd_pos);
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos,
+                                dollar: false,
+                            };
+                            // Fall through to handle `ch` (e.g., whitespace, `)`, `}` after `$`).
+                        }
+                    }
+                }
+
+                // Re-read after clearing `dollar` if we fell through.
+                let (cur_word_start, cur_cmd_pos) = match self.top().quote {
+                    FrameQuote::Unquoted {
+                        word_start,
+                        cmd_pos,
+                        ..
+                    } => (word_start, cmd_pos),
+                    _ => (word_start, cmd_pos),
+                };
+
+                // Parameter expansion closes on the first unquoted `}`.
+                if top_kind == FrameKind::ParamExpansion && ch == '}' {
+                    self.frames.pop();
+                    return;
+                }
+
+                // Comments start on `#` at word start outside `${...}`.
+                if ch == '#'
+                    && cur_word_start
+                    && matches!(top_kind, FrameKind::Root | FrameKind::CommandSub { .. })
+                {
+                    self.top_mut().quote = FrameQuote::Comment;
+                    return;
+                }
+
+                match ch {
+                    '\\' => {
+                        let frame = self.top_mut();
+                        frame.mark_non_keyword_word(cur_cmd_pos);
+                        frame.quote = FrameQuote::Unquoted {
+                            word_start: false,
+                            cmd_pos: cur_cmd_pos,
+                            dollar: false,
+                        };
+                        frame.escaped = true;
+                    }
+                    '\'' => {
+                        let frame = self.top_mut();
+                        frame.mark_non_keyword_word(cur_cmd_pos);
+                        frame.quote = FrameQuote::SingleQuoted;
+                    }
+                    '"' => {
+                        let frame = self.top_mut();
+                        frame.mark_non_keyword_word(cur_cmd_pos);
+                        frame.quote = FrameQuote::DoubleQuoted {
+                            dollar: false,
+                            prev_single_quote: false,
+                        };
+                    }
+                    '$' => {
+                        let frame = self.top_mut();
+                        frame.mark_non_keyword_word(cur_cmd_pos);
+                        frame.quote = FrameQuote::Unquoted {
+                            word_start: false,
+                            cmd_pos: cur_cmd_pos,
+                            dollar: true,
+                        };
+                    }
+                    '`' => {
+                        let frame = self.top_mut();
+                        frame.mark_non_keyword_word(cur_cmd_pos);
+                        frame.quote = FrameQuote::Backtick {
+                            double_quoted: false,
+                        };
+                        self.active_backtick = Some(String::new());
+                    }
+                    '(' => {
+                        let next_cmd_pos = self.top_mut().finish_word('(');
+                        if let FrameKind::CommandSub { paren_depth, .. } = &mut self.top_mut().kind
+                        {
+                            if *paren_depth >= MAX_LEXER_DEPTH {
+                                self.depth_exceeded = true;
+                            } else {
+                                *paren_depth += 1;
+                            }
+                        }
+                        self.top_mut().quote = FrameQuote::Unquoted {
+                            word_start: true,
+                            cmd_pos: next_cmd_pos,
+                            dollar: false,
+                        };
+                    }
+                    ')' => {
+                        let next_cmd_pos = self.top_mut().finish_word(')');
+                        if let FrameKind::CommandSub {
+                            paren_depth,
+                            case_depth,
+                        } = self.top().kind
+                        {
+                            if paren_depth > 0 {
+                                if let FrameKind::CommandSub {
+                                    paren_depth: pd, ..
+                                } = &mut self.top_mut().kind
+                                {
+                                    *pd -= 1;
+                                }
+                                self.top_mut().quote = FrameQuote::Unquoted {
+                                    word_start: true,
+                                    cmd_pos: next_cmd_pos,
+                                    dollar: false,
+                                };
+                            } else if case_depth == 0 {
+                                self.frames.pop();
+                            } else {
+                                // Case pattern terminator `pat)` inside `case ... esac`.
+                                self.top_mut().quote = FrameQuote::Unquoted {
+                                    word_start: true,
+                                    cmd_pos: true,
+                                    dollar: false,
+                                };
+                            }
+                        } else {
+                            self.top_mut().quote = FrameQuote::Unquoted {
+                                word_start: true,
+                                cmd_pos: next_cmd_pos,
+                                dollar: false,
+                            };
+                        }
+                    }
+                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' => {
+                        let next_cmd_pos = self.top_mut().finish_word(ch);
+                        self.top_mut().quote = FrameQuote::Unquoted {
+                            word_start: true,
+                            cmd_pos: next_cmd_pos,
+                            dollar: false,
+                        };
+                    }
+                    _ => {
+                        let frame = self.top_mut();
+                        frame.push_word_char(ch, cur_cmd_pos);
+                        frame.quote = FrameQuote::Unquoted {
+                            word_start: false,
+                            cmd_pos: cur_cmd_pos,
+                            dollar: false,
+                        };
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -631,86 +768,35 @@ fn neutralize_trailing_backslashes(result: &mut String) {
     }
 }
 
-/// Appends a shell-quoted value into `result`, safely adapting to the active [`QuoteState`]
+/// Appends a shell-quoted value into `result`, safely adapting to the active [`MacroQuoteContext`]
 /// so that single quotes are never interpreted literally inside double quotes (`"..."`),
-/// never prematurely terminate single-quoted templates (`'...'`), never have their opening
-/// quote escaped by a trailing backslash (`\`) from the preceding template prefix, and never
-/// break out of `$()` or backtick command substitutions (`` `...` ``), including nested quotes
-/// inside subshells.
-pub(crate) fn append_quoted_in_context(result: &mut String, val: &str, quote_state: QuoteState) {
+/// never prematurely terminate single-quoted templates (`'...'`), never form ANSI-C `$'...'`
+/// strings after `$`, and never have their opening quote escaped by a trailing backslash (`\`).
+pub(crate) fn append_quoted_in_context(result: &mut String, val: &str, ctx: MacroQuoteContext) {
     let quoted = shell_quote(val);
-    match quote_state {
-        QuoteState::Unquoted => {
+    match ctx {
+        MacroQuoteContext::Unquoted => {
             neutralize_trailing_backslashes(result);
             result.push_str(&quoted);
         }
-        QuoteState::UnquotedDollar => {
+        MacroQuoteContext::UnquotedAfterDollar => {
             // Separate trailing `$` from `'...'` with `""` so `$` + `'...'` cannot form
             // an ANSI-C `$'...'` string literal in shells that interpret `\'` inside `$'...'`.
             neutralize_trailing_backslashes(result);
             result.push_str("\"\"");
             result.push_str(&quoted);
         }
-        QuoteState::DoubleQuoted | QuoteState::DoubleQuotedDollar => {
+        MacroQuoteContext::DoubleQuoted => {
             // Ensure an odd number of trailing backslashes in `result` does not escape our closing `"`
             neutralize_trailing_backslashes(result);
             result.push('"');
             result.push_str(&quoted);
             result.push('"');
         }
-        QuoteState::SingleQuoted => {
+        MacroQuoteContext::SingleQuoted => {
             result.push('\'');
             result.push_str(&quoted);
             result.push('\'');
-        }
-        QuoteState::CommandSub {
-            in_backtick,
-            inner,
-            inner_dollar,
-            ..
-        } => {
-            if let Some(bt_inner) = in_backtick {
-                if bt_inner != InnerQuote::SingleQuoted {
-                    neutralize_trailing_backslashes(result);
-                }
-                push_backtick_escaped(result, &quoted, bt_inner, inner == InnerQuote::DoubleQuoted);
-            } else {
-                match inner {
-                    InnerQuote::Unquoted => {
-                        // Inside `$(...)` (even when `$(...)` is enclosed in outer double quotes),
-                        // POSIX shells start a fresh unquoted command parser context where `'...'`
-                        // single-quotes literally and emitting `"` would open a new inner double quote.
-                        neutralize_trailing_backslashes(result);
-                        if inner_dollar {
-                            result.push_str("\"\"");
-                        }
-                        result.push_str(&quoted);
-                    }
-                    InnerQuote::SingleQuoted => {
-                        result.push('\'');
-                        result.push_str(&quoted);
-                        result.push('\'');
-                    }
-                    InnerQuote::DoubleQuoted => {
-                        neutralize_trailing_backslashes(result);
-                        result.push('"');
-                        result.push_str(&quoted);
-                        result.push('"');
-                    }
-                }
-            }
-        }
-        QuoteState::Backtick(inner) => {
-            if inner != InnerQuote::SingleQuoted {
-                neutralize_trailing_backslashes(result);
-            }
-            push_backtick_escaped(result, &quoted, inner, false);
-        }
-        QuoteState::DoubleQuotedBacktick(inner) => {
-            if inner != InnerQuote::SingleQuoted {
-                neutralize_trailing_backslashes(result);
-            }
-            push_backtick_escaped(result, &quoted, inner, true);
         }
     }
 }
@@ -802,103 +888,61 @@ fn verify_no_control_chars(cmd: &str) -> Result<()> {
 ///
 /// Checks that:
 /// - There are no unescaped control characters (`\0`, `\r`, `\x1b`, etc.).
-/// - Single-quoted strings are properly closed.
-/// - Double-quoted strings are properly closed.
-/// - Command substitutions (`$(...)` and `` `...` ``) are properly closed and their
-///   subshell commands are themselves syntactically valid.
+/// - Single-quoted, double-quoted, and ANSI-C (`$'...'`) strings are properly closed.
+/// - Command substitutions (`$(...)` and `` `...` ``) and parameter expansions (`${...}`)
+///   are properly closed, bounded in nesting depth, and recursively valid.
 /// - Trailing backslashes are not left dangling.
 pub fn verify_shell_safety(cmd: &str) -> Result<()> {
+    verify_shell_safety_depth(cmd, 0)
+}
+
+fn verify_shell_safety_depth(cmd: &str, depth: usize) -> Result<()> {
+    if depth > MAX_LEXER_DEPTH {
+        return Err(TigError::Command(format!(
+            "Command nesting depth exceeds maximum limit ({MAX_LEXER_DEPTH})"
+        )));
+    }
     verify_no_control_chars(cmd)?;
-    if !cmd.contains('`') && !cmd.contains("$(") {
-        if shlex::split(cmd).is_none() {
-            return Err(TigError::Command(
-                "Command contains unbalanced quotes or trailing backslash".to_string(),
-            ));
-        }
-        return Ok(());
-    }
 
-    let mut outer_normalized = String::with_capacity(cmd.len());
-    let mut subshell_buf = String::new();
     let mut lexer = ShellLexer::new();
-
     for ch in cmd.chars() {
-        match lexer.step(ch) {
-            LexOutput::Deferred => {}
-            LexOutput::Outer(c) => outer_normalized.push(c),
-            LexOutput::OuterTwo(c1, c2) => {
-                outer_normalized.push(c1);
-                outer_normalized.push(c2);
-            }
-            LexOutput::SubshellStart => {
-                subshell_buf.clear();
-                outer_normalized.push_str("__cs__");
-            }
-            LexOutput::SubshellChar(c) | LexOutput::BacktickChar(c) => subshell_buf.push(c),
-            LexOutput::SubshellEscaped(c) => {
-                subshell_buf.push('\\');
-                subshell_buf.push(c);
-            }
-            LexOutput::SubshellEnd => {
-                if subshell_buf.contains("\"'$(") || subshell_buf.contains("\"'`") {
-                    return Err(TigError::Command(
-                        "Subshell contains unsafe double-quoted command substitution".to_string(),
-                    ));
-                }
-                verify_shell_safety(&subshell_buf)?;
-            }
-            LexOutput::BacktickStart => {
-                subshell_buf.clear();
-                outer_normalized.push_str("__bt__");
-            }
-            LexOutput::DollarThenBacktickStart => {
-                outer_normalized.push('$');
-                subshell_buf.clear();
-                outer_normalized.push_str("__bt__");
-            }
-            LexOutput::BacktickUnquotedEscaped(c) => {
-                if !matches!(c, '\\' | '$' | '`') {
-                    subshell_buf.push('\\');
-                }
-                subshell_buf.push(c);
-            }
-            LexOutput::BacktickDoubleQuotedEscaped(c) => {
-                if !matches!(c, '\\' | '$' | '`' | '"') {
-                    subshell_buf.push('\\');
-                }
-                subshell_buf.push(c);
-            }
-            LexOutput::BacktickEnd { double_quoted } => {
-                if shlex::split(&subshell_buf).is_none() {
-                    let msg = if double_quoted {
-                        "Double-quoted backtick subshell contains unbalanced quotes or trailing backslash"
-                    } else {
-                        "Backtick subshell contains unbalanced quotes or trailing backslash"
-                    };
-                    return Err(TigError::Command(msg.to_string()));
-                }
-            }
-            LexOutput::UnescapedDoubleQuoteInBacktick => {
-                return Err(TigError::Command(
-                    "Unescaped double quote inside double-quoted backtick subshell".to_string(),
-                ));
-            }
-        }
+        lexer.step(ch);
     }
 
-    if lexer.state == QuoteState::UnquotedDollar {
-        outer_normalized.push('$');
-        lexer.state = QuoteState::Unquoted;
+    if lexer.depth_exceeded {
+        return Err(TigError::Command(format!(
+            "Command nesting depth exceeds maximum limit ({MAX_LEXER_DEPTH})"
+        )));
+    }
+    if lexer.unescaped_dq_in_backtick {
+        return Err(TigError::Command(
+            "Unescaped double quote inside double-quoted backtick subshell".to_string(),
+        ));
+    }
+    if lexer.unsafe_dq_subshell {
+        return Err(TigError::Command(
+            "Subshell contains unsafe double-quoted command substitution".to_string(),
+        ));
     }
 
-    if lexer.escaped
-        || lexer.state != QuoteState::Unquoted
-        || shlex::split(&outer_normalized).is_none()
-    {
+    let top = lexer.top();
+    let valid_end_quote = matches!(top.quote, FrameQuote::Unquoted { .. } | FrameQuote::Comment);
+    if lexer.frames.len() != 1 || top.escaped || !valid_end_quote {
         return Err(TigError::Command(
             "Command contains unbalanced quotes, unclosed subshell, or trailing backslash"
                 .to_string(),
         ));
+    }
+
+    for (bt_cmd, double_quoted) in lexer.completed_backticks {
+        if verify_shell_safety_depth(&bt_cmd, depth + 1).is_err() {
+            let msg = if double_quoted {
+                "Double-quoted backtick subshell contains unbalanced quotes, unclosed subshell, or trailing backslash"
+            } else {
+                "Backtick subshell contains unbalanced quotes, unclosed subshell, or trailing backslash"
+            };
+            return Err(TigError::Command(msg.to_string()));
+        }
     }
 
     Ok(())
@@ -922,13 +966,8 @@ mod tests {
     }
 
     #[test]
-    fn test_quote_state_machine_and_subshell_backtick_execution() {
-        let payload = "a'b\"c$(id)`id`$VAR\\end";
-        let ctx = MacroContext {
-            branch: Some(payload.to_string()),
-            ..Default::default()
-        };
-
+    fn test_quote_state_machine_and_subshell_execution() {
+        let payloads = ["a'b\"c$(id)`id`$VAR\\end", "$(id)", "`id`"];
         let templates = [
             "printf '%s' %(branch)",
             "printf '%s' $%(branch)",
@@ -940,65 +979,168 @@ mod tests {
             "printf '%s' $(printf '%s' '%(branch)')",
             "printf '%s' $(printf '%s' \"%(branch)\")",
             "printf '%s' \"$(printf '%s' \"$(printf '%s' %(branch))\")\"",
-            "printf '%s' `printf '%s' %(branch)`",
-            "printf '%s' `printf '%s' '%(branch)'`",
-            "printf '%s' `printf '%s' \"%(branch)\"`",
-            "printf '%s' \"`printf '%s' %(branch)`\"",
-            "printf '%s' \"`printf '%s' '%(branch)'`\"",
-            "printf '%s' \"`printf '%s' \\\"%(branch)\\\"`\"",
-            "printf '%s' $(printf '%s' `printf '%s' %(branch)`)",
-            "printf '%s' $(printf '%s' \"`printf '%s' %(branch)`\")",
-            "printf '%s' $(printf '%s' \"`printf '%s' '%(branch)'`\")",
-            "printf '%s' $(printf '%s' \"`printf '%s' \\\"%(branch)\\\"`\")",
+            "printf '%s' \"$(printf '%s' \"%(branch)\")\"",
+            "# don't break quoting\nprintf '%s' %(branch)",
         ];
 
-        for tmpl in templates {
-            let expanded = ctx
-                .expand(tmpl, |_| None)
-                .unwrap_or_else(|e| panic!("expand failed for {tmpl}: {e}"));
+        for payload in payloads {
+            let ctx = MacroContext {
+                branch: Some(payload.to_string()),
+                ..Default::default()
+            };
+
+            for tmpl in templates {
+                let expanded = ctx
+                    .expand(tmpl, |_| None)
+                    .unwrap_or_else(|e| panic!("expand failed for {tmpl}: {e}"));
+                assert!(
+                    verify_shell_safety(&expanded).is_ok(),
+                    "verify_shell_safety rejected `{tmpl}` -> `{expanded}`"
+                );
+                let out = std::process::Command::new("sh")
+                    .args(["-c", &expanded])
+                    .output()
+                    .expect("sh execution");
+                assert!(
+                    out.status.success(),
+                    "sh failed for template `{tmpl}` -> `{expanded}`: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    stdout.ends_with(payload),
+                    "command injection or quote corruption in `{tmpl}` -> `{expanded}`: got `{stdout}`, expected literal suffix `{payload}`"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_stale_dollar_state_cleared_across_macro_interpolation() {
+        let ctx = MacroContext {
+            branch: Some("x".to_string()),
+            file: Some("$(echo INJECTED_RCE)".to_string()),
+            ..Default::default()
+        };
+
+        for tmpl in [
+            "printf '%s' \"$%(branch)(%(file))\"",
+            "printf '%s' \"$(printf '%s' \"$%(branch)(%(file))\")\"",
+        ] {
+            let expanded = ctx.expand(tmpl, |_| None).expect("expand must succeed");
             assert!(
                 verify_shell_safety(&expanded).is_ok(),
-                "verify_shell_safety rejected `{tmpl}` -> `{expanded}`"
+                "verify_shell_safety rejected `{expanded}`"
             );
             let out = std::process::Command::new("sh")
                 .args(["-c", &expanded])
                 .output()
                 .expect("sh execution");
-            assert!(
-                out.status.success(),
-                "sh failed for template `{tmpl}` -> `{expanded}`: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+            assert!(out.status.success());
             let stdout = String::from_utf8_lossy(&out.stdout);
+            assert_eq!(stdout, "$x($(echo INJECTED_RCE))");
+        }
+    }
+
+    #[test]
+    fn test_exotic_posix_contexts_fail_closed_for_macros() {
+        let ctx = MacroContext {
+            branch: Some("$(echo INJECTED_RCE)'".to_string()),
+            ..Default::default()
+        };
+
+        let rejected_templates = [
+            // Legacy backticks (all inner quote & backslash-reduction variants)
+            "echo `printf '%s' %(branch)`",
+            "echo `echo foo\\%(branch)`",
+            "echo `echo \\\\' %(branch) \\\\'`",
+            "echo `echo 'foo\\' %(branch) 'end'`",
+            "echo \"`printf '%s' %(branch)`\"",
+            "echo $(printf '%s' `printf '%s' %(branch)`)",
+            // Parameter expansion `${...}` (both double-quoted and unquoted)
+            "printf '%s' \"${X:-%(branch)}\"",
+            "printf '%s' ${X:-%(branch)}",
+            "printf '%s' \"${X:-$(echo %(branch))}\"",
+            // ANSI-C `$'...'` quoting
+            "printf '%s' $'a\\' %(branch) \\''",
+            "printf '%s' $'%(branch)'",
+            // Shell `#` comment (newline in macro value could escape comment)
+            "# comment %(branch)",
+            "echo ok # comment %(branch)",
+            // `case` statements inside `$(...)`
+            "echo \"$(case a in a) printf '%s' \"%(branch)\";; esac)\"",
+            "echo \"$(if true; then case a in a) echo %(branch);; esac; fi)\"",
+        ];
+
+        for tmpl in rejected_templates {
+            let err = ctx.expand(tmpl, |_| None).expect_err(&format!(
+                "template `{tmpl}` MUST fail closed during macro expansion"
+            ));
             assert!(
-                stdout.ends_with(payload),
-                "command injection or quote corruption in `{tmpl}` -> `{expanded}`: got `{stdout}`, expected literal suffix `{payload}`"
+                matches!(err, TigError::Command(_)),
+                "expected TigError::Command for `{tmpl}`, got {err:?}"
             );
         }
+
+        // Meanwhile, `echo case` (not in command position) inside `$(...)` still works cleanly.
+        let safe_expanded = ctx
+            .expand("printf '%s' \"$(printf '%s' case %(branch))\"", |_| None)
+            .expect("non-keyword 'case' argument must remain allowed");
+        assert!(verify_shell_safety(&safe_expanded).is_ok());
+
+        // And a macro AFTER a closed `$'a\''` ANSI-C literal still works cleanly.
+        let after_ansi_c = ctx
+            .expand("printf '%s' $'a\\'' %(branch)", |_| None)
+            .expect("macro after closed ANSI-C string must succeed");
+        assert!(verify_shell_safety(&after_ansi_c).is_ok());
     }
 
     #[test]
     fn test_quote_state_edge_transitions_and_verify_shell_safety_errors() {
         let mut lexer = ShellLexer::new();
-        lexer.advance("$\\a$'x'$\"y\"$$$`echo hi`$( (echo a) )");
-        assert_eq!(lexer.state(), QuoteState::Unquoted);
+        lexer.advance("$\\a$'x\\''$\"y\"$$$`echo hi`$( (echo a) )${#VAR}");
+        assert_eq!(lexer.macro_context().unwrap(), MacroQuoteContext::Unquoted);
 
         let mut lexer_dq = ShellLexer::new();
-        lexer_dq.advance("\"$\\a$\"\"$$\"\"$`echo hi`\"");
-        assert_eq!(lexer_dq.state(), QuoteState::Unquoted);
+        lexer_dq.advance("\"$\\a$\"\"$$\"\"$`echo hi`\"\"${X:-\"nested\"}\"");
+        assert_eq!(
+            lexer_dq.macro_context().unwrap(),
+            MacroQuoteContext::Unquoted
+        );
 
         // Trailing backslash neutralization
         let mut buf = String::from("echo \\");
-        append_quoted_in_context(&mut buf, "val", QuoteState::Unquoted);
+        append_quoted_in_context(&mut buf, "val", MacroQuoteContext::Unquoted);
         assert_eq!(buf, "echo \\\\'val'");
 
         // Error branches in verify_shell_safety
         assert!(verify_shell_safety("echo `unclosed 'quote`").is_err());
+        assert!(verify_shell_safety("echo `echo $(unclosed`").is_err());
         assert!(verify_shell_safety("echo \"`unclosed 'quote`\"").is_err());
         assert!(verify_shell_safety("echo \"`unescaped \" quote`\"").is_err());
         assert!(verify_shell_safety("echo $(echo \"'$(id)\")").is_err());
+        assert!(verify_shell_safety("echo $(echo \"'`id`\")").is_err());
         assert!(verify_shell_safety("echo $(echo unclosed").is_err());
+        assert!(verify_shell_safety("echo ${unclosed").is_err());
+        assert!(verify_shell_safety("echo $'unclosed\\'").is_err());
+        assert!(verify_shell_safety("echo $(echo hi # comment)").is_err());
+        assert!(verify_shell_safety("echo $(echo hi # comment\n)").is_ok());
+        assert!(verify_shell_safety("echo hi # don't").is_ok());
+        assert!(verify_shell_safety("echo $'a\\''").is_ok());
+        assert!(verify_shell_safety("echo \"${X:-\"nested\"}\"").is_ok());
+        assert!(verify_shell_safety("echo \"$(case a in a) echo ok;; esac)\"").is_ok());
+        assert!(verify_shell_safety("echo \"it's $(date)\"").is_ok());
         assert!(verify_shell_safety("echo $").is_ok());
+
+        // Nesting depth limit (> 64) fails closed without overflow or stack exhaustion
+        let deep = format!("{}echo hi{}", "$(".repeat(70), ")".repeat(70));
+        assert!(verify_shell_safety(&deep).is_err());
+        let ctx = MacroContext {
+            branch: Some("main".to_string()),
+            ..Default::default()
+        };
+        let deep_macro = format!("{}echo %(branch){}", "$(".repeat(70), ")".repeat(70));
+        assert!(ctx.expand(&deep_macro, |_| None).is_err());
     }
 
     #[test]

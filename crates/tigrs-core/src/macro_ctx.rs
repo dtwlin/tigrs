@@ -192,24 +192,26 @@ impl MacroContext {
 
             if let Some(end_idx) = find_matching_close_paren(after_start) {
                 let key = &after_start[..end_idx];
+                let quote_ctx = lexer.macro_context()?;
 
                 if key == "prompt" {
                     let prompt_val = prompt_resolver("").ok_or_else(|| {
                         TigError::Command("Command cancelled by user".to_string())
                     })?;
-                    append_quoted_in_context(&mut result, &prompt_val, lexer.state());
+                    append_quoted_in_context(&mut result, &prompt_val, quote_ctx);
                 } else if let Some(prompt_msg) = key.strip_prefix("prompt ") {
                     let prompt_val = prompt_resolver(prompt_msg.trim()).ok_or_else(|| {
                         TigError::Command("Command cancelled by user".to_string())
                     })?;
-                    append_quoted_in_context(&mut result, &prompt_val, lexer.state());
+                    append_quoted_in_context(&mut result, &prompt_val, quote_ctx);
                 } else if let Some(val) = self.get_var_cow(key) {
-                    append_quoted_in_context(&mut result, &val, lexer.state());
+                    append_quoted_in_context(&mut result, &val, quote_ctx);
                 } else {
                     return Err(TigError::Command(format!(
                         "Unknown or unavailable macro '%({key})' in command: '{template}'"
                     )));
                 }
+                lexer.after_macro_value();
 
                 rest = &after_start[end_idx + 1..];
             } else {

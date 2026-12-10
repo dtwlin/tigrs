@@ -44,7 +44,6 @@ regex = "1.13.2"
 rustix = "1.1.6"
 scopeguard = "1.2.0"
 serde = { version = "1.0.229", features = ["derive"] }
-shlex = "2.0.1"
 signal-hook = "0.4.6"
 smallvec = "1.16.6"
 syntect = { version = "5.3.0", default-features = false, features = ["default-fancy"] }
