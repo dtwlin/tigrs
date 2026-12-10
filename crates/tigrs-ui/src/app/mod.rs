@@ -1705,6 +1705,7 @@ pub fn run_app_with_state(
         let watcher_rx = watcher
             .as_ref()
             .map_or(&never_watcher_rx, tigrs_git::RepoWatcher::receiver);
+        let panic_rx = tigrs_core::global_compute_pool().panic_receiver();
 
         // If a repaint is still owed, wake when the frame budget expires.
         // Otherwise block until one of the sources produces something.
@@ -2053,6 +2054,13 @@ pub fn run_app_with_state(
             recv(watcher_rx) -> msg => {
                 if let Ok(_change) = msg {
                     on_watcher_event(&mut app, watcher.as_ref(), &mut watcher_debounce);
+                }
+            },
+
+            recv(panic_rx) -> _ => {
+                if let Some(panic_msg) = tigrs_core::global_compute_pool().take_last_panic() {
+                    app.status_message = Some(format!("Internal worker error: {panic_msg}"));
+                    needs_render = true;
                 }
             },
 

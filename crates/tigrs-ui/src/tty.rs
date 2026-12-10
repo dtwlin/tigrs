@@ -318,12 +318,18 @@ fn write_teardown_sequences(writer: &mut impl Write, mouse_enabled: bool) -> std
     }
 }
 
-/// Installs a process-wide panic hook to guarantee terminal restoration even when
-/// compiled under `panic = "abort"` where stack unwinding and RAII `Drop` handlers
-/// are completely disabled.
+/// Installs a process-wide panic hook to guarantee terminal restoration on fatal
+/// panics before printing diagnostic output to stderr.
+///
+/// Caught background worker panics inside [`tigrs_core::ComputePool::spawn`] are
+/// suppressed here so they never tear down the active alternate screen or leak
+/// raw stderr output; they are surfaced cleanly in the TUI status bar instead.
 pub fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        if tigrs_core::pool::is_caught_worker_panic() {
+            return;
+        }
         if TUI_ACTIVE.swap(false, Ordering::Relaxed) {
             const RESTORE_SEQ: &[u8] =
                 b"\x1b[?2026l\x1b[0m\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1015l\x1b[?1006l\x1b[?25h\x1b[?1049l";

@@ -12,11 +12,39 @@
 use crate::cancel::CancellationToken;
 use crate::error::{Result, TigError};
 use rayon::{ThreadPool, ThreadPoolBuilder};
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Global compute pool instance initialized according to system thread budget.
 static GLOBAL_COMPUTE_POOL: OnceLock<ComputePool> = OnceLock::new();
+
+thread_local! {
+    static CAUGHT_WORKER_PANIC_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+struct CaughtWorkerGuard;
+
+impl CaughtWorkerGuard {
+    fn enter() -> Self {
+        CAUGHT_WORKER_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_add(1)));
+        Self
+    }
+}
+
+impl Drop for CaughtWorkerGuard {
+    fn drop(&mut self) {
+        CAUGHT_WORKER_PANIC_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
+
+/// Returns `true` when the current thread is inside a [`ComputePool::spawn`] `catch_unwind`
+/// boundary, allowing process-wide TUI panic hooks to skip terminal teardown and stderr
+/// output for caught background worker panics.
+#[must_use]
+pub fn is_caught_worker_panic() -> bool {
+    CAUGHT_WORKER_PANIC_DEPTH.with(|depth| depth.get() > 0)
+}
 
 /// Calculates the default worker thread budget: `clamp(N - 2, 2, 16)` where `N` is the
 /// system logical core count.
@@ -80,10 +108,10 @@ pub fn send_or_yield<T>(
 /// Compute worker pool for CPU-bound git operations.
 pub struct ComputePool {
     pool: ThreadPool,
-    #[cfg_attr(not(test), allow(dead_code))]
-    num_threads: usize,
     has_panic: Arc<AtomicBool>,
     last_panic: Arc<Mutex<Option<String>>>,
+    panic_tx: crossbeam_channel::Sender<()>,
+    panic_rx: crossbeam_channel::Receiver<()>,
 }
 
 impl ComputePool {
@@ -95,12 +123,14 @@ impl ComputePool {
             .thread_name(|idx| format!("tigrs-worker-{idx}"))
             .build()
             .map_err(|err| TigError::Internal(format!("Failed to build compute pool: {err}")))?;
+        let (panic_tx, panic_rx) = crossbeam_channel::bounded(1);
 
         Ok(Self {
             pool,
-            num_threads,
             has_panic: Arc::new(AtomicBool::new(false)),
             last_panic: Arc::new(Mutex::new(None)),
+            panic_tx,
+            panic_rx,
         })
     }
 
@@ -109,7 +139,7 @@ impl ComputePool {
     #[inline]
     #[must_use]
     pub(crate) fn num_threads(&self) -> usize {
-        self.num_threads
+        self.pool.current_num_threads()
     }
 
     /// Runs a computation inside this pool.
@@ -124,8 +154,8 @@ impl ComputePool {
     /// Spawns an asynchronous task onto this pool.
     ///
     /// Panics inside `op` are caught so worker threads stay alive and raw stderr output
-    /// never corrupts the active terminal screen; retrieve the sanitized message via
-    /// [`Self::take_last_panic`].
+    /// never corrupts the active terminal screen; retrieve the sanitized single-line message
+    /// via [`Self::take_last_panic`] and wake event loops via [`Self::panic_receiver`].
     ///
     /// # Panics / Blocking
     ///
@@ -139,26 +169,54 @@ impl ComputePool {
     {
         let has_panic = Arc::clone(&self.has_panic);
         let last_panic = Arc::clone(&self.last_panic);
+        let panic_tx = self.panic_tx.clone();
         self.pool.spawn(move || {
+            let _guard = CaughtWorkerGuard::enter();
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)) {
                 let raw = payload
                     .downcast_ref::<&str>()
                     .copied()
                     .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
                     .unwrap_or("unknown background worker panic");
-                let clean = crate::ansi::strip_control_chars(raw).into_owned();
-                *last_panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(clean);
+                let clean: String = crate::ansi::strip_control_chars(raw)
+                    .chars()
+                    .map(|c| {
+                        if matches!(c, '\n' | '\r' | '\t') {
+                            ' '
+                        } else {
+                            c
+                        }
+                    })
+                    .collect();
+                let clean = clean.trim().to_string();
+                let msg = if clean.is_empty() {
+                    "unknown background worker panic".to_string()
+                } else {
+                    clean
+                };
+                *last_panic.lock().unwrap_or_else(PoisonError::into_inner) = Some(msg);
                 has_panic.store(true, Ordering::Release);
+                let _ = panic_tx.try_send(());
             }
         });
     }
 
-    /// Returns and clears the most recent sanitized worker panic message, if any.
+    /// Returns a coalesced `bounded(1)` wakeup receiver notified whenever a spawned worker panics.
+    #[must_use]
+    pub fn panic_receiver(&self) -> &crossbeam_channel::Receiver<()> {
+        &self.panic_rx
+    }
+
+    /// Returns and clears the most recent sanitized single-line worker panic message, if any.
     ///
     /// Uses an atomic fast-path so polling in the UI event loop never acquires a lock
     /// in the common no-panic case.
     #[must_use]
     pub fn take_last_panic(&self) -> Option<String> {
+        if !self.has_panic.load(Ordering::Acquire) {
+            return None;
+        }
+        let _ = self.panic_rx.try_recv();
         if !self.has_panic.swap(false, Ordering::AcqRel) {
             return None;
         }
@@ -169,19 +227,6 @@ impl ComputePool {
     }
 }
 
-/// Initializes the global compute pool with the default thread budget if not already initialized.
-fn init_global_compute_pool(num_threads: Option<usize>) -> Result<&'static ComputePool> {
-    if let Some(pool) = GLOBAL_COMPUTE_POOL.get() {
-        return Ok(pool);
-    }
-    let budget = num_threads.unwrap_or_else(default_compute_threads);
-    let created = ComputePool::new(budget)?;
-    let _ = GLOBAL_COMPUTE_POOL.set(created);
-    Ok(GLOBAL_COMPUTE_POOL
-        .get()
-        .expect("GLOBAL_COMPUTE_POOL initialized"))
-}
-
 /// Retrieves the global compute pool reference, initializing with default budget if not already done.
 ///
 /// # Panics
@@ -190,7 +235,9 @@ fn init_global_compute_pool(num_threads: Option<usize>) -> Result<&'static Compu
 /// the application cannot function without background compute.
 #[must_use]
 pub fn global_compute_pool() -> &'static ComputePool {
-    init_global_compute_pool(None).expect("Global compute pool must initialize")
+    GLOBAL_COMPUTE_POOL.get_or_init(|| {
+        ComputePool::new(default_compute_threads()).expect("Global compute pool must initialize")
+    })
 }
 
 #[cfg(test)]
@@ -269,22 +316,27 @@ mod tests {
         assert_eq!(counter.load(Ordering::SeqCst), 42);
         assert!(pool.take_last_panic().is_none());
 
-        // Trigger a controlled panic containing ANSI escapes and verify it is captured & sanitized.
-        pool.spawn(|| {
-            panic!("worker boom\x1b[2J");
+        // Outside a spawned worker, panic-hook suppression must be inactive.
+        assert!(!is_caught_worker_panic());
+
+        // Trigger a controlled multi-line panic containing ANSI escapes, newlines, and tabs;
+        // verify the wakeup channel fires immediately, hook suppression is active during spawn,
+        // and the captured message is sanitized to a single line.
+        let hook_guard_observed = Arc::new(AtomicBool::new(false));
+        let hook_guard_clone = Arc::clone(&hook_guard_observed);
+        pool.spawn(move || {
+            hook_guard_clone.store(is_caught_worker_panic(), Ordering::SeqCst);
+            panic!("worker boom\nline2\t\x1b[2Jend");
         });
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        let mut caught = None;
-        while std::time::Instant::now() < deadline {
-            if let Some(msg) = pool.take_last_panic() {
-                caught = Some(msg);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert_eq!(caught.as_deref(), Some("worker boom"));
+        pool.panic_receiver()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("panic wakeup channel must fire immediately");
+        assert!(hook_guard_observed.load(Ordering::SeqCst));
+        let caught = pool.take_last_panic();
+        assert_eq!(caught.as_deref(), Some("worker boom line2 end"));
         assert!(pool.take_last_panic().is_none());
+        assert!(!is_caught_worker_panic());
     }
 
     #[test]
