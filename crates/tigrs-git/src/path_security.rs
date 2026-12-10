@@ -1063,6 +1063,7 @@ fn discover_git_metadata_dirs_with_watched_inner(
         }
 
         let mut found_valid_dot_git = false;
+        let mut gix_valid_dot_git = false;
         if dot_git.is_dir() {
             let common = resolve_commondir(&dot_git, security_error, &mut watched, &mut pre_reads);
             let valid = is_valid_git_dir(
@@ -1078,6 +1079,9 @@ fn discover_git_metadata_dirs_with_watched_inner(
             dirs.push(dot_git.clone());
             if valid {
                 found_valid_dot_git = true;
+                if dot_git_satisfies_gix_discover(&dot_git) {
+                    gix_valid_dot_git = true;
+                }
                 if is_start_dir {
                     work_dir_has_valid_dot_git = true;
                 }
@@ -1112,6 +1116,9 @@ fn discover_git_metadata_dirs_with_watched_inner(
                 dirs.push(resolved_gitdir.clone());
                 if valid {
                     found_valid_dot_git = true;
+                    if dot_git_satisfies_gix_discover(resolved_gitdir) {
+                        gix_valid_dot_git = true;
+                    }
                     if is_start_dir {
                         work_dir_has_valid_dot_git = true;
                     }
@@ -1124,12 +1131,26 @@ fn discover_git_metadata_dirs_with_watched_inner(
             }
         }
 
-        if found_valid_dot_git {
-            repo_worktree_root = Some(dir.to_path_buf());
-            break;
-        }
         if security_error.is_some() {
             break;
+        }
+        if found_valid_dot_git {
+            if repo_worktree_root.is_none() {
+                repo_worktree_root = Some(dir.to_path_buf());
+            }
+            // If `gix-discover` would reject `dir/.git` (e.g. dangling symlink HEAD or
+            // whitespace-only commondir), do NOT break early during discovery pre-flight:
+            // `gix-discover` falls through to checking `dir/HEAD` and parent directories.
+            if honor_env_git_dir || gix_valid_dot_git {
+                if !honor_env_git_dir
+                    && dir.join("HEAD").symlink_metadata().is_ok()
+                    && let Err(msg) = verify_head_symref_chain_nonblocking(dir, dir, None)
+                    && security_error.is_none()
+                {
+                    *security_error = Some(msg);
+                }
+                break;
+            }
         }
 
         // Watch `dir/HEAD` unconditionally (and `config`/`commondir`/`objects` whenever `HEAD`
@@ -1192,7 +1213,9 @@ fn discover_git_metadata_dirs_with_watched_inner(
                             primary_repo_dir =
                                 common.authoritative.or_else(|| Some(dir.to_path_buf()));
                         }
-                        break;
+                        if honor_env_git_dir || dot_git_satisfies_gix_discover(dir) {
+                            break;
+                        }
                     }
                 }
                 if security_error.is_some() {
@@ -1212,6 +1235,46 @@ fn discover_git_metadata_dirs_with_watched_inner(
         work_dir_has_valid_dot_git,
         work_dir_is_valid_bare,
     }
+}
+
+/// Returns `true` if `git_dir` would also be accepted by `gix-discover::is_git`:
+/// `HEAD` must exist after symlink dereference (dangling symlink `HEAD` is rejected by `gix-discover`)
+/// and `commondir`, if present, must be non-empty after trailing whitespace trimming.
+fn dot_git_satisfies_gix_discover(git_dir: &Path) -> bool {
+    if !git_dir.join("HEAD").exists() {
+        return false;
+    }
+    let commondir_file = git_dir.join("commondir");
+    if commondir_file.symlink_metadata().is_ok() {
+        match read_raw_bytes_checked(&commondir_file) {
+            ConfigReadOutcome::Bytes(raw) => {
+                if gix::bstr::ByteSlice::trim_end(raw.as_slice()).is_empty() {
+                    return false;
+                }
+            }
+            ConfigReadOutcome::SecurityViolation(_) | ConfigReadOutcome::MissingOrSkipped => {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn expand_with_precomposed_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        if !out.contains(p) {
+            out.push(p.clone());
+        }
+        let pre = gix::utils::str::precompose_path(std::borrow::Cow::Borrowed(p.as_path()));
+        if pre.as_ref() != p.as_path() {
+            let owned = pre.into_owned();
+            if !out.contains(&owned) {
+                out.push(owned);
+            }
+        }
+    }
+    out
 }
 
 /// Resolves the active `.git` metadata directories (including linked worktree `commondir`)
@@ -1385,76 +1448,87 @@ fn is_safe_raw_ref_rel_bytes(raw: &[u8]) -> bool {
 
 type WatchedPreReads<'a> = (&'a mut Vec<PathBuf>, &'a mut Vec<(PathBuf, u64)>);
 
-/// Follows `HEAD` (both symlink `HEAD`/refs and chained `ref:` symbolic refs up to 16 hops,
-/// supporting `refs/...`, pseudo-refs, `main-worktree/...`, `worktrees/...`, non-UTF-8, and
 /// Pushes all loose ref paths `gix-ref` / Git may probe for `rel_bytes` (exact `git_dir` /
-/// `common_dir` paths, `main-worktree/` & `worktrees/<wt>/` shared rewrites, and `gix-ref`
-/// DWIM search prefixes `tags/`, `heads/`, `remotes/`, `remotes/.../HEAD`, plus `refs/...`
-/// variants when `rel_bytes` does not start with `refs/`).
+/// `common_dir` paths, NFC-precomposed variants for `core.precomposeUnicode = true`,
+/// `main-worktree/` & `worktrees/<wt>/` shared rewrites, and `gix-ref` DWIM search prefixes
+/// `tags/`, `heads/`, `remotes/`, `remotes/.../HEAD`, plus `refs/...` variants when `rel_bytes`
+/// does not start with `refs/`).
 fn push_dwim_ref_candidates(
     git_dir: &Path,
     common_dir: &Path,
     rel_bytes: &[u8],
     out: &mut Vec<PathBuf>,
 ) {
-    let mut rel_variants: Vec<Vec<u8>> = Vec::with_capacity(12);
+    let mut rel_variants: Vec<Vec<u8>> = Vec::with_capacity(16);
     let mut push_rel = |v: Vec<u8>| {
         if !rel_variants.contains(&v) {
             rel_variants.push(v);
         }
     };
-    push_rel(rel_bytes.to_vec());
-    // `gix-ref` strips `main-worktree/` and `worktrees/<wt>/` to look up shared refs in `common_dir`.
-    if let Some(stripped) = rel_bytes.strip_prefix(b"main-worktree/")
-        && is_safe_raw_ref_rel_bytes(stripped)
-    {
-        push_rel(stripped.to_vec());
+    let mut seed_inputs: Vec<Vec<u8>> = vec![rel_bytes.to_vec()];
+    let pre = gix::utils::str::precompose_bstr(std::borrow::Cow::Borrowed(gix::bstr::BStr::new(
+        rel_bytes,
+    )));
+    let pre_bytes: Vec<u8> = pre.as_ref().to_vec();
+    if pre_bytes.as_slice() != rel_bytes && is_safe_raw_ref_rel_bytes(&pre_bytes) {
+        seed_inputs.push(pre_bytes);
     }
-    if let Some(after_wt) = rel_bytes.strip_prefix(b"worktrees/")
-        && let Some(slash) = after_wt.iter().position(|&b| b == b'/')
-    {
-        let rest = &after_wt[slash + 1..];
-        if is_safe_raw_ref_rel_bytes(rest) {
-            push_rel(rest.to_vec());
+    for seed in &seed_inputs {
+        let seed_sl = seed.as_slice();
+        push_rel(seed.clone());
+        // `gix-ref` strips `main-worktree/` and `worktrees/<wt>/` to look up shared refs in `common_dir`.
+        if let Some(stripped) = seed_sl.strip_prefix(b"main-worktree/")
+            && is_safe_raw_ref_rel_bytes(stripped)
+        {
+            push_rel(stripped.to_vec());
         }
-    }
-    // `gix-ref`'s `construct_full_name_ref` DWIM expansion: even when `looks_like_full_name(true)`
-    // is true (e.g. unborn `refs/heads/main`), it still probes `tags/<n>`, `heads/<n>`,
-    // `remotes/<n>`, and `remotes/<n>/HEAD`; for non-`refs/` names it also probes `refs/...`.
-    for prefix in [
-        b"tags/".as_slice(),
-        b"heads/".as_slice(),
-        b"remotes/".as_slice(),
-    ] {
-        let mut buf = Vec::with_capacity(prefix.len() + rel_bytes.len());
-        buf.extend_from_slice(prefix);
-        buf.extend_from_slice(rel_bytes);
-        push_rel(buf);
-    }
-    {
-        let mut buf = Vec::with_capacity(b"remotes/".len() + rel_bytes.len() + b"/HEAD".len());
-        buf.extend_from_slice(b"remotes/");
-        buf.extend_from_slice(rel_bytes);
-        buf.extend_from_slice(b"/HEAD");
-        push_rel(buf);
-    }
-    if !rel_bytes.starts_with(b"refs/") {
+        if let Some(after_wt) = seed_sl.strip_prefix(b"worktrees/")
+            && let Some(slash) = after_wt.iter().position(|&b| b == b'/')
+        {
+            let rest = &after_wt[slash + 1..];
+            if is_safe_raw_ref_rel_bytes(rest) {
+                push_rel(rest.to_vec());
+            }
+        }
+        // `gix-ref`'s `construct_full_name_ref` DWIM expansion: even when `looks_like_full_name(true)`
+        // is true (e.g. unborn `refs/heads/main`), it still probes `tags/<n>`, `heads/<n>`,
+        // `remotes/<n>`, and `remotes/<n>/HEAD`; for non-`refs/` names it also probes `refs/...`.
         for prefix in [
-            b"refs/".as_slice(),
-            b"refs/tags/".as_slice(),
-            b"refs/heads/".as_slice(),
-            b"refs/remotes/".as_slice(),
+            b"tags/".as_slice(),
+            b"heads/".as_slice(),
+            b"remotes/".as_slice(),
         ] {
-            let mut buf = Vec::with_capacity(prefix.len() + rel_bytes.len());
+            let mut buf = Vec::with_capacity(prefix.len() + seed_sl.len());
             buf.extend_from_slice(prefix);
-            buf.extend_from_slice(rel_bytes);
+            buf.extend_from_slice(seed_sl);
             push_rel(buf);
         }
-        let mut buf = Vec::with_capacity(b"refs/remotes/".len() + rel_bytes.len() + b"/HEAD".len());
-        buf.extend_from_slice(b"refs/remotes/");
-        buf.extend_from_slice(rel_bytes);
-        buf.extend_from_slice(b"/HEAD");
-        push_rel(buf);
+        {
+            let mut buf = Vec::with_capacity(b"remotes/".len() + seed_sl.len() + b"/HEAD".len());
+            buf.extend_from_slice(b"remotes/");
+            buf.extend_from_slice(seed_sl);
+            buf.extend_from_slice(b"/HEAD");
+            push_rel(buf);
+        }
+        if !seed_sl.starts_with(b"refs/") {
+            for prefix in [
+                b"refs/".as_slice(),
+                b"refs/tags/".as_slice(),
+                b"refs/heads/".as_slice(),
+                b"refs/remotes/".as_slice(),
+            ] {
+                let mut buf = Vec::with_capacity(prefix.len() + seed_sl.len());
+                buf.extend_from_slice(prefix);
+                buf.extend_from_slice(seed_sl);
+                push_rel(buf);
+            }
+            let mut buf =
+                Vec::with_capacity(b"refs/remotes/".len() + seed_sl.len() + b"/HEAD".len());
+            buf.extend_from_slice(b"refs/remotes/");
+            buf.extend_from_slice(seed_sl);
+            buf.extend_from_slice(b"/HEAD");
+            push_rel(buf);
+        }
     }
 
     for rv in rel_variants {
@@ -1590,36 +1664,167 @@ fn verify_head_symref_chain_nonblocking(
     Ok(())
 }
 
-/// Validates every `PNAM` pack-index entry recorded in a `multi-pack-index` file, rejecting
-/// absolute paths, path traversal (`..`, `/`, `\`), or NUL bytes so `gix-odb` cannot be
-/// redirected to open arbitrary FIFOs/files outside `objects/pack/`.
+/// Validates every `PNAM` pack-index entry recorded in a `multi-pack-index` file using a direct
+/// binary `MIDX` parser matching C `git`'s `midx.c` (supporting both SHA-1 and SHA-256, ignoring
+/// non-zero padding bytes and trailing bytes after the checksum, and failing closed on malformed
+/// `MIDX`-magic files). Rejects absolute paths, path traversal (`..`, `/`, `\`), or NUL bytes so
+/// neither `gix-odb` nor C `git` can be redirected to open arbitrary FIFOs/files outside
+/// `objects/pack/`.
 fn verify_midx_pnam_nonblocking(
     midx_path: &Path,
     pack_dir: &Path,
 ) -> std::result::Result<(), String> {
-    const MAX_MIDX_ALLOC_BYTES: usize = 128 * 1024 * 1024;
-    let Ok(midx) = gix::odb::pack::multi_index::File::at(midx_path, Some(MAX_MIDX_ALLOC_BYTES))
-    else {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    const MAX_PNAM_CHUNK_BYTES: u64 = 64 * 1024 * 1024;
+    const MAX_MIDX_PACKS: usize = 16_384;
+
+    let mut file = open_readonly_nonblocking(midx_path).map_err(|e| {
+        format!(
+            "Failed to open multi-pack-index '{}': {e}",
+            midx_path.display()
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        format!(
+            "Failed to stat multi-pack-index '{}': {e}",
+            midx_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "Untrusted repository multi-pack-index '{}' is not a regular file",
+            midx_path.display()
+        ));
+    }
+    let file_len = meta.len();
+    let is_named_midx = midx_path
+        .file_name()
+        .is_some_and(|n| n == "multi-pack-index")
+        || midx_path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("midx"));
+    if file_len < 12 {
+        return if is_named_midx {
+            Err(format!(
+                "Untrusted repository multi-pack-index '{}' is truncated",
+                midx_path.display()
+            ))
+        } else {
+            Ok(())
+        };
+    }
+
+    let mut hdr = [0u8; 12];
+    file.read_exact(&mut hdr).map_err(|e| {
+        format!(
+            "Failed to read multi-pack-index header '{}': {e}",
+            midx_path.display()
+        )
+    })?;
+    if &hdr[0..4] != b"MIDX" {
+        return if is_named_midx {
+            Err(format!(
+                "Untrusted repository multi-pack-index '{}' has invalid MIDX magic",
+                midx_path.display()
+            ))
+        } else {
+            Ok(())
+        };
+    }
+    let num_chunks = usize::from(hdr[6]);
+    let num_packs = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
+    if num_packs > MAX_MIDX_PACKS {
+        return Err(format!(
+            "Untrusted repository multi-pack-index '{}' pack count ({num_packs}) exceeds safe cap ({MAX_MIDX_PACKS})",
+            midx_path.display()
+        ));
+    }
+
+    let toc_entries = num_chunks + 1;
+    let toc_bytes_len = toc_entries * 12;
+    if (12 + toc_bytes_len) as u64 > file_len {
+        return Err(format!(
+            "Untrusted repository multi-pack-index '{}' chunk table is truncated",
+            midx_path.display()
+        ));
+    }
+    let mut toc = vec![0u8; toc_bytes_len];
+    file.read_exact(&mut toc).map_err(|e| {
+        format!(
+            "Failed to read multi-pack-index chunk table '{}': {e}",
+            midx_path.display()
+        )
+    })?;
+
+    let mut pnam_range: Option<(u64, u64)> = None;
+    for idx in 0..num_chunks {
+        let entry = &toc[idx * 12..(idx + 1) * 12];
+        if &entry[0..4] == b"PNAM" {
+            let start = u64::from_be_bytes(entry[4..12].try_into().unwrap_or([0; 8]));
+            let next_entry = &toc[(idx + 1) * 12..(idx + 2) * 12];
+            let end = u64::from_be_bytes(next_entry[4..12].try_into().unwrap_or([0; 8]));
+            pnam_range = Some((start, end));
+            break;
+        }
+    }
+    let Some((pnam_start, pnam_end)) = pnam_range else {
+        if num_packs > 0 {
+            return Err(format!(
+                "Untrusted repository multi-pack-index '{}' omits required PNAM chunk",
+                midx_path.display()
+            ));
+        }
         return Ok(());
     };
-    for idx_name in midx.index_names() {
-        #[cfg(unix)]
-        let raw_bytes = {
-            use std::os::unix::ffi::OsStrExt;
-            idx_name.as_os_str().as_bytes()
+    if pnam_start > pnam_end || pnam_end > file_len || pnam_end - pnam_start > MAX_PNAM_CHUNK_BYTES
+    {
+        return Err(format!(
+            "Untrusted repository multi-pack-index '{}' has out-of-bounds or oversized PNAM chunk",
+            midx_path.display()
+        ));
+    }
+
+    let pnam_len = (pnam_end - pnam_start) as usize;
+    let mut pnam_buf = vec![0u8; pnam_len];
+    file.seek(SeekFrom::Start(pnam_start)).map_err(|e| {
+        format!(
+            "Failed to seek multi-pack-index PNAM chunk '{}': {e}",
+            midx_path.display()
+        )
+    })?;
+    file.read_exact(&mut pnam_buf).map_err(|e| {
+        format!(
+            "Failed to read multi-pack-index PNAM chunk '{}': {e}",
+            midx_path.display()
+        )
+    })?;
+
+    let mut pos = 0usize;
+    let mut parsed_count = 0usize;
+    while parsed_count < num_packs && pos < pnam_buf.len() {
+        let Some(rel_nul) = pnam_buf[pos..].iter().position(|&b| b == 0) else {
+            return Err(format!(
+                "Untrusted repository multi-pack-index '{}' PNAM chunk is missing NUL terminator",
+                midx_path.display()
+            ));
         };
-        #[cfg(not(unix))]
-        let raw_bytes = idx_name.to_string_lossy().as_bytes();
+        let raw_name = &pnam_buf[pos..pos + rel_nul];
+        pos += rel_nul + 1;
+        parsed_count += 1;
+
+        let idx_name = raw_bytes_to_path_buf(raw_name);
         let single_normal = idx_name.components().count() == 1
             && matches!(
                 idx_name.components().next(),
                 Some(std::path::Component::Normal(_))
             );
-        if idx_name.is_absolute()
+        if raw_name.is_empty()
+            || idx_name.is_absolute()
             || !single_normal
-            || raw_bytes.contains(&0)
-            || raw_bytes.contains(&b'/')
-            || raw_bytes.contains(&b'\\')
+            || raw_name == b"."
+            || raw_name == b".."
+            || raw_name.contains(&b'/')
+            || raw_name.contains(&b'\\')
         {
             return Err(format!(
                 "Untrusted repository multi-pack-index '{}' contains forbidden pack index path '{}'",
@@ -1627,8 +1832,14 @@ fn verify_midx_pnam_nonblocking(
                 idx_name.display()
             ));
         }
-        verify_regular_git_metadata_file(&pack_dir.join(idx_name), Some(2 * 1024 * 1024 * 1024))?;
+        verify_regular_git_metadata_file(&pack_dir.join(&idx_name), Some(2 * 1024 * 1024 * 1024))?;
         verify_regular_git_metadata_file(&pack_dir.join(idx_name.with_extension("pack")), None)?;
+    }
+    if parsed_count < num_packs {
+        return Err(format!(
+            "Untrusted repository multi-pack-index '{}' PNAM chunk ended before expected pack count ({parsed_count} < {num_packs})",
+            midx_path.display()
+        ));
     }
     Ok(())
 }
@@ -1648,6 +1859,7 @@ fn verify_objects_and_alternates_nonblocking(
     const MAX_ALTERNATE_DEPTH: usize = 5;
     const MAX_ALTERNATES: usize = 32;
     const MAX_ALTERNATE_ENTRIES: usize = 256;
+    const MAX_LOOSE_OBJECTS_SCAN: usize = 200_000;
 
     let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     let mut obj_dirs: Vec<PathBuf> = Vec::new();
@@ -1806,6 +2018,95 @@ fn verify_objects_and_alternates_nonblocking(
                             if me_path.is_file() {
                                 verify_midx_pnam_nonblocking(&me_path, &pack_dir)?;
                             }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Validate loose-object fanout directories `objects/[0-9a-f][0-9a-f]/*` using zero-lstat
+        // `DirEntry::file_type()` (`d_type`) so planted FIFOs, devices, sockets, or procfs
+        // symlinks on non-HEAD commits/trees/blobs cannot hang C `git` subprocesses.
+        let mut loose_scanned = 0usize;
+        if let Ok(obj_entries) = std::fs::read_dir(&obj_dir) {
+            for oe_res in obj_entries {
+                let oe = oe_res.map_err(|e| {
+                    format!(
+                        "Failed to read objects directory entry under '{}': {e}",
+                        obj_dir.display()
+                    )
+                })?;
+                let fname = oe.file_name();
+                let Some(fname_str) = fname.to_str() else {
+                    continue;
+                };
+                if fname_str.len() != 2 || !fname_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                let fanout_path = oe.path();
+                if is_forbidden_magic_include_path("", &fanout_path) {
+                    return Err(format!(
+                        "Untrusted repository loose-object directory '{}' resolves through forbidden procfs/fd path",
+                        fanout_path.display()
+                    ));
+                }
+                let ft = oe.file_type().map_err(|e| {
+                    format!(
+                        "Failed to inspect objects fanout entry '{}': {e}",
+                        fanout_path.display()
+                    )
+                })?;
+                if ft.is_symlink() && !fanout_path.is_dir() {
+                    verify_regular_git_metadata_file(&fanout_path, Some(64 * 1024 * 1024))?;
+                    continue;
+                }
+                if !ft.is_dir() && !ft.is_symlink() {
+                    if !ft.is_file() {
+                        return Err(format!(
+                            "Untrusted repository objects entry '{}' is not a regular file or directory",
+                            fanout_path.display()
+                        ));
+                    }
+                    continue;
+                }
+                if fanout_path.is_dir() {
+                    let fan_entries = std::fs::read_dir(&fanout_path).map_err(|e| {
+                        format!(
+                            "Failed to inspect loose-object directory '{}': {e}",
+                            fanout_path.display()
+                        )
+                    })?;
+                    for fe_res in fan_entries {
+                        let fe = fe_res.map_err(|e| {
+                            format!(
+                                "Failed to read loose-object entry under '{}': {e}",
+                                fanout_path.display()
+                            )
+                        })?;
+                        loose_scanned += 1;
+                        if loose_scanned > MAX_LOOSE_OBJECTS_SCAN {
+                            return Err(format!(
+                                "Repository loose objects under '{}' exceed maximum safe scan count ({MAX_LOOSE_OBJECTS_SCAN})",
+                                obj_dir.display()
+                            ));
+                        }
+                        let eft = fe.file_type().map_err(|e| {
+                            format!(
+                                "Failed to inspect loose-object entry type under '{}': {e}",
+                                fanout_path.display()
+                            )
+                        })?;
+                        if eft.is_file() {
+                            continue;
+                        }
+                        let fp = fe.path();
+                        if eft.is_symlink() {
+                            verify_regular_git_metadata_file(&fp, Some(64 * 1024 * 1024))?;
+                        } else if !eft.is_dir() {
+                            return Err(format!(
+                                "Untrusted repository loose object '{}' is not a regular file (FIFO/device/socket rejected)",
+                                fp.display()
+                            ));
                         }
                     }
                 }
@@ -2356,6 +2657,12 @@ fn verify_config_includes_nonblocking(
     }
     let visit_key = canonical_config_visit_key(git_dir, cfg_path);
     if !visited.insert(visit_key.clone()) {
+        // Even if `cfg_path` was previously visited at a deeper depth (e.g. `config` reaching
+        // `config.worktree` at depth 11 via an unmatched `[includeIf]`), a fresh depth-0 root
+        // must still enforce its own full depth-10 expansion budget.
+        if depth == 0 {
+            check_include_expansion_budget(&visit_key, edges, 10, MAX_DISCOVERY_INCLUDES)?;
+        }
         return Ok(());
     }
     let raw_bytes = match read_raw_bytes_checked(cfg_path) {
@@ -2454,7 +2761,8 @@ pub(crate) fn verify_discovery_metadata_nonblocking(start_path: &Path) -> Result
     let mut total_resolutions = 0usize;
     let mut watched_ignored = Vec::new();
     let mut pre_reads_ignored = Vec::new();
-    for gd in &meta.dirs {
+    let expanded_dirs = expand_with_precomposed_paths(&meta.dirs);
+    for gd in &expanded_dirs {
         let common = resolve_commondir(
             gd,
             &mut sec_err,
@@ -2464,29 +2772,38 @@ pub(crate) fn verify_discovery_metadata_nonblocking(start_path: &Path) -> Result
         if let Some(msg) = sec_err {
             return Err(TigError::Security(msg));
         }
-        let mut commons_to_check = common.scan_dirs;
+        let mut raw_commons = common.scan_dirs;
         if let Some(auth) = common.authoritative
-            && !commons_to_check.contains(&auth)
+            && !raw_commons.contains(&auth)
         {
-            commons_to_check.push(auth);
+            raw_commons.push(auth);
         }
-        if commons_to_check.is_empty() {
-            commons_to_check.push(gd.clone());
+        if raw_commons.is_empty() {
+            raw_commons.push(gd.clone());
         }
+        let commons_to_check = expand_with_precomposed_paths(&raw_commons);
         for common_dir in &commons_to_check {
             verify_git_dir_metadata_nonblocking(gd, common_dir, None)
                 .map_err(TigError::Security)?;
         }
-        for cfg_name in ["config", "config.worktree"] {
-            verify_config_includes_nonblocking(
-                gd,
-                &gd.join(cfg_name),
-                &mut visited_cfgs,
-                &mut cfg_edges,
-                &mut total_resolutions,
-                0,
-            )
-            .map_err(TigError::Security)?;
+        let mut cfg_dirs = vec![gd.clone()];
+        for cd in &commons_to_check {
+            if !cfg_dirs.contains(cd) {
+                cfg_dirs.push(cd.clone());
+            }
+        }
+        for cfg_dir in &cfg_dirs {
+            for cfg_name in ["config", "config.worktree"] {
+                verify_config_includes_nonblocking(
+                    cfg_dir,
+                    &cfg_dir.join(cfg_name),
+                    &mut visited_cfgs,
+                    &mut cfg_edges,
+                    &mut total_resolutions,
+                    0,
+                )
+                .map_err(TigError::Security)?;
+            }
         }
     }
     Ok(())
@@ -2591,9 +2908,215 @@ pub(crate) fn verify_status_pre_index_nonblocking(repo: &gix::Repository) -> Res
         .map_err(TigError::Security)
 }
 
-/// Validates `HEAD` loose commit/tree, `<worktree>/.gitmodules`, `:0:.gitmodules` /
-/// `HEAD:.gitmodules` loose blobs, and every `160000` gitlink entry in `index` (recursively up
-/// to depth 8) non-blockingly BEFORE `gix::Repository::status` runs.
+/// Validates worktree `.gitignore`, `.gitattributes`, and `.gitmodules` files (root and nested
+/// subdirectories via zero-lstat `d_type` traversal, plus NFC-precomposed worktree path) AND
+/// checks every tracked `Mode::FILE_EXECUTABLE` (`100755`) index entry so planted FIFOs,
+/// devices, or sockets cannot hang `gix::Repository::status` or `git status`.
+pub(crate) fn verify_worktree_status_files_nonblocking(
+    wd: &Path,
+    index: Option<&gix::index::File>,
+) -> Result<()> {
+    const MAX_WT_DIR_SCAN: usize = 32_768;
+    let wd_candidates = expand_with_precomposed_paths(&[wd.to_path_buf()]);
+    for root in &wd_candidates {
+        for special in [".gitignore", ".gitattributes", ".gitmodules"] {
+            verify_regular_git_metadata_file(&root.join(special), Some(MAX_CONFIG_FILE_BYTES))
+                .map_err(TigError::Security)?;
+        }
+        if let Some(idx) = index {
+            for entry in idx.entries() {
+                if entry.mode != gix::index::entry::Mode::FILE_EXECUTABLE {
+                    continue;
+                }
+                let Ok(clean) = RepoRelOsPath::from_bytes(entry.path(idx).as_ref()) else {
+                    continue;
+                };
+                if clean.verify_parent_in_worktree(root).is_err() {
+                    continue;
+                }
+                let full = root.join(clean.as_path());
+                if let Ok(meta) = std::fs::symlink_metadata(&full) {
+                    let ft = meta.file_type();
+                    if !ft.is_file() && !ft.is_dir() && !ft.is_symlink() {
+                        return Err(TigError::Security(format!(
+                            "Untrusted repository tracked executable '{}' is not a regular file (FIFO/device/socket rejected)",
+                            full.display()
+                        )));
+                    }
+                }
+            }
+        }
+        if !root.is_dir() {
+            continue;
+        }
+        let Ok(root_entries) = std::fs::read_dir(root) else {
+            continue;
+        };
+        let mut top_dirs: Vec<PathBuf> = Vec::new();
+        for entry_res in root_entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let fname = entry.file_name();
+            if fname == ".git" {
+                continue;
+            }
+            if fname == ".gitignore" || fname == ".gitattributes" || fname == ".gitmodules" {
+                verify_regular_git_metadata_file(&entry.path(), Some(MAX_CONFIG_FILE_BYTES))
+                    .map_err(TigError::Security)?;
+                continue;
+            }
+            if let Ok(ft) = entry.file_type()
+                && ft.is_dir()
+                && !ft.is_symlink()
+            {
+                top_dirs.push(entry.path());
+            }
+        }
+
+        let dirs_visited = std::sync::atomic::AtomicUsize::new(1);
+        let scan_subtree = |start: PathBuf| -> Result<()> {
+            use std::sync::atomic::Ordering;
+            let mut queue: std::collections::VecDeque<PathBuf> = std::collections::VecDeque::new();
+            queue.push_back(start);
+            while let Some(dir) = queue.pop_front() {
+                if dirs_visited.fetch_add(1, Ordering::Relaxed) >= MAX_WT_DIR_SCAN {
+                    break;
+                }
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry_res in entries {
+                    let Ok(entry) = entry_res else {
+                        continue;
+                    };
+                    let fname = entry.file_name();
+                    if fname == ".git" {
+                        continue;
+                    }
+                    if fname == ".gitignore" || fname == ".gitattributes" || fname == ".gitmodules"
+                    {
+                        verify_regular_git_metadata_file(
+                            &entry.path(),
+                            Some(MAX_CONFIG_FILE_BYTES),
+                        )
+                        .map_err(TigError::Security)?;
+                        continue;
+                    }
+                    if let Ok(ft) = entry.file_type()
+                        && ft.is_dir()
+                        && !ft.is_symlink()
+                    {
+                        queue.push_back(entry.path());
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        if top_dirs.len() >= 4 {
+            use rayon::prelude::*;
+            top_dirs.into_par_iter().try_for_each(scan_subtree)?;
+        } else {
+            for dir in top_dirs {
+                scan_subtree(dir)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates `<base>/modules/**` directories non-blockingly so `gix`'s `Submodule::status`
+/// fallback into `.git/modules/<name>` (when `<sub_wt>/.git` is absent) cannot hang on planted
+/// FIFOs at `.git/modules/<name>/HEAD`, `commondir`, `gitdir`, or `config` BEFORE
+/// `configure_related_repository` runs.
+fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) -> Result<()> {
+    const MAX_MODULES_DIRS: usize = 512;
+    let mut queue: std::collections::VecDeque<(PathBuf, usize)> = std::collections::VecDeque::new();
+    let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for base in expand_with_precomposed_paths(&[git_dir.to_path_buf(), common_dir.to_path_buf()]) {
+        let mods = base.join("modules");
+        if mods.symlink_metadata().is_ok() {
+            if is_forbidden_magic_include_path("", &mods) {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository modules directory '{}' resolves through forbidden procfs/fd path",
+                    mods.display()
+                )));
+            }
+            if mods.is_dir() {
+                queue.push_back((mods, 0));
+            } else {
+                verify_regular_git_metadata_file(&mods, Some(MAX_CONFIG_FILE_BYTES))
+                    .map_err(TigError::Security)?;
+            }
+        }
+    }
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > 16 || visited.len() >= MAX_MODULES_DIRS {
+            return Err(TigError::Security(
+                "Untrusted repository .git/modules directory exceeds maximum safe depth/count"
+                    .to_string(),
+            ));
+        }
+        let canon = dir
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical_path(&dir));
+        if !visited.insert(canon) {
+            continue;
+        }
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            TigError::Security(format!(
+                "Failed to inspect modules directory '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                TigError::Security(format!(
+                    "Failed to read modules entry under '{}': {e}",
+                    dir.display()
+                ))
+            })?;
+            let ep = entry.path();
+            if is_forbidden_magic_include_path("", &ep) {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository modules entry '{}' resolves through forbidden procfs/fd path",
+                    ep.display()
+                )));
+            }
+            let ft = entry.file_type().map_err(|e| {
+                TigError::Security(format!(
+                    "Failed to inspect modules entry type '{}': {e}",
+                    ep.display()
+                ))
+            })?;
+            if ft.is_dir() || (ft.is_symlink() && ep.is_dir()) {
+                let has_git_markers = ["HEAD", "config", "commondir", "gitdir", "objects"]
+                    .iter()
+                    .any(|m| ep.join(m).symlink_metadata().is_ok());
+                if has_git_markers {
+                    verify_related_git_dir_nonblocking(&ep, None)?;
+                    // Also inspect nested `<mod>/modules/` if present.
+                    let nested_mods = ep.join("modules");
+                    if nested_mods.symlink_metadata().is_ok() && nested_mods.is_dir() {
+                        queue.push_back((nested_mods, depth + 1));
+                    }
+                } else {
+                    queue.push_back((ep, depth + 1));
+                }
+            } else {
+                verify_regular_git_metadata_file(&ep, Some(MAX_CONFIG_FILE_BYTES))
+                    .map_err(TigError::Security)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates `HEAD` loose commit/tree, `<worktree>/{.gitignore,.gitattributes,.gitmodules}`,
+/// tracked `100755` executable entries, `:0:.gitmodules` / `HEAD:.gitmodules` loose blobs,
+/// `<git_dir>/modules/**`, and every `160000` gitlink entry in `index` (recursively up to depth 8)
+/// non-blockingly BEFORE `gix::Repository::status` runs.
 pub(crate) fn verify_status_prerequisites_nonblocking(
     repo: &gix::Repository,
     index: &gix::index::File,
@@ -2602,6 +3125,8 @@ pub(crate) fn verify_status_prerequisites_nonblocking(
     const MAX_TREE_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
     const MAX_SUBMODULE_STATUS_DEPTH: usize = 8;
     const MAX_SUBMODULE_STATUS_CHECKS: usize = 256;
+
+    verify_modules_dir_nonblocking(repo.git_dir(), repo.common_dir())?;
 
     let head_commit = match resolve_head_commit_oid_nonblocking(repo, obj_dirs) {
         Ok(oid) => oid,
@@ -2649,8 +3174,7 @@ pub(crate) fn verify_status_prerequisites_nonblocking(
     }
 
     if let Some(wd) = repo.workdir() {
-        verify_regular_git_metadata_file(&wd.join(".gitmodules"), Some(MAX_CONFIG_FILE_BYTES))
-            .map_err(TigError::Security)?;
+        verify_worktree_status_files_nonblocking(wd, Some(index))?;
         let mut queue: std::collections::VecDeque<(PathBuf, usize)> =
             std::collections::VecDeque::new();
         let mut visited: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
@@ -2684,15 +3208,12 @@ pub(crate) fn verify_status_prerequisites_nonblocking(
                 continue;
             }
             let sub_obj_dirs = verify_nested_git_nonblocking(&sub_wt)?;
-            verify_regular_git_metadata_file(
-                &sub_wt.join(".gitmodules"),
-                Some(MAX_CONFIG_FILE_BYTES),
-            )
-            .map_err(TigError::Security)?;
+            verify_worktree_status_files_nonblocking(&sub_wt, None)?;
             if let Ok(sub_repo) = gix::open_opts(
                 &sub_dot_git,
                 crate::discovery::isolated_hardened_open_options().open_path_as_is(true),
             ) {
+                verify_modules_dir_nonblocking(sub_repo.git_dir(), sub_repo.common_dir())?;
                 match resolve_head_commit_oid_nonblocking(&sub_repo, &sub_obj_dirs) {
                     Ok(Some(cid)) => {
                         if let Ok(c) = sub_repo.find_commit(cid)
@@ -2706,6 +3227,7 @@ pub(crate) fn verify_status_prerequisites_nonblocking(
                     Ok(None) | Err(_) => {}
                 }
                 if let Ok(sub_index) = sub_repo.open_index() {
+                    verify_worktree_status_files_nonblocking(&sub_wt, Some(&sub_index))?;
                     if let Some(gm) = sub_index.entry_by_path(gix::bstr::BStr::new(b".gitmodules"))
                     {
                         verify_loose_object_nonblocking(&sub_obj_dirs, gm.id)
@@ -2734,49 +3256,61 @@ pub(crate) fn verify_related_git_dir_nonblocking(
     git_dir: &Path,
     inferred_worktree: Option<&Path>,
 ) -> Result<()> {
-    if is_forbidden_magic_include_path("", git_dir) {
-        return Err(TigError::Security(format!(
-            "Untrusted related git directory '{}' resolves through forbidden procfs/fd path",
-            git_dir.display()
-        )));
-    }
-    let mut sec_err = None;
-    let mut watched = Vec::new();
-    let mut pre_reads = Vec::new();
-    let common = resolve_commondir(git_dir, &mut sec_err, &mut watched, &mut pre_reads);
-    if let Some(msg) = sec_err {
-        return Err(TigError::Security(msg));
-    }
-    let mut commons_to_check = common.scan_dirs;
-    if let Some(auth) = common.authoritative
-        && !commons_to_check.contains(&auth)
-    {
-        commons_to_check.push(auth);
-    }
-    if commons_to_check.is_empty() {
-        commons_to_check.push(git_dir.to_path_buf());
-    }
-    for common_dir in &commons_to_check {
-        verify_git_dir_metadata_nonblocking(git_dir, common_dir, None)
-            .map_err(TigError::Security)?;
-    }
+    let gd_candidates = expand_with_precomposed_paths(&[git_dir.to_path_buf()]);
     let mut visited_cfgs = std::collections::BTreeSet::new();
     let mut cfg_edges = std::collections::BTreeMap::new();
     let mut total_resolutions = 0usize;
-    for cfg_name in ["config", "config.worktree"] {
-        verify_config_includes_nonblocking(
-            git_dir,
-            &git_dir.join(cfg_name),
-            &mut visited_cfgs,
-            &mut cfg_edges,
-            &mut total_resolutions,
-            0,
-        )
-        .map_err(TigError::Security)?;
+
+    for gd in &gd_candidates {
+        if is_forbidden_magic_include_path("", gd) {
+            return Err(TigError::Security(format!(
+                "Untrusted related git directory '{}' resolves through forbidden procfs/fd path",
+                gd.display()
+            )));
+        }
+        let mut sec_err = None;
+        let mut watched = Vec::new();
+        let mut pre_reads = Vec::new();
+        let common = resolve_commondir(gd, &mut sec_err, &mut watched, &mut pre_reads);
+        if let Some(msg) = sec_err {
+            return Err(TigError::Security(msg));
+        }
+        let mut raw_commons = common.scan_dirs;
+        if let Some(auth) = common.authoritative
+            && !raw_commons.contains(&auth)
+        {
+            raw_commons.push(auth);
+        }
+        if raw_commons.is_empty() {
+            raw_commons.push(gd.clone());
+        }
+        let commons_to_check = expand_with_precomposed_paths(&raw_commons);
+        for common_dir in &commons_to_check {
+            verify_git_dir_metadata_nonblocking(gd, common_dir, None)
+                .map_err(TigError::Security)?;
+        }
+        let mut cfg_dirs = vec![gd.clone()];
+        for cd in &commons_to_check {
+            if !cfg_dirs.contains(cd) {
+                cfg_dirs.push(cd.clone());
+            }
+        }
+        for cfg_dir in &cfg_dirs {
+            for cfg_name in ["config", "config.worktree"] {
+                verify_config_includes_nonblocking(
+                    cfg_dir,
+                    &cfg_dir.join(cfg_name),
+                    &mut visited_cfgs,
+                    &mut cfg_edges,
+                    &mut total_resolutions,
+                    0,
+                )
+                .map_err(TigError::Security)?;
+            }
+        }
     }
     if let Some(wt) = inferred_worktree {
-        verify_regular_git_metadata_file(&wt.join(".gitmodules"), Some(MAX_CONFIG_FILE_BYTES))
-            .map_err(TigError::Security)?;
+        verify_worktree_status_files_nonblocking(wt, None)?;
     }
     Ok(())
 }
@@ -2827,9 +3361,19 @@ pub(crate) fn verify_nested_git_nonblocking(sub_wt: &Path) -> Result<Vec<PathBuf
     if let Some(msg) = sec_err {
         return Err(TigError::Security(msg));
     }
+    let mut expanded_pairs: Vec<(PathBuf, PathBuf)> = Vec::with_capacity(dir_pairs.len());
+    for (dir, common_dir) in dir_pairs {
+        for gd in expand_with_precomposed_paths(&[dir]) {
+            for cd in expand_with_precomposed_paths(std::slice::from_ref(&common_dir)) {
+                if !expanded_pairs.contains(&(gd.clone(), cd.clone())) {
+                    expanded_pairs.push((gd.clone(), cd));
+                }
+            }
+        }
+    }
     let mut cfg_scanner = ConfigSanitizationScanner::default();
     let mut all_obj_dirs = Vec::new();
-    for (dir, common_dir) in dir_pairs {
+    for (dir, common_dir) in expanded_pairs {
         for name in ["HEAD", "config", "config.worktree"] {
             let p = dir.join(name);
             if p.symlink_metadata().is_ok()
@@ -6216,6 +6760,17 @@ impl ConfigSanitizationScanner {
             .unwrap_or_else(|_| normalize_lexical_path(initial_cfg));
         let visit_key = (canon_config_dir, canonical);
         if !self.visited_configs.insert(visit_key.clone()) {
+            // Even when `initial_cfg` was previously visited at a deeper depth (e.g. `config`
+            // reaching `config.worktree` at depth 11 via an unmatched `[includeIf]`), a fresh
+            // depth-0 root must still enforce its own full depth-10 expansion budget.
+            if depth == 0
+                && self.security_error.is_none()
+                && let Err(msg) =
+                    check_include_expansion_budget(&visit_key, &self.include_edges, 10, 1_024)
+            {
+                self.security_error = Some(msg);
+                return std::collections::BTreeSet::new();
+            }
             // Replay any net `event = ""` hook resets recorded when this file was first visited
             // (so a dead `[includeIf]` earlier in the config cannot shadow a later `[include]`
             // that clears a friendly hook's event list).
@@ -11724,6 +12279,349 @@ mod tests {
                     Err(TigError::Security(_))
                 ),
                 "P1-6: FIFO at gitlink sub/.git must fail closed in load_status"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn test_round16_worktree_cfg_dag_discovery_diff_midx_modules_wt_fifos_precompose_and_loose_obj()
+    {
+        use std::fmt::Write as _;
+        let temp = tempfile::tempdir().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. P1-1: `config` reaching `config.worktree` at depth 11 via unmatched `[includeIf]`
+        //    while `config.worktree` fans out 30^5 must fail closed in BOTH `discover_repository`
+        //    AND `build_repo_config_sanitization`.
+        let dag_wt = temp.path().join("r16_p11_dag_worktree");
+        std::fs::create_dir_all(&dag_wt).unwrap();
+        run_git(&dag_wt, &["init"]);
+        for i in 1..=10usize {
+            let next = if i < 10 {
+                format!("d{}.cfg", i + 1)
+            } else {
+                "config.worktree".to_string()
+            };
+            std::fs::write(
+                dag_wt.join(format!(".git/d{i}.cfg")),
+                format!("[include]\n\tpath = {next}\n"),
+            )
+            .unwrap();
+        }
+        for i in 1..=5usize {
+            let mut body = String::new();
+            if i < 5 {
+                body.push_str("[include]\n");
+                for _ in 0..30 {
+                    let _ = writeln!(body, "\tpath = b{}.cfg", i + 1);
+                }
+            }
+            std::fs::write(dag_wt.join(format!(".git/b{i}.cfg")), body).unwrap();
+        }
+        let mut wt_cfg = String::from("[include]\n");
+        for _ in 0..30 {
+            wt_cfg.push_str("\tpath = b1.cfg\n");
+        }
+        std::fs::write(dag_wt.join(".git/config.worktree"), wt_cfg).unwrap();
+        let mut root_cfg = std::fs::read_to_string(dag_wt.join(".git/config")).unwrap();
+        root_cfg.push_str(
+            "\n[core]\n\trepositoryformatversion = 1\n[extensions]\n\tworktreeConfig = true\n[includeIf \"gitdir:/nonexistent_dir_xyz/\"]\n\tpath = d1.cfg\n",
+        );
+        std::fs::write(dag_wt.join(".git/config"), root_cfg).unwrap();
+        assert!(
+            matches!(
+                crate::discovery::discover_repository(Some(&dag_wt)),
+                Err(TigError::Security(_))
+            ),
+            "P1-1: config.worktree DAG bomb shadowed by depth-10 includeIf must fail closed in discover_repository"
+        );
+        assert!(
+            matches!(
+                build_repo_config_sanitization(&dag_wt),
+                Err(TigError::Security(_))
+            ),
+            "P1-1: config.worktree DAG bomb shadowed by depth-10 includeIf must fail closed in build_repo_config_sanitization"
+        );
+
+        // 2. P1-3: Non-zero PNAM padding, trailing bytes, and SHA-256 MIDX with `../evil.idx`
+        //    must all fail closed in `verify_midx_pnam_nonblocking` / `discover_repository`.
+        let make_midx = |hash_ver: u8, pad_byte: u8, extra_trailer: &[u8]| -> Vec<u8> {
+            let mut pnam = b"../evil.idx\0".to_vec();
+            while !pnam.len().is_multiple_of(4) {
+                pnam.push(pad_byte);
+            }
+            let hash_len: usize = if hash_ver == 2 { 32 } else { 20 };
+            let header_len: u64 = 12;
+            let toc_len: u64 = 5 * 12;
+            let pnam_off = header_len + toc_len;
+            let fanout_off = pnam_off + pnam.len() as u64;
+            let lookup_off = fanout_off + 1024;
+            let offsets_off = lookup_off + hash_len as u64;
+            let end_off = offsets_off + 8;
+            let mut bytes = Vec::new();
+            bytes.extend_from_slice(b"MIDX");
+            bytes.extend_from_slice(&[1, hash_ver, 4, 0]);
+            bytes.extend_from_slice(&1u32.to_be_bytes());
+            for (id, off) in [
+                (b"PNAM", pnam_off),
+                (b"OIDF", fanout_off),
+                (b"OIDL", lookup_off),
+                (b"OOFF", offsets_off),
+                (&[0u8; 4], end_off),
+            ] {
+                bytes.extend_from_slice(id);
+                bytes.extend_from_slice(&off.to_be_bytes());
+            }
+            bytes.extend_from_slice(&pnam);
+            for _ in 0..256 {
+                bytes.extend_from_slice(&1u32.to_be_bytes());
+            }
+            bytes.resize(bytes.len() + hash_len, 0);
+            bytes.extend_from_slice(&[0u8; 8]);
+            bytes.resize(bytes.len() + hash_len, 0);
+            bytes.extend_from_slice(extra_trailer);
+            bytes
+        };
+        for (label, bytes) in [
+            ("nonzero_pad", make_midx(1, 0x41, &[])),
+            ("trailing", make_midx(1, 0x00, b"EXTRA")),
+            ("sha256_midx", make_midx(2, 0x00, &[])),
+        ] {
+            let r = temp.path().join(format!("r16_p13_{label}"));
+            std::fs::create_dir_all(r.join(".git/objects/pack")).unwrap();
+            std::fs::create_dir_all(r.join(".git/refs")).unwrap();
+            std::fs::write(r.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(r.join(".git/objects/pack/multi-pack-index"), &bytes).unwrap();
+            assert!(
+                matches!(
+                    crate::discovery::discover_repository(Some(&r)),
+                    Err(TigError::Security(_))
+                ),
+                "P1-3 ({label}): MIDX PNAM traversal must fail closed"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let mkfifo = |p: &Path| {
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(p)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            };
+
+            // 3. P1-2: Discovery early-break differential (Variant A whitespace-only commondir
+            //    and Variant B dangling symlink HEAD) with bare `dir/HEAD` FIFO must fail closed.
+            let p12a = temp.path().join("r16_p12_ws_commondir");
+            let p12a_gd = p12a.join("sub_gd");
+            std::fs::create_dir_all(p12a_gd.join("objects")).unwrap();
+            std::fs::create_dir_all(p12a_gd.join("refs")).unwrap();
+            std::fs::write(p12a_gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(p12a_gd.join("commondir"), "\n").unwrap();
+            std::fs::write(p12a.join(".git"), "gitdir: sub_gd\n").unwrap();
+            mkfifo(&p12a.join("HEAD"));
+            assert!(
+                matches!(
+                    crate::discovery::discover_repository(Some(&p12a)),
+                    Err(TigError::Security(_))
+                ),
+                "P1-2 Variant A: whitespace-only commondir + dir/HEAD FIFO must fail closed"
+            );
+
+            let p12b = temp.path().join("r16_p12_dangling_head");
+            std::fs::create_dir_all(p12b.join(".git/objects")).unwrap();
+            std::fs::create_dir_all(p12b.join(".git/refs")).unwrap();
+            std::os::unix::fs::symlink("refs/heads/missing", p12b.join(".git/HEAD")).unwrap();
+            mkfifo(&p12b.join("HEAD"));
+            assert!(
+                matches!(
+                    crate::discovery::discover_repository(Some(&p12b)),
+                    Err(TigError::Security(_))
+                ),
+                "P1-2 Variant B: dangling symlink .git/HEAD + dir/HEAD FIFO must fail closed"
+            );
+
+            // 4. P1-4: `.git/modules/foo/HEAD` FIFO when `sub/.git` is absent AND
+            //    `.git/modules/foo/commondir -> ../bar` with `.git/modules/bar/config` FIFO.
+            let p14a = temp.path().join("r16_p14_mod_head_fifo");
+            std::fs::create_dir_all(&p14a).unwrap();
+            run_git(&p14a, &["init"]);
+            std::fs::write(
+                p14a.join(".gitmodules"),
+                "[submodule \"foo\"]\n\tpath = sub\n\turl = https://example.com/foo.git\n",
+            )
+            .unwrap();
+            run_git(
+                &p14a,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "160000",
+                    "11223344556677889900aabbccddeeff00112233",
+                    "sub",
+                ],
+            );
+            std::fs::create_dir_all(p14a.join(".git/modules/foo")).unwrap();
+            mkfifo(&p14a.join(".git/modules/foo/HEAD"));
+            let eng14a = crate::engine::GitEngine::open(Some(&p14a)).unwrap();
+            assert!(
+                matches!(
+                    eng14a.load_status(&tigrs_core::CancellationToken::none()),
+                    Err(TigError::Security(_))
+                ),
+                "P1-4 Vector A: .git/modules/foo/HEAD FIFO must fail closed in load_status"
+            );
+
+            let p14b = temp.path().join("r16_p14_mod_common_cfg_fifo");
+            std::fs::create_dir_all(&p14b).unwrap();
+            run_git(&p14b, &["init"]);
+            std::fs::create_dir_all(p14b.join(".git/modules/foo/objects")).unwrap();
+            std::fs::create_dir_all(p14b.join(".git/modules/foo/refs")).unwrap();
+            std::fs::write(p14b.join(".git/modules/foo/HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(p14b.join(".git/modules/foo/commondir"), "../bar\n").unwrap();
+            std::fs::create_dir_all(p14b.join(".git/modules/bar")).unwrap();
+            mkfifo(&p14b.join(".git/modules/bar/config"));
+            let eng14b = crate::engine::GitEngine::open(Some(&p14b)).unwrap();
+            assert!(
+                matches!(
+                    eng14b.load_status(&tigrs_core::CancellationToken::none()),
+                    Err(TigError::Security(_))
+                ),
+                "P1-4 Vector B: .git/modules/bar/config FIFO via commondir must fail closed"
+            );
+
+            // 5. P1-5: Worktree `.gitignore` FIFO, `.gitattributes` FIFO, and tracked 100755 FIFO.
+            let p15_gi = temp.path().join("r16_p15_gitignore_fifo");
+            std::fs::create_dir_all(&p15_gi).unwrap();
+            run_git(&p15_gi, &["init"]);
+            mkfifo(&p15_gi.join(".gitignore"));
+            let eng_gi = crate::engine::GitEngine::open(Some(&p15_gi)).unwrap();
+            assert!(
+                matches!(
+                    eng_gi.load_status(&tigrs_core::CancellationToken::none()),
+                    Err(TigError::Security(_))
+                ),
+                "P1-5 Vector A: worktree .gitignore FIFO must fail closed in load_status"
+            );
+
+            let p15_ga = temp.path().join("r16_p15_gitattrs_fifo");
+            std::fs::create_dir_all(&p15_ga).unwrap();
+            run_git(&p15_ga, &["init"]);
+            std::fs::create_dir_all(p15_ga.join("sub")).unwrap();
+            mkfifo(&p15_ga.join("sub/.gitattributes"));
+            let eng_ga = crate::engine::GitEngine::open(Some(&p15_ga)).unwrap();
+            assert!(
+                matches!(
+                    eng_ga.load_status(&tigrs_core::CancellationToken::none()),
+                    Err(TigError::Security(_))
+                ),
+                "P1-5 Vector B: nested .gitattributes FIFO must fail closed in load_status"
+            );
+
+            let p15_exec = temp.path().join("r16_p15_exec_fifo");
+            std::fs::create_dir_all(&p15_exec).unwrap();
+            run_git(&p15_exec, &["init"]);
+            let empty_blob = run_git(&p15_exec, &["hash-object", "-w", "/dev/null"]);
+            run_git(
+                &p15_exec,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    "100755",
+                    &empty_blob,
+                    "run.sh",
+                ],
+            );
+            mkfifo(&p15_exec.join("run.sh"));
+            let eng_exec = crate::engine::GitEngine::open(Some(&p15_exec)).unwrap();
+            assert!(
+                matches!(
+                    eng_exec.load_status(&tigrs_core::CancellationToken::none()),
+                    Err(TigError::Security(_))
+                ),
+                "P1-5 Vector C: tracked 100755 replaced by FIFO must fail closed in load_status"
+            );
+
+            // 6. P1-6: `core.precomposeUnicode = true` NFD->NFC redirection on gitdir AND HEAD symref.
+            let p16a = temp.path().join("r16_p16_precompose_gd");
+            let nfd_gd = p16a.join(".git_a\u{0308}");
+            let nfc_gd = p16a.join(".git_\u{00e4}");
+            std::fs::create_dir_all(nfd_gd.join("objects")).unwrap();
+            std::fs::create_dir_all(nfd_gd.join("refs")).unwrap();
+            std::fs::write(nfd_gd.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                nfd_gd.join("config"),
+                "[core]\n\tprecomposeUnicode = true\n",
+            )
+            .unwrap();
+            std::fs::write(p16a.join(".git"), "gitdir: .git_a\u{0308}\n").unwrap();
+            std::fs::create_dir_all(&nfc_gd).unwrap();
+            mkfifo(&nfc_gd.join("HEAD"));
+            assert!(
+                matches!(
+                    crate::discovery::discover_repository(Some(&p16a)),
+                    Err(TigError::Security(_))
+                ),
+                "P1-6 Vector A: NFD gitdir + core.precomposeUnicode=true -> NFC HEAD FIFO must fail closed"
+            );
+
+            let p16b = temp.path().join("r16_p16_precompose_ref");
+            std::fs::create_dir_all(&p16b).unwrap();
+            run_git(&p16b, &["init"]);
+            run_git(&p16b, &["config", "core.precomposeUnicode", "true"]);
+            std::fs::write(p16b.join(".git/packed-refs"), "").unwrap();
+            std::fs::write(p16b.join(".git/HEAD"), "ref: refs/heads/a\u{0308}\n").unwrap();
+            std::fs::create_dir_all(p16b.join(".git/refs/heads")).unwrap();
+            mkfifo(&p16b.join(".git/refs/heads/\u{00e4}"));
+            assert!(
+                matches!(
+                    crate::discovery::discover_repository(Some(&p16b)),
+                    Err(TigError::Security(_))
+                ),
+                "P1-6 Vector B: NFD HEAD symref + core.precomposeUnicode=true -> NFC ref FIFO must fail closed"
+            );
+
+            // 7. P1-7: Non-HEAD loose object FIFO under `objects/ab/...` must fail closed in BOTH
+            //    `discover_repository` AND `build_repo_config_sanitization` / `safe_git_command`.
+            let p17 = temp.path().join("r16_p17_loose_obj_fifo");
+            std::fs::create_dir_all(&p17).unwrap();
+            run_git(&p17, &["init"]);
+            std::fs::create_dir_all(p17.join(".git/objects/ab")).unwrap();
+            mkfifo(&p17.join(".git/objects/ab/cdef0123456789abcdef0123456789abcdef01"));
+            assert!(
+                matches!(
+                    crate::discovery::discover_repository(Some(&p17)),
+                    Err(TigError::Security(_))
+                ),
+                "P1-7: non-HEAD loose object FIFO must fail closed in discover_repository"
+            );
+            assert!(
+                matches!(
+                    build_repo_config_sanitization(&p17),
+                    Err(TigError::Security(_))
+                ),
+                "P1-7: non-HEAD loose object FIFO must fail closed in build_repo_config_sanitization"
             );
         }
     }
