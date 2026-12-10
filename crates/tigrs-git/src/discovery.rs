@@ -22,7 +22,7 @@ use tigrs_core::error::{Result, TigError};
 /// `credential.helper`, remote URLs, `core.worktree`,
 /// `gitoxide.core.shallowFile`, and `core.useReplaceRefs`. Returning `false`
 /// unconditionally leaves `gix_filter::Pipeline` and the `gix_diff`/`gix_merge`
-/// driver tables empty, which is the in-process equivalent of the `-c`
+/// driver tables empty, which is the in-process equivalent of the `GIT_CONFIG_COUNT`
 /// overrides, `GIT_WORK_TREE` / `core.worktree` pinning, and `GIT_ATTR_SOURCE`
 /// that [`crate::path_security::safe_git_command`] and
 /// [`crate::path_security::apply_untrusted_repo_env`] inject into every Git
@@ -64,9 +64,10 @@ fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> 
 ///
 /// The repository is opened with hardened `gix` open options (see
 /// `reject_all_config_sources`), and `work_dir` is canonicalized and pinned via
-/// [`crate::path_security::safe_git_command`] (`GIT_WORK_TREE` and `-c core.worktree`),
-/// ensuring that neither repository configuration nor `.gitattributes` can introduce
-/// external commands or worktree path differentials between `gix` and the `git` CLI.
+/// [`crate::path_security::safe_git_command`] (`GIT_WORK_TREE` and `GIT_CONFIG_COUNT`
+/// `core.worktree`), ensuring that neither repository configuration nor `.gitattributes`
+/// can introduce external commands or worktree path differentials between `gix` and the
+/// `git` CLI.
 pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, RepoInfo)> {
     let start_path = match path {
         Some(p) => p.to_path_buf(),
@@ -103,24 +104,78 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
     Ok((repo, info))
 }
 
+/// Normalizes `path` even when its leaf components do not yet exist on disk by
+/// canonicalizing the longest existing ancestor prefix and lexically folding the
+/// remaining components (`..` pops, `.` ignored).
+fn resolve_path_even_if_missing(path: &Path) -> std::path::PathBuf {
+    use std::path::{Component, PathBuf};
+
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+
+    // First lexically fold any `.` / `..` components so `<repo>/.git/../../outside`
+    // does not falsely retain `<repo>` as a prefix.
+    let mut folded = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                folded.pop();
+            }
+            c => folded.push(c.as_os_str()),
+        }
+    }
+
+    // Walk up to the longest existing ancestor, canonicalize it (resolving symlinks),
+    // and re-append the non-existent tail.
+    let mut tail = Vec::new();
+    let mut probe = folded.as_path();
+    while !probe.exists() {
+        let Some(name) = probe.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        let Some(parent) = probe.parent() else {
+            break;
+        };
+        probe = parent;
+    }
+
+    let mut base = probe.canonicalize().unwrap_or_else(|_| probe.to_path_buf());
+    for seg in tail.into_iter().rev() {
+        base.push(seg);
+    }
+    base
+}
+
 /// Validates that `.git/config`, `config.worktree`, and any recursively included config files
 /// (`[include]` / `[includeIf]`) do not specify a `core.worktree` pointing outside the
-/// discovered `work_dir`, preventing differential worktree resolution between in-process
-/// `gix` (`reject_all_config_sources`) and external `git` CLI subprocesses.
+/// discovered `work_dir` (or inside `.git` metadata), preventing differential worktree
+/// resolution between in-process `gix` (`reject_all_config_sources`) and external `git` CLI
+/// subprocesses.
 fn verify_untrusted_core_worktree(
     git_dir: &Path,
     common_dir: &Path,
     work_dir: Option<&Path>,
 ) -> Result<()> {
-    for resolved in crate::path_security::collect_core_worktree_targets(git_dir, common_dir) {
+    let canon_git_dir = resolve_path_even_if_missing(git_dir);
+    let canon_common_dir = resolve_path_even_if_missing(common_dir);
+
+    for resolved in crate::path_security::collect_core_worktree_targets(git_dir, common_dir)? {
         let Some(repo_root) = work_dir else {
             return Err(TigError::Security(format!(
                 "Bare repository config specifies forbidden core.worktree '{}'",
                 resolved.display()
             )));
         };
-        let configured_tree = resolved.canonicalize().unwrap_or(resolved);
-        if !configured_tree.starts_with(repo_root) {
+        let configured_tree = resolve_path_even_if_missing(&resolved);
+        let dot_git = repo_root.join(".git");
+        if !configured_tree.starts_with(repo_root)
+            || configured_tree.starts_with(&dot_git)
+            || configured_tree.starts_with(&canon_git_dir)
+            || configured_tree.starts_with(&canon_common_dir)
+        {
             return Err(TigError::Security(format!(
                 "Repository config core.worktree '{}' escapes worktree '{}'",
                 configured_tree.display(),
@@ -237,5 +292,46 @@ mod tests {
         assert!(!info.is_reftable);
         assert_eq!(info.work_dir.as_deref().unwrap(), repo_root.as_path());
         assert!(repo.workdir().is_some());
+    }
+
+    #[test]
+    fn test_discover_repository_rejects_nonexistent_parent_traversal_and_dot_git_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().join("repo");
+        let _ = gix::init(&repo_root).expect("init git repo");
+
+        // 1. Nonexistent path escaping via `..` must NOT pass `starts_with(repo_root)`.
+        std::fs::write(
+            repo_root.join(".git").join("config"),
+            "[core]\n\tworktree = ../../outside_nonexistent_dir\n",
+        )
+        .unwrap();
+        let err = discover_repository(Some(&repo_root))
+            .expect_err("nonexistent parent-traversal core.worktree must be rejected");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // 2. `core.worktree` targeting `.git/hooks` inside the repo must be rejected.
+        std::fs::write(
+            repo_root.join(".git").join("config"),
+            "[core]\n\tworktree = .git/hooks\n",
+        )
+        .unwrap();
+        let err = discover_repository(Some(&repo_root))
+            .expect_err("core.worktree inside .git must be rejected");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // 3. Config bomb must fail closed rather than silently returning empty targets.
+        let mut bomb = String::new();
+        for i in 0..4500 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut bomb,
+                format_args!("[filter \"bomb_{i:05}\"]\n\tclean = true\n"),
+            );
+        }
+        bomb.push_str("[core]\n\tworktree = /etc\n");
+        std::fs::write(repo_root.join(".git").join("config"), &bomb).unwrap();
+        let err = discover_repository(Some(&repo_root))
+            .expect_err("config bomb in discovery must fail closed");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
     }
 }

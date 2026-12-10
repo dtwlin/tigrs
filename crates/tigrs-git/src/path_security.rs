@@ -50,6 +50,17 @@ impl RepoRelPath {
     pub fn into_inner(self) -> String {
         self.0
     }
+
+    /// Verifies that this path (including all intermediate and leaf symlinks) stays strictly
+    /// inside `worktree_root` and outside `.git` metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TigError::Security`] if any component or symlink escapes `worktree_root` or
+    /// enters `.git`.
+    pub fn verify_in_worktree(&self, worktree_root: &Path) -> Result<WorktreeSafePath> {
+        verify_worktree_path_safety(worktree_root, &self.0).map(WorktreeSafePath)
+    }
 }
 
 impl AsRef<str> for RepoRelPath {
@@ -583,14 +594,11 @@ pub fn verify_relative_os_path(path: &std::ffi::OsStr) -> Result<PathBuf> {
                     path.to_string_lossy()
                 )));
             }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.pop().is_none() {
-                    return Err(TigError::Security(format!(
-                        "Path traversal attempt escaping root: '{}'",
-                        path.to_string_lossy()
-                    )));
-                }
+            Component::CurDir | Component::ParentDir => {
+                return Err(TigError::Security(format!(
+                    "Relative dot components ('.' / '..') are forbidden in repository paths: '{}'",
+                    path.to_string_lossy()
+                )));
             }
             Component::Normal(part) => {
                 if part.to_string_lossy().eq_ignore_ascii_case(".git") {
@@ -760,14 +768,16 @@ const SHA256_EMPTY_TREE_HEX: &str =
     "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 /// Resolves the active `.git` metadata directories (including linked worktree `commondir`)
-/// for `work_dir`.
-#[must_use]
-pub fn discover_git_metadata_dirs(work_dir: &Path) -> Vec<PathBuf> {
+/// for `work_dir`, together with every `.git` gitfile and `commondir` file inspected so
+/// callers can include them in `PLAN_CACHE` invalidation fingerprints.
+fn discover_git_metadata_dirs_with_watched(work_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
+    let mut watched = Vec::new();
     for env_var in ["GIT_DIR", "GIT_COMMON_DIR"] {
         if let Some(val) = std::env::var_os(env_var) {
             let p = PathBuf::from(val);
             let resolved = if p.is_absolute() { p } else { work_dir.join(p) };
+            watched.push(resolved.join("commondir"));
             for common in resolve_commondir(&resolved) {
                 dirs.push(common);
             }
@@ -786,6 +796,7 @@ pub fn discover_git_metadata_dirs(work_dir: &Path) -> Vec<PathBuf> {
             let is_valid = dot_git.join("HEAD").is_file()
                 || dot_git.join("config").is_file()
                 || dot_git.join("commondir").is_file();
+            watched.push(dot_git.join("commondir"));
             dirs.push(dot_git.clone());
             for common in resolve_commondir(&dot_git) {
                 dirs.push(common);
@@ -794,12 +805,14 @@ pub fn discover_git_metadata_dirs(work_dir: &Path) -> Vec<PathBuf> {
                 break;
             }
         } else if dot_git.is_file() {
-            let resolved_gitdirs = resolve_gitfile(&dot_git, dir);
+            let (resolved_gitdirs, gitfile_chain) = resolve_gitfile(&dot_git, dir);
+            watched.extend(gitfile_chain);
             let mut any_valid = false;
             for resolved_gitdir in resolved_gitdirs {
                 let is_valid = resolved_gitdir.join("HEAD").is_file()
                     || resolved_gitdir.join("config").is_file()
                     || resolved_gitdir.join("commondir").is_file();
+                watched.push(resolved_gitdir.join("commondir"));
                 for common in resolve_commondir(&resolved_gitdir) {
                     dirs.push(common);
                 }
@@ -812,6 +825,7 @@ pub fn discover_git_metadata_dirs(work_dir: &Path) -> Vec<PathBuf> {
                 break;
             }
         } else if dir.join("HEAD").is_file() && dir.join("config").is_file() {
+            watched.push(dir.join("commondir"));
             dirs.push(dir.to_path_buf());
             for common in resolve_commondir(dir) {
                 dirs.push(common);
@@ -821,7 +835,24 @@ pub fn discover_git_metadata_dirs(work_dir: &Path) -> Vec<PathBuf> {
         cursor = dir.parent();
     }
 
-    dirs
+    (dirs, watched)
+}
+
+/// Resolves the active `.git` metadata directories (including linked worktree `commondir`)
+/// for `work_dir`.
+#[must_use]
+pub fn discover_git_metadata_dirs(work_dir: &Path) -> Vec<PathBuf> {
+    discover_git_metadata_dirs_with_watched(work_dir).0
+}
+
+/// Maximum size in bytes of any repository config or attributes file read by the scanner.
+const MAX_CONFIG_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Outcome of reading a config or attributes file with FIFO/device and size guards.
+enum ConfigReadOutcome {
+    Content(String),
+    MissingOrSkipped,
+    SecurityViolation(String),
 }
 
 fn bytes_to_latin1(bytes: &[u8]) -> String {
@@ -829,9 +860,63 @@ fn bytes_to_latin1(bytes: &[u8]) -> String {
     stripped.iter().copied().map(char::from).collect()
 }
 
+fn read_raw_latin1_checked(path: &Path) -> ConfigReadOutcome {
+    use std::io::Read as _;
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return ConfigReadOutcome::MissingOrSkipped;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt as _;
+        let ft = meta.file_type();
+        if ft.is_fifo() || ft.is_socket() || ft.is_char_device() || ft.is_block_device() {
+            return ConfigReadOutcome::SecurityViolation(format!(
+                "Untrusted repository config or attributes path '{}' is a special device or FIFO",
+                path.display()
+            ));
+        }
+    }
+    if !meta.is_file() {
+        return ConfigReadOutcome::MissingOrSkipped;
+    }
+    if meta.len() > MAX_CONFIG_FILE_BYTES {
+        return ConfigReadOutcome::SecurityViolation(format!(
+            "Repository config or attributes file '{}' exceeds maximum safe size ({MAX_CONFIG_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return ConfigReadOutcome::MissingOrSkipped;
+    };
+    let mut bytes = Vec::with_capacity(meta.len().min(65_536) as usize);
+    if file
+        .take(MAX_CONFIG_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return ConfigReadOutcome::MissingOrSkipped;
+    }
+    if bytes.len() as u64 > MAX_CONFIG_FILE_BYTES {
+        return ConfigReadOutcome::SecurityViolation(format!(
+            "Repository config or attributes file '{}' exceeds maximum safe size ({MAX_CONFIG_FILE_BYTES} bytes)",
+            path.display()
+        ));
+    }
+    ConfigReadOutcome::Content(bytes_to_latin1(&bytes))
+}
+
 fn read_raw_latin1(path: &Path) -> std::io::Result<String> {
-    let bytes = std::fs::read(path)?;
-    Ok(bytes_to_latin1(&bytes))
+    match read_raw_latin1_checked(path) {
+        ConfigReadOutcome::Content(s) => Ok(s),
+        ConfigReadOutcome::MissingOrSkipped => Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "missing or unreadable config file",
+        )),
+        ConfigReadOutcome::SecurityViolation(msg) => {
+            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
+        }
+    }
 }
 
 fn latin1_to_bytes(s: &str) -> Vec<u8> {
@@ -855,11 +940,13 @@ fn latin1_to_path_buf(s: &str) -> PathBuf {
     PathBuf::from(latin1_to_os_string(s))
 }
 
-fn resolve_gitfile(gitfile: &Path, base_dir: &Path) -> Vec<PathBuf> {
+fn resolve_gitfile(gitfile: &Path, base_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut out = Vec::new();
+    let mut inspected = Vec::new();
     let mut current_file = gitfile.to_path_buf();
     let mut current_base = base_dir.to_path_buf();
     for _ in 0..8 {
+        inspected.push(current_file.clone());
         let Ok(content) = read_raw_latin1(&current_file) else {
             break;
         };
@@ -913,7 +1000,7 @@ fn resolve_gitfile(gitfile: &Path, base_dir: &Path) -> Vec<PathBuf> {
             break;
         }
     }
-    out
+    (out, inspected)
 }
 
 fn resolve_commondir(git_dir: &Path) -> Vec<PathBuf> {
@@ -967,11 +1054,45 @@ fn trim_git_config_ws(s: &str) -> &str {
     s.trim_matches([' ', '\t', '\r', '\n'])
 }
 
+/// Returns `true` if `path` or its lexical normalization points into process-dependent
+/// magic filesystems (`/proc/...`, `/dev/fd/...`, `/dev/stdin`) that resolve differently
+/// between `tigrs` and child `git` processes (e.g., `/proc/self/cwd/.git/hidden.inc`).
+fn is_forbidden_magic_include_path(raw: &str, resolved: &Path) -> bool {
+    let norm = normalize_lexical_path(resolved);
+    let check_path = |p: &Path| {
+        p.starts_with("/proc") || p.starts_with("/dev/fd") || p == Path::new("/dev/stdin")
+    };
+    if raw.starts_with("/proc/")
+        || raw == "/proc"
+        || raw.starts_with("/dev/fd/")
+        || raw == "/dev/fd"
+        || raw == "/dev/stdin"
+        || check_path(&norm)
+    {
+        return true;
+    }
+    if let Ok(target) = std::fs::read_link(resolved) {
+        let target_abs = if target.is_absolute() {
+            target
+        } else {
+            resolved
+                .parent()
+                .map_or_else(|| target.clone(), |p| p.join(&target))
+        };
+        if check_path(&normalize_lexical_path(&target_abs)) {
+            return true;
+        }
+    }
+    false
+}
+
 fn push_resolved_include_paths(
     git_dir: &Path,
     config_dir: &Path,
     raw_val: &str,
     include_paths: &mut Vec<PathBuf>,
+    is_repo_local: bool,
+    security_error: &mut Option<String>,
 ) {
     let c_str = raw_val.split('\0').next().unwrap_or(raw_val);
     for candidate_str in [
@@ -985,20 +1106,56 @@ fn push_resolved_include_paths(
         if candidate_str.is_empty() || candidate_str.contains('\0') {
             continue;
         }
-        if let Some(rest) = candidate_str
-            .strip_prefix("~/")
-            .or_else(|| candidate_str.strip_prefix("~\\"))
-        {
-            if let Some(home) = std::env::var_os("HOME") {
-                let p = PathBuf::from(home).join(latin1_to_path_buf(rest));
-                if !include_paths.contains(&p) {
-                    include_paths.push(p);
+        if candidate_str.starts_with("%(prefix)/") || candidate_str.starts_with("%(prefix)\\") {
+            if is_repo_local && security_error.is_none() {
+                *security_error = Some(format!(
+                    "Untrusted repository config contains unscannable '%(prefix)' include path '{candidate_str}'"
+                ));
+            }
+            continue;
+        }
+        if candidate_str.starts_with('~') {
+            if let Some(rest) = candidate_str
+                .strip_prefix("~/")
+                .or_else(|| candidate_str.strip_prefix("~\\"))
+            {
+                if let Some(home) = std::env::var_os("HOME")
+                    && Path::new(&home).is_absolute()
+                {
+                    let p = PathBuf::from(home).join(latin1_to_path_buf(rest));
+                    if is_repo_local && is_forbidden_magic_include_path(candidate_str, &p) {
+                        if security_error.is_none() {
+                            *security_error = Some(format!(
+                                "Untrusted repository config contains forbidden procfs/fd include path '{candidate_str}'"
+                            ));
+                        }
+                        continue;
+                    }
+                    if !include_paths.contains(&p) {
+                        include_paths.push(p);
+                    }
+                } else if is_repo_local && security_error.is_none() {
+                    *security_error = Some(format!(
+                        "Untrusted repository config contains '~/' include path '{candidate_str}' while HOME is unset or relative"
+                    ));
                 }
+            } else if is_repo_local && security_error.is_none() {
+                *security_error = Some(format!(
+                    "Untrusted repository config contains forbidden tilde-user include path '{candidate_str}'"
+                ));
             }
             continue;
         }
         let candidate = latin1_to_path_buf(candidate_str);
         if candidate.is_absolute() {
+            if is_repo_local && is_forbidden_magic_include_path(candidate_str, &candidate) {
+                if security_error.is_none() {
+                    *security_error = Some(format!(
+                        "Untrusted repository config contains forbidden procfs/fd include path '{candidate_str}'"
+                    ));
+                }
+                continue;
+            }
             if !include_paths.contains(&candidate) {
                 include_paths.push(candidate);
             }
@@ -1007,12 +1164,30 @@ fn push_resolved_include_paths(
             // values against the directory of the config file containing the directive.
             // We also resolve against `git_dir` as defense-in-depth.
             let from_config_dir = config_dir.join(&candidate);
+            if is_repo_local && is_forbidden_magic_include_path(candidate_str, &from_config_dir) {
+                if security_error.is_none() {
+                    *security_error = Some(format!(
+                        "Untrusted repository config contains forbidden procfs/fd include path '{candidate_str}'"
+                    ));
+                }
+                continue;
+            }
             if !include_paths.contains(&from_config_dir) {
                 include_paths.push(from_config_dir.clone());
             }
             let from_git_dir = git_dir.join(&candidate);
-            if from_git_dir != from_config_dir && !include_paths.contains(&from_git_dir) {
-                include_paths.push(from_git_dir);
+            if from_git_dir != from_config_dir {
+                if is_repo_local && is_forbidden_magic_include_path(candidate_str, &from_git_dir) {
+                    if security_error.is_none() {
+                        *security_error = Some(format!(
+                            "Untrusted repository config contains forbidden procfs/fd include path '{candidate_str}'"
+                        ));
+                    }
+                    continue;
+                }
+                if !include_paths.contains(&from_git_dir) {
+                    include_paths.push(from_git_dir);
+                }
             }
         }
     }
@@ -1038,18 +1213,22 @@ pub(crate) struct RepoSanitizationPlan {
 const LOCAL_EXCLUDES_FILE: u8 = 1 << 0;
 const LOCAL_BLAME_IGNORE_REVS_FILE: u8 = 1 << 1;
 const LOCAL_MAILMAP_FILE: u8 = 1 << 2;
+const LOCAL_DIFF_ORDER_FILE: u8 = 1 << 3;
 
 /// Stateful accumulator that discovers `filter`, `diff`, and `merge` drivers and object
 /// format settings across repository config files, `[include]` chains, and `info/attributes`.
 #[derive(Default)]
 struct ConfigSanitizationScanner {
     visited_configs: std::collections::BTreeSet<PathBuf>,
+    visited_global_configs: std::collections::BTreeSet<PathBuf>,
     watched_files: Vec<PathBuf>,
+    pre_read_fingerprints: Vec<(PathBuf, u64)>,
     config_files: Vec<(PathBuf, gix::config::File)>,
     is_sha256: bool,
     has_core_worktree: bool,
     local_path_override_flags: u8,
     override_budget_exceeded: bool,
+    security_error: Option<String>,
     core_worktree_targets: Vec<PathBuf>,
     filter_drivers: std::collections::BTreeSet<String>,
     diff_drivers: std::collections::BTreeSet<String>,
@@ -1065,8 +1244,8 @@ impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 33 static base keys + up to 2 worktree + 2 editor + 3 conditional local file overrides.
-        40usize
+        // 33 static base keys + up to 2 worktree + 2 editor + 4 conditional local file overrides.
+        41usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -1075,6 +1254,50 @@ impl ConfigSanitizationScanner {
             .saturating_add(self.credential_urls.len())
             .saturating_add(self.remote_names.len().saturating_mul(4))
             .saturating_add(self.tool_names.len().saturating_mul(6))
+    }
+
+    fn record_watched_pre_read(&mut self, path: PathBuf) {
+        let fp = compute_single_file_fingerprint(&path, racy_clean_cutoff());
+        self.pre_read_fingerprints.push((path.clone(), fp));
+        self.watched_files.push(path);
+    }
+
+    fn record_global_driver_section(
+        &mut self,
+        sec_part: &str,
+        sub_raw: &str,
+        sub_unescaped: &str,
+        sub_git_header: &str,
+    ) {
+        if self.check_override_budget()
+            || (sub_raw.is_empty() && sub_unescaped.is_empty() && sub_git_header.is_empty())
+        {
+            return;
+        }
+        let target = if sec_part.eq_ignore_ascii_case("filter") {
+            Some(&mut self.filter_drivers)
+        } else if sec_part.eq_ignore_ascii_case("diff") {
+            Some(&mut self.diff_drivers)
+        } else if sec_part.eq_ignore_ascii_case("merge") {
+            Some(&mut self.merge_drivers)
+        } else {
+            None
+        };
+        if let Some(set) = target {
+            for base_candidate in [sub_raw, sub_unescaped, sub_git_header] {
+                let c_str = base_candidate.split('\0').next().unwrap_or(base_candidate);
+                for candidate in [c_str, base_candidate] {
+                    if !candidate.is_empty()
+                        && !candidate.contains('\n')
+                        && !candidate.contains('\r')
+                        && !candidate.contains('\0')
+                    {
+                        set.insert(candidate.to_string());
+                        set.insert(candidate.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
     }
 
     fn check_override_budget(&mut self) -> bool {
@@ -1168,6 +1391,7 @@ impl ConfigSanitizationScanner {
         raw_content: &str,
         include_paths: &mut Vec<PathBuf>,
         depth: usize,
+        is_repo_local: bool,
     ) {
         let normalized = raw_content.replace("\r\n", "\n");
         let mut chars = normalized.chars().peekable();
@@ -1176,11 +1400,12 @@ impl ConfigSanitizationScanner {
         let mut in_core_section = false;
         let mut in_blame_section = false;
         let mut in_mailmap_section = false;
+        let mut in_diff_section = false;
         let mut in_alias_section = false;
         let mut in_pager_section = false;
 
         while let Some(&ch) = chars.peek() {
-            if self.override_budget_exceeded {
+            if self.override_budget_exceeded || self.security_error.is_some() {
                 break;
             }
             // 1. Skip leading Git config whitespace (`' '`, `'\t'`, `'\r'`, `'\n'`)
@@ -1205,6 +1430,7 @@ impl ConfigSanitizationScanner {
                 in_core_section = false;
                 in_blame_section = false;
                 in_mailmap_section = false;
+                in_diff_section = false;
                 in_alias_section = false;
                 in_pager_section = false;
 
@@ -1268,17 +1494,19 @@ impl ConfigSanitizationScanner {
                     || sec_trimmed.eq_ignore_ascii_case("includeif")
                 {
                     in_include_section = true;
-                } else if sec_trimmed.eq_ignore_ascii_case("extensions") {
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("extensions") {
                     in_extensions_section = true;
-                } else if sec_trimmed.eq_ignore_ascii_case("core") && !has_sub {
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("core") && !has_sub {
                     in_core_section = true;
-                } else if sec_trimmed.eq_ignore_ascii_case("blame") && !has_sub {
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("blame") && !has_sub {
                     in_blame_section = true;
-                } else if sec_trimmed.eq_ignore_ascii_case("mailmap") && !has_sub {
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("mailmap") && !has_sub {
                     in_mailmap_section = true;
-                } else if sec_trimmed.eq_ignore_ascii_case("alias") && !has_sub {
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("diff") && !has_sub {
+                    in_diff_section = true;
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("alias") && !has_sub {
                     in_alias_section = true;
-                } else if sec_trimmed.eq_ignore_ascii_case("pager") && !has_sub {
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("pager") && !has_sub {
                     in_pager_section = true;
                 } else if has_sub {
                     let raw_ref = if in_dot_sub {
@@ -1291,7 +1519,16 @@ impl ConfigSanitizationScanner {
                     } else {
                         sub_git_header.as_str()
                     };
-                    self.record_driver_section(sec_trimmed, raw_ref, git_hdr_ref, git_hdr_ref);
+                    if is_repo_local {
+                        self.record_driver_section(sec_trimmed, raw_ref, git_hdr_ref, git_hdr_ref);
+                    } else {
+                        self.record_global_driver_section(
+                            sec_trimmed,
+                            raw_ref,
+                            git_hdr_ref,
+                            git_hdr_ref,
+                        );
+                    }
                 }
                 continue;
             }
@@ -1399,10 +1636,21 @@ impl ConfigSanitizationScanner {
             let val_trimmed = trim_git_config_ws(&val_buf);
             if in_include_section && key.eq_ignore_ascii_case("path") && !val_buf.is_empty() {
                 let mut inline_includes = Vec::new();
-                push_resolved_include_paths(git_dir, config_dir, &val_buf, &mut inline_includes);
+                push_resolved_include_paths(
+                    git_dir,
+                    config_dir,
+                    &val_buf,
+                    &mut inline_includes,
+                    is_repo_local,
+                    &mut self.security_error,
+                );
                 for inc in inline_includes {
                     include_paths.push(inc.clone());
-                    self.collect_config_with_includes(git_dir, inc, depth + 1);
+                    if is_repo_local {
+                        self.collect_config_with_includes(git_dir, inc, depth + 1);
+                    } else {
+                        self.collect_global_drivers_with_includes(inc, depth + 1);
+                    }
                 }
             } else if in_core_section && key.eq_ignore_ascii_case("worktree") {
                 self.record_core_worktree_target(git_dir, &val_buf);
@@ -1412,6 +1660,8 @@ impl ConfigSanitizationScanner {
                 self.local_path_override_flags |= LOCAL_BLAME_IGNORE_REVS_FILE;
             } else if in_mailmap_section && key.eq_ignore_ascii_case("file") {
                 self.local_path_override_flags |= LOCAL_MAILMAP_FILE;
+            } else if in_diff_section && key.eq_ignore_ascii_case("orderfile") {
+                self.local_path_override_flags |= LOCAL_DIFF_ORDER_FILE;
             } else if in_extensions_section && key.eq_ignore_ascii_case("objectformat") {
                 if val_trimmed.eq_ignore_ascii_case("sha256") {
                     self.is_sha256 = true;
@@ -1439,7 +1689,7 @@ impl ConfigSanitizationScanner {
     fn collect_config_with_includes(&mut self, git_dir: &Path, initial_cfg: PathBuf, depth: usize) {
         // Git's `MAX_INCLUDE_DEPTH` in `config.c` is 10; scan up to depth 16 to guarantee
         // every config file Git could possibly evaluate is inspected.
-        if depth > 16 {
+        if depth > 16 || self.override_budget_exceeded || self.security_error.is_some() {
             return;
         }
         let canonical = initial_cfg
@@ -1448,18 +1698,32 @@ impl ConfigSanitizationScanner {
         if !self.visited_configs.insert(canonical) {
             return;
         }
-        self.watched_files.push(initial_cfg.clone());
+        self.record_watched_pre_read(initial_cfg.clone());
         let config_dir = initial_cfg.parent().unwrap_or(git_dir).to_path_buf();
 
         let mut include_paths = Vec::new();
-        if let Ok(raw_content) = read_raw_latin1(&initial_cfg) {
-            self.scan_git_config_stream(
-                git_dir,
-                &config_dir,
-                &raw_content,
-                &mut include_paths,
-                depth,
-            );
+        match read_raw_latin1_checked(&initial_cfg) {
+            ConfigReadOutcome::Content(raw_content) => {
+                self.scan_git_config_stream(
+                    git_dir,
+                    &config_dir,
+                    &raw_content,
+                    &mut include_paths,
+                    depth,
+                    true,
+                );
+            }
+            ConfigReadOutcome::SecurityViolation(msg) => {
+                if self.security_error.is_none() {
+                    self.security_error = Some(msg);
+                }
+                return;
+            }
+            ConfigReadOutcome::MissingOrSkipped => {}
+        }
+
+        if self.override_budget_exceeded || self.security_error.is_some() {
+            return;
         }
 
         if let Ok(file) =
@@ -1470,15 +1734,20 @@ impl ConfigSanitizationScanner {
                 if section_name.eq_ignore_ascii_case(b"include")
                     || section_name.eq_ignore_ascii_case(b"includeif")
                 {
-                    for key_variant in ["path", "PATH", "Path"] {
-                        for val in section.values(key_variant) {
-                            let raw_path = bytes_to_latin1(val.as_ref());
-                            push_resolved_include_paths(
-                                git_dir,
-                                &config_dir,
-                                &raw_path,
-                                &mut include_paths,
-                            );
+                    for key_name in section.value_names() {
+                        let key_str: &str = key_name.as_ref();
+                        if trim_git_config_ws(key_str).eq_ignore_ascii_case("path") {
+                            for val in section.values(key_str) {
+                                let raw_path = bytes_to_latin1(val.as_ref());
+                                push_resolved_include_paths(
+                                    git_dir,
+                                    &config_dir,
+                                    &raw_path,
+                                    &mut include_paths,
+                                    true,
+                                    &mut self.security_error,
+                                );
+                            }
                         }
                     }
                 }
@@ -1488,6 +1757,139 @@ impl ConfigSanitizationScanner {
 
         for inc in include_paths {
             self.collect_config_with_includes(git_dir, inc, depth + 1);
+        }
+    }
+
+    /// Recursively scans a user-global or system Git config file solely to harvest declared
+    /// `filter.*`, `diff.*`, and `merge.*` driver names so an untrusted repository's
+    /// `.gitattributes` (at any directory depth, or when `GIT_ATTR_SOURCE` is unsupported or
+    /// omitted) can never invoke user-defined external driver commands.
+    fn collect_global_drivers_with_includes(&mut self, cfg_path: PathBuf, depth: usize) {
+        if depth > 16 || self.override_budget_exceeded {
+            return;
+        }
+        if cfg_path == Path::new("/dev/null") || cfg_path.as_os_str().is_empty() {
+            return;
+        }
+        let canonical = cfg_path
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical_path(&cfg_path));
+        if !self.visited_global_configs.insert(canonical) {
+            return;
+        }
+        self.record_watched_pre_read(cfg_path.clone());
+        let config_dir = cfg_path
+            .parent()
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf();
+
+        let mut include_paths = Vec::new();
+        if let ConfigReadOutcome::Content(raw_content) = read_raw_latin1_checked(&cfg_path) {
+            self.scan_git_config_stream(
+                &config_dir,
+                &config_dir,
+                &raw_content,
+                &mut include_paths,
+                depth,
+                false,
+            );
+        } else {
+            return;
+        }
+
+        if let Ok(file) =
+            gix::config::File::from_path_no_includes(cfg_path, gix::config::Source::User)
+        {
+            let mut discovered = Vec::new();
+            let mut ignored_err = None;
+            for section in file.sections() {
+                let header = section.header();
+                let section_name = bytes_to_latin1(header.name().as_ref());
+                if section_name.eq_ignore_ascii_case("include")
+                    || section_name.eq_ignore_ascii_case("includeif")
+                {
+                    for key_name in section.value_names() {
+                        let key_str: &str = key_name.as_ref();
+                        if trim_git_config_ws(key_str).eq_ignore_ascii_case("path") {
+                            for val in section.values(key_str) {
+                                let raw_path = bytes_to_latin1(val.as_ref());
+                                push_resolved_include_paths(
+                                    &config_dir,
+                                    &config_dir,
+                                    &raw_path,
+                                    &mut include_paths,
+                                    false,
+                                    &mut ignored_err,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(sub) = header.subsection_name() {
+                    let sub_str = bytes_to_latin1(sub.as_ref());
+                    if !sub_str.is_empty() {
+                        discovered.push((section_name, sub_str));
+                    }
+                }
+            }
+            for (sec, sub) in discovered {
+                self.record_global_driver_section(&sec, &sub, &sub, &sub);
+            }
+        }
+
+        for inc in include_paths {
+            self.collect_global_drivers_with_includes(inc, depth + 1);
+        }
+    }
+
+    /// Scans user-global, XDG, and system Git configuration files for `filter.*`, `diff.*`,
+    /// and `merge.*` driver definitions without altering any non-driver user preferences.
+    fn scan_global_and_system_drivers(&mut self) {
+        let mut roots = Vec::new();
+        if let Some(global_override) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+            if !global_override.is_empty() {
+                roots.push(PathBuf::from(global_override));
+            }
+        } else {
+            if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+                && !xdg.is_empty()
+            {
+                roots.push(PathBuf::from(xdg).join("git").join("config"));
+            } else if let Some(home) = std::env::var_os("HOME")
+                && !home.is_empty()
+            {
+                roots.push(
+                    PathBuf::from(&home)
+                        .join(".config")
+                        .join("git")
+                        .join("config"),
+                );
+            }
+            if let Some(home) = std::env::var_os("HOME")
+                && !home.is_empty()
+            {
+                roots.push(PathBuf::from(home).join(".gitconfig"));
+            }
+        }
+
+        let no_system = std::env::var("GIT_CONFIG_NOSYSTEM").ok().is_some_and(|v| {
+            let trimmed = v.trim();
+            !trimmed.is_empty()
+                && !trimmed.eq_ignore_ascii_case("0")
+                && !trimmed.eq_ignore_ascii_case("false")
+                && !trimmed.eq_ignore_ascii_case("no")
+        });
+        if !no_system {
+            if let Some(sys_override) = std::env::var_os("GIT_CONFIG_SYSTEM") {
+                if !sys_override.is_empty() {
+                    roots.push(PathBuf::from(sys_override));
+                }
+            } else {
+                roots.push(PathBuf::from("/etc/gitconfig"));
+            }
+        }
+
+        for cfg in roots {
+            self.collect_global_drivers_with_includes(cfg, 0);
         }
     }
 
@@ -1539,6 +1941,15 @@ impl ConfigSanitizationScanner {
                             self.local_path_override_flags |= LOCAL_MAILMAP_FILE;
                         }
                     }
+                } else if section_name.eq_ignore_ascii_case("diff")
+                    && header.subsection_name().is_none()
+                {
+                    for key_name in section.value_names() {
+                        let key_str: &str = key_name.as_ref();
+                        if trim_git_config_ws(key_str).eq_ignore_ascii_case("orderfile") {
+                            self.local_path_override_flags |= LOCAL_DIFF_ORDER_FILE;
+                        }
+                    }
                 }
                 if let Some(sub) = header.subsection_name() {
                     let sub_str = bytes_to_latin1(sub.as_ref());
@@ -1556,23 +1967,35 @@ impl ConfigSanitizationScanner {
         }
 
         let info_attrs = git_dir.join("info").join("attributes");
-        self.watched_files.push(info_attrs.clone());
-        if let Ok(content) = read_raw_latin1(&info_attrs) {
-            for line in content.lines() {
-                if self.check_override_budget() {
-                    break;
+        self.record_watched_pre_read(info_attrs.clone());
+        match read_raw_latin1_checked(&info_attrs) {
+            ConfigReadOutcome::Content(content) => {
+                for line in content.lines() {
+                    if self.check_override_budget() {
+                        break;
+                    }
+                    self.extract_attribute_drivers_from_line(line);
                 }
-                extract_attribute_drivers_from_line(
-                    line,
-                    &mut self.filter_drivers,
-                    &mut self.diff_drivers,
-                    &mut self.merge_drivers,
-                );
             }
+            ConfigReadOutcome::SecurityViolation(msg) => {
+                if self.security_error.is_none() {
+                    self.security_error = Some(msg);
+                }
+            }
+            ConfigReadOutcome::MissingOrSkipped => {}
         }
     }
 
-    fn into_plan(self, work_dir: &Path) -> Result<RepoSanitizationPlan> {
+    fn into_plan(self, work_dir: &Path) -> Result<(RepoSanitizationPlan, Vec<(PathBuf, u64)>)> {
+        if let Some(msg) = self.security_error {
+            return Err(TigError::Security(msg));
+        }
+        if self.override_budget_exceeded {
+            return Err(TigError::Security(format!(
+                "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
+            )));
+        }
+
         let mut raw_pairs: Vec<(String, String)> = vec![
             ("core.fsmonitor".to_string(), "false".to_string()),
             ("core.hooksPath".to_string(), "/dev/null".to_string()),
@@ -1629,6 +2052,9 @@ impl ConfigSanitizationScanner {
         }
         if self.local_path_override_flags & LOCAL_MAILMAP_FILE != 0 {
             raw_pairs.push(("mailmap.file".to_string(), String::new()));
+        }
+        if self.local_path_override_flags & LOCAL_DIFF_ORDER_FILE != 0 {
+            raw_pairs.push(("diff.orderFile".to_string(), "/dev/null".to_string()));
         }
 
         for name in self.filter_drivers {
@@ -1693,9 +2119,7 @@ impl ConfigSanitizationScanner {
         };
 
         // Reserve 2 slots for `core.editor` and `sequence.editor` added per invocation.
-        if self.override_budget_exceeded
-            || env_config_pairs.len().saturating_add(2) > MAX_GIT_CONFIG_OVERRIDES
-        {
+        if env_config_pairs.len().saturating_add(2) > MAX_GIT_CONFIG_OVERRIDES {
             return Err(TigError::Security(format!(
                 "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
             )));
@@ -1707,13 +2131,108 @@ impl ConfigSanitizationScanner {
             SHA1_EMPTY_TREE_HEX
         };
 
-        Ok(RepoSanitizationPlan {
-            empty_tree_hash,
-            pin_work_tree,
-            core_worktree_targets: self.core_worktree_targets,
-            env_config_pairs,
-            watched_files: self.watched_files,
-        })
+        Ok((
+            RepoSanitizationPlan {
+                empty_tree_hash,
+                pin_work_tree,
+                core_worktree_targets: self.core_worktree_targets,
+                env_config_pairs,
+                watched_files: self.watched_files,
+            },
+            self.pre_read_fingerprints,
+        ))
+    }
+
+    /// Parses a single line from `$GIT_DIR/info/attributes` or `.gitattributes` (including
+    /// C-style quoted patterns without trailing spaces such as `"*"filter=evil`, lines starting
+    /// with vertical tab `\x0b#`, and lines containing interior `\0` bytes truncated by
+    /// `attr.c:parse_attr_line`) and inserts any discovered `filter`, `diff`, or `merge` driver
+    /// names while enforcing `MAX_GIT_CONFIG_OVERRIDES` inside the token loop.
+    fn extract_attribute_drivers_from_line(&mut self, line: &str) {
+        let stripped_nul = if line.contains('\0') {
+            Some(line.replace('\0', ""))
+        } else {
+            None
+        };
+        let segments = line.split('\0').chain(stripped_nul.as_deref());
+
+        for segment in segments {
+            if self.override_budget_exceeded {
+                return;
+            }
+            let line_no_bom = segment.strip_prefix('\u{FEFF}').unwrap_or(segment);
+            let git_trimmed = line_no_bom.trim_matches([' ', '\t', '\r', '\n']);
+            if git_trimmed.is_empty() || git_trimmed.starts_with('#') {
+                continue;
+            }
+
+            let mut candidate_slices = vec![git_trimmed];
+            let unicode_trimmed = line_no_bom.trim();
+            if unicode_trimmed != git_trimmed && !unicode_trimmed.is_empty() {
+                candidate_slices.push(unicode_trimmed);
+            }
+            for base_slice in [git_trimmed, unicode_trimmed] {
+                if let Some(after_open_quote) = base_slice.strip_prefix('"') {
+                    let mut escaped = false;
+                    for (idx, ch) in after_open_quote.char_indices() {
+                        if escaped {
+                            escaped = false;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                        } else if ch == '"' {
+                            let remainder = after_open_quote[idx + 1..].trim();
+                            if !remainder.is_empty() {
+                                candidate_slices.push(remainder);
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+
+            for slice in candidate_slices {
+                let iter_git = slice.split([' ', '\t', '\r', '\n']);
+                let iter_unicode = slice.split_whitespace();
+                for raw_token in iter_git.chain(iter_unicode) {
+                    if self.check_override_budget() {
+                        return;
+                    }
+                    if raw_token.is_empty() {
+                        continue;
+                    }
+                    let mut subtokens = vec![raw_token];
+                    if let Some((_, after_q)) = raw_token.rsplit_once('"')
+                        && !after_q.is_empty()
+                    {
+                        subtokens.push(after_q);
+                    }
+                    for sub in subtokens {
+                        let token = sub
+                            .strip_prefix('-')
+                            .or_else(|| sub.strip_prefix('!'))
+                            .unwrap_or(sub);
+                        if let Some((prefix, raw_name)) = token.split_once('=') {
+                            let clean_name = raw_name.trim_matches('"').trim_matches('\'');
+                            if prefix.eq_ignore_ascii_case("filter") {
+                                insert_safe_driver_name(&mut self.filter_drivers, raw_name);
+                                insert_safe_driver_name(&mut self.filter_drivers, clean_name);
+                            } else if prefix.eq_ignore_ascii_case("diff") {
+                                insert_safe_driver_name(&mut self.diff_drivers, raw_name);
+                                insert_safe_driver_name(&mut self.diff_drivers, clean_name);
+                            } else if prefix.eq_ignore_ascii_case("merge") {
+                                insert_safe_driver_name(&mut self.merge_drivers, raw_name);
+                                insert_safe_driver_name(&mut self.merge_drivers, clean_name);
+                            }
+                            if self.check_override_budget() {
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1721,101 +2240,6 @@ fn insert_safe_driver_name(set: &mut std::collections::BTreeSet<String>, name: &
     if !name.is_empty() && !name.contains('\0') && !name.contains('\n') && !name.contains('\r') {
         set.insert(name.to_string());
         set.insert(name.to_ascii_lowercase());
-    }
-}
-
-/// Parses a single line from `$GIT_DIR/info/attributes` (including C-style quoted patterns
-/// without trailing spaces such as `"*"filter=evil`, lines starting with vertical tab `\x0b#`,
-/// and lines containing interior `\0` bytes truncated by `attr.c:parse_attr_line`)
-/// and inserts any discovered `filter`, `diff`, or `merge` driver names.
-fn extract_attribute_drivers_from_line(
-    line: &str,
-    filter_drivers: &mut std::collections::BTreeSet<String>,
-    diff_drivers: &mut std::collections::BTreeSet<String>,
-    merge_drivers: &mut std::collections::BTreeSet<String>,
-) {
-    // In Git's `attr.c` (`read_attr_from_buf` -> `parse_attr_line`), each line is passed
-    // as a NUL-terminated C string (`const char *line`), so any `\0` byte truncates the
-    // remainder of the line (`* filter=evil\x00_decoy` -> `* filter=evil`).
-    // Process each `\0`-separated segment as well as the `\0`-stripped string.
-    let stripped_nul = if line.contains('\0') {
-        Some(line.replace('\0', ""))
-    } else {
-        None
-    };
-    let segments = line.split('\0').chain(stripped_nul.as_deref());
-
-    for segment in segments {
-        // In Git's `attr.c` (`parse_attr_line`), `blank` is strictly `" \t\r\n"`.
-        // Characters like `\x0b` (vertical tab), `\x0c` (form feed), or Unicode spaces
-        // are NOT stripped by `attr.c`, so `\x0b# filter=evil` is parsed by Git as a
-        // file pattern `\x0b#` rather than a `#` comment!
-        let line_no_bom = segment.strip_prefix('\u{FEFF}').unwrap_or(segment);
-        let git_trimmed = line_no_bom.trim_matches([' ', '\t', '\r', '\n']);
-        if git_trimmed.is_empty() || git_trimmed.starts_with('#') {
-            continue;
-        }
-
-        let mut candidate_slices = vec![git_trimmed];
-        let unicode_trimmed = line_no_bom.trim();
-        if unicode_trimmed != git_trimmed && !unicode_trimmed.is_empty() {
-            candidate_slices.push(unicode_trimmed);
-        }
-        for base_slice in [git_trimmed, unicode_trimmed] {
-            if let Some(after_open_quote) = base_slice.strip_prefix('"') {
-                let mut escaped = false;
-                for (idx, ch) in after_open_quote.char_indices() {
-                    if escaped {
-                        escaped = false;
-                        continue;
-                    }
-                    if ch == '\\' {
-                        escaped = true;
-                    } else if ch == '"' {
-                        let remainder = after_open_quote[idx + 1..].trim();
-                        if !remainder.is_empty() {
-                            candidate_slices.push(remainder);
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-
-        for slice in candidate_slices {
-            let iter_git = slice.split([' ', '\t', '\r', '\n']);
-            let iter_unicode = slice.split_whitespace();
-            for raw_token in iter_git.chain(iter_unicode) {
-                if raw_token.is_empty() {
-                    continue;
-                }
-                let mut subtokens = vec![raw_token];
-                if let Some((_, after_q)) = raw_token.rsplit_once('"')
-                    && !after_q.is_empty()
-                {
-                    subtokens.push(after_q);
-                }
-                for sub in subtokens {
-                    let token = sub
-                        .strip_prefix('-')
-                        .or_else(|| sub.strip_prefix('!'))
-                        .unwrap_or(sub);
-                    if let Some((prefix, raw_name)) = token.split_once('=') {
-                        let clean_name = raw_name.trim_matches('"').trim_matches('\'');
-                        if prefix.eq_ignore_ascii_case("filter") {
-                            insert_safe_driver_name(filter_drivers, raw_name);
-                            insert_safe_driver_name(filter_drivers, clean_name);
-                        } else if prefix.eq_ignore_ascii_case("diff") {
-                            insert_safe_driver_name(diff_drivers, raw_name);
-                            insert_safe_driver_name(diff_drivers, clean_name);
-                        } else if prefix.eq_ignore_ascii_case("merge") {
-                            insert_safe_driver_name(merge_drivers, raw_name);
-                            insert_safe_driver_name(merge_drivers, clean_name);
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -1844,33 +2268,103 @@ fn hash_metadata(meta: &std::fs::Metadata, hasher: &mut impl std::hash::Hasher) 
     }
 }
 
-/// Computes a deterministic 64-bit metadata-only fingerprint over the watched config and
-/// attribute files without reading file contents.
-fn compute_files_metadata_fingerprint(files: &[PathBuf]) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    for path in files {
-        path.hash(&mut hasher);
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                1u8.hash(&mut hasher);
-                hash_metadata(&meta, &mut hasher);
-                if meta.file_type().is_symlink() {
-                    match std::fs::metadata(path) {
-                        Ok(target_meta) => {
-                            2u8.hash(&mut hasher);
-                            hash_metadata(&target_meta, &mut hasher);
-                        }
-                        Err(_) => {
-                            0u8.hash(&mut hasher);
-                        }
-                    }
-                }
-            }
-            Err(_) => {
-                0u8.hash(&mut hasher);
+/// Maximum size of a recently modified watched file eligible for racy-clean content hashing.
+const RACY_CLEAN_MAX_BYTES: u64 = 64 * 1024;
+
+/// Returns the racy-clean cutoff timestamp (`now - 2s`). Files modified at or after this
+/// cutoff may have experienced a same-tick/same-second in-place rewrite, so small files
+/// within this window include a content hash alongside metadata.
+fn racy_clean_cutoff() -> std::time::SystemTime {
+    std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(2))
+        .unwrap_or(std::time::UNIX_EPOCH)
+}
+
+fn is_metadata_racy(meta: &std::fs::Metadata, cutoff: std::time::SystemTime) -> bool {
+    if let Ok(mtime) = meta.modified() {
+        if mtime >= cutoff {
+            return true;
+        }
+    } else {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        if let Ok(cutoff_dur) = cutoff.duration_since(std::time::UNIX_EPOCH) {
+            let ctime_secs = u64::try_from(meta.ctime()).unwrap_or(0);
+            if ctime_secs >= cutoff_dur.as_secs() {
+                return true;
             }
         }
+    }
+    false
+}
+
+fn hash_file_entry(
+    path: &Path,
+    cutoff: std::time::SystemTime,
+    hasher: &mut impl std::hash::Hasher,
+) {
+    use std::hash::Hash;
+    use std::io::Read as _;
+
+    path.hash(hasher);
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            1u8.hash(hasher);
+            hash_metadata(&meta, hasher);
+            let effective_meta = if meta.file_type().is_symlink() {
+                if let Ok(target_meta) = std::fs::metadata(path) {
+                    2u8.hash(hasher);
+                    hash_metadata(&target_meta, hasher);
+                    Some(target_meta)
+                } else {
+                    0u8.hash(hasher);
+                    None
+                }
+            } else {
+                Some(meta)
+            };
+            if let Some(m) = effective_meta
+                && m.is_file()
+                && m.len() <= RACY_CLEAN_MAX_BYTES
+                && is_metadata_racy(&m, cutoff)
+                && let Ok(file) = std::fs::File::open(path)
+            {
+                let mut buf = Vec::with_capacity(m.len() as usize);
+                if file
+                    .take(RACY_CLEAN_MAX_BYTES + 1)
+                    .read_to_end(&mut buf)
+                    .is_ok()
+                {
+                    3u8.hash(hasher);
+                    buf.hash(hasher);
+                }
+            }
+        }
+        Err(_) => {
+            0u8.hash(hasher);
+        }
+    }
+}
+
+fn compute_single_file_fingerprint(path: &Path, cutoff: std::time::SystemTime) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    hash_file_entry(path, cutoff, &mut hasher);
+    hasher.finish()
+}
+
+/// Computes a deterministic 64-bit metadata fingerprint over the watched config and
+/// attribute files, avoiding file reads on steady-state files while applying Git's
+/// 2-second racy-clean safeguard for recently modified small files.
+fn compute_files_metadata_fingerprint(files: &[PathBuf]) -> u64 {
+    use std::hash::Hasher;
+    let cutoff = racy_clean_cutoff();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    for path in files {
+        hash_file_entry(path, cutoff, &mut hasher);
     }
     hasher.finish()
 }
@@ -1917,50 +2411,90 @@ fn collect_worktree_gitattributes(work_dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Builds an uncached [`RepoSanitizationPlan`] for `work_dir`.
-fn build_repo_config_sanitization(work_dir: &Path) -> Result<RepoSanitizationPlan> {
+/// Builds an uncached [`RepoSanitizationPlan`] for `work_dir`, returning both the plan
+/// and the pre-read per-file fingerprints used to reject concurrent scan races.
+fn build_repo_config_sanitization_with_pre_reads(
+    work_dir: &Path,
+) -> Result<(RepoSanitizationPlan, Vec<(PathBuf, u64)>)> {
     let mut scanner = ConfigSanitizationScanner::default();
-    for git_dir in discover_git_metadata_dirs(work_dir) {
-        if scanner.override_budget_exceeded {
+    let (git_dirs, metadata_watched) = discover_git_metadata_dirs_with_watched(work_dir);
+    for meta_file in metadata_watched {
+        scanner.record_watched_pre_read(meta_file);
+    }
+    for git_dir in git_dirs {
+        if scanner.override_budget_exceeded || scanner.security_error.is_some() {
             break;
         }
         scanner.scan_git_dir(&git_dir);
     }
-    if !scanner.override_budget_exceeded {
+    // Harvest all filter/diff/merge driver names declared in user-global and system Git
+    // configs so an untrusted repository's `.gitattributes` (at any directory depth, or
+    // when `GIT_ATTR_SOURCE` is absent/unsupported) can never invoke user-defined drivers.
+    if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
+        scanner.scan_global_and_system_drivers();
+    }
+    if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
         let mut attr_files = Vec::new();
         collect_worktree_gitattributes(work_dir, &mut attr_files);
         for wt_attrs in attr_files {
-            if scanner.override_budget_exceeded {
+            if scanner.override_budget_exceeded || scanner.security_error.is_some() {
                 break;
             }
-            scanner.watched_files.push(wt_attrs.clone());
-            if let Ok(content) = read_raw_latin1(&wt_attrs) {
-                for line in content.lines() {
-                    if scanner.check_override_budget() {
-                        break;
+            scanner.record_watched_pre_read(wt_attrs.clone());
+            match read_raw_latin1_checked(&wt_attrs) {
+                ConfigReadOutcome::Content(content) => {
+                    for line in content.lines() {
+                        if scanner.check_override_budget() {
+                            break;
+                        }
+                        scanner.extract_attribute_drivers_from_line(line);
                     }
-                    extract_attribute_drivers_from_line(
-                        line,
-                        &mut scanner.filter_drivers,
-                        &mut scanner.diff_drivers,
-                        &mut scanner.merge_drivers,
-                    );
                 }
+                ConfigReadOutcome::SecurityViolation(msg) => {
+                    if scanner.security_error.is_none() {
+                        scanner.security_error = Some(msg);
+                    }
+                    break;
+                }
+                ConfigReadOutcome::MissingOrSkipped => {}
             }
         }
     }
     scanner.into_plan(work_dir)
 }
 
+/// Builds an uncached [`RepoSanitizationPlan`] for `work_dir`.
+#[cfg(test)]
+fn build_repo_config_sanitization(work_dir: &Path) -> Result<RepoSanitizationPlan> {
+    build_repo_config_sanitization_with_pre_reads(work_dir).map(|(plan, _)| plan)
+}
+
 /// Scans `git_dir`, `common_dir`, and all recursive `[include]` / `[includeIf]` directives
 /// up to depth 16, returning every resolved `core.worktree` path.
-pub(crate) fn collect_core_worktree_targets(git_dir: &Path, common_dir: &Path) -> Vec<PathBuf> {
+///
+/// Fails closed with [`TigError::Security`] if the repository configuration contains an
+/// unscannable include path, special device/oversized config file, or exceeds the override cap.
+pub(crate) fn collect_core_worktree_targets(
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Result<Vec<PathBuf>> {
     let mut scanner = ConfigSanitizationScanner::default();
     scanner.scan_git_dir(git_dir);
-    if common_dir != git_dir {
+    if common_dir != git_dir
+        && !scanner.override_budget_exceeded
+        && scanner.security_error.is_none()
+    {
         scanner.scan_git_dir(common_dir);
     }
-    scanner.core_worktree_targets
+    if let Some(msg) = scanner.security_error {
+        return Err(TigError::Security(msg));
+    }
+    if scanner.override_budget_exceeded {
+        return Err(TigError::Security(format!(
+            "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
+        )));
+    }
+    Ok(scanner.core_worktree_targets)
 }
 
 /// Returns a cached [`RepoSanitizationPlan`] if the metadata fingerprint of all watched
@@ -1973,22 +2507,33 @@ fn get_or_build_repo_sanitization_plan(
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex, OnceLock};
 
-    type CacheKey = (
-        PathBuf,
-        Option<std::ffi::OsString>,
-        Option<std::ffi::OsString>,
-    );
+    #[derive(Clone, PartialEq, Eq)]
+    struct CacheKey {
+        canonical_dir: PathBuf,
+        git_dir: Option<std::ffi::OsString>,
+        git_common_dir: Option<std::ffi::OsString>,
+        git_config_global: Option<std::ffi::OsString>,
+        git_config_system: Option<std::ffi::OsString>,
+        git_config_nosystem: Option<std::ffi::OsString>,
+        xdg_config_home: Option<std::ffi::OsString>,
+        home: Option<std::ffi::OsString>,
+    }
     type CacheEntry = (CacheKey, u64, Arc<RepoSanitizationPlan>);
     static PLAN_CACHE: OnceLock<Mutex<VecDeque<CacheEntry>>> = OnceLock::new();
     let cache_mutex = PLAN_CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(16)));
     let canonical_dir = work_dir
         .canonicalize()
         .unwrap_or_else(|_| work_dir.to_path_buf());
-    let canonical_key: CacheKey = (
-        canonical_dir.clone(),
-        std::env::var_os("GIT_DIR"),
-        std::env::var_os("GIT_COMMON_DIR"),
-    );
+    let canonical_key = CacheKey {
+        canonical_dir: canonical_dir.clone(),
+        git_dir: std::env::var_os("GIT_DIR"),
+        git_common_dir: std::env::var_os("GIT_COMMON_DIR"),
+        git_config_global: std::env::var_os("GIT_CONFIG_GLOBAL"),
+        git_config_system: std::env::var_os("GIT_CONFIG_SYSTEM"),
+        git_config_nosystem: std::env::var_os("GIT_CONFIG_NOSYSTEM"),
+        xdg_config_home: std::env::var_os("XDG_CONFIG_HOME"),
+        home: std::env::var_os("HOME"),
+    };
 
     let cached_candidate = cache_mutex.lock().ok().and_then(|guard| {
         guard
@@ -2004,18 +2549,41 @@ fn get_or_build_repo_sanitization_plan(
         }
     }
 
-    let plan = Arc::new(build_repo_config_sanitization(&canonical_dir)?);
-    let fingerprint = compute_files_metadata_fingerprint(&plan.watched_files);
+    let (raw_plan, pre_reads) = build_repo_config_sanitization_with_pre_reads(&canonical_dir)?;
+    let plan = Arc::new(raw_plan);
 
-    if let Ok(mut guard) = cache_mutex.lock() {
-        guard.retain(|(key, _, _)| key != &canonical_key);
-        if guard.len() >= 16 {
-            guard.pop_front();
+    // Reject caching if any watched file mutated between its pre-read stat and scan completion.
+    let cutoff = racy_clean_cutoff();
+    let scan_stable = pre_reads
+        .iter()
+        .all(|(p, pre_fp)| compute_single_file_fingerprint(p, cutoff) == *pre_fp);
+    if scan_stable {
+        let fingerprint = compute_files_metadata_fingerprint(&plan.watched_files);
+        if let Ok(mut guard) = cache_mutex.lock() {
+            guard.retain(|(key, _, _)| key != &canonical_key);
+            if guard.len() >= 16 {
+                guard.pop_front();
+            }
+            guard.push_back((canonical_key, fingerprint, Arc::clone(&plan)));
         }
-        guard.push_back((canonical_key, fingerprint, Arc::clone(&plan)));
     }
 
     Ok(plan)
+}
+
+/// Removes inherited `GIT_CONFIG_KEY_*` and `GIT_CONFIG_VALUE_*` variables from `cmd`
+/// so parent process or nested-shell overrides cannot leak into or break the child's
+/// `GIT_CONFIG_COUNT` array.
+fn clear_inherited_git_config_env(cmd: &mut std::process::Command) {
+    cmd.env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT");
+    for (k, _) in std::env::vars_os() {
+        let lossy = k.to_string_lossy();
+        if lossy.starts_with("GIT_CONFIG_KEY_") || lossy.starts_with("GIT_CONFIG_VALUE_") {
+            cmd.env_remove(&k);
+        }
+    }
 }
 
 /// Probes whether `git_bin` supports `GIT_CONFIG_COUNT` environment configuration (Git >= 2.32).
@@ -2028,9 +2596,10 @@ fn probe_git_config_count_support_with(
     let mut cmd = std::process::Command::new(git_bin);
     #[cfg(unix)]
     cmd.current_dir("/");
+    clear_inherited_git_config_env(&mut cmd);
     let output = cmd
         .stdin(std::process::Stdio::null())
-        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_SYSTEM")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_DIR", "/dev/null")
@@ -2054,38 +2623,45 @@ fn probe_git_config_count_support_with(
     }
 }
 
-/// Lazily probes and caches `GIT_CONFIG_COUNT` support on the first Tier-2 subprocess spawn.
+/// Lazily probes and caches verified `git_bin` binaries that support `GIT_CONFIG_COUNT`
+/// (Git >= 2.32). Failures are never cached so transient spawn errors cannot permanently
+/// poison subsequent subprocesses.
 fn ensure_git_config_count_supported(git_bin: &std::ffi::OsStr) -> Result<()> {
-    static GIT_CONFIG_COUNT_PROBE: std::sync::OnceLock<std::result::Result<(), String>> =
-        std::sync::OnceLock::new();
-    match GIT_CONFIG_COUNT_PROBE.get_or_init(|| probe_git_config_count_support_with(git_bin)) {
-        Ok(()) => Ok(()),
-        Err(msg) => Err(TigError::Git(msg.clone())),
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static GIT_CONFIG_COUNT_PROBE: OnceLock<Mutex<HashSet<std::ffi::OsString>>> = OnceLock::new();
+    let verified = GIT_CONFIG_COUNT_PROBE.get_or_init(|| Mutex::new(HashSet::with_capacity(4)));
+    if verified.lock().is_ok_and(|set| set.contains(git_bin)) {
+        return Ok(());
     }
+
+    probe_git_config_count_support_with(git_bin).map_err(TigError::Git)?;
+    if let Ok(mut set) = verified.lock() {
+        if set.len() >= 16 {
+            set.clear();
+        }
+        set.insert(git_bin.to_os_string());
+    }
+    Ok(())
 }
 
-/// Appends config neutralization entries via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<N>` /
-/// `GIT_CONFIG_VALUE_<N>`, stripping legacy `GIT_CONFIG_PARAMETERS` and enforcing
-/// [`MAX_GIT_CONFIG_OVERRIDES`].
+/// Injects config neutralization entries cleanly from slot 0 via `GIT_CONFIG_COUNT` /
+/// `GIT_CONFIG_KEY_<N>` / `GIT_CONFIG_VALUE_<N>`, stripping legacy `GIT_CONFIG_PARAMETERS`,
+/// `GIT_CONFIG`, and any inherited `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` slots, and
+/// enforcing [`MAX_GIT_CONFIG_OVERRIDES`].
 fn apply_env_config_overrides(
     cmd: &mut std::process::Command,
     pairs: &[(std::ffi::OsString, std::ffi::OsString)],
     editor_value: &str,
 ) -> Result<()> {
-    cmd.env_remove("GIT_CONFIG_PARAMETERS");
+    clear_inherited_git_config_env(cmd);
 
-    let base_count = std::env::var("GIT_CONFIG_COUNT")
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
-        .unwrap_or(0);
-    let total_count = base_count
-        .checked_add(pairs.len())
-        .and_then(|n| n.checked_add(2))
-        .ok_or_else(|| {
-            TigError::Security(format!(
-                "Git config override count overflow (max {MAX_GIT_CONFIG_OVERRIDES})"
-            ))
-        })?;
+    let total_count = pairs.len().checked_add(2).ok_or_else(|| {
+        TigError::Security(format!(
+            "Git config override count overflow (max {MAX_GIT_CONFIG_OVERRIDES})"
+        ))
+    })?;
     if total_count > MAX_GIT_CONFIG_OVERRIDES {
         return Err(TigError::Security(format!(
             "Git config override count ({total_count}) exceeds maximum safe cap ({MAX_GIT_CONFIG_OVERRIDES})"
@@ -2094,36 +2670,36 @@ fn apply_env_config_overrides(
 
     let mut idx = 0usize;
     for (key, value) in pairs {
-        let slot = base_count + idx;
-        cmd.env(format!("GIT_CONFIG_KEY_{slot}"), key);
-        cmd.env(format!("GIT_CONFIG_VALUE_{slot}"), value);
+        cmd.env(format!("GIT_CONFIG_KEY_{idx}"), key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), value);
         idx += 1;
     }
     for editor_key in ["core.editor", "sequence.editor"] {
-        let slot = base_count + idx;
-        cmd.env(format!("GIT_CONFIG_KEY_{slot}"), editor_key);
-        cmd.env(format!("GIT_CONFIG_VALUE_{slot}"), editor_value);
+        cmd.env(format!("GIT_CONFIG_KEY_{idx}"), editor_key);
+        cmd.env(format!("GIT_CONFIG_VALUE_{idx}"), editor_value);
         idx += 1;
     }
-    cmd.env("GIT_CONFIG_COUNT", (base_count + idx).to_string());
+    cmd.env("GIT_CONFIG_COUNT", idx.to_string());
     Ok(())
 }
 
 /// Injects repository-sanitization environment variables (`GIT_CONFIG_COUNT`,
 /// `GIT_CONFIG_KEY_<N>`, `GIT_CONFIG_VALUE_<N>`, `GIT_ATTR_SOURCE`, `GIT_EDITOR`,
 /// `GIT_LITERAL_PATHSPECS`, `GIT_WORK_TREE`, etc.) into `cmd` and strips
-/// `GIT_CONFIG_PARAMETERS` so that any `git` process spawned directly or via a shell in an
-/// untrusted repository cannot execute repository-local hooks, `fsmonitor`,
-/// `filter`/`diff`/`merge` drivers, GPG programs, repository-defined `core.editor` /
-/// `sequence.editor`, `core.worktree` escapes, or pathspec magic injections.
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG`, and inherited `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*`
+/// so that any `git` process spawned directly or via a shell in an untrusted repository cannot
+/// execute repository-local hooks, `fsmonitor`, `filter`/`diff`/`merge` drivers, GPG programs,
+/// repository-defined `core.editor` / `sequence.editor`, `core.worktree` escapes, or pathspec
+/// magic injections.
 ///
 /// # Errors
 ///
-/// Returns [`TigError::Git`] if the installed `git` binary does not support `GIT_CONFIG_COUNT`
-/// (Git >= 2.32 required), or [`TigError::Security`] if the repository exceeds
-/// [`MAX_GIT_CONFIG_OVERRIDES`].
+/// Returns [`TigError::Git`] if no executable `git` binary is found in any absolute `PATH`
+/// directory or if the installed `git` binary does not support `GIT_CONFIG_COUNT` (Git >= 2.32
+/// required), or [`TigError::Security`] if the repository exceeds [`MAX_GIT_CONFIG_OVERRIDES`]
+/// or contains an unscannable config include / special device file.
 pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path) -> Result<()> {
-    let git_bin = resolve_safe_git_binary();
+    let git_bin = resolve_safe_git_binary()?;
     ensure_git_config_count_supported(&git_bin)?;
     let plan = get_or_build_repo_sanitization_plan(work_dir)?;
     let trusted_editor = std::env::var("GIT_EDITOR")
@@ -2131,8 +2707,7 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
         .or_else(|_| std::env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
 
-    cmd.env_remove("GIT_CONFIG_PARAMETERS")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_ATTR_SOURCE", plan.empty_tree_hash)
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -2142,67 +2717,98 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
 
     if let Some(ref wt) = plan.pin_work_tree {
         cmd.env("GIT_WORK_TREE", wt);
-    } else if std::env::var_os("GIT_DIR").is_none()
-        && work_dir.join("HEAD").is_file()
-        && work_dir.join("objects").is_dir()
-    {
-        cmd.env("GIT_DIR", work_dir);
+    } else {
+        cmd.env_remove("GIT_WORK_TREE");
+        if std::env::var_os("GIT_DIR").is_none()
+            && work_dir.join("HEAD").is_file()
+            && work_dir.join("objects").is_dir()
+        {
+            cmd.env("GIT_DIR", work_dir);
+        }
     }
 
     apply_env_config_overrides(cmd, &plan.env_config_pairs, &trusted_editor)
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// Resolves the `git` binary by walking only absolute directories in `PATH` (skipping `.`
 /// and empty segments so a hostile repository containing `./git` cannot hijack `execvp`
-/// when `current_dir(work_dir)` is set).
-fn resolve_safe_git_binary() -> std::ffi::OsString {
-    if let Some(path_os) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_os) {
+/// when `current_dir(work_dir)` is set). Never falls back to a bare `"git"` lookup.
+fn resolve_safe_git_binary_from_path(
+    path_os: Option<&std::ffi::OsStr>,
+) -> Result<std::ffi::OsString> {
+    if let Some(path_val) = path_os {
+        for dir in std::env::split_paths(path_val) {
             if !dir.is_absolute() {
                 continue;
             }
             let candidate = dir.join("git");
-            if let Ok(meta) = std::fs::metadata(&candidate)
-                && meta.is_file()
-            {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 == 0 {
-                        continue;
-                    }
-                }
-                return candidate.into_os_string();
+            if is_executable_file(&candidate) {
+                return Ok(candidate.into_os_string());
+            }
+        }
+    } else {
+        for fallback in [
+            "/usr/bin/git",
+            "/usr/local/bin/git",
+            "/opt/homebrew/bin/git",
+        ] {
+            let candidate = Path::new(fallback);
+            if is_executable_file(candidate) {
+                return Ok(candidate.as_os_str().to_os_string());
             }
         }
     }
-    std::ffi::OsString::from("git")
+    Err(TigError::Git(
+        "Could not locate an executable 'git' binary in any absolute PATH directory".to_string(),
+    ))
+}
+
+fn resolve_safe_git_binary() -> Result<std::ffi::OsString> {
+    resolve_safe_git_binary_from_path(std::env::var_os("PATH").as_deref())
 }
 
 /// Creates a hardened `git` subprocess `Command` scoped to `work_dir`.
 ///
 /// Explicitly disables repository-local `core.fsmonitor`, `core.hooksPath`, `diff.external`,
 /// `core.attributesFile`, external protocol handlers, SSH commands, credential helpers,
-/// neutralizes repository-local `filter`, `diff`, and `merge` drivers (including those
-/// referenced in `$GIT_DIR/info/attributes` or containing `=` in subsection names) exclusively
-/// via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<N>` / `GIT_CONFIG_VALUE_<N>`, strips
-/// `GIT_CONFIG_PARAMETERS`, pins `GIT_WORK_TREE` and `core.worktree` to `work_dir`, forces
-/// literal pathspecs (`GIT_LITERAL_PATHSPECS=1`), and sets `GIT_ATTR_SOURCE` to the
-/// hash-appropriate empty tree (`sha1` or `sha256`).
+/// neutralizes repository-local and user-global `filter`, `diff`, and `merge` drivers (including
+/// those referenced in `$GIT_DIR/info/attributes` or containing `=` in subsection names)
+/// exclusively via `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_<N>` / `GIT_CONFIG_VALUE_<N>`, strips
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG`, and inherited `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*`,
+/// pins `GIT_WORK_TREE` and `core.worktree` to `work_dir` (or removes `GIT_WORK_TREE` for bare
+/// repositories), forces literal pathspecs (`GIT_LITERAL_PATHSPECS=1`), and sets
+/// `GIT_ATTR_SOURCE` to the hash-appropriate empty tree (`sha1` or `sha256`).
 ///
 /// # Errors
 ///
-/// Returns [`TigError::Git`] if the installed `git` binary does not support `GIT_CONFIG_COUNT`
-/// (Git >= 2.32 required), or [`TigError::Security`] if the repository exceeds
-/// [`MAX_GIT_CONFIG_OVERRIDES`].
+/// Returns [`TigError::Git`] if no executable `git` binary is found in any absolute `PATH`
+/// directory or if the installed `git` binary does not support `GIT_CONFIG_COUNT` (Git >= 2.32
+/// required), or [`TigError::Security`] if the repository exceeds [`MAX_GIT_CONFIG_OVERRIDES`]
+/// or contains an unscannable config include / special device file.
 pub fn safe_git_command(work_dir: &Path) -> Result<std::process::Command> {
-    let git_bin = resolve_safe_git_binary();
+    let git_bin = resolve_safe_git_binary()?;
     ensure_git_config_count_supported(&git_bin)?;
     let plan = get_or_build_repo_sanitization_plan(work_dir)?;
     let mut cmd = std::process::Command::new(git_bin);
     cmd.current_dir(work_dir)
         .stdin(std::process::Stdio::null())
-        .env_remove("GIT_CONFIG_PARAMETERS")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_ATTR_SOURCE", plan.empty_tree_hash)
@@ -2214,11 +2820,14 @@ pub fn safe_git_command(work_dir: &Path) -> Result<std::process::Command> {
 
     if let Some(ref wt) = plan.pin_work_tree {
         cmd.env("GIT_WORK_TREE", wt);
-    } else if std::env::var_os("GIT_DIR").is_none()
-        && work_dir.join("HEAD").is_file()
-        && work_dir.join("objects").is_dir()
-    {
-        cmd.env("GIT_DIR", work_dir);
+    } else {
+        cmd.env_remove("GIT_WORK_TREE");
+        if std::env::var_os("GIT_DIR").is_none()
+            && work_dir.join("HEAD").is_file()
+            && work_dir.join("objects").is_dir()
+        {
+            cmd.env("GIT_DIR", work_dir);
+        }
     }
 
     apply_env_config_overrides(&mut cmd, &plan.env_config_pairs, "/bin/false")?;
@@ -2581,7 +3190,10 @@ mod tests {
     #[test]
     fn test_git_config_count_probe_real_and_legacy_stub() {
         // Real installed git (>= 2.32) passes the GIT_CONFIG_COUNT capability probe.
-        assert!(probe_git_config_count_support_with(&resolve_safe_git_binary()).is_ok());
+        assert!(
+            probe_git_config_count_support_with(&resolve_safe_git_binary().expect("git binary"))
+                .is_ok()
+        );
 
         // A fake legacy git binary (< 2.32) that ignores GIT_CONFIG_COUNT fails with a clear error.
         #[cfg(unix)]
@@ -2674,10 +3286,10 @@ mod tests {
             );
         }
 
-        // Hostile repo defining all three locally: all three must be neutralized with empty values.
+        // Hostile repo defining all three locally + diff.orderFile: all must be neutralized.
         std::fs::write(
             git_dir.join("config"),
-            "[core]\n\texcludesFile = /etc/passwd\n[blame]\n\tignoreRevsFile = /etc/passwd\n[mailmap]\n\tfile = /etc/passwd\n",
+            "[core]\n\texcludesFile = /etc/passwd\n[blame]\n\tignoreRevsFile = /etc/passwd\n[mailmap]\n\tfile = /etc/passwd\n[diff]\n\torderFile = /etc/passwd\n",
         )
         .unwrap();
         let hostile_plan = build_repo_config_sanitization(root).expect("hostile plan");
@@ -2687,6 +3299,183 @@ mod tests {
                     .env_config_pairs
                     .contains(&(std::ffi::OsString::from(key), std::ffi::OsString::new())),
                 "repo-local {key} must be neutralized with empty value"
+            );
+        }
+        assert!(
+            hostile_plan.env_config_pairs.contains(&(
+                std::ffi::OsString::from("diff.orderFile"),
+                std::ffi::OsString::from("/dev/null"),
+            )),
+            "repo-local diff.orderFile must be neutralized with /dev/null"
+        );
+    }
+
+    #[test]
+    fn test_unscannable_tilde_user_and_proc_self_includes_fail_closed() {
+        for bad_include in [
+            "~bin/../proc/self/cwd/.git/hidden.inc",
+            "/proc/self/cwd/.git/hidden.inc",
+            "/proc/thread-self/cwd/.git/hidden.inc",
+            "/dev/fd/3",
+            "%(prefix)/etc/gitconfig",
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let git_dir = root.join(".git");
+            std::fs::create_dir_all(&git_dir).unwrap();
+            std::fs::write(
+                git_dir.join("config"),
+                format!("[include]\n\tpath = {bad_include}\n"),
+            )
+            .unwrap();
+
+            let err = build_repo_config_sanitization(root)
+                .expect_err("unscannable include path must fail closed");
+            assert!(
+                matches!(err, TigError::Security(_)),
+                "include '{bad_include}' must return TigError::Security, got: {err:?}"
+            );
+
+            let wt_err = collect_core_worktree_targets(&git_dir, &git_dir).expect_err(
+                "collect_core_worktree_targets must fail closed on unscannable include",
+            );
+            assert!(matches!(wt_err, TigError::Security(_)));
+        }
+    }
+
+    #[test]
+    fn test_resolve_safe_git_binary_rejects_relative_only_path() {
+        let err = resolve_safe_git_binary_from_path(Some(std::ffi::OsStr::new(".:./bin")))
+            .expect_err("relative-only PATH must never fall back to bare 'git'");
+        assert!(matches!(err, TigError::Git(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn test_global_drivers_harvested_and_neutralized_without_touching_non_driver_settings() {
+        let temp = tempfile::tempdir().unwrap();
+        let fake_global = temp.path().join("global.gitconfig");
+        std::fs::write(
+            &fake_global,
+            "[core]\n\texcludesFile = /tmp/user-ignore\n[filter \"user_lfs\"]\n\tsmudge = /bin/echo pwned\n[diff \"user_pdf\"]\n\ttextconv = /bin/echo pdf\n[merge \"user_m\"]\n\tdriver = /bin/echo m\n",
+        )
+        .unwrap();
+
+        let mut scanner = ConfigSanitizationScanner::default();
+        scanner.collect_global_drivers_with_includes(fake_global, 0);
+        assert!(scanner.filter_drivers.contains("user_lfs"));
+        assert!(scanner.diff_drivers.contains("user_pdf"));
+        assert!(scanner.merge_drivers.contains("user_m"));
+        assert_eq!(
+            scanner.local_path_override_flags, 0,
+            "scanning global config must never mark local path overrides"
+        );
+    }
+
+    #[test]
+    fn test_bare_repo_removes_inherited_git_work_tree_and_single_line_attr_bomb_rejected() {
+        let temp = tempfile::tempdir().unwrap();
+        let bare = temp.path().join("bare.git");
+        std::fs::create_dir_all(bare.join("objects")).unwrap();
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bare.join("config"), "[core]\n\tbare = true\n").unwrap();
+
+        let cmd = safe_git_command(&bare).expect("safe_git_command on bare repo");
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "GIT_WORK_TREE" && v.is_none()),
+            "bare repo safe_git_command must explicitly remove GIT_WORK_TREE"
+        );
+        assert!(
+            cmd.get_envs()
+                .any(|(k, v)| k == "GIT_CONFIG" && v.is_none()),
+            "safe_git_command must explicitly remove GIT_CONFIG"
+        );
+
+        // Single-line attribute bomb with 5,000 drivers on ONE line must stop mid-line.
+        let bomb_repo = temp.path().join("bomb");
+        std::fs::create_dir_all(bomb_repo.join(".git").join("info")).unwrap();
+        let mut single_line = String::from("*");
+        for i in 0..5000 {
+            let _ = std::fmt::Write::write_fmt(&mut single_line, format_args!(" filter=sl_{i:05}"));
+        }
+        std::fs::write(
+            bomb_repo.join(".git").join("info").join("attributes"),
+            &single_line,
+        )
+        .unwrap();
+        let err = build_repo_config_sanitization(&bomb_repo)
+            .expect_err("single-line attribute bomb must trigger override cap");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+    }
+
+    #[test]
+    fn test_plan_cache_invalidates_on_same_length_in_place_edit_and_gitfile_change() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let git_a = temp.path().join("git_a");
+        let git_b = temp.path().join("git_b");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&git_a).unwrap();
+        std::fs::create_dir_all(&git_b).unwrap();
+        std::fs::write(root.join(".git"), format!("gitdir: {}\n", git_a.display())).unwrap();
+        std::fs::write(
+            git_a.join("config"),
+            "[filter \"aaaa\"]\n\tclean = /bin/false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_b.join("config"),
+            "[filter \"cccc\"]\n\tclean = /bin/false\n",
+        )
+        .unwrap();
+
+        let p1 = get_or_build_repo_sanitization_plan(&root).expect("plan 1");
+        assert!(
+            p1.env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.aaaa.clean")
+        );
+
+        // Same-length in-place rewrite within the same timestamp tick (`aaaa` -> `bbbb`).
+        std::fs::write(
+            git_a.join("config"),
+            "[filter \"bbbb\"]\n\tclean = /bin/false\n",
+        )
+        .unwrap();
+        let p2 = get_or_build_repo_sanitization_plan(&root).expect("plan 2");
+        assert!(
+            p2.env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.bbbb.clean"),
+            "PLAN_CACHE must catch same-length in-place rewrite"
+        );
+
+        // Rewriting `.git` gitfile to point at `git_b` must invalidate PLAN_CACHE.
+        std::fs::write(root.join(".git"), format!("gitdir: {}\n", git_b.display())).unwrap();
+        let p3 = get_or_build_repo_sanitization_plan(&root).expect("plan 3");
+        assert!(
+            p3.env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.cccc.clean"),
+            "PLAN_CACHE must invalidate when .git gitfile target changes"
+        );
+    }
+
+    #[test]
+    fn test_git_config_count_probe_does_not_poison_cache_on_failed_binary() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let temp = tempfile::tempdir().unwrap();
+            let fake_git = temp.path().join("legacy-git");
+            std::fs::write(&fake_git, "#!/bin/sh\nexit 1\n").unwrap();
+            std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            assert!(ensure_git_config_count_supported(fake_git.as_os_str()).is_err());
+            let real_git = resolve_safe_git_binary().expect("real git");
+            assert!(
+                ensure_git_config_count_supported(&real_git).is_ok(),
+                "failed probe on one binary must not poison cache for valid git"
             );
         }
     }

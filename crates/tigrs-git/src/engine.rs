@@ -620,12 +620,25 @@ impl GitEngine {
         crate::status::scan_status(&self.repo, &self.info, branch, head_commit, cancel)
     }
 
+    /// Marks files with `linguist-generated=true` in `.gitattributes` on Tier-2 status diffs
+    /// so generated-file folding matches Tier-1 commit diffs.
+    fn populate_status_generated_flags(&self, diff: &mut crate::diff::CommitDiff) {
+        if diff.files.is_empty() {
+            return;
+        }
+        let mut drivers = crate::userdiff::DriverResolver::new(&self.repo);
+        for file in &mut diff.files {
+            let attr_path = String::from_utf8_lossy(file.raw_path_bytes());
+            file.is_generated = drivers.is_linguist_generated(&attr_path);
+        }
+    }
+
     /// Computes a viewable [`CommitDiff`](crate::diff::CommitDiff) for a selected [`StatusItem`](crate::status::StatusItem).
     pub fn compute_status_item_diff(
         &self,
         item: &crate::status::StatusItem,
     ) -> Result<crate::diff::CommitDiff> {
-        crate::status::compute_status_item_diff(self.work_dir(), item)
+        self.compute_status_item_diff_cancellable(item, &CancellationToken::none())
     }
 
     /// Computes a viewable [`CommitDiff`](crate::diff::CommitDiff) for a selected [`StatusItem`](crate::status::StatusItem) with cancellation support.
@@ -634,7 +647,10 @@ impl GitEngine {
         item: &crate::status::StatusItem,
         cancel: &tigrs_core::cancel::CancellationToken,
     ) -> Result<crate::diff::CommitDiff> {
-        crate::status::compute_status_item_diff_cancellable(self.work_dir(), item, cancel)
+        let mut diff =
+            crate::status::compute_status_item_diff_cancellable(self.work_dir(), item, cancel)?;
+        self.populate_status_generated_flags(&mut diff);
+        Ok(diff)
     }
 
     /// Computes a viewable [`CommitDiff`](crate::diff::CommitDiff) covering an entire worktree section.
@@ -656,12 +672,14 @@ impl GitEngine {
         items: &[crate::status::StatusItem],
         cancel: &CancellationToken,
     ) -> Result<crate::diff::CommitDiff> {
-        crate::status::compute_status_section_diff_cancellable(
+        let mut diff = crate::status::compute_status_section_diff_cancellable(
             self.work_dir(),
             section,
             items,
             cancel,
-        )
+        )?;
+        self.populate_status_generated_flags(&mut diff);
+        Ok(diff)
     }
 
     /// Returns the working directory path for this repository, or `git_dir` for bare repositories.

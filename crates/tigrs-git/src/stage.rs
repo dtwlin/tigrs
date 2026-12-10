@@ -564,13 +564,7 @@ fn verify_hunk_target_path(
 ) -> Result<crate::path_security::RepoRelOsPath> {
     let clean_path = crate::path_security::RepoRelOsPath::from_bytes(raw_path)?;
     clean_path.verify_parent_in_worktree(work_dir)?;
-    if !work_dir.join(clean_path.as_path()).is_symlink() {
-        clean_path.verify_in_worktree(work_dir)?;
-    } else if std::fs::read_link(work_dir.join(clean_path.as_path())).is_ok() {
-        // Reject leaf symlinks pointing into `.git` or escaping outside `work_dir` when
-        // applying regular-file hunks, while allowing in-repo relative symlinks (`120000`).
-        let _ = clean_path.verify_in_worktree(work_dir)?;
-    }
+    let _ = clean_path.verify_in_worktree(work_dir)?;
     Ok(clean_path)
 }
 

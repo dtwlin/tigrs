@@ -126,19 +126,19 @@ fn validate_target_readable(
     if tigrs_core::ansi::strip_control_chars(&target.path) != target.path {
         return Err(EditRefusal::Unreadable(target.path));
     }
-    let Ok(clean_rel) = tigrs_git::verify_relative_path(&target.path) else {
+    let Ok(clean_rel) = tigrs_git::RepoRelPath::parse(&target.path) else {
         return Err(EditRefusal::Unreadable(target.path));
     };
-    target.path = clean_rel;
+    target.path = clean_rel.as_str().to_string();
     if let Some(ref engine) = app.engine {
         if engine.info().is_bare {
             return Err(EditRefusal::NothingToEdit);
         }
         let work_dir = engine.work_dir();
-        let Ok(safe_path) = tigrs_git::verify_worktree_path_safety(work_dir, &target.path) else {
+        let Ok(safe_path) = clean_rel.verify_in_worktree(work_dir) else {
             return Err(EditRefusal::Unreadable(target.path));
         };
-        if !safe_path.exists() {
+        if !safe_path.as_path().exists() || safe_path.as_path().is_dir() {
             return Err(EditRefusal::Unreadable(target.path));
         }
     }

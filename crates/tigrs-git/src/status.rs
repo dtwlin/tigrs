@@ -551,7 +551,7 @@ pub(crate) fn scan_status_cli(
     cancel: &CancellationToken,
 ) -> Result<StatusBuckets> {
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
-    cmd.args(["status", "--porcelain=v2", "-z", "-uall"]);
+    cmd.args(["status", "--porcelain=v2", "-z", "-uall", "--renames"]);
     let output = run_command_cancellable(&mut cmd, cancel)?;
 
     if !output.status.success() {
@@ -738,6 +738,7 @@ pub fn compute_status_item_diff_cancellable(
             let mut cmd = crate::path_security::safe_git_command(work_dir)?;
             cmd.args([
                 "diff",
+                "-O/dev/null",
                 "-U3",
                 "--inter-hunk-context=0",
                 "--submodule=short",
@@ -783,6 +784,7 @@ pub fn compute_status_item_diff_cancellable(
             let mut cmd = crate::path_security::safe_git_command(work_dir)?;
             cmd.args([
                 "diff",
+                "-O/dev/null",
                 "-U3",
                 "--inter-hunk-context=0",
                 "--submodule=short",
@@ -1003,6 +1005,7 @@ pub fn compute_status_section_diff_cancellable(
             let staged = section == StatusSection::Staged;
             let mut args = vec![
                 "diff",
+                "-O/dev/null",
                 "-U3",
                 "--inter-hunk-context=0",
                 "--submodule=short",
@@ -1097,6 +1100,69 @@ pub(crate) fn parse_unified_diff(
     )
 }
 
+/// Extracts the destination (`b/...`) path bytes from the portion of a `diff --git `
+/// header line following `"diff --git "`, handling both C-quoted paths and unquoted paths
+/// containing embedded `" b/"` substrings.
+fn parse_diff_git_b_path(rest: &[u8]) -> Option<Vec<u8>> {
+    if rest.starts_with(b"\"") {
+        // First token is C-quoted (`"a/..."`); scan to its closing unescaped quote.
+        let mut i = 1usize;
+        let mut escaped = false;
+        let mut end_a = None;
+        while i < rest.len() {
+            let b = rest[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                end_a = Some(i);
+                break;
+            }
+            i += 1;
+        }
+        let close_a = end_a?;
+        let after_a = rest.get(close_a + 1..)?.strip_prefix(b" ")?;
+        if after_a.starts_with(b"\"b/") {
+            return Some(crate::patch::unquote_c_path_bytes(after_a, true));
+        }
+        if let Some(stripped) = after_a.strip_prefix(b"b/") {
+            return Some(crate::patch::unquote_c_path_bytes(stripped, false));
+        }
+        return None;
+    }
+
+    if let Some(after_a_prefix) = rest.strip_prefix(b"a/") {
+        // Common non-rename case: `a/<P> b/<P>` — exact midpoint match disambiguates
+        // paths that literally contain `" b/"`.
+        if rest.len() >= 5 && (rest.len() - 5).is_multiple_of(2) {
+            let half = (rest.len() - 5) / 2;
+            if rest.get(2 + half..5 + half) == Some(b" b/") && rest[2..2 + half] == rest[5 + half..]
+            {
+                return Some(crate::patch::unquote_c_path_bytes(&rest[5 + half..], false));
+            }
+        }
+        // Unquoted `a/...` followed by C-quoted `"b/..."`: unquoted `a/...` cannot
+        // contain `"`, so the first ` "b/` boundary is exact.
+        if rest.ends_with(b"\"")
+            && let Some(pos) = after_a_prefix.windows(4).position(|w| w == b" \"b/")
+        {
+            return Some(crate::patch::unquote_c_path_bytes(
+                &after_a_prefix[pos + 1..],
+                true,
+            ));
+        }
+    }
+
+    if let Some(pos) = rest.windows(4).rposition(|w| w == b" \"b/") {
+        Some(crate::patch::unquote_c_path_bytes(&rest[pos + 1..], true))
+    } else {
+        rest.windows(3)
+            .rposition(|w| w == b" b/")
+            .map(|pos| crate::patch::unquote_c_path_bytes(&rest[pos + 3..], false))
+    }
+}
+
 /// Parses raw unified diff bytes into a list of [`FileDiff`] entries while recording raw hunk line bytes.
 pub(crate) fn parse_unified_diff_bytes(
     diff_bytes: &[u8],
@@ -1110,6 +1176,7 @@ pub(crate) fn parse_unified_diff_bytes(
             .into_owned();
     let mut current_raw_path = default_path_bytes.to_vec();
     let mut current_raw_old_path: Option<Box<[u8]>> = None;
+    let mut current_minus_raw: Option<Vec<u8>> = None;
     let mut current_path = default_path;
     let mut current_status = default_status.clone();
     let mut current_old_id: Option<ObjectId> = None;
@@ -1175,14 +1242,11 @@ pub(crate) fn parse_unified_diff_bytes(
             }
             has_file = true;
             current_raw_old_path = None;
-            if let Some(pos) = rest.windows(3).rposition(|w| w == b" b/") {
-                current_raw_path = crate::patch::unquote_c_path_bytes(&rest[pos + 3..], false);
-                current_path = sanitize_header_path_bytes(&rest[pos + 3..]);
-            } else if let Some(pos) = rest.windows(4).rposition(|w| w == b" \"b/") {
-                let unquoted = crate::patch::unquote_c_path_bytes(&rest[pos + 1..], true);
-                current_raw_path.clone_from(&unquoted);
+            current_minus_raw = None;
+            if let Some(parsed_b) = parse_diff_git_b_path(rest) {
+                current_raw_path.clone_from(&parsed_b);
                 current_path =
-                    tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&unquoted))
+                    tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&parsed_b))
                         .into_owned();
             }
             current_status = default_status.clone();
@@ -1293,11 +1357,19 @@ pub(crate) fn parse_unified_diff_bytes(
                 current_path =
                     tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&unquoted))
                         .into_owned();
+            } else if let Some(ref minus_raw) = current_minus_raw {
+                current_raw_path.clone_from(minus_raw);
+                current_path =
+                    tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(minus_raw))
+                        .into_owned();
             }
         } else if !in_hunk && header_bytes.starts_with(b"Binary files ") {
             is_binary = true;
-        } else if !in_hunk && header_bytes.starts_with(b"--- ") {
-            // Path header outside hunk
+        } else if !in_hunk && let Some(minus_rest) = header_bytes.strip_prefix(b"--- ") {
+            let unquoted = crate::patch::unquote_c_path_bytes(minus_rest, true);
+            if unquoted != b"/dev/null" {
+                current_minus_raw = Some(unquoted);
+            }
         } else if header_bytes.starts_with(b"@@ ") {
             if let Some(hunk) = current_hunk.take() {
                 current_hunks.push(hunk);
@@ -2264,5 +2336,27 @@ new file mode 100644
                 "expected to observe cancellation during {section:?} diff"
             );
         }
+    }
+
+    #[test]
+    fn test_parse_unified_diff_bytes_handles_embedded_b_slash_and_quoted_paths() {
+        // Unquoted path literally containing " b/" on a binary/empty file (no +++ header).
+        let unquoted = b"diff --git a/foo b/bar.bin b/foo b/bar.bin\nBinary files a/foo b/bar.bin and b/foo b/bar.bin differ\n";
+        let files = parse_unified_diff_bytes(unquoted, b"fallback", &FileChangeStatus::Modified);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "foo b/bar.bin");
+        assert_eq!(files[0].raw_path_bytes(), b"foo b/bar.bin");
+
+        // C-quoted path containing UTF-8 octal escapes AND " b/".
+        let quoted = b"diff --git \"a/caf\\303\\251 b/x.bin\" \"b/caf\\303\\251 b/x.bin\"\nBinary files \"a/caf\\303\\251 b/x.bin\" and \"b/caf\\303\\251 b/x.bin\" differ\n";
+        let files = parse_unified_diff_bytes(quoted, b"fallback", &FileChangeStatus::Modified);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "caf\u{00e9} b/x.bin");
+
+        // Deleted file where `+++ /dev/null` falls back to `--- a/...`.
+        let deleted = b"diff --git a/dir b/old.txt b/dir b/old.txt\ndeleted file mode 100644\n--- a/dir b/old.txt\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n";
+        let files = parse_unified_diff_bytes(deleted, b"fallback", &FileChangeStatus::Modified);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "dir b/old.txt");
     }
 }

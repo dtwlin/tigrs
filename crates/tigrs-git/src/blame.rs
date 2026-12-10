@@ -177,7 +177,8 @@ where
     O: gix::objs::Find + gix::objs::FindHeader,
 {
     cancel.check_cancelled()?;
-    let clean_path = crate::path_security::verify_relative_path(path)?;
+    let clean_rel = crate::path_security::RepoRelPath::parse(path)?;
+    let clean_path = clean_rel.as_str().to_string();
     let bpath = clean_path.as_bytes().as_bstr();
 
     let cache = repo
@@ -391,7 +392,8 @@ pub fn compute_blame_via_cli_cancellable(
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<BlameResult> {
     cancel.check_cancelled()?;
-    let clean_path = crate::path_security::verify_relative_path(path)?;
+    let clean_rel = crate::path_security::RepoRelPath::parse(path)?;
+    let clean_path = clean_rel.as_str().to_string();
     let Some(cwd) = work_dir else {
         return Err(TigError::Git(
             "Repository directory is required for git blame".to_string(),

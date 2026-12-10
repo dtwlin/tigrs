@@ -42,7 +42,7 @@ pub fn run_external_formatter(
 
     let patch_text = format_patch(diff, IndexAbbrev::Chars(7));
 
-    let mut cmd = Command::new("sh");
+    let mut cmd = Command::new("/bin/sh");
     cmd.arg("-c")
         .arg(cmd_str)
         .env("COLUMNS", columns.max(20).to_string())

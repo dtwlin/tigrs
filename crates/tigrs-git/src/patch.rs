@@ -49,14 +49,22 @@ pub fn format_patch(diff: &CommitDiff, abbrev: IndexAbbrev) -> String {
 
 /// Renders the patch for a single file into `out`.
 fn format_file_patch(out: &mut String, file: &FileDiff, abbrev: IndexAbbrev) {
-    let (old_path, new_path) = patch_paths(file);
+    let old_bytes = file.raw_old_path_bytes();
+    let new_bytes = file.raw_path_bytes();
 
     // Git quotes paths containing unusual bytes using C-style escaping.
+    let mut a_prefixed = Vec::with_capacity(2 + old_bytes.len());
+    a_prefixed.extend_from_slice(b"a/");
+    a_prefixed.extend_from_slice(old_bytes);
+    let mut b_prefixed = Vec::with_capacity(2 + new_bytes.len());
+    b_prefixed.extend_from_slice(b"b/");
+    b_prefixed.extend_from_slice(new_bytes);
+
     let _ = writeln!(
         out,
         "diff --git {} {}",
-        quote_path(&format!("a/{old_path}")),
-        quote_path(&format!("b/{new_path}"))
+        quote_path_bytes(&a_prefixed),
+        quote_path_bytes(&b_prefixed)
     );
 
     let mode_changed = matches!((file.old_mode, file.new_mode), (Some(o), Some(n)) if o != n);
@@ -72,23 +80,17 @@ fn format_file_patch(out: &mut String, file: &FileDiff, abbrev: IndexAbbrev) {
                 let _ = writeln!(out, "deleted file mode {mode:06o}");
             }
         }
-        FileChangeStatus::Renamed {
-            source_path,
-            similarity_pct,
-        } => {
+        FileChangeStatus::Renamed { similarity_pct, .. } => {
             emit_mode_change(out, file, mode_changed);
             let _ = writeln!(out, "similarity index {similarity_pct}%");
-            let _ = writeln!(out, "rename from {}", quote_path(source_path));
-            let _ = writeln!(out, "rename to {}", quote_path(&file.path));
+            let _ = writeln!(out, "rename from {}", quote_path_bytes(old_bytes));
+            let _ = writeln!(out, "rename to {}", quote_path_bytes(new_bytes));
         }
-        FileChangeStatus::Copied {
-            source_path,
-            similarity_pct,
-        } => {
+        FileChangeStatus::Copied { similarity_pct, .. } => {
             emit_mode_change(out, file, mode_changed);
             let _ = writeln!(out, "similarity index {similarity_pct}%");
-            let _ = writeln!(out, "copy from {}", quote_path(source_path));
-            let _ = writeln!(out, "copy to {}", quote_path(&file.path));
+            let _ = writeln!(out, "copy from {}", quote_path_bytes(old_bytes));
+            let _ = writeln!(out, "copy to {}", quote_path_bytes(new_bytes));
         }
         FileChangeStatus::Modified | FileChangeStatus::TypeChanged => {
             emit_mode_change(out, file, mode_changed);
@@ -106,8 +108,8 @@ fn format_file_patch(out: &mut String, file: &FileDiff, abbrev: IndexAbbrev) {
         let _ = writeln!(
             out,
             "Binary files {} and {} differ",
-            side('a', &old_path, file.old_id.is_some(), false),
-            side('b', &new_path, file.new_id.is_some(), false)
+            side_bytes(b'a', old_bytes, file.old_id.is_some(), false),
+            side_bytes(b'b', new_bytes, file.new_id.is_some(), false)
         );
         return;
     }
@@ -119,12 +121,12 @@ fn format_file_patch(out: &mut String, file: &FileDiff, abbrev: IndexAbbrev) {
     let _ = writeln!(
         out,
         "--- {}",
-        side('a', &old_path, file.old_id.is_some(), true)
+        side_bytes(b'a', old_bytes, file.old_id.is_some(), true)
     );
     let _ = writeln!(
         out,
         "+++ {}",
-        side('b', &new_path, file.new_id.is_some(), true)
+        side_bytes(b'b', new_bytes, file.new_id.is_some(), true)
     );
 
     for hunk in &file.hunks {
@@ -207,38 +209,6 @@ fn emit_index_line(out: &mut String, file: &FileDiff, abbrev: IndexAbbrev, mode_
     );
 }
 
-/// Resolves the `a/` and `b/` path pair, accounting for renames and copies.
-fn patch_paths(file: &FileDiff) -> (String, String) {
-    match &file.status {
-        FileChangeStatus::Renamed { source_path, .. }
-        | FileChangeStatus::Copied { source_path, .. } => (source_path.clone(), file.path.clone()),
-        _ => (file.path.clone(), file.path.clone()),
-    }
-}
-
-/// Formats one side of a `---` / `+++` / `Binary files` line.
-///
-/// Git substitutes `/dev/null` when the side has no content, and otherwise
-/// prefixes the path with `a/` (old) or `b/` (new).
-///
-/// When the rendered path contains a space but did not require quoting, Git
-/// appends a literal tab so that patch parsers can find the end of the
-/// filename. Quoted paths already have unambiguous delimiters and get no tab.
-/// This applies to `---` / `+++` only, never to `diff --git`.
-pub(crate) fn side(prefix: char, path: &str, present: bool, tab_disambiguate: bool) -> String {
-    if !present {
-        return "/dev/null".to_string();
-    }
-    let raw = format!("{prefix}/{path}");
-    let quoted = quote_path(&raw);
-    let was_quoted = quoted.starts_with('"');
-    if tab_disambiguate && !was_quoted && raw.contains(' ') {
-        format!("{quoted}\t")
-    } else {
-        quoted
-    }
-}
-
 /// Formats a hunk range.
 ///
 /// Two Git conventions are encoded here. A unit count is omitted entirely
@@ -257,6 +227,7 @@ pub(crate) fn range(start: u32, len: u32) -> String {
 ///
 /// Git leaves ordinary paths untouched and wraps anything requiring escapes in
 /// double quotes, so the quoting decision must be made on the whole path.
+#[cfg(test)]
 pub(crate) fn quote_path(path: &str) -> String {
     quote_path_bytes(path.as_bytes())
 }

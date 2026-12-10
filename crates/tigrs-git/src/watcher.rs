@@ -473,7 +473,7 @@ fn poll_heartbeat_targets(
 
     let mut changes = Vec::new();
     for target in &targets {
-        let current = std::fs::metadata(target)
+        let current = std::fs::symlink_metadata(target)
             .ok()
             .map(|meta| (meta.modified().unwrap_or(UNIX_EPOCH), meta.len()));
 

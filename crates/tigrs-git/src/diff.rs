@@ -176,6 +176,21 @@ impl FileDiff {
     pub fn raw_path_bytes(&self) -> &[u8] {
         self.raw_path.as_deref().unwrap_or(self.path.as_bytes())
     }
+
+    /// Returns the exact raw source path bytes for renames/copies, or [`Self::raw_path_bytes`]
+    /// for in-place changes.
+    #[must_use]
+    pub fn raw_old_path_bytes(&self) -> &[u8] {
+        if let Some(raw_old) = self.raw_old_path.as_deref() {
+            raw_old
+        } else {
+            match &self.status {
+                FileChangeStatus::Renamed { source_path, .. }
+                | FileChangeStatus::Copied { source_path, .. } => source_path.as_bytes(),
+                _ => self.raw_path_bytes(),
+            }
+        }
+    }
 }
 
 /// Aggregated diff statistics for a commit.
@@ -826,7 +841,8 @@ pub fn compute_commit_diff_cancellable(
             }
         };
 
-        let is_generated = drivers.is_linguist_generated(&path);
+        let attr_path = String::from_utf8_lossy(loc_bytes);
+        let is_generated = drivers.is_linguist_generated(&attr_path);
         let mut hunks = Vec::new();
         let mut additions = 0;
         let mut deletions = 0;
@@ -1002,7 +1018,7 @@ pub fn compute_commit_diff_cancellable(
                                     new_no_newline: lacks_trailing_newline(new_buf),
                                     old_lines,
                                     new_lines,
-                                    matcher: drivers.matcher_for(&path),
+                                    matcher: drivers.matcher_for(&attr_path),
                                     last_func_scan: None,
                                     cancel,
                                 };

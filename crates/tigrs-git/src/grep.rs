@@ -44,6 +44,7 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
         "--no-break",
         "--no-column",
         "--no-textconv",
+        "--full-name",
         "-n",
         "-I",
         "-z",
