@@ -288,6 +288,13 @@ impl GitEngine {
         if let Some(ref head) = *self.cached_head.read() {
             return Ok(head.commit);
         }
+        if self.info.is_reftable {
+            let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
+            let head = resolve_head_state_via_cli(dir)?;
+            let commit = head.commit;
+            *self.cached_head.write() = Some(head);
+            return Ok(commit);
+        }
 
         let head = self
             .repo
@@ -301,6 +308,13 @@ impl GitEngine {
     pub fn current_branch(&self) -> Result<String> {
         if let Some(ref head) = *self.cached_head.read() {
             return Ok(head.branch.clone());
+        }
+        if self.info.is_reftable {
+            let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
+            let head = resolve_head_state_via_cli(dir)?;
+            let branch = head.branch.clone();
+            *self.cached_head.write() = Some(head);
+            return Ok(branch);
         }
 
         let head = self
@@ -1078,7 +1092,9 @@ impl GitEngine {
     pub fn purge_worktree_caches(&mut self) -> Result<u64> {
         if self.info.is_reftable {
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
-            *self.cached_head.write() = resolve_head_state_via_cli(dir).ok();
+            if let Ok(head) = resolve_head_state_via_cli(dir) {
+                *self.cached_head.write() = Some(head);
+            }
         }
         self.cache.purge_worktree();
         let generation = self.invalidator.purge_caches(&mut self.repo)?;

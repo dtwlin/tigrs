@@ -1180,9 +1180,9 @@ impl MainView {
         }
 
         let mut set = std::collections::HashSet::new();
-        let Some(selected_commit) = self.commits.get(selected_commit_idx) else {
+        if selected_commit_idx >= total {
             return set;
-        };
+        }
         set.insert(selected_commit_idx);
 
         // 1. Order-independent ancestor BFS via `commit_index_by_id` (handles all `CommitOrder`
@@ -1201,21 +1201,40 @@ impl MainView {
             }
         }
 
-        // 2. Walk descendants both upward (top-down orders) and downward (`CommitOrder::Reverse`).
-        let mut descendant_oids = std::collections::HashSet::new();
-        descendant_oids.insert(selected_commit.id);
-        for idx in (0..selected_commit_idx).rev() {
-            let c = &self.commits[idx];
-            if c.parents.iter().any(|p| descendant_oids.contains(p)) {
-                set.insert(idx);
-                descendant_oids.insert(c.id);
+        // 2. Order-independent descendant BFS using flat CSR child adjacency (exact even
+        //    under non-topological `CommitOrder::Default` BreadthFirst and `Reverse`).
+        let mut child_counts = vec![0usize; total];
+        for c in &self.commits {
+            for &p in &c.parents {
+                if let Some(p_idx) = self.commit_index_for_id(&p) {
+                    child_counts[p_idx] += 1;
+                }
             }
         }
-        for idx in (selected_commit_idx + 1)..total {
-            let c = &self.commits[idx];
-            if c.parents.iter().any(|p| descendant_oids.contains(p)) {
-                set.insert(idx);
-                descendant_oids.insert(c.id);
+        let mut offsets = Vec::with_capacity(total + 1);
+        let mut running = 0usize;
+        for &cnt in &child_counts {
+            offsets.push(running);
+            running += cnt;
+        }
+        offsets.push(running);
+        let mut children = vec![0usize; running];
+        let mut cursor = offsets[..total].to_vec();
+        for (idx, c) in self.commits.iter().enumerate() {
+            for &p in &c.parents {
+                if let Some(p_idx) = self.commit_index_for_id(&p) {
+                    children[cursor[p_idx]] = idx;
+                    cursor[p_idx] += 1;
+                }
+            }
+        }
+        let mut desc_queue = std::collections::VecDeque::new();
+        desc_queue.push_back(selected_commit_idx);
+        while let Some(idx) = desc_queue.pop_front() {
+            for &child_idx in &children[offsets[idx]..offsets[idx + 1]] {
+                if set.insert(child_idx) {
+                    desc_queue.push_back(child_idx);
+                }
             }
         }
 

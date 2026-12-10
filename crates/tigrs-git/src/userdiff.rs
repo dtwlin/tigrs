@@ -233,6 +233,8 @@ pub struct DriverResolver<'repo> {
     /// Compiled matchers by driver name. `None` records a name that has no
     /// usable pattern, so it is not looked up again.
     by_name: std::collections::HashMap<String, Option<std::rc::Rc<FuncMatcher>>>,
+    /// Number of distinct repository-configured custom drivers compiled so far.
+    custom_drivers_compiled: usize,
     default: std::rc::Rc<FuncMatcher>,
 }
 
@@ -265,6 +267,7 @@ impl<'repo> DriverResolver<'repo> {
             stack,
             outcome,
             by_name: std::collections::HashMap::new(),
+            custom_drivers_compiled: 0,
             default: std::rc::Rc::new(FuncMatcher::default_matcher()),
         }
     }
@@ -343,24 +346,30 @@ impl<'repo> DriverResolver<'repo> {
     /// an oversized value is simply ignored, which falls back to the builtin or
     /// default matcher. Git itself compiles `xfuncname` as a single regex, so
     /// no realistic configuration comes close to these limits.
-    fn compile(&self, name: &str) -> Option<FuncMatcher> {
+    fn compile(&mut self, name: &str) -> Option<FuncMatcher> {
         /// Largest repository-supplied pattern value that is compiled at all.
         const MAX_PATTERN_BYTES: usize = 8 * 1024;
         /// Largest number of newline-separated alternatives that is compiled.
         const MAX_ALTERNATIVES: usize = 32;
+        /// Maximum distinct repository-supplied custom drivers compiled per resolver
+        /// to bound total NFA/DFA memory in adversarial multi-driver repositories.
+        const MAX_CUSTOM_DRIVERS: usize = 64;
 
-        let configured = self
-            .repo
-            .config_snapshot()
-            .string_by("diff", Some(name.into()), "xfuncname")
-            .map(|value| value.to_string())
-            .filter(|value| value.len() <= MAX_PATTERN_BYTES);
-        if let Some(pattern) = configured {
-            let alternatives: Vec<&str> = pattern.split('\n').collect();
-            if alternatives.len() <= MAX_ALTERNATIVES
-                && let Some(matcher) = FuncMatcher::from_patterns(&alternatives, false)
-            {
-                return Some(matcher);
+        if self.custom_drivers_compiled < MAX_CUSTOM_DRIVERS {
+            let configured = self
+                .repo
+                .config_snapshot()
+                .string_by("diff", Some(name.into()), "xfuncname")
+                .map(|value| value.to_string())
+                .filter(|value| value.len() <= MAX_PATTERN_BYTES);
+            if let Some(pattern) = configured {
+                let alternatives: Vec<&str> = pattern.split('\n').collect();
+                if alternatives.len() <= MAX_ALTERNATIVES
+                    && let Some(matcher) = FuncMatcher::from_patterns(&alternatives, false)
+                {
+                    self.custom_drivers_compiled += 1;
+                    return Some(matcher);
+                }
             }
         }
         FuncMatcher::builtin(name)

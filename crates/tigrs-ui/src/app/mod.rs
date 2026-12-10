@@ -439,7 +439,7 @@ impl AppState {
                     let mut first_batch = true;
                     let mut batch = Vec::with_capacity(16);
                     'walk: for chunk_res in stream {
-                        let Ok(commits) = chunk_res else { return };
+                        let Ok(commits) = chunk_res else { break 'walk };
                         for c in commits {
                             if token.is_cancelled() {
                                 return;
@@ -465,6 +465,9 @@ impl AppState {
                                     ) {
                                         return;
                                     }
+                                }
+                                if total >= MAX_LOG_VIEW_WINDOW {
+                                    break 'walk;
                                 }
                             }
                         }
@@ -582,11 +585,11 @@ impl AppState {
         {
             self.invalidate_screen();
         }
+        self.status_message = Some(msg);
         self.apply_option_effect(effect);
         if self.options.commit_order != prev_order && effect != OptionEffect::ReloadHistory {
             self.apply_option_effect(OptionEffect::ReloadHistory);
         }
-        self.status_message = Some(msg);
     }
 
     /// Saves the current runtime options to a TOML configuration file (`custom_path` or active `config.toml`),
@@ -655,14 +658,14 @@ impl AppState {
                 self.sync_read_only_state();
                 self.invalidate_screen();
                 self.apply_changes_rows();
-                self.apply_option_effect(crate::options::OptionEffect::RefreshSyntax);
-                if self.options.commit_order != prev_order {
-                    self.apply_option_effect(crate::options::OptionEffect::ReloadHistory);
-                }
                 self.status_message = Some(format!(
                     "Sourced configuration from {}",
                     target_path.display()
                 ));
+                self.apply_option_effect(crate::options::OptionEffect::RefreshSyntax);
+                if self.options.commit_order != prev_order {
+                    self.apply_option_effect(crate::options::OptionEffect::ReloadHistory);
+                }
             }
             Err(err) => {
                 self.status_message = Some(format!("Failed to source config: {err}"));
@@ -1926,16 +1929,16 @@ pub fn run_app_with_state(
         if std::mem::take(&mut app.pending_history_reload)
             && let Some(engine) = app.engine.clone()
         {
-            if let Some(ref prev_cancel) = app.history_reload_cancel {
-                prev_cancel.cancel();
-            }
-            app.cancel_in_flight_diff_and_prefetch();
-            app.log_task.cancel_in_flight();
-
             let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
             spec.order = app.options.commit_order;
             match engine.resolve_spec_tips(spec) {
                 Ok(resolved_spec) => {
+                    if let Some(ref prev_cancel) = app.history_reload_cancel {
+                        prev_cancel.cancel();
+                    }
+                    app.cancel_in_flight_diff_and_prefetch();
+                    app.log_task.cancel_in_flight();
+
                     if let Some(ref mut main) = app.views.main_view {
                         main.clear_for_reload();
                         pending_split_sync_after_reload = true;

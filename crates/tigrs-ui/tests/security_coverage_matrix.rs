@@ -516,6 +516,18 @@ fn test_command_executing_config_keys_are_neutralized_exhaustively() {
     let markers = temp.path().join("markers");
     fs::create_dir_all(&markers).unwrap();
     init_repo(&repo, "files");
+    fs::write(repo.join("seed.txt"), "seed\n").unwrap();
+    git(&repo, &["add", "seed.txt"]);
+    git(&repo, &["commit", "-q", "-m", "seed"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "--local",
+            "remote.evilremote.url",
+            &repo.display().to_string(),
+        ],
+    );
 
     let payload = format!("touch {}/hit", markers.display());
 
@@ -613,6 +625,8 @@ fn test_command_executing_config_keys_are_neutralized_exhaustively() {
         "GIT_PAGER",
         "GIT_ATTR_NOSYSTEM",
         "GIT_ATTR_SOURCE",
+        "GIT_PROXY_COMMAND",
+        "GIT_ALLOW_PROTOCOL",
     ] {
         assert!(
             env_keys.iter().any(|key| key == required),
@@ -620,9 +634,22 @@ fn test_command_executing_config_keys_are_neutralized_exhaustively() {
         );
     }
 
+    // Behavioural verification of first-writer-wins keys (`remote.*.uploadpack`,
+    // `remote.*.receivepack`, `core.gitProxy`) under shell handover.
+    for args in [
+        &["fetch", "evilremote"][..],
+        &["push", "evilremote", "HEAD:refs/heads/probe"][..],
+        &["ls-remote", "git://example.com/repo"][..],
+    ] {
+        let mut cmd = Command::new("git");
+        cmd.current_dir(&repo).args(args);
+        tigrs_git::apply_untrusted_repo_env(&mut cmd, &repo).expect("apply_untrusted_repo_env");
+        let _ = cmd.output();
+    }
+
     assert!(
         marker_names(&markers).is_empty(),
-        "scanning the hostile configuration executed something: {:?}",
+        "scanning or executing under hardened env triggered hostile config: {:?}",
         marker_names(&markers)
     );
 }

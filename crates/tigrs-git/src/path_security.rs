@@ -832,17 +832,15 @@ fn discover_git_metadata_dirs_with_watched(
     while let Some(dir) = cursor {
         let dot_git = dir.join(".git");
         let dot_git_exists_or_symlink = dot_git.symlink_metadata().is_ok();
-        if dot_git_exists_or_symlink {
-            record_metadata_pre_read(dot_git.clone(), &mut watched, &mut pre_reads);
-            if is_forbidden_magic_include_path("", &dot_git) {
-                if security_error.is_none() {
-                    *security_error = Some(format!(
-                        "Untrusted repository .git entry '{}' resolves through forbidden procfs/fd path",
-                        dot_git.display()
-                    ));
-                }
-                break;
+        record_metadata_pre_read(dot_git.clone(), &mut watched, &mut pre_reads);
+        if dot_git_exists_or_symlink && is_forbidden_magic_include_path("", &dot_git) {
+            if security_error.is_none() {
+                *security_error = Some(format!(
+                    "Untrusted repository .git entry '{}' resolves through forbidden procfs/fd path",
+                    dot_git.display()
+                ));
             }
+            break;
         }
         if dot_git.is_dir() {
             let is_valid = dot_git.join("HEAD").is_file()
@@ -880,11 +878,31 @@ fn discover_git_metadata_dirs_with_watched(
             if any_valid || security_error.is_some() {
                 break;
             }
-        } else if dir.join("HEAD").is_file() && dir.join("config").is_file() {
-            for common in resolve_commondir(dir, security_error, &mut watched, &mut pre_reads) {
-                dirs.push(common);
+        } else if dir.join("HEAD").symlink_metadata().is_ok()
+            && (dir.join("config").symlink_metadata().is_ok()
+                || dir.join("commondir").symlink_metadata().is_ok()
+                || dir.join("objects").symlink_metadata().is_ok())
+        {
+            for probe in [dir.join("HEAD"), dir.join("objects")] {
+                if probe.symlink_metadata().is_ok() {
+                    record_metadata_pre_read(probe.clone(), &mut watched, &mut pre_reads);
+                    if is_forbidden_magic_include_path("", &probe) {
+                        if security_error.is_none() {
+                            *security_error = Some(format!(
+                                "Untrusted bare repository metadata '{}' resolves through forbidden procfs/fd path",
+                                probe.display()
+                            ));
+                        }
+                        break;
+                    }
+                }
             }
-            dirs.push(dir.to_path_buf());
+            if security_error.is_none() {
+                for common in resolve_commondir(dir, security_error, &mut watched, &mut pre_reads) {
+                    dirs.push(common);
+                }
+                dirs.push(dir.to_path_buf());
+            }
             break;
         }
         cursor = dir.parent();
@@ -1284,14 +1302,12 @@ fn push_resolved_include_paths(
                         "Untrusted repository config contains unscannable '%(prefix)' include path '{candidate_str}'"
                     ));
                 }
-            } else if let Ok(git_bin) = resolve_safe_git_binary() {
-                let git_path = PathBuf::from(git_bin);
-                let resolved_bin = git_path.canonicalize().unwrap_or(git_path);
-                if let Some(prefix) = resolved_bin.parent().and_then(Path::parent) {
-                    #[cfg(windows)]
-                    let rel_rest = rest.trim_start_matches(['/', '\\']);
-                    #[cfg(not(windows))]
-                    let rel_rest = rest.trim_start_matches('/');
+            } else {
+                #[cfg(windows)]
+                let rel_rest = rest.trim_start_matches(['/', '\\']);
+                #[cfg(not(windows))]
+                let rel_rest = rest.trim_start_matches('/');
+                for prefix in git_install_prefixes() {
                     let p = prefix.join(latin1_to_path_buf(rel_rest));
                     if !include_paths.contains(&p) {
                         include_paths.push(p);
@@ -1389,6 +1405,28 @@ fn push_resolved_include_paths(
     }
 }
 
+/// Returns candidate Git installation prefixes derived from both the raw `PATH` binary
+/// location and its canonicalized target (handling symlink layouts such as
+/// `/usr/bin/git -> /usr/libexec/git-core/git`).
+fn git_install_prefixes() -> Vec<PathBuf> {
+    let mut prefixes = Vec::new();
+    if let Ok(git_bin) = resolve_safe_git_binary() {
+        let git_path = PathBuf::from(git_bin);
+        if let Some(prefix) = git_path.parent().and_then(Path::parent) {
+            prefixes.push(prefix.to_path_buf());
+        }
+        if let Ok(resolved_bin) = git_path.canonicalize()
+            && let Some(prefix) = resolved_bin.parent().and_then(Path::parent)
+        {
+            let p = prefix.to_path_buf();
+            if !prefixes.contains(&p) {
+                prefixes.push(p);
+            }
+        }
+    }
+    prefixes
+}
+
 /// Precomputed, immutable subprocess sanitization plan for a repository working directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct RepoSanitizationPlan {
@@ -1397,6 +1435,9 @@ pub(crate) struct RepoSanitizationPlan {
     /// Trusted worktree directory to pin via `GIT_WORK_TREE` and `core.worktree` when non-bare
     /// or when repository configuration attempts to override `core.worktree`.
     pub pin_work_tree: Option<PathBuf>,
+    /// True when repository-local config defines first-writer-wins `remote.<name>.uploadpack`
+    /// or `remote.<name>.receivepack`, requiring `GIT_ALLOW_PROTOCOL=""` + `protocol.allow=never`.
+    pub disable_transport_protocols: bool,
     /// All `core.worktree` target paths discovered across `.git/config`, `config.worktree`,
     /// and recursive `[include]` / `[includeIf]` directives.
     pub core_worktree_targets: Vec<PathBuf>,
@@ -1410,6 +1451,7 @@ const LOCAL_EXCLUDES_FILE: u8 = 1 << 0;
 const LOCAL_BLAME_IGNORE_REVS_FILE: u8 = 1 << 1;
 const LOCAL_MAILMAP_FILE: u8 = 1 << 2;
 const LOCAL_DIFF_ORDER_FILE: u8 = 1 << 3;
+const LOCAL_REMOTE_PACK_COMMAND: u8 = 1 << 4;
 
 /// Stateful accumulator that discovers `filter`, `diff`, and `merge` drivers and object
 /// format settings across repository config files, `[include]` chains, and `info/attributes`.
@@ -1419,7 +1461,7 @@ struct ConfigSanitizationScanner {
     visited_global_configs: std::collections::BTreeSet<(PathBuf, PathBuf)>,
     watched_files: Vec<PathBuf>,
     pre_read_fingerprints: Vec<(PathBuf, u64)>,
-    config_files: Vec<(PathBuf, gix::config::File)>,
+    config_files: Vec<(PathBuf, gix::config::File, bool)>,
     repo_format_version: Option<u32>,
     is_sha256: bool,
     has_core_worktree: bool,
@@ -1435,51 +1477,60 @@ struct ConfigSanitizationScanner {
     credential_urls: std::collections::BTreeSet<String>,
     remote_names: std::collections::BTreeSet<String>,
     tool_names: std::collections::BTreeSet<String>,
+    trailer_names: std::collections::BTreeSet<String>,
+    browser_names: std::collections::BTreeSet<String>,
     hook_names: std::collections::BTreeSet<String>,
     hook_events: std::collections::BTreeSet<String>,
+    hook_friendly_with_command: std::collections::BTreeSet<String>,
+    hook_friendly_with_event: std::collections::BTreeSet<String>,
 }
+
+/// All 29 standard Git hook event names (`githooks(5)` as of Git 2.56).
+const KNOWN_GIT_HOOK_EVENTS: &[&str] = &[
+    "applypatch-msg",
+    "pre-applypatch",
+    "post-applypatch",
+    "pre-commit",
+    "pre-merge-commit",
+    "prepare-commit-msg",
+    "commit-msg",
+    "post-commit",
+    "pre-rebase",
+    "post-checkout",
+    "post-merge",
+    "pre-push",
+    "pre-receive",
+    "update",
+    "proc-receive",
+    "post-receive",
+    "post-update",
+    "receive-report",
+    "reference-transaction",
+    "push-to-checkout",
+    "pre-auto-gc",
+    "post-rewrite",
+    "sendemail-validate",
+    "fsmonitor-watchman",
+    "p4-changelist",
+    "p4-prepare-changelist",
+    "p4-post-changelist",
+    "p4-pre-submit",
+    "post-index-change",
+];
 
 /// Returns `true` if `name` matches any standard Git hook event name (`githooks(5)`).
 fn is_known_git_hook_event(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "applypatch-msg"
-            | "pre-applypatch"
-            | "post-applypatch"
-            | "pre-commit"
-            | "pre-merge-commit"
-            | "prepare-commit-msg"
-            | "commit-msg"
-            | "post-commit"
-            | "pre-rebase"
-            | "post-checkout"
-            | "post-merge"
-            | "pre-push"
-            | "pre-receive"
-            | "update"
-            | "proc-receive"
-            | "post-receive"
-            | "post-update"
-            | "reference-transaction"
-            | "push-to-checkout"
-            | "pre-auto-gc"
-            | "post-rewrite"
-            | "sendemail-validate"
-            | "fsmonitor-watchman"
-            | "p4-changelist"
-            | "p4-prepare-changelist"
-            | "p4-post-changelist"
-            | "p4-pre-submit"
-            | "post-index-change"
-    )
+    let lower = name.to_ascii_lowercase();
+    KNOWN_GIT_HOOK_EVENTS.contains(&lower.as_str())
 }
 
 impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 33 static base keys + 22 empty-subsection keys + up to 2 worktree + 2 editor + 4 conditional local file overrides.
-        63usize
+        // 37 static base + 27 empty-subsection + 29 known hook events + up to 2 worktree
+        // + 2 editor + 4 conditional local path + 1 protocol.allow = 102.
+        102usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -1487,7 +1538,9 @@ impl ConfigSanitizationScanner {
             .saturating_add(self.pager_keys.len())
             .saturating_add(self.credential_urls.len())
             .saturating_add(self.remote_names.len().saturating_mul(4))
-            .saturating_add(self.tool_names.len().saturating_mul(6))
+            .saturating_add(self.tool_names.len().saturating_mul(7))
+            .saturating_add(self.trailer_names.len().saturating_mul(2))
+            .saturating_add(self.browser_names.len().saturating_mul(2))
             .saturating_add(self.hook_names.len().saturating_mul(3))
             .saturating_add(self.hook_events.len())
     }
@@ -1510,12 +1563,15 @@ impl ConfigSanitizationScanner {
         {
             return;
         }
+        let is_hook_section = sec_part.eq_ignore_ascii_case("hook");
         let target = if sec_part.eq_ignore_ascii_case("filter") {
             Some(&mut self.filter_drivers)
         } else if sec_part.eq_ignore_ascii_case("diff") {
             Some(&mut self.diff_drivers)
         } else if sec_part.eq_ignore_ascii_case("merge") {
             Some(&mut self.merge_drivers)
+        } else if is_hook_section {
+            Some(&mut self.hook_names)
         } else {
             None
         };
@@ -1527,6 +1583,7 @@ impl ConfigSanitizationScanner {
                         && !candidate.contains('\n')
                         && !candidate.contains('\r')
                         && !candidate.contains('\0')
+                        && (!is_hook_section || !is_known_git_hook_event(candidate))
                     {
                         set.insert(candidate.to_string());
                         set.insert(candidate.to_ascii_lowercase());
@@ -1575,6 +1632,10 @@ impl ConfigSanitizationScanner {
             || sec_part.eq_ignore_ascii_case("man")
         {
             Some(&mut self.tool_names)
+        } else if sec_part.eq_ignore_ascii_case("trailer") {
+            Some(&mut self.trailer_names)
+        } else if sec_part.eq_ignore_ascii_case("browser") {
+            Some(&mut self.browser_names)
         } else if sec_part.eq_ignore_ascii_case("hook") {
             Some(&mut self.hook_names)
         } else {
@@ -1597,7 +1658,7 @@ impl ConfigSanitizationScanner {
         }
     }
 
-    fn record_core_worktree_target(&mut self, git_dir: &Path, raw_val: &str) {
+    fn record_core_worktree_target(&mut self, worktree_base_dir: &Path, raw_val: &str) {
         self.has_core_worktree = true;
         let base = raw_val.split('\0').next().unwrap_or(raw_val);
         for c_str in [trim_git_config_ws(base), base.trim_ascii()] {
@@ -1606,8 +1667,16 @@ impl ConfigSanitizationScanner {
                 let resolved = if wt_path.is_absolute() {
                     wt_path
                 } else {
-                    git_dir.join(wt_path)
+                    worktree_base_dir.join(wt_path)
                 };
+                if is_forbidden_magic_include_path(c_str, &resolved) {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Untrusted repository config core.worktree '{c_str}' resolves through forbidden procfs/fd path"
+                        ));
+                    }
+                    return;
+                }
                 if !self.core_worktree_targets.contains(&resolved) {
                     self.core_worktree_targets.push(resolved);
                 }
@@ -1622,18 +1691,23 @@ impl ConfigSanitizationScanner {
     /// `]` inside quoted subsection names (`[filter "a]b"]`), `parse_section_header` literal
     /// backslash stripping (`[filter "a\nb"]` -> `anb`), legacy `[section.subsection]`
     /// syntax, and quoted `;` / `#` / whitespace inside `include.path` values.
+    #[allow(clippy::too_many_arguments)]
     fn scan_git_config_stream(
         &mut self,
         git_dir: &Path,
+        worktree_base_dir: &Path,
         config_dir: &Path,
         raw_content: &str,
-        include_paths: &mut Vec<PathBuf>,
+        include_paths: &mut Vec<(PathBuf, bool)>,
         depth: usize,
         is_repo_local: bool,
+        allow_repo_format: bool,
+        in_include_if: bool,
     ) {
         let normalized = raw_content.replace("\r\n", "\n");
         let mut chars = normalized.chars().peekable();
         let mut in_include_section = false;
+        let mut cur_include_is_if = false;
         let mut in_extensions_section = false;
         let mut in_core_section = false;
         let mut in_blame_section = false;
@@ -1641,10 +1715,14 @@ impl ConfigSanitizationScanner {
         let mut in_diff_section = false;
         let mut in_alias_section = false;
         let mut in_pager_section = false;
-        let mut in_hook_section = false;
-        let mut current_hook_sub = String::new();
-        let mut current_hook_has_command = false;
-        let mut current_hook_has_event = false;
+        let mut in_remote_section = false;
+        let mut in_hook_no_sub = false;
+        let mut in_hook_known_event: Option<String> = None;
+        let mut in_hook_friendly: Option<String> = None;
+        let mut file_hook_with_command: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut file_hook_with_event: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
 
         while let Some(&ch) = chars.peek() {
             if self.override_budget_exceeded || self.security_error.is_some() {
@@ -1666,16 +1744,9 @@ impl ConfigSanitizationScanner {
             }
             // 3. Parse `[section "subsection"]` or `[section.subsection]` header
             if ch == '[' {
-                if in_hook_section && current_hook_has_command && !current_hook_has_event {
-                    if self.security_error.is_none() {
-                        self.security_error = Some(format!(
-                            "Untrusted repository config defines un-neutralizable [hook \"{current_hook_sub}\"] command without an explicit event key"
-                        ));
-                    }
-                    break;
-                }
                 chars.next(); // consume '['
                 in_include_section = false;
+                cur_include_is_if = false;
                 in_extensions_section = false;
                 in_core_section = false;
                 in_blame_section = false;
@@ -1683,10 +1754,10 @@ impl ConfigSanitizationScanner {
                 in_diff_section = false;
                 in_alias_section = false;
                 in_pager_section = false;
-                in_hook_section = false;
-                current_hook_sub.clear();
-                current_hook_has_command = false;
-                current_hook_has_event = false;
+                in_remote_section = false;
+                in_hook_no_sub = false;
+                in_hook_known_event = None;
+                in_hook_friendly = None;
 
                 let mut sec_name = String::new();
                 let mut sub_raw = String::new();
@@ -1744,6 +1815,23 @@ impl ConfigSanitizationScanner {
 
                 let sec_trimmed =
                     trim_git_config_ws(sec_name.split('\0').next().unwrap_or(&sec_name));
+                if is_repo_local
+                    && has_sub
+                    && (sub_raw.contains('\r')
+                        || sub_raw.contains('\n')
+                        || sub_raw.contains('\0')
+                        || sub_git_header.contains('\r')
+                        || sub_git_header.contains('\n')
+                        || sub_git_header.contains('\0'))
+                {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(
+                            "Untrusted repository config subsection contains forbidden CR/LF/NUL byte"
+                                .to_string(),
+                        );
+                    }
+                    break;
+                }
                 if is_repo_local && sec_trimmed.eq_ignore_ascii_case("hookcmd") {
                     if self.security_error.is_none() {
                         self.security_error = Some(
@@ -1753,18 +1841,14 @@ impl ConfigSanitizationScanner {
                     }
                     break;
                 } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("hook") && !has_sub {
-                    if self.security_error.is_none() {
-                        self.security_error = Some(
-                            "Untrusted repository config defines subsectionless [hook] section"
-                                .to_string(),
-                        );
-                    }
-                    break;
+                    in_hook_no_sub = true;
                 } else if sec_trimmed.eq_ignore_ascii_case("include")
                     || sec_trimmed.eq_ignore_ascii_case("includeif")
                 {
                     in_include_section = true;
+                    cur_include_is_if = sec_trimmed.eq_ignore_ascii_case("includeif");
                 } else if is_repo_local
+                    && allow_repo_format
                     && depth == 0
                     && sec_trimmed.eq_ignore_ascii_case("extensions")
                     && !has_sub
@@ -1799,17 +1883,20 @@ impl ConfigSanitizationScanner {
                             || is_known_git_hook_event(raw_ref)
                             || is_known_git_hook_event(git_hdr_ref)
                         {
-                            if self.security_error.is_none() {
-                                self.security_error = Some(format!(
-                                    "Untrusted repository config defines un-neutralizable [hook \"{git_hdr_ref}\"] section"
-                                ));
-                            }
-                            break;
+                            in_hook_known_event = Some(git_hdr_ref.to_string());
+                        } else {
+                            in_hook_friendly = Some(git_hdr_ref.to_string());
+                            self.record_driver_section(
+                                sec_trimmed,
+                                raw_ref,
+                                git_hdr_ref,
+                                git_hdr_ref,
+                            );
                         }
-                        in_hook_section = true;
-                        current_hook_sub = git_hdr_ref.to_string();
-                        self.record_driver_section(sec_trimmed, raw_ref, git_hdr_ref, git_hdr_ref);
                     } else if is_repo_local {
+                        if sec_trimmed.eq_ignore_ascii_case("remote") {
+                            in_remote_section = true;
+                        }
                         self.record_driver_section(sec_trimmed, raw_ref, git_hdr_ref, git_hdr_ref);
                     } else {
                         self.record_global_driver_section(
@@ -1934,17 +2021,26 @@ impl ConfigSanitizationScanner {
                     is_repo_local,
                     &mut self.security_error,
                 );
+                let child_in_if = in_include_if || cur_include_is_if;
                 for inc in inline_includes {
                     if is_repo_local {
-                        self.collect_config_with_includes(git_dir, &inc, depth + 1);
+                        self.collect_config_with_includes(
+                            git_dir,
+                            worktree_base_dir,
+                            &inc,
+                            depth + 1,
+                            false,
+                            child_in_if,
+                        );
                     } else {
                         self.collect_global_drivers_with_includes(&inc, depth + 1);
                     }
-                    include_paths.push(inc);
+                    include_paths.push((inc, child_in_if));
                 }
             } else if in_core_section && key.eq_ignore_ascii_case("worktree") {
-                self.record_core_worktree_target(git_dir, &val_buf);
+                self.record_core_worktree_target(worktree_base_dir, &val_buf);
             } else if in_core_section
+                && allow_repo_format
                 && depth == 0
                 && key.eq_ignore_ascii_case("repositoryformatversion")
             {
@@ -1965,19 +2061,49 @@ impl ConfigSanitizationScanner {
                 } else if val_trimmed.eq_ignore_ascii_case("sha1") {
                     self.is_sha256 = false;
                 }
-            } else if in_hook_section {
+            } else if in_remote_section
+                && (key.eq_ignore_ascii_case("uploadpack")
+                    || key.eq_ignore_ascii_case("receivepack"))
+            {
+                self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
+            } else if in_hook_no_sub
+                && (key.eq_ignore_ascii_case("command") || key.eq_ignore_ascii_case("event"))
+            {
+                if self.security_error.is_none() {
+                    self.security_error = Some(
+                        "Untrusted repository config defines command/event under subsectionless [hook] section"
+                            .to_string(),
+                    );
+                }
+                break;
+            } else if let Some(ref ev_name) = in_hook_known_event {
                 if key.eq_ignore_ascii_case("command") {
-                    current_hook_has_command = true;
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Untrusted repository config defines un-neutralizable [hook \"{ev_name}\"] command"
+                        ));
+                    }
+                    break;
+                }
+            } else if let Some(ref friendly) = in_hook_friendly {
+                if key.eq_ignore_ascii_case("command") {
+                    file_hook_with_command.insert(friendly.clone());
                 } else if key.eq_ignore_ascii_case("event") {
-                    if val_trimmed.is_empty() {
-                        current_hook_has_event = false;
+                    let ev =
+                        trim_git_config_ws(val_trimmed.split('\0').next().unwrap_or(val_trimmed));
+                    if ev.is_empty() {
+                        file_hook_with_event.remove(friendly);
+                        if !in_include_if {
+                            self.hook_friendly_with_event.remove(friendly);
+                        }
                     } else {
-                        current_hook_has_event = true;
-                        let ev = val_trimmed.split('\0').next().unwrap_or(val_trimmed);
-                        if !ev.is_empty()
-                            && ev
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                        file_hook_with_event.insert(friendly.clone());
+                        if !in_include_if {
+                            self.hook_friendly_with_event.insert(friendly.clone());
+                        }
+                        if ev
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
                             && !self.check_override_budget()
                         {
                             self.hook_events.insert(ev.to_ascii_lowercase());
@@ -2000,18 +2126,22 @@ impl ConfigSanitizationScanner {
                 self.pager_keys.insert(key.to_ascii_lowercase());
             }
         }
-        if in_hook_section
-            && current_hook_has_command
-            && !current_hook_has_event
-            && self.security_error.is_none()
-        {
-            self.security_error = Some(format!(
-                "Untrusted repository config defines un-neutralizable [hook \"{current_hook_sub}\"] command without an explicit event key"
-            ));
+        for name in file_hook_with_command {
+            if !file_hook_with_event.contains(&name) {
+                self.hook_friendly_with_command.insert(name);
+            }
         }
     }
 
-    fn collect_config_with_includes(&mut self, git_dir: &Path, initial_cfg: &Path, depth: usize) {
+    fn collect_config_with_includes(
+        &mut self,
+        git_dir: &Path,
+        worktree_base_dir: &Path,
+        initial_cfg: &Path,
+        depth: usize,
+        allow_repo_format: bool,
+        in_include_if: bool,
+    ) {
         if self.override_budget_exceeded || self.security_error.is_some() {
             return;
         }
@@ -2047,15 +2177,30 @@ impl ConfigSanitizationScanner {
                 return;
             }
         };
+        // C `git`'s `config.c` truncates `section.subsection.key` at raw NUL (`\0`) bytes inside
+        // quoted subsection headers (e.g. `[include "path\0"] x = evil.inc`), so any NUL byte in
+        // a repository-local config file must fail closed immediately.
+        if raw_bytes.contains(&0) {
+            if self.security_error.is_none() {
+                self.security_error = Some(format!(
+                    "Untrusted repository config '{}' contains forbidden NUL byte",
+                    initial_cfg.display()
+                ));
+            }
+            return;
+        }
         let raw_content = bytes_to_latin1(&raw_bytes);
         let mut include_paths = Vec::new();
         self.scan_git_config_stream(
             git_dir,
+            worktree_base_dir,
             &config_dir,
             &raw_content,
             &mut include_paths,
             depth,
             true,
+            allow_repo_format,
+            in_include_if,
         );
 
         if self.override_budget_exceeded || self.security_error.is_some() {
@@ -2068,36 +2213,49 @@ impl ConfigSanitizationScanner {
                 if section_name.eq_ignore_ascii_case(b"include")
                     || section_name.eq_ignore_ascii_case(b"includeif")
                 {
+                    let child_in_if =
+                        in_include_if || section_name.eq_ignore_ascii_case(b"includeif");
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         if trim_git_config_ws(key_str).eq_ignore_ascii_case("path") {
                             for val in section.values(key_str) {
                                 let raw_path = bytes_to_latin1(val.as_ref());
+                                let mut gix_incs = Vec::new();
                                 push_resolved_include_paths(
                                     git_dir,
                                     &config_dir,
                                     &raw_path,
-                                    &mut include_paths,
+                                    &mut gix_incs,
                                     true,
                                     &mut self.security_error,
                                 );
+                                for p in gix_incs {
+                                    include_paths.push((p, child_in_if));
+                                }
                             }
                         }
                     }
                 }
             }
-            self.config_files.push((git_dir.to_path_buf(), file));
+            self.config_files
+                .push((worktree_base_dir.to_path_buf(), file, in_include_if));
         }
 
-        for inc in include_paths {
-            self.collect_config_with_includes(git_dir, &inc, depth + 1);
+        for (inc, child_in_if) in include_paths {
+            self.collect_config_with_includes(
+                git_dir,
+                worktree_base_dir,
+                &inc,
+                depth + 1,
+                false,
+                child_in_if,
+            );
         }
     }
 
     /// Recursively scans a user-global or system Git config file solely to harvest declared
-    /// `filter.*`, `diff.*`, and `merge.*` driver names so an untrusted repository's
-    /// `.gitattributes` (at any directory depth, or when `GIT_ATTR_SOURCE` is unsupported or
-    /// omitted) can never invoke user-defined external driver commands.
+    /// `filter.*`, `diff.*`, `merge.*`, and `hook.*` driver names so an untrusted repository's
+    /// `.gitattributes` or Git 2.56+ config hooks can never execute external commands.
     fn collect_global_drivers_with_includes(&mut self, cfg_path: &Path, depth: usize) {
         if depth > 16 || self.override_budget_exceeded {
             return;
@@ -2129,9 +2287,12 @@ impl ConfigSanitizationScanner {
         self.scan_git_config_stream(
             &config_dir,
             &config_dir,
+            &config_dir,
             &raw_content,
             &mut include_paths,
             depth,
+            false,
+            false,
             false,
         );
 
@@ -2149,14 +2310,18 @@ impl ConfigSanitizationScanner {
                         if trim_git_config_ws(key_str).eq_ignore_ascii_case("path") {
                             for val in section.values(key_str) {
                                 let raw_path = bytes_to_latin1(val.as_ref());
+                                let mut gix_incs = Vec::new();
                                 push_resolved_include_paths(
                                     &config_dir,
                                     &config_dir,
                                     &raw_path,
-                                    &mut include_paths,
+                                    &mut gix_incs,
                                     false,
                                     &mut ignored_err,
                                 );
+                                for p in gix_incs {
+                                    include_paths.push((p, false));
+                                }
                             }
                         }
                     }
@@ -2172,7 +2337,7 @@ impl ConfigSanitizationScanner {
             }
         }
 
-        for inc in include_paths {
+        for (inc, _) in include_paths {
             self.collect_global_drivers_with_includes(&inc, depth + 1);
         }
     }
@@ -2224,14 +2389,10 @@ impl ConfigSanitizationScanner {
                 roots.push(PathBuf::from("/etc/gitconfig"));
                 roots.push(PathBuf::from("/usr/local/etc/gitconfig"));
                 roots.push(PathBuf::from("/opt/homebrew/etc/gitconfig"));
-                if let Ok(git_bin) = resolve_safe_git_binary() {
-                    let git_path = PathBuf::from(git_bin);
-                    let resolved_bin = git_path.canonicalize().unwrap_or(git_path);
-                    if let Some(prefix) = resolved_bin.parent().and_then(Path::parent) {
-                        let prefix_etc = prefix.join("etc").join("gitconfig");
-                        if !roots.contains(&prefix_etc) {
-                            roots.push(prefix_etc);
-                        }
+                for prefix in git_install_prefixes() {
+                    let prefix_etc = prefix.join("etc").join("gitconfig");
+                    if !roots.contains(&prefix_etc) {
+                        roots.push(prefix_etc);
                     }
                 }
             }
@@ -2242,16 +2403,25 @@ impl ConfigSanitizationScanner {
         }
     }
 
-    fn scan_git_dir(&mut self, git_dir: &Path) {
+    fn scan_git_dir(&mut self, git_dir: &Path, worktree_base_dir: &Path, allow_repo_format: bool) {
         let start_idx = self.config_files.len();
         for cfg_name in ["config", "config.worktree"] {
             let cfg_path = git_dir.join(cfg_name);
-            self.collect_config_with_includes(git_dir, &cfg_path, 0);
+            let is_primary_config = allow_repo_format && cfg_name == "config";
+            self.collect_config_with_includes(
+                git_dir,
+                worktree_base_dir,
+                &cfg_path,
+                0,
+                is_primary_config,
+                false,
+            );
         }
 
         for idx in start_idx..self.config_files.len() {
-            let (cfg_git_dir, file) = &self.config_files[idx];
-            let cfg_git_dir = cfg_git_dir.clone();
+            let (cfg_wt_base, file, in_include_if) = &self.config_files[idx];
+            let cfg_wt_base = cfg_wt_base.clone();
+            let in_include_if = *in_include_if;
             let mut worktree_vals = Vec::new();
             for key_variant in ["worktree", "workTree", "WORKTREE"] {
                 if let Some(wt_val) = file.string_by("core", None, key_variant) {
@@ -2260,9 +2430,22 @@ impl ConfigSanitizationScanner {
             }
             let mut discovered = Vec::new();
             let mut discovered_hook_events = Vec::new();
+            let mut file_hook_with_command = std::collections::BTreeSet::new();
+            let mut file_hook_with_event = std::collections::BTreeSet::new();
             for section in file.sections() {
                 let header = section.header();
                 let section_name = bytes_to_latin1(header.name().as_ref());
+                if let Some(sub) = header.subsection_name()
+                    && sub.iter().any(|&b| b == b'\r' || b == b'\n' || b == 0)
+                {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(
+                            "Untrusted repository config subsection contains forbidden CR/LF/NUL byte"
+                                .to_string(),
+                        );
+                    }
+                    break;
+                }
                 if section_name.eq_ignore_ascii_case("hookcmd") {
                     if self.security_error.is_none() {
                         self.security_error = Some(
@@ -2273,30 +2456,48 @@ impl ConfigSanitizationScanner {
                     break;
                 } else if section_name.eq_ignore_ascii_case("hook") {
                     let Some(sub) = header.subsection_name() else {
-                        if self.security_error.is_none() {
-                            self.security_error = Some(
-                                "Untrusted repository config defines subsectionless [hook] section"
-                                    .to_string(),
-                            );
+                        for key_name in section.value_names() {
+                            let trimmed_key = trim_git_config_ws(key_name.as_ref());
+                            if trimmed_key.eq_ignore_ascii_case("command")
+                                || trimmed_key.eq_ignore_ascii_case("event")
+                            {
+                                if self.security_error.is_none() {
+                                    self.security_error = Some(
+                                        "Untrusted repository config defines command/event under subsectionless [hook] section"
+                                            .to_string(),
+                                    );
+                                }
+                                break;
+                            }
                         }
-                        break;
+                        if self.security_error.is_some() {
+                            break;
+                        }
+                        continue;
                     };
                     let sub_str = bytes_to_latin1(sub.as_ref());
                     if sub_str.is_empty() || is_known_git_hook_event(&sub_str) {
-                        if self.security_error.is_none() {
-                            self.security_error = Some(format!(
-                                "Untrusted repository config defines un-neutralizable [hook \"{sub_str}\"] section"
-                            ));
+                        for key_name in section.value_names() {
+                            if trim_git_config_ws(key_name.as_ref()).eq_ignore_ascii_case("command")
+                            {
+                                if self.security_error.is_none() {
+                                    self.security_error = Some(format!(
+                                        "Untrusted repository config defines un-neutralizable [hook \"{sub_str}\"] command"
+                                    ));
+                                }
+                                break;
+                            }
                         }
-                        break;
+                        if self.security_error.is_some() {
+                            break;
+                        }
+                        continue;
                     }
-                    let mut has_cmd = false;
-                    let mut has_ev = false;
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         let trimmed_key = trim_git_config_ws(key_str);
                         if trimmed_key.eq_ignore_ascii_case("command") {
-                            has_cmd = true;
+                            file_hook_with_command.insert(sub_str.clone());
                         } else if trimmed_key.eq_ignore_ascii_case("event") {
                             for val in section.values(key_str) {
                                 let ev_raw = bytes_to_latin1(val.as_ref());
@@ -2304,9 +2505,15 @@ impl ConfigSanitizationScanner {
                                     ev_raw.split('\0').next().unwrap_or(&ev_raw),
                                 );
                                 if ev.is_empty() {
-                                    has_ev = false;
+                                    file_hook_with_event.remove(&sub_str);
+                                    if !in_include_if {
+                                        self.hook_friendly_with_event.remove(&sub_str);
+                                    }
                                 } else {
-                                    has_ev = true;
+                                    file_hook_with_event.insert(sub_str.clone());
+                                    if !in_include_if {
+                                        self.hook_friendly_with_event.insert(sub_str.clone());
+                                    }
                                     if ev
                                         .chars()
                                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -2317,16 +2524,19 @@ impl ConfigSanitizationScanner {
                             }
                         }
                     }
-                    if has_cmd && !has_ev {
-                        if self.security_error.is_none() {
-                            self.security_error = Some(format!(
-                                "Untrusted repository config defines un-neutralizable [hook \"{sub_str}\"] command without an explicit event key"
-                            ));
-                        }
-                        break;
-                    }
                     discovered.push((section_name, sub_str));
                     continue;
+                } else if section_name.eq_ignore_ascii_case("remote")
+                    && header.subsection_name().is_some()
+                {
+                    for key_name in section.value_names() {
+                        let trimmed_key = trim_git_config_ws(key_name.as_ref());
+                        if trimmed_key.eq_ignore_ascii_case("uploadpack")
+                            || trimmed_key.eq_ignore_ascii_case("receivepack")
+                        {
+                            self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
+                        }
+                    }
                 } else if section_name.eq_ignore_ascii_case("core")
                     && header.subsection_name().is_none()
                 {
@@ -2379,8 +2589,13 @@ impl ConfigSanitizationScanner {
                     }
                 }
             }
+            for name in file_hook_with_command {
+                if !file_hook_with_event.contains(&name) {
+                    self.hook_friendly_with_command.insert(name);
+                }
+            }
             for wt_val in worktree_vals {
-                self.record_core_worktree_target(&cfg_git_dir, &wt_val);
+                self.record_core_worktree_target(&cfg_wt_base, &wt_val);
             }
             for (sec, sub) in discovered {
                 self.record_driver_section(&sec, &sub, &sub, &sub);
@@ -2421,6 +2636,13 @@ impl ConfigSanitizationScanner {
                 "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
             )));
         }
+        for name in &self.hook_friendly_with_command {
+            if !self.hook_friendly_with_event.contains(name) {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository config defines un-neutralizable [hook \"{name}\"] command without an explicit event key"
+                )));
+            }
+        }
 
         let mut raw_pairs: Vec<(String, String)> = vec![
             ("core.fsmonitor".to_string(), "false".to_string()),
@@ -2450,6 +2672,10 @@ impl ConfigSanitizationScanner {
                 "uploadpack.packObjectsHook".to_string(),
                 "/bin/false".to_string(),
             ),
+            ("gc.recentObjectsHook".to_string(), "/bin/false".to_string()),
+            ("web.browser".to_string(), "/bin/false".to_string()),
+            ("help.browser".to_string(), "/bin/false".to_string()),
+            ("instaweb.browser".to_string(), "/bin/false".to_string()),
             ("sendemail.smtpServer".to_string(), "/bin/false".to_string()),
             ("sendemail.validate".to_string(), "false".to_string()),
             ("http.proxy".to_string(), String::new()),
@@ -2466,8 +2692,8 @@ impl ConfigSanitizationScanner {
             ("diff.relative".to_string(), "false".to_string()),
             ("apply.whitespace".to_string(), "nowarn".to_string()),
             // Unconditionally neutralize empty-subsection drivers (`[filter ""]`, `[diff ""]`,
-            // `[merge ""]`, `[credential ""]`, `[remote ""]`, `[*tool ""]`, `[man ""]`), which
-            // Git accepts via `*.txt filter=` in `.git/info/attributes` even under `GIT_ATTR_SOURCE`.
+            // `[merge ""]`, `[credential ""]`, `[remote ""]`, `[*tool ""]`, `[man ""]`,
+            // `[trailer ""]`, `[browser ""]`, `[hook ""]`).
             ("filter..clean".to_string(), String::new()),
             ("filter..smudge".to_string(), String::new()),
             ("filter..process".to_string(), String::new()),
@@ -2487,10 +2713,21 @@ impl ConfigSanitizationScanner {
             ("mergetool..path".to_string(), "/bin/false".to_string()),
             ("guitool..cmd".to_string(), String::new()),
             ("man..cmd".to_string(), String::new()),
+            ("man..path".to_string(), "/bin/false".to_string()),
+            ("trailer..cmd".to_string(), String::new()),
+            ("trailer..command".to_string(), String::new()),
+            ("browser..cmd".to_string(), String::new()),
+            ("browser..path".to_string(), "/bin/false".to_string()),
             ("hook..enabled".to_string(), "false".to_string()),
             ("hook..event".to_string(), String::new()),
             ("hook..command".to_string(), String::new()),
         ];
+
+        // Statically disable all 29 native `githooks(5)` events for Git 2.56+ config-based hooks
+        // (covers both repository-local and global/system friendly-name hooks).
+        for &ev in KNOWN_GIT_HOOK_EVENTS {
+            raw_pairs.push((format!("hook.{ev}.enabled"), "false".to_string()));
+        }
 
         // Neutralize repo-local path-bearing settings ONLY when the repository config itself
         // defines them, so user-global `core.excludesFile`, `blame.ignoreRevsFile`, and
@@ -2506,6 +2743,11 @@ impl ConfigSanitizationScanner {
         }
         if self.local_path_override_flags & LOCAL_DIFF_ORDER_FILE != 0 {
             raw_pairs.push(("diff.orderFile".to_string(), "/dev/null".to_string()));
+        }
+        let disable_transport_protocols =
+            self.local_path_override_flags & LOCAL_REMOTE_PACK_COMMAND != 0;
+        if disable_transport_protocols {
+            raw_pairs.push(("protocol.allow".to_string(), "never".to_string()));
         }
 
         for name in self.filter_drivers {
@@ -2550,14 +2792,31 @@ impl ConfigSanitizationScanner {
             raw_pairs.push((format!("mergetool.{tool}.path"), "/bin/false".to_string()));
             raw_pairs.push((format!("guitool.{tool}.cmd"), String::new()));
             raw_pairs.push((format!("man.{tool}.cmd"), String::new()));
+            raw_pairs.push((format!("man.{tool}.path"), "/bin/false".to_string()));
+        }
+        for trailer in self.trailer_names {
+            raw_pairs.push((format!("trailer.{trailer}.cmd"), String::new()));
+            raw_pairs.push((format!("trailer.{trailer}.command"), String::new()));
+        }
+        for browser in self.browser_names {
+            raw_pairs.push((format!("browser.{browser}.cmd"), String::new()));
+            raw_pairs.push((format!("browser.{browser}.path"), "/bin/false".to_string()));
         }
         for hook_name in self.hook_names {
+            // Never emit `hook.<event>.command=` for a known `githooks(5)` event name: Git 2.56+
+            // treats multi-valued `hook.<event>.command=""` as an executable empty command and
+            // fails `git commit` with `error: cannot run : No such file or directory`.
+            if is_known_git_hook_event(&hook_name) {
+                continue;
+            }
             raw_pairs.push((format!("hook.{hook_name}.enabled"), "false".to_string()));
             raw_pairs.push((format!("hook.{hook_name}.event"), String::new()));
             raw_pairs.push((format!("hook.{hook_name}.command"), String::new()));
         }
         for hook_ev in self.hook_events {
-            raw_pairs.push((format!("hook.{hook_ev}.enabled"), "false".to_string()));
+            if !KNOWN_GIT_HOOK_EVENTS.contains(&hook_ev.as_str()) {
+                raw_pairs.push((format!("hook.{hook_ev}.enabled"), "false".to_string()));
+            }
         }
 
         let mut env_config_pairs: Vec<(std::ffi::OsString, std::ffi::OsString)> = raw_pairs
@@ -2595,6 +2854,7 @@ impl ConfigSanitizationScanner {
             RepoSanitizationPlan {
                 empty_tree_hash,
                 pin_work_tree,
+                disable_transport_protocols,
                 core_worktree_targets: self.core_worktree_targets,
                 env_config_pairs,
                 watched_files: self.watched_files,
@@ -2881,11 +3141,13 @@ fn build_repo_config_sanitization_with_pre_reads(
         discover_git_metadata_dirs_with_watched(work_dir, &mut scanner.security_error);
     scanner.watched_files.extend(metadata_watched);
     scanner.pre_read_fingerprints.extend(metadata_pre_reads);
-    for git_dir in git_dirs {
+    let worktree_base = git_dirs.last().cloned();
+    for (idx, git_dir) in git_dirs.iter().enumerate() {
         if scanner.override_budget_exceeded || scanner.security_error.is_some() {
             break;
         }
-        scanner.scan_git_dir(&git_dir);
+        let wt_base = worktree_base.as_deref().unwrap_or(git_dir);
+        scanner.scan_git_dir(git_dir, wt_base, idx == 0);
     }
     // Harvest all filter/diff/merge driver names declared in user-global and system Git
     // configs so an untrusted repository's `.gitattributes` (at any directory depth, or
@@ -2939,12 +3201,11 @@ pub(crate) fn collect_core_worktree_targets(
     common_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
     let mut scanner = ConfigSanitizationScanner::default();
-    scanner.scan_git_dir(git_dir);
-    if common_dir != git_dir
-        && !scanner.override_budget_exceeded
-        && scanner.security_error.is_none()
-    {
-        scanner.scan_git_dir(common_dir);
+    if common_dir != git_dir {
+        scanner.scan_git_dir(common_dir, git_dir, true);
+    }
+    if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
+        scanner.scan_git_dir(git_dir, git_dir, common_dir == git_dir);
     }
     if let Some(msg) = scanner.security_error {
         return Err(TigError::Security(msg));
@@ -3173,7 +3434,12 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
+        .env("GIT_PROXY_COMMAND", "/bin/false")
         .env("GIT_EDITOR", &trusted_editor);
+
+    if plan.disable_transport_protocols {
+        cmd.env("GIT_ALLOW_PROTOCOL", "");
+    }
 
     if let Some(ref wt) = plan.pin_work_tree {
         cmd.env("GIT_WORK_TREE", wt);
@@ -3275,8 +3541,13 @@ pub fn safe_git_command(work_dir: &Path) -> Result<std::process::Command> {
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
+        .env("GIT_PROXY_COMMAND", "/bin/false")
         .env("GIT_EDITOR", "/bin/false")
         .args(["--no-optional-locks", "--literal-pathspecs"]);
+
+    if plan.disable_transport_protocols {
+        cmd.env("GIT_ALLOW_PROTOCOL", "");
+    }
 
     if let Some(ref wt) = plan.pin_work_tree {
         cmd.env("GIT_WORK_TREE", wt);
@@ -4253,6 +4524,144 @@ mod tests {
                 started.elapsed() < std::time::Duration::from_secs(2),
                 "exponential symlink bomb must abort immediately, took {:?}",
                 started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn test_round4_nul_cr_subsections_bare_repos_hooks_and_first_writer_wins() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Raw NUL byte in repo-local config (`[include "path\0"]`, `[hook "post-index-change.command\0"]`)
+        //    must fail closed immediately.
+        let nul_repo = temp.path().join("nul_repo");
+        std::fs::create_dir_all(nul_repo.join(".git")).unwrap();
+        for bad_bytes in [
+            b"[include \"path\x00\"]\n\tx = evil.inc\n".as_slice(),
+            b"[hook \"post-index-change.command\x00\"]\n\tx = /bin/echo pwn\n".as_slice(),
+            b"[core \"worktree\x00\"]\n\tx = /etc\n".as_slice(),
+        ] {
+            std::fs::write(nul_repo.join(".git").join("config"), bad_bytes).unwrap();
+            let err = build_repo_config_sanitization(&nul_repo)
+                .expect_err("raw NUL byte in repo config must fail closed");
+            assert!(matches!(err, TigError::Security(_)), "got={err:?}");
+        }
+
+        // 2. Standalone `\r` inside quoted subsection header must fail closed.
+        let cr_repo = temp.path().join("cr_repo");
+        std::fs::create_dir_all(cr_repo.join(".git")).unwrap();
+        for bad_bytes in [
+            b"[difftool \"evil\r\"]\n\tcmd = /bin/echo pwn\n".as_slice(),
+            b"[hook \"h\rx\"]\n\tenabled = true\n".as_slice(),
+        ] {
+            std::fs::write(cr_repo.join(".git").join("config"), bad_bytes).unwrap();
+            let err = build_repo_config_sanitization(&cr_repo)
+                .expect_err("standalone CR in repo config subsection must fail closed");
+            assert!(matches!(err, TigError::Security(_)), "got={err:?}");
+        }
+
+        // 3. Valid Git 2.56 [hook] configs must NOT false-positive, while `receive-report`
+        //    with `command` fails closed and static `hook.<ev>.enabled=false` covers all 29 events.
+        let ok_hook_repo = temp.path().join("ok_hook_repo");
+        std::fs::create_dir_all(ok_hook_repo.join(".git")).unwrap();
+        std::fs::write(
+            ok_hook_repo.join(".git").join("config"),
+            "[hook]\n\tjobs = 4\n\
+             [hook \"pre-commit\"]\n\tenabled = false\n\tjobs = 2\n\
+             [hook \"split-linter\"]\n\tevent = pre-commit\n\
+             [hook \"split-linter\"]\n\tcommand = ./lint.sh\n",
+        )
+        .unwrap();
+        let ok_plan = build_repo_config_sanitization(&ok_hook_repo)
+            .expect("valid [hook] jobs/enabled and split friendly-name sections must succeed");
+        assert!(
+            ok_plan.env_config_pairs.contains(&(
+                std::ffi::OsString::from("hook.split-linter.enabled"),
+                std::ffi::OsString::from("false")
+            )),
+            "split friendly hook must be neutralized"
+        );
+        assert!(
+            ok_plan.env_config_pairs.contains(&(
+                std::ffi::OsString::from("hook.receive-report.enabled"),
+                std::ffi::OsString::from("false")
+            )),
+            "all 29 known hook events including receive-report must be statically disabled"
+        );
+        std::fs::write(
+            ok_hook_repo.join(".git").join("config"),
+            "[hook \"receive-report\"]\n\tcommand = /bin/echo pwn\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            build_repo_config_sanitization(&ok_hook_repo),
+            Err(TigError::Security(_))
+        ));
+
+        // 4. `config.worktree` must NOT poison `extensions.objectFormat = sha256`.
+        let wt_cfg_repo = temp.path().join("wt_cfg_repo");
+        std::fs::create_dir_all(wt_cfg_repo.join(".git")).unwrap();
+        std::fs::write(
+            wt_cfg_repo.join(".git").join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        std::fs::write(
+            wt_cfg_repo.join(".git").join("config.worktree"),
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectFormat = sha256\n",
+        )
+        .unwrap();
+        let wt_plan = build_repo_config_sanitization(&wt_cfg_repo).expect("wt_plan");
+        assert_eq!(wt_plan.empty_tree_hash, SHA1_EMPTY_TREE_HEX);
+
+        // 5. `remote.<name>.uploadpack` sets `disable_transport_protocols = true` and `protocol.allow=never`.
+        let rem_repo = temp.path().join("rem_repo");
+        std::fs::create_dir_all(rem_repo.join(".git")).unwrap();
+        std::fs::write(
+            rem_repo.join(".git").join("config"),
+            "[remote \"origin\"]\n\turl = /tmp/x\n\tuploadpack = /bin/echo pwn\n",
+        )
+        .unwrap();
+        let rem_plan = build_repo_config_sanitization(&rem_repo).expect("rem_plan");
+        assert!(rem_plan.disable_transport_protocols);
+        assert!(rem_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("protocol.allow"),
+            std::ffi::OsString::from("never")
+        )));
+
+        #[cfg(unix)]
+        {
+            // 6. Bare repo with dangling `/proc/self/cwd/evil.cfg` `config` symlink must fail closed,
+            //    and commondir-backed config-less bare repo must scan `common.git/config`.
+            let bare_proc = temp.path().join("bare_proc.git");
+            std::fs::create_dir_all(bare_proc.join("objects")).unwrap();
+            std::fs::write(bare_proc.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::os::unix::fs::symlink("/proc/self/cwd/evil.cfg", bare_proc.join("config"))
+                .unwrap();
+            assert!(matches!(
+                build_repo_config_sanitization(&bare_proc),
+                Err(TigError::Security(_))
+            ));
+
+            let common_bare = temp.path().join("common.git");
+            let linked_bare = temp.path().join("linked_bare.git");
+            std::fs::create_dir_all(common_bare.join("objects")).unwrap();
+            std::fs::write(
+                common_bare.join("config"),
+                "[filter \"common_flt\"]\n\tclean = /bin/echo pwn\n",
+            )
+            .unwrap();
+            std::fs::create_dir_all(linked_bare.join("objects")).unwrap();
+            std::fs::write(linked_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(linked_bare.join("commondir"), "../common.git\n").unwrap();
+            let linked_plan =
+                build_repo_config_sanitization(&linked_bare).expect("linked bare plan");
+            assert!(
+                linked_plan
+                    .env_config_pairs
+                    .iter()
+                    .any(|(k, _)| k == "filter.common_flt.clean"),
+                "config-less bare repo with commondir must scan common.git/config"
             );
         }
     }
