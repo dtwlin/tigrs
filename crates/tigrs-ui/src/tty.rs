@@ -179,16 +179,7 @@ impl TtyController {
             return Ok(());
         }
 
-        let _ = if self.mouse_enabled {
-            execute!(
-                self.writer,
-                Show,
-                LeaveAlternateScreen,
-                crossterm::event::DisableMouseCapture
-            )
-        } else {
-            execute!(self.writer, Show, LeaveAlternateScreen)
-        };
+        let _ = write_teardown_sequences(&mut self.writer, self.mouse_enabled);
         let _ = self.writer.flush();
         disable_raw_mode()
             .map_err(|err| TigError::Terminal(format!("Failed to disable raw mode: {err}")))?;
@@ -301,21 +292,29 @@ impl TtyController {
 impl Drop for TtyController {
     fn drop(&mut self) {
         if self.active {
-            let _ = if self.mouse_enabled {
-                execute!(
-                    self.writer,
-                    Show,
-                    LeaveAlternateScreen,
-                    crossterm::event::DisableMouseCapture
-                )
-            } else {
-                execute!(self.writer, Show, LeaveAlternateScreen)
-            };
+            let _ = write_teardown_sequences(&mut self.writer, self.mouse_enabled);
             let _ = self.writer.flush();
             let _ = disable_raw_mode();
             self.active = false;
             TUI_ACTIVE.store(false, Ordering::Relaxed);
         }
+    }
+}
+
+/// Emits terminal teardown escape sequences, closing any active DEC 2026
+/// synchronized update and resetting SGR attributes before showing the cursor
+/// and leaving the alternate screen.
+fn write_teardown_sequences(writer: &mut impl Write, mouse_enabled: bool) -> std::io::Result<()> {
+    writer.write_all(b"\x1b[?2026l\x1b[0m")?;
+    if mouse_enabled {
+        execute!(
+            writer,
+            Show,
+            LeaveAlternateScreen,
+            crossterm::event::DisableMouseCapture
+        )
+    } else {
+        execute!(writer, Show, LeaveAlternateScreen)
     }
 }
 
@@ -415,6 +414,20 @@ struct ReaderSyncState {
 pub struct InputReader {
     rx: Receiver<Event>,
     state: Arc<(Mutex<ReaderSyncState>, Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Returns `true` when the controlling terminal (`stdin` or `/dev/tty` in piped mode)
+/// reports `EIO` (hangup), indicating the terminal has vanished even if `SIGHUP` was masked.
+fn is_controlling_tty_hung_up() -> bool {
+    let sin = stdin();
+    if isatty(&sin) {
+        return tcgetattr(&sin).is_err_and(|e| e == Errno::IO);
+    }
+    match std::fs::File::open("/dev/tty") {
+        Ok(tty) => tcgetattr(&tty).is_err_and(|e| e == Errno::IO),
+        Err(err) => err.raw_os_error() == Some(Errno::IO.raw_os_error()),
+    }
 }
 
 impl InputReader {
@@ -425,7 +438,7 @@ impl InputReader {
         let state = Arc::new((Mutex::new(ReaderSyncState::default()), Condvar::new()));
         let state_clone = Arc::clone(&state);
 
-        let _ = std::thread::Builder::new()
+        let thread = std::thread::Builder::new()
             .name("tigrs-input".to_string())
             .spawn(move || {
                 loop {
@@ -452,9 +465,9 @@ impl InputReader {
                         }
                     }
 
-                    // Poll with a 100ms slice to keep idle wakeups low (10 Hz vs 40 Hz)
-                    // while still parking promptly for editor/shell handovers.
-                    match event::poll(Duration::from_millis(100)) {
+                    // Poll with a 50ms slice to keep idle wakeups low while ensuring
+                    // deterministic parking on handover and prompt join on drop.
+                    match event::poll(Duration::from_millis(50)) {
                         Ok(true) => {
                             let is_paused = state_clone
                                 .0
@@ -475,9 +488,9 @@ impl InputReader {
                         }
                         Ok(false) => {
                             // Detect a hung-up controlling terminal (`EIO` on `tcgetattr`)
-                            // in case `SIGHUP` was blocked or ignored by the parent environment.
-                            let sin = stdin();
-                            if isatty(&sin) && tcgetattr(&sin).is_err_and(|e| e == Errno::IO) {
+                            // in case `SIGHUP` was blocked or ignored by the parent environment,
+                            // checking `/dev/tty` when stdin is piped.
+                            if is_controlling_tty_hung_up() {
                                 break;
                             }
                         }
@@ -491,9 +504,10 @@ impl InputReader {
                     guard.is_parked = true;
                     cvar.notify_all();
                 }
-            });
+            })
+            .ok();
 
-        Self { rx, state }
+        Self { rx, state, thread }
     }
 
     /// Temporarily pauses reading events from the terminal, waiting deterministically
@@ -504,14 +518,11 @@ impl InputReader {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.paused = true;
+        cvar.notify_all();
         while !guard.is_parked && !guard.shutdown {
-            let (g, timeout) = cvar
-                .wait_timeout(guard, Duration::from_millis(200))
+            guard = cvar
+                .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard = g;
-            if timeout.timed_out() {
-                break;
-            }
         }
         drop(guard);
         self.drain();
@@ -554,6 +565,9 @@ impl Drop for InputReader {
         if let Ok(mut guard) = lock.lock() {
             guard.shutdown = true;
             cvar.notify_all();
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -688,13 +702,28 @@ impl Drop for TtyHandoverGuard<'_> {
     }
 }
 
+/// Discards unread bytes sitting in the terminal's input queue on `fd`,
+/// guarding against `SIGTTOU` when invoked from a background process group.
+fn flush_terminal_input_fd<Fd: rustix::fd::AsFd>(fd: Fd) -> bool {
+    if !isatty(&fd) {
+        return false;
+    }
+    if rustix::termios::tcgetpgrp(&fd).is_ok_and(|fg| fg != rustix::process::getpgrp()) {
+        return false;
+    }
+    tcflush(&fd, QueueSelector::IFlush).is_ok()
+}
+
 /// Discards unread bytes sitting in the terminal's input queue.
 ///
-/// No-op when standard input is not a terminal (piped mode).
+/// Falls back to `/dev/tty` when standard input is piped so piped TUI sessions
+/// also discard stray post-handover input.
 fn flush_terminal_input() {
     let stdin = stdin();
     if isatty(&stdin) {
-        let _ = tcflush(&stdin, QueueSelector::IFlush);
+        let _ = flush_terminal_input_fd(&stdin);
+    } else if let Ok(tty) = std::fs::OpenOptions::new().read(true).open("/dev/tty") {
+        let _ = flush_terminal_input_fd(&tty);
     }
 }
 
@@ -895,5 +924,91 @@ mod tests {
             assert!(tty.set_mouse_capture(false).is_ok());
             assert!(!tty.is_mouse_enabled());
         }
+    }
+
+    #[test]
+    fn test_input_reader_pause_waits_until_reader_is_actually_parked() {
+        let (_tx, rx) = bounded::<Event>(4);
+        let state = Arc::new((Mutex::new(ReaderSyncState::default()), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let finished_in_flight_read = Arc::new(AtomicBool::new(false));
+        let worker_flag = Arc::clone(&finished_in_flight_read);
+
+        // Simulate an in-flight `event::read()` that takes 250ms (longer than the buggy 200ms
+        // wait_timeout bailout) before parking.
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            // Wait until pause() sets `paused = true`
+            {
+                let mut g = lock.lock().unwrap();
+                while !g.paused && !g.shutdown {
+                    g = cvar.wait(g).unwrap();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(250));
+            worker_flag.store(true, Ordering::SeqCst);
+            let mut g = lock.lock().unwrap();
+            g.is_parked = true;
+            cvar.notify_all();
+        });
+
+        let reader = InputReader {
+            rx,
+            state,
+            thread: Some(handle),
+        };
+        reader.pause();
+        assert!(
+            finished_in_flight_read.load(Ordering::SeqCst),
+            "pause() must not return before the background reader finishes in-flight I/O and parks"
+        );
+        drop(reader);
+    }
+
+    #[test]
+    fn test_input_reader_drop_joins_worker_thread() {
+        let (_tx, rx) = bounded::<Event>(4);
+        let state = Arc::new((Mutex::new(ReaderSyncState::default()), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let exited = Arc::new(AtomicBool::new(false));
+        let worker_exited = Arc::clone(&exited);
+
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*worker_state;
+            let mut g = lock.lock().unwrap();
+            while !g.shutdown {
+                g = cvar.wait(g).unwrap();
+            }
+            drop(g);
+            std::thread::sleep(Duration::from_millis(30));
+            worker_exited.store(true, Ordering::SeqCst);
+        });
+
+        let reader = InputReader {
+            rx,
+            state,
+            thread: Some(handle),
+        };
+        drop(reader);
+        assert!(
+            exited.load(Ordering::SeqCst),
+            "Drop for InputReader must join the background reader thread before returning"
+        );
+    }
+
+    #[test]
+    fn test_teardown_sequences_emit_sync_end_and_sgr_reset() {
+        let mut buf_plain = Vec::new();
+        write_teardown_sequences(&mut buf_plain, false).expect("plain teardown");
+        assert!(
+            buf_plain.starts_with(b"\x1b[?2026l\x1b[0m"),
+            "teardown must close DEC 2026 sync output and reset SGR first; got {:?}",
+            String::from_utf8_lossy(&buf_plain)
+        );
+
+        let mut buf_mouse = Vec::new();
+        write_teardown_sequences(&mut buf_mouse, true).expect("mouse teardown");
+        assert!(buf_mouse.starts_with(b"\x1b[?2026l\x1b[0m"));
+        assert!(buf_mouse.len() > buf_plain.len());
     }
 }

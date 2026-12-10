@@ -2022,14 +2022,16 @@ pub fn run_app_with_state(
             },
 
             recv(signals.receiver()) -> msg => {
-                if let Ok(sig) = msg {
-                    match handle_signal(sig, &mut app, &mut tty, &input_reader, &signals, &mut width, &mut height)? {
-                        Flow::Quit => {
-                            cancel_source.cancel();
-                            app.cancel_all();
-                            return Ok(());
+                if msg.is_ok() {
+                    for sig in signals.take_pending() {
+                        match handle_signal(sig, &mut app, &mut tty, &input_reader, &signals, &mut width, &mut height)? {
+                            Flow::Quit => {
+                                cancel_source.cancel();
+                                app.cancel_all();
+                                return Ok(());
+                            }
+                            Flow::Continue => needs_render = true,
                         }
-                        Flow::Continue => needs_render = true,
                     }
                 } else {
                     cancel_source.cancel();

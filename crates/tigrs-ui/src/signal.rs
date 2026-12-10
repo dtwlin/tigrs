@@ -10,9 +10,14 @@ use crossbeam_channel::{Receiver, Sender, bounded};
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGTSTP, SIGWINCH};
 use signal_hook::iterator::{Handle, Signals};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
 use std::thread::JoinHandle;
 use tigrs_core::error::{Result, TigError};
+
+const FLAG_RESIZE: u8 = 1 << 0;
+const FLAG_SUSPEND: u8 = 1 << 1;
+const FLAG_RESUME: u8 = 1 << 2;
+const FLAG_QUIT: u8 = 1 << 3;
 
 /// Process-wide record of the fatal signal (`SIGINT`, `SIGTERM`, `SIGHUP`) that caused
 /// the interactive TUI loop to exit, allowing `main` to return `128 + signo`.
@@ -42,10 +47,11 @@ pub enum UiSignal {
     Quit,
 }
 
-/// Coordinates OS signals and dispatches them across a thread-safe channel.
+/// Coordinates OS signals and dispatches them via coalesced atomic flags plus a bounded wakeup channel.
 pub struct SignalCoordinator {
-    sender: Sender<UiSignal>,
-    receiver: Receiver<UiSignal>,
+    wakeup_tx: Sender<()>,
+    wakeup_rx: Receiver<()>,
+    pending_flags: Arc<AtomicU8>,
     handle: Handle,
     thread: Option<JoinHandle<()>>,
     /// Sticky signal number for non-interactive termination (`SIGTERM` or `SIGHUP`),
@@ -64,8 +70,10 @@ impl SignalCoordinator {
             })?;
 
         let handle = signals.handle();
-        let (sender, receiver) = bounded::<UiSignal>(64);
-        let thread_sender = sender.clone();
+        let (wakeup_tx, wakeup_rx) = bounded::<()>(1);
+        let thread_sender = wakeup_tx.clone();
+        let pending_flags = Arc::new(AtomicU8::new(0));
+        let flags_clone = Arc::clone(&pending_flags);
         let terminated_signo = Arc::new(AtomicI32::new(0));
         let last_quit_signo = Arc::new(AtomicI32::new(0));
         let term_clone = Arc::clone(&terminated_signo);
@@ -75,14 +83,14 @@ impl SignalCoordinator {
             .name("tigrs-sig".to_string())
             .spawn(move || {
                 for signal in &mut signals {
-                    let ui_sig = match signal {
-                        SIGWINCH => UiSignal::Resize,
-                        SIGTSTP => UiSignal::Suspend,
-                        SIGCONT => UiSignal::Resume,
+                    let bit = match signal {
+                        SIGWINCH => FLAG_RESIZE,
+                        SIGTSTP => FLAG_SUSPEND,
+                        SIGCONT => FLAG_RESUME,
                         SIGHUP | SIGTERM => {
                             term_clone.store(signal, Ordering::SeqCst);
                             quit_clone.store(signal, Ordering::SeqCst);
-                            UiSignal::Quit
+                            FLAG_QUIT
                         }
                         SIGINT => {
                             let _ = quit_clone.compare_exchange(
@@ -91,24 +99,28 @@ impl SignalCoordinator {
                                 Ordering::SeqCst,
                                 Ordering::SeqCst,
                             );
-                            UiSignal::Quit
+                            FLAG_QUIT
                         }
                         _ => continue,
                     };
 
-                    // Non-blocking try_send: if buffer is full, coalescing drops older duplicates.
-                    // Never `break` on `UiSignal::Quit`: during an interactive child handover
+                    // Coalesce signals into O(1) bitflags and send a single bounded(1) wakeup.
+                    // Distinct signal classes (e.g. SIGTERM arriving during a SIGWINCH burst)
+                    // can never overwrite or drop each other.
+                    // Never `break` on `FLAG_QUIT`: during an interactive child handover
                     // (`$EDITOR`, `:!cmd`), Ctrl-C sends SIGINT to the shared foreground process
-                    // group; breaking here would disconnect `receiver` after `drain()` and cause
+                    // group; breaking here would disconnect `wakeup_rx` after `drain()` and cause
                     // `select!` in the main loop to spin at 100% CPU.
-                    let _ = thread_sender.try_send(ui_sig);
+                    flags_clone.fetch_or(bit, Ordering::SeqCst);
+                    let _ = thread_sender.try_send(());
                 }
             })
             .map_err(|err| TigError::Terminal(format!("Failed to spawn signal thread: {err}")))?;
 
         Ok(Self {
-            sender,
-            receiver,
+            wakeup_tx,
+            wakeup_rx,
+            pending_flags,
             handle,
             thread: Some(thread),
             terminated_signo,
@@ -116,9 +128,33 @@ impl SignalCoordinator {
         })
     }
 
-    /// Returns the receiver channel for listening to signal events.
-    pub fn receiver(&self) -> &Receiver<UiSignal> {
-        &self.receiver
+    /// Returns the bounded wakeup receiver channel for `select!` integration.
+    ///
+    /// Call [`Self::take_pending`] after receiving a wakeup notification to retrieve
+    /// all coalesced [`UiSignal`] events in priority order.
+    pub fn receiver(&self) -> &Receiver<()> {
+        &self.wakeup_rx
+    }
+
+    /// Atomically takes and clears all pending coalesced signals in priority order
+    /// (`Quit`, `Suspend`, `Resume`, `Resize`).
+    #[must_use]
+    pub fn take_pending(&self) -> Vec<UiSignal> {
+        let bits = self.pending_flags.swap(0, Ordering::SeqCst);
+        let mut out = Vec::with_capacity(4);
+        if bits & FLAG_QUIT != 0 {
+            out.push(UiSignal::Quit);
+        }
+        if bits & FLAG_SUSPEND != 0 {
+            out.push(UiSignal::Suspend);
+        }
+        if bits & FLAG_RESUME != 0 {
+            out.push(UiSignal::Resume);
+        }
+        if bits & FLAG_RESIZE != 0 {
+            out.push(UiSignal::Resize);
+        }
+        out
     }
 
     /// Returns the signal number (`SIGINT`, `SIGTERM`, `SIGHUP`) that triggered `UiSignal::Quit`.
@@ -130,11 +166,13 @@ impl SignalCoordinator {
     /// Discards interactive signal events (`SIGINT`, `SIGTSTP`, `SIGWINCH`) queued during handover,
     /// while preserving genuine process termination signals (`SIGTERM`, `SIGHUP`).
     pub fn drain(&self) {
-        while self.receiver.try_recv().is_ok() {}
+        self.pending_flags.store(0, Ordering::SeqCst);
+        while self.wakeup_rx.try_recv().is_ok() {}
         let term_sig = self.terminated_signo.load(Ordering::SeqCst);
         if term_sig != 0 {
             self.last_quit_signo.store(term_sig, Ordering::SeqCst);
-            let _ = self.sender.try_send(UiSignal::Quit);
+            self.pending_flags.fetch_or(FLAG_QUIT, Ordering::SeqCst);
+            let _ = self.wakeup_tx.try_send(());
         } else {
             self.last_quit_signo.store(0, Ordering::SeqCst);
         }
@@ -198,11 +236,11 @@ mod tests {
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::WINCH)
             .expect("raise SIGWINCH");
 
-        let received = coordinator
+        coordinator
             .receiver()
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("signal delivered");
-        assert_eq!(received, UiSignal::Resize);
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Resize]);
 
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::WINCH)
             .expect("raise SIGWINCH again");
@@ -211,14 +249,41 @@ mod tests {
 
         coordinator.drain();
         assert!(coordinator.receiver().is_empty());
+        assert!(coordinator.take_pending().is_empty());
 
         // Test SIGCONT delivery
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::CONT)
             .expect("raise SIGCONT");
-        let received = coordinator
+        coordinator
             .receiver()
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("signal delivered");
-        assert_eq!(received, UiSignal::Resume);
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Resume]);
+    }
+
+    #[test]
+    fn test_sigwinch_burst_never_drops_subsequent_signal() {
+        let coordinator = SignalCoordinator::new().expect("create signal coordinator");
+        let pid = rustix::process::getpid();
+
+        // Send >64 SIGWINCH signals with tiny pauses so the signal thread reads and
+        // coalesces them without the consumer draining — previously overflowed bounded(64).
+        for _ in 0..80 {
+            rustix::process::kill_process(pid, rustix::process::Signal::WINCH)
+                .expect("raise SIGWINCH");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+
+        // Now send SIGCONT (representing a distinct critical signal such as SIGTERM/SIGCONT).
+        rustix::process::kill_process(pid, rustix::process::Signal::CONT).expect("raise SIGCONT");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+
+        assert!(coordinator.receiver().try_recv().is_ok());
+        let pending = coordinator.take_pending();
+        assert!(
+            pending.contains(&UiSignal::Resume),
+            "SIGWINCH burst must never drop a subsequent distinct signal (got {pending:?})"
+        );
+        assert!(pending.contains(&UiSignal::Resize));
     }
 }
