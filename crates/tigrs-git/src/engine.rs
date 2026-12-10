@@ -461,10 +461,16 @@ impl GitEngine {
             pathspecs.push(p.clone());
         }
 
+        let push_unique = |list: &mut Vec<ObjectId>, id: ObjectId| {
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        };
+
         for arg in rev_tokens {
             title_parts.push(arg.clone());
 
-            // Symmetric difference A...B
+            // Symmetric difference A...B (commits reachable from A or B, excluding merge bases)
             if let Some((left, right)) = arg.split_once("...") {
                 let left_rev = if left.is_empty() { "HEAD" } else { left };
                 let right_rev = if right.is_empty() { "HEAD" } else { right };
@@ -472,6 +478,13 @@ impl GitEngine {
                 let right_id = self.resolve_revision(right_rev)?;
                 included.push(left_id);
                 included.push(right_id);
+                if left_id == right_id {
+                    push_unique(&mut excluded, left_id);
+                } else if let Ok(bases) = self.repo.merge_bases_many(left_id, &[right_id]) {
+                    for base in bases {
+                        push_unique(&mut excluded, base.detach());
+                    }
+                }
                 continue;
             }
 
@@ -481,7 +494,7 @@ impl GitEngine {
                 let right_rev = if right.is_empty() { "HEAD" } else { right };
                 let left_id = self.resolve_revision(left_rev)?;
                 let right_id = self.resolve_revision(right_rev)?;
-                excluded.push(left_id);
+                push_unique(&mut excluded, left_id);
                 included.push(right_id);
                 continue;
             }
@@ -489,7 +502,7 @@ impl GitEngine {
             // Exclusion ^ref
             if let Some(rev) = arg.strip_prefix('^') {
                 let id = self.resolve_revision(rev)?;
-                excluded.push(id);
+                push_unique(&mut excluded, id);
                 continue;
             }
 
@@ -619,8 +632,8 @@ impl GitEngine {
         let output = crate::path_security::safe_git_command(self.work_dir())
             .args([
                 "for-each-ref",
-                "--sort=-committerdate",
-                "--format=%(refname)%00%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)%00%(committerdate:raw)%00%(authorname)%00%(subject)",
+                "--sort=-creatordate",
+                "--format=%(refname)%00%(if)%(*objectname)%(then)%(*objectname)%(else)%(objectname)%(end)%00%(if)%(creatordate:raw)%(then)%(creatordate:raw)%(else)%(*committerdate:raw)%(end)%00%(if)%(taggername)%(then)%(taggername)%(else)%(if)%(authorname)%(then)%(authorname)%(else)%(*authorname)%(end)%(end)%00%(subject)",
             ])
             .output()
             .map_err(|e| TigError::Git(format!("Failed to run 'git for-each-ref': {e}")))?;
@@ -712,20 +725,74 @@ impl GitEngine {
 
     /// Reads reflog entries for `ref_name` (e.g. "HEAD" or branch name).
     pub fn read_reflog(&self, ref_name: &str) -> Result<Vec<crate::ReflogEntry>> {
+        use gix::bstr::ByteSlice as _;
+
         if ref_name.starts_with('-') {
             return Err(TigError::Security(format!(
                 "Ref name cannot start with dash: '{ref_name}'"
             )));
         }
+
+        // Tier 1: read reflog records directly via `gix` on `files`-backend repos,
+        // preserving exact recorded `old_id`, committer identity, and reflog timestamp.
+        if !self.info.is_reftable {
+            let collect_from_platform = |mut platform: gix::refs::file::log::iter::Platform<
+                '_,
+                '_,
+            >|
+             -> Option<Vec<crate::ReflogEntry>> {
+                let rev_iter = platform.rev().ok()??;
+                let mut entries = Vec::new();
+                for (idx, line_res) in rev_iter.take(200).enumerate() {
+                    let Ok(line) = line_res else {
+                        continue;
+                    };
+                    let committer_name =
+                        tigrs_core::ansi::strip_control_chars(&line.signature.name.to_str_lossy())
+                            .into_owned();
+                    let time_secs = line.signature.time.seconds;
+                    let message =
+                        tigrs_core::ansi::strip_control_chars(&line.message.to_str_lossy())
+                            .into_owned();
+                    entries.push(crate::ReflogEntry {
+                        index: idx,
+                        old_id: line.previous_oid,
+                        new_id: line.new_oid,
+                        committer_name,
+                        time_secs,
+                        message,
+                    });
+                }
+                Some(entries)
+            };
+
+            let tier1_entries = if ref_name == "HEAD" {
+                self.repo
+                    .head()
+                    .ok()
+                    .and_then(|head| collect_from_platform(head.log_iter()))
+            } else {
+                self.repo
+                    .find_reference(ref_name)
+                    .ok()
+                    .and_then(|reference| collect_from_platform(reference.log_iter()))
+            };
+            if let Some(entries) = tier1_entries {
+                return Ok(entries);
+            }
+        }
+
+        // Tier 2: reftable repos or fallback via `git log -g`. Fetch up to 201 entries
+        // so even entry #199 can derive its genuine `old_id` from entry #200.
         let output = crate::path_security::safe_git_command(self.work_dir())
             .args([
                 "log",
                 "-g",
                 "-n",
-                "200",
+                "201",
                 "--no-ext-diff",
                 "--no-textconv",
-                "--pretty=format:%H%x00%ct%x00%an%x00%gs",
+                "--pretty=format:%H%x00%ct%x00%gn%x00%an%x00%gs",
                 "--end-of-options",
                 ref_name,
             ])
@@ -737,25 +804,41 @@ impl GitEngine {
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut entries = Vec::new();
+        let mut raw_entries = Vec::new();
 
-        for (idx, line) in stdout.lines().enumerate() {
+        for line in stdout.lines() {
             let parts: Vec<&str> = line.split('\0').collect();
-            if parts.len() >= 4
+            if parts.len() >= 5
                 && let Ok(new_id) = ObjectId::from_hex(parts[0].as_bytes())
             {
                 let time_secs = parts[1].parse::<i64>().unwrap_or(0);
-                let committer_name = tigrs_core::ansi::strip_control_chars(parts[2]).into_owned();
-                let message = tigrs_core::ansi::strip_control_chars(parts[3]).into_owned();
-                entries.push(crate::ReflogEntry {
-                    index: idx,
-                    old_id: new_id,
-                    new_id,
-                    committer_name,
-                    time_secs,
-                    message,
-                });
+                let raw_name = if parts[2].is_empty() {
+                    parts[3]
+                } else {
+                    parts[2]
+                };
+                let committer_name = tigrs_core::ansi::strip_control_chars(raw_name).into_owned();
+                let message = tigrs_core::ansi::strip_control_chars(parts[4]).into_owned();
+                raw_entries.push((new_id, time_secs, committer_name, message));
             }
+        }
+
+        let null_oid = ObjectId::null(self.repo.object_hash());
+        let count = raw_entries.len().min(200);
+        let mut entries = Vec::with_capacity(count);
+        for idx in 0..count {
+            let old_id = raw_entries
+                .get(idx + 1)
+                .map_or(null_oid, |(prev_new_id, ..)| *prev_new_id);
+            let (new_id, time_secs, ref committer_name, ref message) = raw_entries[idx];
+            entries.push(crate::ReflogEntry {
+                index: idx,
+                old_id,
+                new_id,
+                committer_name: committer_name.clone(),
+                time_secs,
+                message: message.clone(),
+            });
         }
 
         Ok(entries)
@@ -1242,6 +1325,11 @@ impl GitEngine {
 fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Option<usize> {
     use std::os::unix::fs::FileExt as _;
 
+    let hash_len_usize = usize::try_from(hash_len).ok()?;
+    if hash_len_usize == 0 || hash_len_usize > 32 {
+        return None;
+    }
+
     let idx_file = std::fs::File::open(idx_path).ok()?;
     let pack_file = std::fs::File::open(idx_path.with_extension("pack")).ok()?;
 
@@ -1253,9 +1341,13 @@ fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Option<usize>
         return None;
     }
 
-    let mut n_buf = [0u8; 4];
-    idx_file.read_exact_at(&mut n_buf, 1028).ok()?;
-    let n = u32::from_be_bytes(n_buf);
+    let mut fanout_raw = [0u8; 1024];
+    idx_file.read_exact_at(&mut fanout_raw, 8).ok()?;
+    let mut fanout = [0u32; 256];
+    for (slot, chunk) in fanout.iter_mut().zip(fanout_raw.as_chunks::<4>().0) {
+        *slot = u32::from_be_bytes(*chunk);
+    }
+    let n = fanout[255];
     if n == 0 {
         return Some(0);
     }
@@ -1284,29 +1376,64 @@ fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Option<usize>
         }
     };
 
+    let lookup_idx_offset = |oid: &[u8]| -> Option<u64> {
+        let first = usize::from(*oid.first()?);
+        let mut lo = if first == 0 { 0 } else { fanout[first - 1] };
+        let mut hi = fanout[first];
+        let mut probe = [0u8; 32];
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            idx_file
+                .read_exact_at(
+                    &mut probe[..hash_len_usize],
+                    1032 + u64::from(mid) * hash_len,
+                )
+                .ok()?;
+            match probe[..hash_len_usize].cmp(oid) {
+                std::cmp::Ordering::Equal => return read_idx_offset(mid),
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+            }
+        }
+        None
+    };
+
     let is_commit_at_pack_ofs = |mut pack_ofs: u64| -> Option<bool> {
         for _ in 0..64 {
-            let mut buf = [0u8; 24];
+            let mut buf = [0u8; 48];
             let n_read = pack_file.read_at(&mut buf, pack_ofs).ok()?;
-            if n_read == 0 {
+            let slice = buf.get(..n_read)?;
+            if slice.is_empty() {
                 return None;
             }
-            match (buf[0] >> 4) & 0x07 {
+            match (slice[0] >> 4) & 0x07 {
                 1 => return Some(true),
                 6 => {
                     let mut i = 0usize;
-                    while *buf.get(i)? & 0x80 != 0 {
+                    while *slice.get(i)? & 0x80 != 0 {
                         i += 1;
                     }
                     i += 1;
-                    let mut b = *buf.get(i)?;
+                    let mut b = *slice.get(i)?;
                     let mut base_rel = u64::from(b & 0x7f);
                     while b & 0x80 != 0 {
                         i += 1;
-                        b = *buf.get(i)?;
+                        b = *slice.get(i)?;
                         base_rel = ((base_rel + 1) << 7) | u64::from(b & 0x7f);
                     }
                     pack_ofs = pack_ofs.checked_sub(base_rel)?;
+                }
+                7 => {
+                    let mut i = 0usize;
+                    while *slice.get(i)? & 0x80 != 0 {
+                        i += 1;
+                    }
+                    i += 1;
+                    let base_oid = slice.get(i..i + hash_len_usize)?;
+                    let Some(base_ofs) = lookup_idx_offset(base_oid) else {
+                        return Some(false);
+                    };
+                    pack_ofs = base_ofs;
                 }
                 _ => return Some(false),
             }
@@ -1775,23 +1902,27 @@ mod tests {
         let repo_dir = create_test_repo();
         let engine = GitEngine::open(Some(repo_dir.path())).expect("open test repo");
 
-        // Symmetric difference A...B
+        // Symmetric difference A...B (excludes merge-base HEAD~1)
+        let head_parent = engine.resolve_revision("HEAD~1").expect("resolve HEAD~1");
         let spec = engine
             .parse_rev_args(&["HEAD~1...HEAD".to_string()])
             .expect("parse symmetric difference");
         assert_eq!(spec.included.len(), 2);
-        assert!(spec.excluded.is_empty());
+        assert_eq!(spec.excluded, vec![head_parent]);
 
         // Partial symmetric difference ...HEAD and HEAD...
+        let head_id = engine.head_commit_id().expect("resolve HEAD");
         let spec_left = engine
             .parse_rev_args(&["...HEAD".to_string()])
             .expect("parse ...HEAD");
         assert_eq!(spec_left.included.len(), 2);
+        assert_eq!(spec_left.excluded, vec![head_id]);
 
         let spec_right = engine
             .parse_rev_args(&["HEAD...".to_string()])
             .expect("parse HEAD...");
         assert_eq!(spec_right.included.len(), 2);
+        assert_eq!(spec_right.excluded, vec![head_id]);
 
         // Partial range ..HEAD and HEAD..
         let spec_range_left = engine
@@ -2565,5 +2696,251 @@ mod tests {
             .count_commits_for_spec(&spec)
             .expect("count_commits_for_spec on bare repo");
         assert!(count >= 1);
+    }
+
+    #[test]
+    fn test_symmetric_difference_excludes_merge_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+        git(&["commit", "--allow-empty", "-m", "root"]);
+        git(&["commit", "--allow-empty", "-m", "shared base"]);
+        let base_oid = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        git(&["checkout", "-b", "branch_a"]);
+        git(&["commit", "--allow-empty", "-m", "commit on A"]);
+        let a_oid = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        git(&["checkout", "main"]);
+        git(&["checkout", "-b", "branch_b"]);
+        git(&["commit", "--allow-empty", "-m", "commit on B"]);
+        let b_oid = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let engine = GitEngine::open(Some(path)).expect("open repo");
+        let spec = engine
+            .parse_rev_args(&["branch_a...branch_b".to_string()])
+            .expect("parse symmetric diff");
+        assert!(
+            spec.excluded.contains(&base_oid),
+            "symmetric difference A...B must exclude merge base {base_oid}; excluded={:?}",
+            spec.excluded
+        );
+
+        let walked: Vec<ObjectId> = engine
+            .stream_commits_spec(spec, Some(64), CancellationToken::none())
+            .expect("walk symmetric diff")
+            .flat_map(|batch| batch.expect("batch"))
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(walked.len(), 2, "expected only A and B, got {walked:?}");
+        assert!(walked.contains(&a_oid));
+        assert!(walked.contains(&b_oid));
+        assert!(!walked.contains(&base_oid));
+    }
+
+    #[test]
+    fn test_list_refs_populates_annotated_tag_timestamp_and_author() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str], extra_env: &[(&str, &str)]| {
+            let mut cmd = Command::new("git");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path);
+            for &(k, v) in extra_env {
+                cmd.env(k, v);
+            }
+            let out = cmd.output().expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        git(&["init", "-b", "main"], &[]);
+        git(&["config", "user.name", "Alice Developer"], &[]);
+        git(&["config", "user.email", "alice@example.com"], &[]);
+        git(
+            &["commit", "--allow-empty", "-m", "initial"],
+            &[
+                ("GIT_AUTHOR_DATE", "1700000100 +0000"),
+                ("GIT_COMMITTER_DATE", "1700000100 +0000"),
+            ],
+        );
+        git(
+            &["tag", "-a", "v2.0", "-m", "Release 2.0"],
+            &[
+                ("GIT_COMMITTER_NAME", "Tagger Bob"),
+                ("GIT_COMMITTER_EMAIL", "bob@example.com"),
+                ("GIT_COMMITTER_DATE", "1700009999 +0000"),
+            ],
+        );
+
+        let engine = GitEngine::open(Some(path)).expect("open repo");
+        let refs = engine.list_refs().expect("list refs");
+        let tag = refs
+            .iter()
+            .find(|r| r.kind == crate::RefKind::Tag && r.name == "v2.0")
+            .expect("annotated tag v2.0 must be listed");
+        assert_eq!(tag.author_name, "Tagger Bob");
+        assert_eq!(tag.author_time_secs, 1_700_009_999);
+        assert_eq!(tag.summary, "Release 2.0");
+    }
+
+    #[test]
+    fn test_read_reflog_returns_genuine_old_id() {
+        for ref_format in ["files", "reftable"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let git = |args: &[&str]| -> String {
+                let out = Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(args)
+                    .current_dir(path)
+                    .output()
+                    .expect("run git");
+                assert!(
+                    out.status.success(),
+                    "git {args:?} failed ({ref_format}): {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+
+            git(&["init", &format!("--ref-format={ref_format}"), "-b", "main"]);
+            git(&["config", "user.name", "Alice Developer"]);
+            git(&["config", "user.email", "alice@example.com"]);
+            git(&["commit", "--allow-empty", "-m", "c1"]);
+            let c1 = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+            git(&["commit", "--allow-empty", "-m", "c2"]);
+            let c2 = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+            git(&["reset", "--hard", "HEAD~1"]);
+
+            let engine = GitEngine::open(Some(path)).expect("open repo");
+            let entries = engine.read_reflog("HEAD").expect("read reflog");
+            assert_eq!(entries.len(), 3, "expected 3 reflog entries ({ref_format})");
+            assert_eq!(entries[0].new_id, c1);
+            assert_eq!(
+                entries[0].old_id, c2,
+                "HEAD@{{0}} reset must record genuine old_id c2 ({ref_format})"
+            );
+            assert_eq!(entries[1].new_id, c2);
+            assert_eq!(
+                entries[1].old_id, c1,
+                "HEAD@{{1}} commit c2 must record genuine old_id c1 ({ref_format})"
+            );
+            assert_eq!(entries[2].new_id, c1);
+            assert_eq!(
+                entries[2].old_id,
+                ObjectId::null(gix::hash::Kind::Sha1),
+                "HEAD@{{2}} initial commit must record null old_id ({ref_format})"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pack_commit_estimator_handles_obj_ref_delta() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "--ref-format=files", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+
+        let shared_body = "long shared commit body segment ".repeat(40);
+        for i in 1..=12 {
+            git(&[
+                "commit",
+                "--allow-empty",
+                "-m",
+                &format!("commit {i} {shared_body}"),
+            ]);
+        }
+
+        // Pack all objects WITHOUT `--delta-base-offset` so delta-compressed commits
+        // use OBJ_REF_DELTA (type 7) rather than OBJ_OFS_DELTA (type 6).
+        let objects = git(&["rev-list", "--objects", "--all"]);
+        let pack_out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["pack-objects", "-q", ".git/objects/pack/pack"])
+            .current_dir(path)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write as _;
+                writeln!(child.stdin.as_mut().unwrap(), "{objects}")?;
+                child.wait_with_output()
+            })
+            .expect("git pack-objects");
+        assert!(
+            pack_out.status.success(),
+            "pack-objects failed: {}",
+            String::from_utf8_lossy(&pack_out.stderr)
+        );
+
+        // Remove loose objects so only the packfile remains.
+        for entry in std::fs::read_dir(path.join(".git/objects"))
+            .unwrap()
+            .flatten()
+        {
+            let name = entry.file_name();
+            let s = name.to_string_lossy();
+            if s.len() == 2 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+
+        let engine = GitEngine::open(Some(path)).expect("open packed repo");
+        let est = engine
+            .estimate_pack_commit_count()
+            .expect("pack commit estimator must return Some");
+        assert_eq!(
+            est, 12,
+            "pack commit estimator must follow OBJ_REF_DELTA (type 7) chains to count all 12 commits"
+        );
     }
 }

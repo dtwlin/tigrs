@@ -321,11 +321,13 @@ fn test_criss_cross_merge_and_symmetric_difference_revwalk() {
 
     let engine = GitEngine::open(Some(repo_dir)).expect("open repo");
 
-    // Symmetric difference `branch_a...branch_b` includes both tips
+    // Symmetric difference `branch_a...branch_b` includes both tips and excludes
+    // both criss-cross merge bases (`A1` and `B1`), matching `git rev-list branch_a...branch_b`.
     let sym_spec = engine
         .parse_rev_args(&["branch_a...branch_b".to_string()])
         .expect("parse symmetric diff");
     assert_eq!(sym_spec.included.len(), 2);
+    assert_eq!(sym_spec.excluded.len(), 2);
 
     let (_src, token) = CancellationToken::new();
     let mut commits = Vec::new();
@@ -335,6 +337,9 @@ fn test_criss_cross_merge_and_symmetric_difference_revwalk() {
     {
         commits.extend(chunk.unwrap());
     }
-    // Should include Merge B into A, Merge A1 into B, A1, B1, Base (5 commits total)
-    assert_eq!(commits.len(), 5);
+    // Only the two non-shared criss-cross merge commits remain (`Merge B into A`, `Merge A1 into B`).
+    assert_eq!(commits.len(), 2);
+    let summaries: Vec<&str> = commits.iter().map(|c| c.summary.as_ref()).collect();
+    assert!(summaries.contains(&"Merge B into A"));
+    assert!(summaries.contains(&"Merge A1 into B"));
 }
