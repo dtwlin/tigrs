@@ -10,6 +10,7 @@
 
 use crate::error::{Result, TigError};
 use std::borrow::Cow;
+use std::collections::VecDeque;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -158,6 +159,7 @@ impl HistoryManager {
 
     /// Adds a new command or search query to the history.
     ///
+    /// - Sanitizes ANSI escapes, C0/C1 controls, DEL, and `BiDi` overrides.
     /// - Strips embedded `\r` and `\n` characters so entries remain single-line.
     /// - Trims leading and trailing whitespace.
     /// - Ignores empty entries.
@@ -165,10 +167,11 @@ impl HistoryManager {
     /// - Discards oldest entries if `max_entries` is exceeded.
     /// - Resets navigation state.
     pub fn add(&mut self, entry: &str) {
-        let single_line: Cow<'_, str> = if entry.contains(['\r', '\n']) {
-            Cow::Owned(entry.chars().filter(|&c| c != '\r' && c != '\n').collect())
+        let sanitized = crate::ansi::strip_control_chars(entry);
+        let single_line: Cow<'_, str> = if sanitized.contains('\n') {
+            Cow::Owned(sanitized.chars().filter(|&c| c != '\n').collect())
         } else {
-            Cow::Borrowed(entry)
+            sanitized
         };
         let trimmed = single_line.trim();
         if trimmed.is_empty() {
@@ -266,7 +269,7 @@ impl HistoryManager {
             Err(err) => return Err(TigError::Io(err)),
         };
 
-        let mut loaded = Vec::new();
+        let mut loaded = VecDeque::with_capacity(self.max_entries.min(1024));
         for raw_line in bytes.split(|&b| b == b'\n') {
             if raw_line.is_empty() {
                 continue;
@@ -274,17 +277,15 @@ impl HistoryManager {
             let decoded = String::from_utf8_lossy(raw_line);
             let sanitized = crate::ansi::strip_control_chars(&decoded);
             let trimmed = sanitized.trim();
-            if !trimmed.is_empty() && loaded.last().map(String::as_str) != Some(trimmed) {
-                loaded.push(trimmed.to_string());
+            if !trimmed.is_empty() && loaded.back().map(String::as_str) != Some(trimmed) {
+                if loaded.len() == self.max_entries {
+                    loaded.pop_front();
+                }
+                loaded.push_back(trimmed.to_string());
             }
         }
 
-        if loaded.len() > self.max_entries {
-            let start = loaded.len() - self.max_entries;
-            loaded.drain(0..start);
-        }
-
-        self.entries = loaded;
+        self.entries = Vec::from(loaded);
         self.cursor = None;
         self.draft.clear();
         Ok(())
@@ -558,5 +559,34 @@ mod tests {
         // Non-existent file is a clean no-op
         let mut hist_missing = HistoryManager::with_path(temp_dir.join("missing_history"), 5);
         assert!(hist_missing.load().is_ok());
+    }
+
+    #[test]
+    fn test_history_add_sanitizes_ansi_bidi_and_load_handles_invalid_utf8_and_relative_env() {
+        let mut hist = HistoryManager::new(10);
+        hist.add("\x1b]0;pwn\x07\u{202E}cmd\x00");
+        assert_eq!(hist.prev(""), Some("cmd"));
+        // Control-only entry must be ignored.
+        hist.add("\x1b[31m\x1b[0m\u{202E}");
+        assert_eq!(hist.len(), 1);
+        // Post-sanitization duplicate collapses immediately in memory.
+        hist.add("\x1b[31mcmd\x1b[0m");
+        assert_eq!(hist.len(), 1);
+
+        // Invalid UTF-8 bytes in history file load cleanly via lossy decoding + sanitization.
+        let dir = tempfile::tempdir().unwrap();
+        let raw_file = dir.path().join("raw_history");
+        fs::write(&raw_file, b"ok_\xff_line\n\x1b[31mdup\x1b[0m\ndup\n").unwrap();
+        let mut loaded = HistoryManager::with_path(raw_file, 10);
+        loaded.load().unwrap();
+        assert_eq!(loaded.entries(), &["ok_\u{FFFD}_line", "dup"]);
+
+        // Relative TIGRS_HISTORY falls through to absolute XDG_DATA_HOME / HOME.
+        let p = HistoryManager::default_history_path_from(
+            Some("relative/history"),
+            Some("/xdg/data"),
+            Some("/home/user"),
+        );
+        assert_eq!(p, Some(PathBuf::from("/xdg/data/tigrs/history")));
     }
 }

@@ -415,11 +415,18 @@ impl Config {
     /// Loads configuration from default paths (`config.toml`), returning default settings if absent.
     #[must_use]
     pub fn load_default() -> Self {
-        if let Some(path) = Self::default_config_path()
-            && path.exists()
-        {
-            match Self::load_from_file(&path) {
-                Ok(config) => return config,
+        if let Some(path) = Self::default_config_path() {
+            match Self::read_bounded_config_optional(&path) {
+                Ok(Some(content)) => match Self::parse_toml(&content) {
+                    Ok(mut config) => {
+                        config.loaded_path = Some(path);
+                        return config;
+                    }
+                    Err(err) => {
+                        eprintln!("tigrs warning: {err}; falling back to default configuration");
+                    }
+                },
+                Ok(None) => {}
                 Err(err) => {
                     eprintln!("tigrs warning: {err}; falling back to default configuration");
                 }
@@ -441,6 +448,20 @@ impl Config {
                 path.display()
             ))
         })
+    }
+
+    /// Reads an optional regular config file, returning `Ok(None)` only on `NotFound`.
+    fn read_bounded_config_optional(path: &Path) -> Result<Option<String>> {
+        match crate::fs::read_bounded_file(path, Self::MAX_CONFIG_FILE_BYTES, "config") {
+            Ok(bytes) => String::from_utf8(bytes).map(Some).map_err(|e| {
+                TigError::Config(format!(
+                    "Failed to read config file '{}': invalid UTF-8 ({e})",
+                    path.display()
+                ))
+            }),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(TigError::Config(err.to_string())),
+        }
     }
 
     /// Loads and parses configuration from a specific TOML file path.
@@ -699,18 +720,20 @@ impl Config {
         path: &Path,
         minimal: bool,
     ) -> Result<usize> {
-        let target_path = crate::fs::resolve_symlink_target(path);
-        let existing_content = if std::fs::metadata(&target_path).is_ok() {
-            Some(Self::read_bounded_config_string(&target_path)?)
-        } else {
-            None
-        };
+        let target_path =
+            crate::fs::resolve_symlink_target(path).map_err(|e| TigError::Config(e.to_string()))?;
+        let existing_content = Self::read_bounded_config_optional(&target_path)?;
 
         let (rendered, count) =
             self.render_merged_toml(default_baseline, existing_content.as_deref(), minimal)?;
 
-        crate::fs::atomic_write_private(&target_path, rendered.as_bytes(), "config.toml", "config")
-            .map_err(|e| TigError::Config(e.to_string()))?;
+        crate::fs::atomic_write_private_resolved(
+            &target_path,
+            rendered.as_bytes(),
+            "config.toml",
+            "config",
+        )
+        .map_err(|e| TigError::Config(e.to_string()))?;
 
         Ok(count)
     }
@@ -1160,14 +1183,19 @@ cursor = "black green bold"
             assert!(loaded.view.wrap_lines);
             assert!(loaded.view.line_number);
 
-            // Circular symlink loop must terminate safely at the 40-hop limit
+            // Circular symlink loop must return an error without clobbering either symlink
             let loop_a = dir.path().join("loop_a.toml");
             let loop_b = dir.path().join("loop_b.toml");
             std::os::unix::fs::symlink("loop_b.toml", &loop_a).expect("loop_a");
             std::os::unix::fs::symlink("loop_a.toml", &loop_b).expect("loop_b");
-            let resolved_loop = crate::fs::resolve_symlink_target(&loop_a);
+            let resolved_err = crate::fs::resolve_symlink_target(&loop_a).unwrap_err();
+            assert_eq!(resolved_err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(cfg.save_to_path(&Config::default(), &loop_a, true).is_err());
             assert!(
-                resolved_loop.ends_with("loop_a.toml") || resolved_loop.ends_with("loop_b.toml")
+                std::fs::symlink_metadata(&loop_a)
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
             );
         }
     }

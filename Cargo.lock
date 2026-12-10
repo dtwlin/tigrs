@@ -2437,6 +2437,7 @@ dependencies = [
  "loom",
  "memchr",
  "rayon",
+ "rustix",
  "serde",
  "tempfile",
  "thiserror 2.0.21",
