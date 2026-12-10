@@ -860,7 +860,7 @@ pub fn compute_commit_diff_cancellable(
             } => Some(source_location.as_ref()),
             _ => None,
         };
-        let mut use_worktree_cache = work_dir.is_some();
+        let mut use_primary_cache = true;
         if let Some(wd) = work_dir {
             match crate::path_security::verify_worktree_gitattributes_for_path_cached(
                 wd,
@@ -869,7 +869,7 @@ pub fn compute_commit_diff_cancellable(
             ) {
                 Ok(crate::path_security::WorktreeAttrSafety::SafeForWorktree) => {}
                 Ok(crate::path_security::WorktreeAttrSafety::UseIdMappingOnly) => {
-                    use_worktree_cache = false;
+                    use_primary_cache = false;
                 }
                 Err(err) => {
                     security_err = Some(err);
@@ -884,7 +884,7 @@ pub fn compute_commit_diff_cancellable(
                 ) {
                     Ok(crate::path_security::WorktreeAttrSafety::SafeForWorktree) => {}
                     Ok(crate::path_security::WorktreeAttrSafety::UseIdMappingOnly) => {
-                        use_worktree_cache = false;
+                        use_primary_cache = false;
                     }
                     Err(err) => {
                         security_err = Some(err);
@@ -972,6 +972,9 @@ pub fn compute_commit_diff_cancellable(
             });
 
             cache.clear_resource_cache_keep_allocation();
+            if let Some(ref mut id_cache) = id_only_cache {
+                id_cache.clear_resource_cache_keep_allocation();
+            }
             return Ok(std::ops::ControlFlow::Continue(()));
         }
 
@@ -1010,7 +1013,7 @@ pub fn compute_commit_diff_cancellable(
         {
             is_binary = true;
         } else {
-            let active_cache: Option<&mut gix::diff::blob::Platform> = if use_worktree_cache {
+            let active_cache: Option<&mut gix::diff::blob::Platform> = if use_primary_cache {
                 Some(&mut cache)
             } else {
                 if id_only_cache.is_none()
@@ -1195,6 +1198,9 @@ pub fn compute_commit_diff_cancellable(
             });
 
             cache.clear_resource_cache_keep_allocation();
+            if let Some(ref mut id_cache) = id_only_cache {
+                id_cache.clear_resource_cache_keep_allocation();
+            }
             return Ok(std::ops::ControlFlow::Continue(()));
         }
 

@@ -2194,88 +2194,93 @@ fn verify_objects_and_alternates_nonblocking(
 
         // Validate loose-object fanout directories `objects/[0-9a-f][0-9a-f]/*` using zero-lstat
         // `DirEntry::file_type()` (`d_type`) so planted FIFOs, devices, sockets, or procfs
-        // symlinks on non-HEAD commits/trees/blobs cannot hang C `git` subprocesses.
+        // symlinks on non-HEAD commits/trees/blobs cannot hang in-process reads or C `git`
+        // subprocesses. Fail closed on unreadable (e.g. `chmod 0111`) `objects/` directories.
         let mut loose_scanned = 0usize;
-        if let Ok(obj_entries) = std::fs::read_dir(&obj_dir) {
-            for oe_res in obj_entries {
-                let oe = oe_res.map_err(|e| {
-                    format!(
-                        "Failed to read objects directory entry under '{}': {e}",
-                        obj_dir.display()
-                    )
-                })?;
-                let fname = oe.file_name();
-                let Some(fname_str) = fname.to_str() else {
-                    continue;
-                };
-                if fname_str.len() != 2 || !fname_str.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-                let fanout_path = oe.path();
-                if is_forbidden_magic_include_path("", &fanout_path) {
+        let obj_entries = std::fs::read_dir(&obj_dir).map_err(|e| {
+            format!(
+                "Failed to inspect objects directory '{}': {e}",
+                obj_dir.display()
+            )
+        })?;
+        for oe_res in obj_entries {
+            let oe = oe_res.map_err(|e| {
+                format!(
+                    "Failed to read objects directory entry under '{}': {e}",
+                    obj_dir.display()
+                )
+            })?;
+            let fname = oe.file_name();
+            let Some(fname_str) = fname.to_str() else {
+                continue;
+            };
+            if fname_str.len() != 2 || !fname_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+                continue;
+            }
+            let fanout_path = oe.path();
+            if is_forbidden_magic_include_path("", &fanout_path) {
+                return Err(format!(
+                    "Untrusted repository loose-object directory '{}' resolves through forbidden procfs/fd path",
+                    fanout_path.display()
+                ));
+            }
+            let ft = oe.file_type().map_err(|e| {
+                format!(
+                    "Failed to inspect objects fanout entry '{}': {e}",
+                    fanout_path.display()
+                )
+            })?;
+            if ft.is_symlink() && !fanout_path.is_dir() {
+                verify_regular_git_metadata_file(&fanout_path, Some(64 * 1024 * 1024))?;
+                continue;
+            }
+            if !ft.is_dir() && !ft.is_symlink() {
+                if !ft.is_file() {
                     return Err(format!(
-                        "Untrusted repository loose-object directory '{}' resolves through forbidden procfs/fd path",
+                        "Untrusted repository objects entry '{}' is not a regular file or directory",
                         fanout_path.display()
                     ));
                 }
-                let ft = oe.file_type().map_err(|e| {
+                continue;
+            }
+            if fanout_path.is_dir() {
+                let fan_entries = std::fs::read_dir(&fanout_path).map_err(|e| {
                     format!(
-                        "Failed to inspect objects fanout entry '{}': {e}",
+                        "Failed to inspect loose-object directory '{}': {e}",
                         fanout_path.display()
                     )
                 })?;
-                if ft.is_symlink() && !fanout_path.is_dir() {
-                    verify_regular_git_metadata_file(&fanout_path, Some(64 * 1024 * 1024))?;
-                    continue;
-                }
-                if !ft.is_dir() && !ft.is_symlink() {
-                    if !ft.is_file() {
-                        return Err(format!(
-                            "Untrusted repository objects entry '{}' is not a regular file or directory",
-                            fanout_path.display()
-                        ));
-                    }
-                    continue;
-                }
-                if fanout_path.is_dir() {
-                    let fan_entries = std::fs::read_dir(&fanout_path).map_err(|e| {
+                for fe_res in fan_entries {
+                    let fe = fe_res.map_err(|e| {
                         format!(
-                            "Failed to inspect loose-object directory '{}': {e}",
+                            "Failed to read loose-object entry under '{}': {e}",
                             fanout_path.display()
                         )
                     })?;
-                    for fe_res in fan_entries {
-                        let fe = fe_res.map_err(|e| {
-                            format!(
-                                "Failed to read loose-object entry under '{}': {e}",
-                                fanout_path.display()
-                            )
-                        })?;
-                        loose_scanned += 1;
-                        if loose_scanned > MAX_LOOSE_OBJECTS_SCAN {
-                            return Err(format!(
-                                "Repository loose objects under '{}' exceed maximum safe scan count ({MAX_LOOSE_OBJECTS_SCAN})",
-                                obj_dir.display()
-                            ));
-                        }
-                        let eft = fe.file_type().map_err(|e| {
-                            format!(
-                                "Failed to inspect loose-object entry type under '{}': {e}",
-                                fanout_path.display()
-                            )
-                        })?;
-                        if eft.is_file() {
-                            continue;
-                        }
-                        let fp = fe.path();
-                        if eft.is_symlink() {
-                            verify_regular_git_metadata_file(&fp, Some(64 * 1024 * 1024))?;
-                        } else if !eft.is_dir() {
-                            return Err(format!(
-                                "Untrusted repository loose object '{}' is not a regular file (FIFO/device/socket rejected)",
-                                fp.display()
-                            ));
-                        }
+                    loose_scanned += 1;
+                    if loose_scanned > MAX_LOOSE_OBJECTS_SCAN {
+                        return Err(format!(
+                            "Repository loose objects under '{}' exceed maximum safe scan count ({MAX_LOOSE_OBJECTS_SCAN})",
+                            obj_dir.display()
+                        ));
+                    }
+                    let eft = fe.file_type().map_err(|e| {
+                        format!(
+                            "Failed to inspect loose-object entry type under '{}': {e}",
+                            fanout_path.display()
+                        )
+                    })?;
+                    if eft.is_file() {
+                        continue;
+                    }
+                    let fp = fe.path();
+                    if eft.is_symlink() {
+                        verify_regular_git_metadata_file(&fp, Some(64 * 1024 * 1024))?;
+                    } else if !eft.is_dir() {
+                        return Err(format!(
+                            "Untrusted repository loose object '{}' is not a regular file (FIFO/device/socket rejected)",
+                            fp.display()
+                        ));
                     }
                 }
             }
@@ -3201,13 +3206,26 @@ pub(crate) fn verify_worktree_gitattributes_for_path_cached(
 
     let mut safety = WorktreeAttrSafety::SafeForWorktree;
     for raw in rel_variants {
+        // Match `gix_fs::Stack`'s `ToNormalPathComponents for &BStr` before `Path::components()`,
+        // which strips trailing `/.` and interior `/./` segments (e.g. `sub/.` would otherwise
+        // look like a single segment `["sub"]`, skipping `<wd>/sub` before `gix_fs::Stack` pushes
+        // directory `sub` and opens `<wd>/sub/.gitattributes`).
+        if raw.starts_with(b"/")
+            || raw
+                .split(|&b| b == b'/')
+                .any(|seg| seg == b"." || seg == b"..")
+        {
+            return Ok(WorktreeAttrSafety::UseIdMappingOnly);
+        }
         let rel_pb = raw_bytes_to_path_buf(raw);
         let mut normal_segs: Vec<&std::ffi::OsStr> = Vec::new();
         for comp in rel_pb.components() {
             match comp {
                 Component::Normal(seg) => normal_segs.push(seg),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                Component::CurDir
+                | Component::ParentDir
+                | Component::RootDir
+                | Component::Prefix(_) => {
                     return Ok(WorktreeAttrSafety::UseIdMappingOnly);
                 }
             }
@@ -3308,17 +3326,29 @@ pub(crate) fn verify_worktree_status_files_nonblocking(
                         let pb = raw_bytes_to_path_buf(v);
                         let mut cur = root.clone();
                         for comp in pb.components() {
-                            if let std::path::Component::Normal(seg) = comp {
-                                if seg == ".git"
-                                    || (os_eq_ignore_ascii_case(seg, ".git")
-                                        && is_same_existing_path(&cur.join(seg), &cur.join(".git")))
-                                {
+                            match comp {
+                                std::path::Component::Normal(seg) => {
+                                    if seg == ".git"
+                                        || (os_eq_ignore_ascii_case(seg, ".git")
+                                            && is_same_existing_path(
+                                                &cur.join(seg),
+                                                &cur.join(".git"),
+                                            ))
+                                    {
+                                        return Err(TigError::Security(format!(
+                                            "Untrusted repository index entry '{}' traverses forbidden .git path component",
+                                            entry.path(idx)
+                                        )));
+                                    }
+                                    cur.push(seg);
+                                }
+                                std::path::Component::ParentDir => {
                                     return Err(TigError::Security(format!(
-                                        "Untrusted repository index entry '{}' traverses forbidden .git path component",
+                                        "Untrusted repository index entry '{}' contains forbidden '..' traversal component",
                                         entry.path(idx)
                                     )));
                                 }
-                                cur.push(seg);
+                                _ => {}
                             }
                         }
                     }
@@ -3355,8 +3385,15 @@ pub(crate) fn verify_worktree_status_files_nonblocking(
         if !root.is_dir() {
             continue;
         }
-        let Ok(root_entries) = std::fs::read_dir(root) else {
-            continue;
+        let root_entries = match std::fs::read_dir(root) {
+            Ok(e) => e,
+            Err(e) if is_searchable_dir(root) => {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository worktree directory '{}' is searchable but unreadable (possible chmod 0111 evasion): {e}",
+                    root.display()
+                )));
+            }
+            Err(_) => continue,
         };
         let root_dot_git = root.join(".git");
         let mut top_dirs: Vec<PathBuf> = Vec::new();
@@ -3409,8 +3446,15 @@ pub(crate) fn verify_worktree_status_files_nonblocking(
                         "Untrusted repository worktree directory count exceeds maximum safe limit ({MAX_WT_DIR_SCAN})"
                     )));
                 }
-                let Ok(entries) = std::fs::read_dir(&dir) else {
-                    continue;
+                let entries = match std::fs::read_dir(&dir) {
+                    Ok(e) => e,
+                    Err(e) if is_searchable_dir(&dir) => {
+                        return Err(TigError::Security(format!(
+                            "Untrusted repository worktree directory '{}' is searchable but unreadable (possible chmod 0111 evasion): {e}",
+                            dir.display()
+                        )));
+                    }
+                    Err(_) => continue,
                 };
                 for entry_res in entries {
                     let Ok(entry) = entry_res else {
@@ -8723,8 +8767,15 @@ fn collect_worktree_gitattributes_and_nested_gits(
     type SubtreeWalkResult = (Vec<PathBuf>, Vec<(PathBuf, PathBuf)>);
 
     attr_out.push(work_dir.join(".gitattributes"));
-    let Ok(root_entries) = std::fs::read_dir(work_dir) else {
-        return Ok(());
+    let root_entries = match std::fs::read_dir(work_dir) {
+        Ok(e) => e,
+        Err(e) if is_searchable_dir(work_dir) => {
+            return Err(format!(
+                "Untrusted repository worktree directory '{}' is searchable but unreadable (possible chmod 0111 evasion): {e}",
+                work_dir.display()
+            ));
+        }
+        Err(_) => return Ok(()),
     };
     let root_dot_git = work_dir.join(".git");
     let mut top_dirs: Vec<PathBuf> = Vec::new();
@@ -8772,8 +8823,15 @@ fn collect_worktree_gitattributes_and_nested_gits(
                     "Untrusted repository worktree directory count exceeds maximum safe limit ({MAX_WT_DIR_SCAN})"
                 ));
             }
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
+            let entries = match std::fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if is_searchable_dir(&dir) => {
+                    return Err(format!(
+                        "Untrusted repository worktree directory '{}' is searchable but unreadable (possible chmod 0111 evasion): {e}",
+                        dir.display()
+                    ));
+                }
+                Err(_) => continue,
             };
             for entry_res in entries {
                 let Ok(entry) = entry_res else {
@@ -14085,5 +14143,111 @@ mod tests {
             .compute_commit_diff(head_oid)
             .expect("R19 P0-3c: historical diff over symlinked worktree dir must succeed via IdMapping fallback");
         assert_eq!(diff_ok.files.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round20_trailing_dot_and_chmod_0111_evasion() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let mkfifo = |p: &Path| {
+            let status = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", p.display());
+        };
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. P0-1: Trailing `/.` and interior `/./` segments must return `UseIdMappingOnly` so
+        //    `gix_fs::Stack` never pushes `<wd>/sub` and opens `<wd>/sub/.gitattributes` FIFO.
+        let r1 = temp.path().join("r20_p0_1_trailing_dot");
+        std::fs::create_dir_all(r1.join("sub")).unwrap();
+        mkfifo(&r1.join("sub/.gitattributes"));
+        let mut checked = std::collections::HashSet::new();
+        assert_eq!(
+            verify_worktree_gitattributes_for_path_cached(&r1, b"sub/.", &mut checked).unwrap(),
+            WorktreeAttrSafety::UseIdMappingOnly,
+            "R20 P0-1a: trailing `sub/.` must fall back to UseIdMappingOnly"
+        );
+        assert_eq!(
+            verify_worktree_gitattributes_for_path_cached(&r1, b"sub/./a.txt", &mut checked)
+                .unwrap(),
+            WorktreeAttrSafety::UseIdMappingOnly,
+            "R20 P0-1b: interior `sub/./a.txt` must fall back to UseIdMappingOnly"
+        );
+
+        // 2. P0-2: Execute-only (`chmod 0111`) worktree subdir hiding `.gitattributes` FIFO must
+        //    fail closed in BOTH `load_status` AND `build_repo_config_sanitization`, while
+        //    completely inaccessible (`chmod 0000`) subdirs remain safely skipped.
+        let r2 = temp.path().join("r20_p0_2_chmod_0111_worktree");
+        std::fs::create_dir_all(r2.join("d")).unwrap();
+        run_git(&r2, &["init", "--ref-format=files"]);
+        let eng_r2 = crate::engine::GitEngine::open(Some(&r2)).unwrap();
+        mkfifo(&r2.join("d/.gitattributes"));
+        std::fs::set_permissions(r2.join("d"), std::fs::Permissions::from_mode(0o111)).unwrap();
+        let status_res = eng_r2.load_status(&tigrs_core::CancellationToken::none());
+        let san_res = build_repo_config_sanitization(&r2);
+        // Restore permissions before assertions so tempdir cleanup always succeeds.
+        std::fs::set_permissions(r2.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            matches!(status_res, Err(TigError::Security(_))),
+            "R20 P0-2a: chmod 0111 worktree dir must fail closed in load_status"
+        );
+        assert!(
+            matches!(san_res, Err(TigError::Security(_))),
+            "R20 P0-2b: chmod 0111 worktree dir must fail closed in build_repo_config_sanitization"
+        );
+
+        // Benign `chmod 0000` dir (neither readable nor searchable) must NOT false-positive.
+        std::fs::remove_file(r2.join("d/.gitattributes")).unwrap();
+        std::fs::set_permissions(r2.join("d"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let zero_res = verify_worktree_status_files_nonblocking(&r2, None);
+        std::fs::set_permissions(r2.join("d"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            zero_res.is_ok(),
+            "R20 P0-2c: chmod 0000 non-searchable dir should not false-positive"
+        );
+
+        // 3. P0-3: Execute-only (`chmod 0111`) `.git/objects` hiding a loose-object FIFO must
+        //    fail closed in `discover_repository` and `verify_objects_and_alternates_nonblocking`.
+        let r3 = temp.path().join("r20_p0_3_chmod_0111_objects");
+        std::fs::create_dir_all(&r3).unwrap();
+        run_git(&r3, &["init", "--ref-format=files"]);
+        std::fs::create_dir_all(r3.join(".git/objects/ab")).unwrap();
+        mkfifo(&r3.join(".git/objects/ab/cdef0123456789abcdef0123456789abcdef01"));
+        std::fs::set_permissions(
+            r3.join(".git/objects"),
+            std::fs::Permissions::from_mode(0o111),
+        )
+        .unwrap();
+        let disc_res = crate::discovery::discover_repository(Some(&r3));
+        std::fs::set_permissions(
+            r3.join(".git/objects"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(
+            matches!(disc_res, Err(TigError::Security(_))),
+            "R20 P0-3: chmod 0111 .git/objects must fail closed in discover_repository"
+        );
     }
 }
