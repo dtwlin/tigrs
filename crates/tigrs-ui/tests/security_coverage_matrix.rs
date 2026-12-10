@@ -28,7 +28,7 @@
 //! | T13 | `core.attributesFile` / `diff.external` pointing at attacker scripts | covered by the T4 static override table | [`test_command_executing_config_keys_are_neutralized_exhaustively`] |
 //! | T14 | Whole-surface sweep of a repository arming every primitive at once | the sum of all of the above | [`test_fully_armed_repository_sweep_files_backend`] and [`test_fully_armed_repository_sweep_reftable_backend`] |
 //! | T15 | `LineBuffer::from_raw_bytes` UTF-8 fast-path bypass for C1 8-bit controls (`0xC2`) and Trojan Source BiDi overrides (`0xE2`) when no ASCII C0 controls are present | `LineBuffer::from_raw_bytes`, `LineBuffer::from_lines`, `truncate_visible_width`, and `verify_no_control_chars` reject `0xC2`/`0xE2` dangerous Unicode ranges | [`test_blob_line_buffer_fast_path_strips_c1_controls_and_bidi_overrides`] |
-//! | T16 | Repository trust check logical disjunction (`work_dir \|\| git_dir`) allowing untrusted `gitdir` / `commondir` or untrusted `work_dir` to bypass `security.trusted_repos` | `AppState::is_current_repo_trusted` requires logical conjunction (`&&`) across `work_dir`, `eng.work_dir()`, `eng.info().git_dir`, and all `discover_git_metadata_dirs(work_dir)` | [`test_repo_trust_requires_conjunction_of_work_dir_and_all_git_metadata_dirs`] |
+//! | T16 | Split `gitdir`/`commondir` repository-local config execution | Every repository is unconditionally untrusted (`core_editor(false)` + `apply_untrusted_repo_env`); no `trusted_repos` allowlist exists | [`test_repo_trust_requires_conjunction_of_work_dir_and_all_git_metadata_dirs`] |
 //! | T17 | `Change::Rewrite` (`FileChangeStatus::Renamed` and `FileChangeStatus::Copied`) missing `strip_control_chars` on `source_location` | `diff.rs` sanitizes `source_location` via `strip_control_chars(&source_location.to_str_lossy()).into_owned()` | [`test_diff_rename_and_copy_source_paths_strip_control_chars`] |
 //! | T18 | `find_func_context` (`diff.rs`) and `parse_hunk_header` (`status.rs`) missing `strip_control_chars` on `DiffHunk::func_context`, plus `O(N^2)` backward rescan across hunks | `find_func_context` and `parse_hunk_header` strip control chars, and `HunkCollector` memoizes `last_func_scan` for `O(N)` scanning with cancellation checks | [`test_diff_hunk_func_context_strips_control_chars_and_runs_in_linear_time`] |
 //! | T19 | Unbounded `:grep` output buffering (`run_git_grep` / `run_cli_grep`), `status.rs` header path sanitization, and `log_view.rs` diffstat spoofing (`CWE-451`) | `run_git_grep` and `run_cli_grep` bound stdout at 16 MiB and 20,000 matches; `parse_unified_diff` strips control chars from all header paths; `LogView` renders diffstat from structured fields | [`test_grep_command_bounds_matches_and_strips_control_chars`] |
@@ -1683,25 +1683,25 @@ fn test_repo_trust_requires_conjunction_of_work_dir_and_all_git_metadata_dirs() 
         "Every opened repository defaults to Update Mode (read_only = false)"
     );
 
-    // Every repository is untrusted by default (no trusted_repos allowlist exists).
+    // Every repository is unconditionally untrusted (no trusted_repos allowlist exists):
+    // local .git/config core.editor from the split gitdir must never be executed.
     let cfg = Config::default();
     let app = AppState::with_engine_and_config(Some(engine.clone()), Some(&cfg));
-    assert!(
-        !app.is_current_repo_trusted(&trusted_work),
-        "repo must NEVER be trusted for .git/config execution (no allowlist)"
+    assert_ne!(
+        engine.core_editor(false).as_deref(),
+        Some("touch /tmp/pwned"),
+        "split gitdir local core.editor must NEVER be trusted"
     );
-    assert!(
-        !app.is_current_repo_trusted(&untrusted_gitdir),
-        "gitdir must NEVER be trusted for .git/config execution"
-    );
-    assert!(
-        !app.is_current_repo_trusted(&untrusted_commondir),
-        "commondir must NEVER be trusted for .git/config execution"
+    assert_ne!(
+        app.core_editor.as_deref(),
+        Some("touch /tmp/pwned"),
+        "AppState must NEVER inherit local core.editor from split gitdir"
     );
     assert!(
         !app.is_read_only(),
         "AppState launches in Update Mode (read_only = false) by default"
     );
+    let _ = untrusted_commondir;
 }
 
 // =============================================================================

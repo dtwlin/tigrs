@@ -143,7 +143,7 @@ pub struct AppState {
     pub saved_options_baseline: ViewOptions,
     /// Active target `config.toml` path for saving configuration (`None` falls back to `Config::default_config_path()`).
     pub config_file_path: Option<std::path::PathBuf>,
-    /// Deserialized `Config` retaining `[security]`, `[keybindings]`, and `[colors]` sections across saves.
+    /// Deserialized `Config` retaining `[keybindings]`, `[colors]`, and custom user sections across saves.
     pub loaded_config: tigrs_core::Config,
     /// When `true` (while draining queued input bursts in the event loop), `OptionEffect::RefreshDiff`
     /// and `OptionEffect::RefreshSyntax` set pending flags instead of rebuilding synchronously on every keystroke.
@@ -212,13 +212,6 @@ impl AppState {
                 return true;
             }
         }
-        false
-    }
-
-    /// Returns `false`: every repository is treated as untrusted for repository-local
-    /// config execution (no path allowlist exists).
-    #[must_use]
-    pub fn is_current_repo_trusted(&self, _work_dir: &std::path::Path) -> bool {
         false
     }
 
@@ -353,7 +346,7 @@ impl AppState {
     }
 
     /// Saves the current runtime options to a TOML configuration file (`custom_path` or active `config.toml`),
-    /// preserving `[security]`, `[keybindings]`, and `[colors]` sections.
+    /// preserving `[keybindings]`, `[colors]`, and custom user sections.
     pub fn save_config_to_toml(&mut self, custom_path: Option<&str>, minimal: bool) {
         let resolved_path = if let Some(raw_p) = custom_path
             && !raw_p.trim().is_empty()
@@ -1229,9 +1222,7 @@ fn process_ui_event(
         let mut shell_cmd = commands::build_shell_command(&cmd_line);
         if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
             shell_cmd.current_dir(&work_dir);
-            if !app.is_current_repo_trusted(&work_dir) {
-                tigrs_git::apply_untrusted_repo_env(&mut shell_cmd, &work_dir);
-            }
+            tigrs_git::apply_untrusted_repo_env(&mut shell_cmd, &work_dir);
         }
         let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
             Ok(g) => g,
@@ -1305,9 +1296,7 @@ fn process_ui_event(
         if let Some(ref eng) = app.engine {
             let work_dir = eng.work_dir();
             cmd.current_dir(work_dir);
-            if !app.is_current_repo_trusted(work_dir) {
-                tigrs_git::apply_untrusted_repo_env(&mut cmd, work_dir);
-            }
+            tigrs_git::apply_untrusted_repo_env(&mut cmd, work_dir);
         }
 
         let res = guard.execute_command(cmd);
@@ -1525,8 +1514,7 @@ pub fn run_app_with_state(
     if app.core_editor.is_none()
         && let Some(ref eng) = app.engine
     {
-        let is_trusted = app.is_current_repo_trusted(eng.work_dir());
-        app.core_editor = eng.core_editor(is_trusted);
+        app.core_editor = eng.core_editor(false);
     }
 
     // Populate ref badges on main view asynchronously after first paint so time-to-first-frame is never blocked

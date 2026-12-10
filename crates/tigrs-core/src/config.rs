@@ -8,7 +8,7 @@
 //! - Explicit `-c/--config` path override.
 //! - Flat and nested `[keybindings]` maps (`generic.q = "quit"` or `[keybindings.generic] q = "quit"`).
 //! - Color declarations (`[colors] "cursor" = "white blue bold"` or `[colors."cursor"] fg = "white"`).
-//! - Deserialization into typed view options and security policies.
+//! - Deserialization into typed general, view, and performance options.
 
 use crate::error::{Result, TigError};
 use indexmap::IndexMap;

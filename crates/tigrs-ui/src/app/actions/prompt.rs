@@ -102,8 +102,7 @@ pub fn handle_edit(app: &mut AppState) -> Flow {
             return Flow::Continue;
         }
         if app.core_editor.is_none() {
-            let is_trusted = app.is_current_repo_trusted(engine.work_dir());
-            app.core_editor = engine.core_editor(is_trusted);
+            app.core_editor = engine.core_editor(false);
         }
     }
     match crate::editor::resolve_edit_target(app) {

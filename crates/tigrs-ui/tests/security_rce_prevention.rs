@@ -85,7 +85,7 @@ fn test_untrusted_repo_local_core_editor_is_rejected() {
         "Trusted repository should accept local core.editor"
     );
 
-    // 3. In AppState with default SecurityConfig (untrusted), pressing 'e' must NOT use malicious editor
+    // 3. In AppState (unconditionally untrusted), pressing 'e' must NOT use malicious local editor
     let mut app = AppState {
         engine: Some(engine.clone()),
         ..Default::default()
