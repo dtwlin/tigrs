@@ -90,10 +90,6 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
 
     verify_untrusted_core_worktree(&git_dir, &common_dir, work_dir.as_deref())?;
 
-    if let Some(ref wd) = work_dir {
-        let _ = crate::path_security::safe_git_command(wd);
-    }
-
     let is_reftable = detect_reftable(&git_dir, &common_dir);
 
     let info = RepoInfo {

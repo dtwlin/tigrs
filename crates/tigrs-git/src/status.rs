@@ -712,20 +712,31 @@ pub fn compute_status_item_diff_cancellable(
     cancel: &CancellationToken,
 ) -> Result<CommitDiff> {
     cancel.check_cancelled()?;
-    crate::path_security::verify_relative_os_path(item.os_path())?;
-    if let Some(parent) = Path::new(item.os_path()).parent()
+    let clean_path = crate::path_security::verify_strict_repo_relative_os_path(item.os_path())?;
+    if let Some(parent) = clean_path.parent()
         && !parent.as_os_str().is_empty()
     {
         crate::path_security::verify_worktree_os_path_safety(work_dir, parent.as_os_str())?;
     }
-    if let Some(old_os) = item.os_old_path() {
-        crate::path_security::verify_relative_os_path(old_os)?;
-        if let Some(parent) = Path::new(old_os).parent()
+    let clean_old = if let Some(old_os) = item.os_old_path() {
+        let clean = crate::path_security::verify_strict_repo_relative_os_path(old_os)?;
+        if let Some(parent) = clean.parent()
             && !parent.as_os_str().is_empty()
         {
             crate::path_security::verify_worktree_os_path_safety(work_dir, parent.as_os_str())?;
         }
-    }
+        Some(clean)
+    } else {
+        None
+    };
+    #[cfg(unix)]
+    let clean_raw_bytes: Vec<u8> = {
+        use std::os::unix::ffi::OsStrExt;
+        clean_path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let clean_raw_bytes: Vec<u8> = clean_path.to_string_lossy().into_owned().into_bytes();
+
     match item.section {
         StatusSection::Staged => {
             let mut cmd = crate::path_security::safe_git_command(work_dir);
@@ -742,10 +753,10 @@ pub fn compute_status_item_diff_cancellable(
                 "--cached",
                 "--",
             ]);
-            if let Some(old_os) = item.os_old_path() {
-                cmd.arg(old_os).arg(item.os_path());
+            if let Some(ref old_os) = clean_old {
+                cmd.arg(old_os).arg(&clean_path);
             } else {
-                cmd.arg(item.os_path());
+                cmd.arg(&clean_path);
             }
             let output = run_command_cancellable(&mut cmd, cancel)
                 .map_err(|err| TigError::Git(format!("Failed to run git diff --cached: {err}")))?;
@@ -760,7 +771,7 @@ pub fn compute_status_item_diff_cancellable(
             }
             let files = parse_unified_diff_bytes(
                 &output.stdout,
-                item.raw_path_bytes(),
+                &clean_raw_bytes,
                 &FileChangeStatus::Modified,
             );
             Ok(wrap_status_diff(
@@ -782,10 +793,10 @@ pub fn compute_status_item_diff_cancellable(
                 "--dst-prefix=b/",
                 "--",
             ]);
-            if let Some(old_os) = item.os_old_path() {
-                cmd.arg(old_os).arg(item.os_path());
+            if let Some(ref old_os) = clean_old {
+                cmd.arg(old_os).arg(&clean_path);
             } else {
-                cmd.arg(item.os_path());
+                cmd.arg(&clean_path);
             }
             let output = run_command_cancellable(&mut cmd, cancel)
                 .map_err(|err| TigError::Git(format!("Failed to run git diff: {err}")))?;
@@ -797,7 +808,7 @@ pub fn compute_status_item_diff_cancellable(
             }
             let files = parse_unified_diff_bytes(
                 &output.stdout,
-                item.raw_path_bytes(),
+                &clean_raw_bytes,
                 &FileChangeStatus::Modified,
             );
             Ok(wrap_status_diff(
@@ -806,10 +817,13 @@ pub fn compute_status_item_diff_cancellable(
             ))
         }
         StatusSection::Untracked => {
-            if !work_dir.join(item.os_path()).is_symlink() {
-                crate::path_security::verify_worktree_os_path_safety(work_dir, item.os_path())?;
+            if !work_dir.join(&clean_path).is_symlink() {
+                crate::path_security::verify_worktree_os_path_safety(
+                    work_dir,
+                    clean_path.as_os_str(),
+                )?;
             }
-            let file_diff = untracked_file_diff_bytes(work_dir, item.raw_path_bytes());
+            let file_diff = untracked_file_diff_bytes(work_dir, &clean_raw_bytes);
             Ok(wrap_status_diff(
                 format!("Untracked file: {}", item.path),
                 vec![file_diff],
@@ -857,10 +871,10 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
     #[cfg(not(unix))]
     let os_path = std::ffi::OsStr::new(&display_path);
 
-    if crate::path_security::verify_relative_os_path(os_path).is_err() {
+    let Ok(clean_path) = crate::path_security::verify_strict_repo_relative_os_path(os_path) else {
         return empty_diff();
-    }
-    if let Some(parent) = Path::new(os_path).parent()
+    };
+    if let Some(parent) = clean_path.parent()
         && !parent.as_os_str().is_empty()
         && crate::path_security::verify_worktree_os_path_safety(work_dir, parent.as_os_str())
             .is_err()
@@ -868,7 +882,7 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         return empty_diff();
     }
 
-    let full_path = work_dir.join(os_path);
+    let full_path = work_dir.join(&clean_path);
     let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
         return empty_diff();
     };
@@ -882,7 +896,9 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
     } else if !file_type.is_file() || meta.len() > crate::diff::MAX_DIFF_BLOB_BYTES as u64 {
         // Reject FIFOs, sockets, device nodes, and files > 50 MiB
         (Vec::new(), 0o100_644, true)
-    } else if crate::path_security::verify_worktree_os_path_safety(work_dir, os_path).is_err() {
+    } else if crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())
+        .is_err()
+    {
         (Vec::new(), 0o100_644, false)
     } else {
         let bytes = std::fs::read(&full_path).unwrap_or_default();
@@ -2136,5 +2152,45 @@ new file mode 100644
             compute_status_section_diff_cancellable(path, StatusSection::Unstaged, &[], &cancel)
                 .expect("load section diff");
         assert_eq!(sec_diff.files[0].hunks[0].old_len, 7);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_untracked_diff_blocks_symlink_dotdot_traversal_via_unnormalized_path() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = dir.path().join("outside");
+        let outside_sub = outside.join("sub");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&outside_sub).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(outside.join("secret.txt"), "TOP_SECRET_OUTSIDE_DATA\n").unwrap();
+
+        std::os::unix::fs::symlink(&outside_sub, repo.join("link_out")).unwrap();
+
+        // If `status.rs` normalizes `link_out/../secret.txt` -> `secret.txt` only during
+        // validation and then discards the normalized path, `repo.join("link_out/../secret.txt")`
+        // lets the OS follow `link_out` first and read `outside/secret.txt`!
+        let item = StatusItem::new(
+            '?',
+            StatusSection::Untracked,
+            "link_out/../secret.txt",
+            None,
+        );
+        let cancel = tigrs_core::CancellationToken::none();
+        let res = compute_status_item_diff_cancellable(&repo, &item, &cancel);
+        if let Ok(diff) = res {
+            let leaked = diff.files.iter().any(|f| {
+                f.hunks.iter().any(|h| {
+                    h.lines
+                        .iter()
+                        .any(|l| l.content.contains("TOP_SECRET_OUTSIDE_DATA"))
+                })
+            });
+            assert!(
+                !leaked,
+                "untracked item diff must never read outside worktree via symlink + .."
+            );
+            panic!("expected Security error for repo-supplied path containing `..`");
+        }
     }
 }

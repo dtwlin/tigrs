@@ -71,20 +71,85 @@ pub fn verify_relative_path(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+/// Strictly verifies a repository-supplied relative path, rejecting any `.` or `..`
+/// traversal components, empty paths, absolute paths, NUL bytes, pathspec magic,
+/// and `.git` metadata segments.
+///
+/// Use this for paths originating from Git output, index entries, or diff headers.
+/// For user-typed CLI paths that may legitimately contain `./` or cancelling `a/../b`,
+/// use [`verify_relative_path`].
+///
+/// # Errors
+///
+/// Returns [`TigError::Security`] if the path is empty or contains forbidden components.
+pub fn verify_strict_repo_relative_path(path: &str) -> Result<String> {
+    if path.contains('\0') {
+        return Err(TigError::Security(
+            "Path contains forbidden null byte".to_string(),
+        ));
+    }
+    if path.is_empty() {
+        return Err(TigError::Security(
+            "Empty repository-relative path is forbidden".to_string(),
+        ));
+    }
+    if path.starts_with(":(")
+        || path.starts_with(":/")
+        || path.starts_with(":!")
+        || path.starts_with(":^")
+    {
+        return Err(TigError::Security(format!(
+            "Git pathspec magic prefixes are forbidden in repository paths: '{path}'"
+        )));
+    }
+
+    let mut parts = Vec::new();
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(TigError::Security(format!(
+                    "Absolute paths are forbidden in repository queries: '{path}'"
+                )));
+            }
+            Component::CurDir | Component::ParentDir => {
+                return Err(TigError::Security(format!(
+                    "Relative dot components ('.' / '..') are forbidden in repository paths: '{path}'"
+                )));
+            }
+            Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                if s.eq_ignore_ascii_case(".git") {
+                    return Err(TigError::Security(format!(
+                        "Direct access to .git metadata directory is forbidden: '{path}'"
+                    )));
+                }
+                parts.push(s.into_owned());
+            }
+        }
+    }
+
+    if parts.is_empty() {
+        return Err(TigError::Security(format!(
+            "Empty repository-relative path is forbidden: '{path}'"
+        )));
+    }
+    Ok(parts.join("/"))
+}
+
 fn verify_within_worktree_and_not_git(
     candidate: &Path,
     canonical_root: &Path,
     dot_git: &Path,
     rel_path: &str,
 ) -> Result<()> {
-    if !candidate.starts_with(canonical_root) {
-        return Err(TigError::Security(format!(
+    let rel_from_root = candidate.strip_prefix(canonical_root).map_err(|_| {
+        TigError::Security(format!(
             "Symlink '{rel_path}' target escapes worktree (points outside worktree to '{}')",
             candidate.display()
-        )));
-    }
+        ))
+    })?;
     if candidate.starts_with(dot_git)
-        || candidate
+        || rel_from_root
             .components()
             .any(|c| c.as_os_str().to_string_lossy().eq_ignore_ascii_case(".git"))
     {
@@ -135,7 +200,7 @@ fn resolve_worktree_components(
                 enforce = false;
             }
             Component::Normal(part) => {
-                if part.to_string_lossy().eq_ignore_ascii_case(".git") {
+                if enforce && part.to_string_lossy().eq_ignore_ascii_case(".git") {
                     return Err(TigError::Security(format!(
                         "Symlink '{rel_path_display}' points into .git metadata directory"
                     )));
@@ -299,6 +364,79 @@ pub fn verify_relative_os_path(path: &std::ffi::OsStr) -> Result<PathBuf> {
     let mut out = PathBuf::new();
     for part in parts {
         out.push(part);
+    }
+    Ok(out)
+}
+
+/// Byte-accurate strict variant of [`verify_strict_repo_relative_path`] operating on
+/// [`std::ffi::OsStr`] (preserving non-UTF-8 Unix filenames while rejecting `.`, `..`,
+/// empty paths, absolute paths, NUL bytes, pathspec magic, and `.git`).
+///
+/// # Errors
+///
+/// Returns [`TigError::Security`] if the path is empty or contains forbidden components.
+pub fn verify_strict_repo_relative_os_path(path: &std::ffi::OsStr) -> Result<PathBuf> {
+    #[cfg(unix)]
+    let raw_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_bytes()
+    };
+    #[cfg(not(unix))]
+    let raw_bytes = path.to_string_lossy().into_owned().into_bytes();
+
+    if raw_bytes.contains(&0) {
+        return Err(TigError::Security(
+            "Path contains forbidden null byte".to_string(),
+        ));
+    }
+    if raw_bytes.is_empty() {
+        return Err(TigError::Security(
+            "Empty repository-relative path is forbidden".to_string(),
+        ));
+    }
+    if raw_bytes.starts_with(b":(")
+        || raw_bytes.starts_with(b":/")
+        || raw_bytes.starts_with(b":!")
+        || raw_bytes.starts_with(b":^")
+    {
+        return Err(TigError::Security(format!(
+            "Git pathspec magic prefixes are forbidden in repository paths: '{}'",
+            path.to_string_lossy()
+        )));
+    }
+
+    let mut out = PathBuf::new();
+    for comp in Path::new(path).components() {
+        match comp {
+            Component::Prefix(_) | Component::RootDir => {
+                return Err(TigError::Security(format!(
+                    "Absolute paths are forbidden in repository queries: '{}'",
+                    path.to_string_lossy()
+                )));
+            }
+            Component::CurDir | Component::ParentDir => {
+                return Err(TigError::Security(format!(
+                    "Relative dot components ('.' / '..') are forbidden in repository paths: '{}'",
+                    path.to_string_lossy()
+                )));
+            }
+            Component::Normal(part) => {
+                if part.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return Err(TigError::Security(format!(
+                        "Direct access to .git metadata directory is forbidden: '{}'",
+                        path.to_string_lossy()
+                    )));
+                }
+                out.push(part);
+            }
+        }
+    }
+
+    if out.as_os_str().is_empty() {
+        return Err(TigError::Security(format!(
+            "Empty repository-relative path is forbidden: '{}'",
+            path.to_string_lossy()
+        )));
     }
     Ok(out)
 }
@@ -1961,5 +2099,47 @@ mod tests {
             std::ffi::OsString::from("diff.subdir_diff.textconv"),
             std::ffi::OsString::new()
         )));
+    }
+
+    #[test]
+    fn test_worktree_under_dot_git_ancestor_directory_is_allowed() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().join(".git").join("my-repo");
+        std::fs::create_dir_all(repo_root.join(".git")).unwrap();
+        std::fs::write(repo_root.join("hello.txt"), "hello\n").unwrap();
+
+        // A repository living under an ancestor directory named `.git` must still
+        // allow normal files inside its worktree, while still blocking its own `.git`.
+        let resolved = verify_worktree_path_safety(&repo_root, "hello.txt")
+            .expect("normal file inside repo under .git ancestor must be allowed");
+        assert!(resolved.ends_with("hello.txt"));
+
+        assert!(
+            verify_worktree_path_safety(&repo_root, ".git/config").is_err(),
+            "repo-local .git metadata must still be rejected"
+        );
+    }
+
+    #[test]
+    fn test_strict_repo_relative_path_rejects_dot_and_dotdot() {
+        assert_eq!(
+            verify_strict_repo_relative_path("src/lib.rs").unwrap(),
+            "src/lib.rs"
+        );
+        assert!(verify_strict_repo_relative_path("").is_err());
+        assert!(verify_strict_repo_relative_path("./src/lib.rs").is_err());
+        assert!(verify_strict_repo_relative_path("src/../src/lib.rs").is_err());
+        assert!(verify_strict_repo_relative_path("link_out/../secret.txt").is_err());
+        assert!(verify_strict_repo_relative_path("/etc/passwd").is_err());
+        assert!(verify_strict_repo_relative_path(".git/config").is_err());
+        assert!(verify_strict_repo_relative_path(":(top)src/lib.rs").is_err());
+
+        assert_eq!(
+            verify_strict_repo_relative_os_path(std::ffi::OsStr::new("src/lib.rs")).unwrap(),
+            PathBuf::from("src/lib.rs")
+        );
+        assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("a/../b")).is_err());
+        assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("./a")).is_err());
+        assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("")).is_err());
     }
 }

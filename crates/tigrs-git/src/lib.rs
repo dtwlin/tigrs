@@ -41,6 +41,7 @@ pub use invalidation::{CacheInvalidator, PackFileStamp, RepoGeneration};
 pub use patch::{IndexAbbrev, format_patch};
 pub use path_security::{
     apply_untrusted_repo_env, discover_git_metadata_dirs, safe_git_command, verify_relative_path,
+    verify_strict_repo_relative_os_path, verify_strict_repo_relative_path,
     verify_worktree_path_safety,
 };
 pub use revwalk::{
