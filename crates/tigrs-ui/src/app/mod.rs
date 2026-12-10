@@ -47,7 +47,7 @@ pub const SPECULATIVE_PREFETCH_INTERVAL: Duration = Duration::from_millis(50);
 
 /// Sleep used when nothing is pending. Long enough to be effectively idle; any
 /// of the three sources wakes the loop immediately regardless.
-const IDLE_WAIT: Duration = Duration::from_secs(3600);
+const IDLE_WAIT: Duration = Duration::from_hours(1);
 
 pub mod actions;
 pub mod commands;

@@ -1575,7 +1575,7 @@ fn test_fully_armed_repository_sweep_files_backend() {
     let started = Instant::now();
     sweep_every_engine_surface(&repo, &markers, "files backend");
     assert!(
-        started.elapsed() < Duration::from_secs(120),
+        started.elapsed() < Duration::from_mins(2),
         "the sweep must not hang"
     );
 }
@@ -1594,7 +1594,7 @@ fn test_fully_armed_repository_sweep_reftable_backend() {
     let started = Instant::now();
     sweep_every_engine_surface(&repo, &markers, "reftable backend");
     assert!(
-        started.elapsed() < Duration::from_secs(120),
+        started.elapsed() < Duration::from_mins(2),
         "the sweep must not hang"
     );
 }
