@@ -13,7 +13,10 @@ use crate::prompt::PromptState;
 pub fn handle_options_action(app: &mut AppState, action: &Action) -> Option<Flow> {
     match action {
         Action::Options => {
-            app.prompt = Some(PromptState::new_option_menu_for_view(app.active_view()));
+            app.prompt = Some(PromptState::new_option_menu_for_view_with_config(
+                app.active_view(),
+                app.config_file_path.clone(),
+            ));
             Some(Flow::Continue)
         }
 

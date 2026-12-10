@@ -337,7 +337,7 @@ pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
         id: OptionId::CommitTitleGraph,
         canonical_name: "commit-title-graph",
         aliases: &["rev-graph"],
-        menu_hotkey: Some('g'),
+        menu_hotkey: Some('b'),
         menu_label: Some("revision graph"),
         category: OptionCategory::History,
         toml_section: "view",
@@ -417,7 +417,7 @@ pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
         id: OptionId::CommitOrder,
         canonical_name: "commit-order",
         aliases: &[],
-        menu_hotkey: Some('l'),
+        menu_hotkey: Some('I'),
         menu_label: Some("commit order"),
         category: OptionCategory::History,
         toml_section: "view",
@@ -744,7 +744,7 @@ pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
         id: OptionId::ColorMoved,
         canonical_name: "color-moved",
         aliases: &["color_moved", "moved-blocks"],
-        menu_hotkey: Some('M'),
+        menu_hotkey: Some('V'),
         menu_label: Some("color moved blocks"),
         category: OptionCategory::Diff,
         toml_section: "view",
@@ -792,7 +792,7 @@ pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
         id: OptionId::DiffCollapseGenerated,
         canonical_name: "diff-collapse-generated",
         aliases: &["diff_collapse_generated", "collapse-generated"],
-        menu_hotkey: Some('G'),
+        menu_hotkey: Some('E'),
         menu_label: Some("collapse generated files"),
         category: OptionCategory::Diff,
         toml_section: "view",
@@ -1017,8 +1017,14 @@ impl ViewOptions {
             MenuAction::Reset(id) => self.reset_by_id(id),
             MenuAction::ResetAll => {
                 let preserved_colors = self.colors.clone();
+                let preserved_author_colors = self.author_colors.clone();
+                let preserved_subject_rules = self.custom_subject_rules.clone();
+                let preserved_no_color = self.no_color;
                 *self = Self::default();
                 self.colors = preserved_colors;
+                self.author_colors = preserved_author_colors;
+                self.custom_subject_rules = preserved_subject_rules;
+                self.no_color = preserved_no_color;
                 (
                     "Reset all view options to built-in defaults".to_string(),
                     OptionEffect::RefreshSyntax,

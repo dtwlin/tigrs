@@ -153,6 +153,8 @@ pub struct OptionMenuState {
     pub filter_query: String,
     /// Whether keyboard input is currently typing into `filter_query` (`/`).
     pub filter_active: bool,
+    /// Active configuration file path (e.g. from `-c` / `--config`) used to prefill Save-As (`P`).
+    pub config_file_path: Option<std::path::PathBuf>,
 }
 
 impl Default for OptionMenuState {
@@ -172,12 +174,23 @@ impl OptionMenuState {
             minimal_save: true,
             filter_query: String::new(),
             filter_active: false,
+            config_file_path: None,
         }
     }
 
     /// Creates a context-aware option menu pre-selected on the category tab matching `view`.
     #[must_use]
     pub fn for_view(view: Option<crate::app::layout::ViewKind>) -> Self {
+        Self::for_view_with_config(view, None)
+    }
+
+    /// Creates a context-aware option menu pre-selected on the category tab matching `view`,
+    /// remembering `config_file_path` for the Save-As (`P`) prompt.
+    #[must_use]
+    pub fn for_view_with_config(
+        view: Option<crate::app::layout::ViewKind>,
+        config_file_path: Option<std::path::PathBuf>,
+    ) -> Self {
         use crate::app::layout::ViewKind;
         let category = match view {
             Some(ViewKind::Diff | ViewKind::Blob | ViewKind::Blame) => Some(OptionCategory::Diff),
@@ -199,9 +212,26 @@ impl OptionMenuState {
             minimal_save: true,
             filter_query: String::new(),
             filter_active: false,
+            config_file_path,
         };
         state.sync_selection_to_visible();
         state
+    }
+
+    /// Selects item `idx`, switching the active category tab (and clearing an excluding filter)
+    /// when necessary so the selected option remains visible.
+    pub fn select_by_index(&mut self, idx: usize) {
+        if idx >= TOGGLE_MENU_ITEMS.len() {
+            return;
+        }
+        let item_cat = Self::item_category(idx);
+        if self.category.is_some_and(|c| c != item_cat) {
+            self.category = Some(item_cat);
+        }
+        if !self.filter_query.is_empty() && !self.visible_indices().contains(&idx) {
+            self.filter_query.clear();
+        }
+        self.selected = idx;
     }
 
     /// Returns the category of a `ToggleMenuItem` at `idx`.
@@ -1012,5 +1042,28 @@ mod tests {
             joined.contains("TOML: [view].") && joined.contains("● 1 unsaved"),
             "Panel must show TOML key path and unsaved badge, got:\n{joined}"
         );
+    }
+
+    #[test]
+    fn test_option_menu_hotkeys_unique_and_disjoint_from_navigation() {
+        const RESERVED_NAV_KEYS: &[char] = &[
+            'q', 'o', 'k', 'j', ' ', 'l', ']', 'h', '[', 'g', 'G', '/', '1', '2', '3', '4', '5',
+            'r', 'R', 'M', 'p', 'P',
+        ];
+        let mut seen = std::collections::HashMap::<char, &'static str>::new();
+        for item in TOGGLE_MENU_ITEMS {
+            assert!(
+                !RESERVED_NAV_KEYS.contains(&item.hotkey),
+                "Option '{}' hotkey '{}' is shadowed by OptionMenu navigation key",
+                item.label,
+                item.hotkey
+            );
+            if let Some(prev) = seen.insert(item.hotkey, item.label) {
+                panic!(
+                    "Duplicate OptionMenu hotkey '{}' shared by '{}' and '{}'",
+                    item.hotkey, prev, item.label
+                );
+            }
+        }
     }
 }

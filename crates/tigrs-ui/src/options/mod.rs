@@ -145,7 +145,7 @@ impl Default for ViewOptions {
             author_format: AuthorFormat::Full,
             committer: false,
             line_graphics: LineGraphics::Utf8,
-            commit_title_graph: GraphDisplay::Auto,
+            commit_title_graph: GraphDisplay::V2,
             file_name: true,
             file_size: true,
             ignore_space: IgnoreSpace::No,
@@ -184,13 +184,13 @@ impl Default for ViewOptions {
             diff_collapse_generated: true,
             main_author_color: MainAuthorColor::Hash,
             main_spotlight: MainSpotlight::Author,
-            main_spotlight_dim_others: true,
-            main_dim_unreachable: true,
+            main_spotlight_dim_others: false,
+            main_dim_unreachable: false,
             main_push_status: true,
             main_date_heat: true,
             main_subject_rules: true,
             main_unique_prefix: true,
-            main_dim_merges: true,
+            main_dim_merges: false,
             author_colors: indexmap::IndexMap::new(),
             custom_subject_rules: Vec::new(),
             no_color: false,
@@ -1015,8 +1015,8 @@ mod tests {
         assert_eq!(TOGGLE_MENU_ITEMS.len(), 44);
         let hotkeys: Vec<char> = TOGGLE_MENU_ITEMS.iter().map(|it| it.hotkey).collect();
         for ch in [
-            '.', 'D', 'S', 'H', 'A', 'T', '~', 'g', '#', '*', 'W', 'w', 'l', 'F', 'C', 'u', 'X',
-            '%', '^', '$', 'd', '|', 'y', 's', 'c', 'm', 't', 'L', 'M', 'K', 'B', 'G', 'a', '&',
+            '.', 'D', 'S', 'H', 'A', 'T', '~', 'b', '#', '*', 'W', 'w', 'I', 'F', 'C', 'u', 'X',
+            '%', '^', '$', 'd', '|', 'y', 's', 'c', 'm', 't', 'L', 'V', 'K', 'B', 'E', 'a', '&',
             'U', '+', '=', '!', '_', '?', '@', ';', 'x', 'z',
         ] {
             assert!(hotkeys.contains(&ch), "missing menu hotkey {ch:?}");
@@ -1072,7 +1072,10 @@ mod tests {
         assert!(OptionMenuState::find_hotkey('H').is_some());
         assert!(OptionMenuState::find_hotkey('t').is_some());
         assert!(OptionMenuState::find_hotkey('L').is_some());
-        assert!(OptionMenuState::find_hotkey('M').is_some());
+        assert!(OptionMenuState::find_hotkey('V').is_some());
+        assert!(OptionMenuState::find_hotkey('b').is_some());
+        assert!(OptionMenuState::find_hotkey('I').is_some());
+        assert!(OptionMenuState::find_hotkey('E').is_some());
         assert_eq!(OptionMenuState::find_hotkey('Z'), None);
 
         // Render line
@@ -1117,11 +1120,7 @@ mod tests {
         assert_eq!(opts.toggle_line_graphics(), ":set line-graphics = utf-8");
 
         // 6. commit-title-graph
-        assert_eq!(opts.commit_title_graph, GraphDisplay::Auto);
-        assert_eq!(
-            opts.toggle_commit_title_graph(),
-            ":set commit-title-graph = v2"
-        );
+        assert_eq!(opts.commit_title_graph, GraphDisplay::V2);
         assert_eq!(
             opts.toggle_commit_title_graph(),
             ":set commit-title-graph = no"
@@ -1129,6 +1128,10 @@ mod tests {
         assert_eq!(
             opts.toggle_commit_title_graph(),
             ":set commit-title-graph = auto"
+        );
+        assert_eq!(
+            opts.toggle_commit_title_graph(),
+            ":set commit-title-graph = v2"
         );
 
         // 7. file-name
@@ -1501,5 +1504,54 @@ mod tests {
         reloaded_opts.apply_config(&reloaded_cfg);
         assert_eq!(reloaded_opts.ui_theme, UiThemeId::CatppuccinLatte);
         assert_eq!(reloaded_opts.syntax_theme, "Solarized (light)");
+    }
+
+    #[test]
+    fn test_view_options_default_matches_apply_config_default() {
+        let default_opts = ViewOptions::default();
+        let mut from_config = ViewOptions::default();
+        from_config.apply_config(&tigrs_core::Config::default());
+        assert_eq!(
+            default_opts, from_config,
+            "ViewOptions::default() must match ViewOptions::apply_config(&Config::default())"
+        );
+    }
+
+    #[test]
+    fn test_reset_all_preserves_author_colors_custom_subject_rules_and_no_color() {
+        let mut opts = ViewOptions::default();
+        opts.colors.insert(
+            "main.cursor".to_string(),
+            tigrs_core::ColorSpec::String("#ffffff".to_string()),
+        );
+        opts.author_colors
+            .insert("alice@example.com".to_string(), "cyan".to_string());
+        opts.custom_subject_rules.push(MainSubjectRuleConfig {
+            pattern: "^WIP".to_string(),
+            fg: "yellow".to_string(),
+            bold: true,
+            dim: false,
+            italic: false,
+            underline: false,
+        });
+        opts.no_color = true;
+        opts.line_number = true;
+
+        let (_msg, _eff) = opts.apply_menu_action(MenuAction::ResetAll);
+        assert!(!opts.line_number, "normal view option must reset");
+        assert!(opts.colors.contains_key("main.cursor"));
+        assert_eq!(
+            opts.author_colors
+                .get("alice@example.com")
+                .map(String::as_str),
+            Some("cyan"),
+            "ResetAll must preserve author_colors"
+        );
+        assert_eq!(
+            opts.custom_subject_rules.len(),
+            1,
+            "ResetAll must preserve custom_subject_rules"
+        );
+        assert!(opts.no_color, "ResetAll must preserve no_color");
     }
 }

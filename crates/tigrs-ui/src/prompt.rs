@@ -406,8 +406,21 @@ impl PromptState {
     /// Creates a context-aware interactive option menu prompt pre-selected on the category tab matching `view`.
     #[must_use]
     pub fn new_option_menu_for_view(view: Option<crate::app::layout::ViewKind>) -> Self {
+        Self::new_option_menu_for_view_with_config(view, None)
+    }
+
+    /// Creates a context-aware interactive option menu prompt pre-selected on the category tab matching `view`
+    /// and pre-configured with the active `config_file_path` for Save-As (`P`).
+    #[must_use]
+    pub fn new_option_menu_for_view_with_config(
+        view: Option<crate::app::layout::ViewKind>,
+        config_file_path: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
-            kind: PromptKind::OptionMenu(crate::options::OptionMenuState::for_view(view)),
+            kind: PromptKind::OptionMenu(crate::options::OptionMenuState::for_view_with_config(
+                view,
+                config_file_path,
+            )),
             buffer: String::new(),
             cursor: 0,
         }
@@ -541,7 +554,10 @@ impl PromptState {
                         path_buf.clear();
                     }
                     KeyCode::Char(c)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                            && !c.is_control() =>
                     {
                         path_buf.push(c);
                     }
@@ -586,7 +602,10 @@ impl PromptState {
                         menu.sync_selection_to_visible();
                     }
                     KeyCode::Char(c)
-                        if !key.modifiers.contains(KeyModifiers::CONTROL) && !c.is_control() =>
+                        if !key
+                            .modifiers
+                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                            && !c.is_control() =>
                     {
                         menu.filter_query.push(c);
                         menu.sync_selection_to_visible();
@@ -604,10 +623,7 @@ impl PromptState {
                 }
                 return PromptResult::Cancel;
             }
-            if key.code == KeyCode::Char('q')
-                || key.code == KeyCode::Char('o')
-                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-            {
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 return PromptResult::Cancel;
             }
             if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -623,6 +639,16 @@ impl PromptState {
             if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 menu.page_down(5);
                 return PromptResult::None;
+            }
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && matches!(key.code, KeyCode::Char(_))
+            {
+                return PromptResult::None;
+            }
+            if key.code == KeyCode::Char('q') || key.code == KeyCode::Char('o') {
+                return PromptResult::Cancel;
             }
             if key.code == KeyCode::Enter || key.code == KeyCode::Right {
                 if menu.visible_indices().is_empty() {
@@ -718,17 +744,21 @@ impl PromptState {
                         };
                     }
                     'P' => {
-                        let initial = tigrs_core::Config::default_config_path().map_or_else(
-                            || "~/.config/tigrs/config.toml".to_string(),
-                            |p| p.display().to_string(),
-                        );
+                        let initial = menu
+                            .config_file_path
+                            .clone()
+                            .or_else(tigrs_core::Config::default_config_path)
+                            .map_or_else(
+                                || "~/.config/tigrs/config.toml".to_string(),
+                                |p| p.display().to_string(),
+                            );
                         menu.save_as_input = Some(initial);
                         return PromptResult::None;
                     }
                     _ => {}
                 }
                 if let Some(idx) = crate::options::OptionMenuState::find_hotkey(c) {
-                    menu.selected = idx;
+                    menu.select_by_index(idx);
                     return PromptResult::OptionChanged(menu.current_item().action);
                 }
             }
@@ -822,7 +852,12 @@ impl PromptState {
                 }
             }
 
-            KeyCode::Char(c) => {
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
                 self.insert_char(c);
             }
 
@@ -1273,5 +1308,72 @@ mod tests {
         let (rendered, cursor_x) = prompt.render_line(20);
         assert_eq!(UnicodeWidthStr::width(rendered.as_str()), 20);
         assert_eq!(cursor_x, 10);
+    }
+
+    #[test]
+    fn test_prompt_ignores_unhandled_ctrl_and_alt_chars() {
+        let mut prompt = PromptState::new(PromptKind::Command);
+        let mut hist = HistoryManager::new(10);
+
+        prompt.handle_key(&ctrl_key('x'), &mut hist);
+        prompt.handle_key(
+            &KeyEvent::new(KeyCode::Char('f'), KeyModifiers::ALT),
+            &mut hist,
+        );
+        prompt.handle_key(
+            &KeyEvent::new(
+                KeyCode::Char('z'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            &mut hist,
+        );
+        assert!(
+            prompt.buffer.is_empty(),
+            "Ctrl+char and Alt+char must not leak into prompt buffer, got: {:?}",
+            prompt.buffer
+        );
+    }
+
+    #[test]
+    fn test_option_menu_cross_tab_hotkey_switches_tab() {
+        let mut prompt =
+            PromptState::new_option_menu_for_view(Some(crate::app::layout::ViewKind::Diff));
+        let mut hist = HistoryManager::new(10);
+
+        // Start on Diff tab; press 'D' (Date, which lives on History tab).
+        let res = prompt.handle_key(&key(KeyCode::Char('D')), &mut hist);
+        assert_eq!(
+            res,
+            PromptResult::OptionChanged(MenuAction::Toggle(crate::options::OptionId::Date))
+        );
+        if let PromptKind::OptionMenu(ref menu) = prompt.kind {
+            assert_eq!(menu.category, Some(crate::options::OptionCategory::History));
+            assert!(
+                menu.visible_indices().contains(&menu.selected),
+                "cross-tab hotkey must keep selected item visible in active tab"
+            );
+        } else {
+            panic!("expected OptionMenu");
+        }
+    }
+
+    #[test]
+    fn test_option_menu_save_as_uses_active_config_file_path() {
+        let custom_path = std::path::PathBuf::from("/tmp/custom-tigrs-config.toml");
+        let mut prompt = PromptState::new_option_menu_for_view_with_config(
+            Some(crate::app::layout::ViewKind::Main),
+            Some(custom_path),
+        );
+        let mut hist = HistoryManager::new(10);
+
+        let _ = prompt.handle_key(&key(KeyCode::Char('P')), &mut hist);
+        if let PromptKind::OptionMenu(ref menu) = prompt.kind {
+            assert_eq!(
+                menu.save_as_input.as_deref(),
+                Some("/tmp/custom-tigrs-config.toml")
+            );
+        } else {
+            panic!("expected OptionMenu");
+        }
     }
 }
