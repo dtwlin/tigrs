@@ -958,7 +958,16 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         if lacks_nl && let Some(last) = hunk_lines.last_mut() {
             last.no_newline_at_eof = true;
         }
-        crate::patch::record_hunk_file_mode(raw_path, 0, 0, 1, count_u32, None, Some(mode));
+        #[cfg(unix)]
+        let clean_raw_path = {
+            use std::os::unix::ffi::OsStrExt;
+            clean_path.as_os_str().as_bytes()
+        };
+        #[cfg(not(unix))]
+        let clean_raw_path_owned = clean_path.to_string_lossy().into_owned();
+        #[cfg(not(unix))]
+        let clean_raw_path = clean_raw_path_owned.as_bytes();
+        crate::patch::record_hunk_file_mode(clean_raw_path, 0, 0, 1, count_u32, None, Some(mode));
 
         vec![DiffHunk {
             old_start: 0,
@@ -2307,10 +2316,16 @@ new file mode 100644
             let mut saw_cancelled = false;
             for delay_ms in [1u64, 2, 5, 10, 20, 40, 0] {
                 let (src, token) = tigrs_core::CancellationToken::new();
+                let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let barrier_bg = std::sync::Arc::clone(&barrier);
                 let handle = std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    barrier_bg.wait();
+                    if delay_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    }
                     src.cancel();
                 });
+                barrier.wait();
                 let res = compute_status_item_diff_cancellable(path, &item, &token);
                 let _ = handle.join();
                 match res {

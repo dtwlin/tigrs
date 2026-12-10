@@ -61,8 +61,14 @@ pub struct GitEngine {
     invalidator: crate::invalidation::CacheInvalidator,
     graph_table: Arc<RwLock<Option<crate::graph_table::GraphOidTable>>>,
     cache: Arc<crate::cache::GitLruCache>,
-    /// Shared pool of warmed worker `gix::Repository` handles recycled across background tasks (`T0-1`).
-    worker_repo_pool: Arc<parking_lot::Mutex<Vec<gix::Repository>>>,
+    /// Shared pool of warmed worker `gix::Repository` handles tagged with `pool_epoch`,
+    /// recycled across background tasks (`T0-1`).
+    worker_repo_pool: Arc<parking_lot::Mutex<Vec<(u64, gix::Repository)>>>,
+    /// Monotonic epoch bumped whenever `worker_repo_pool` is invalidated (`purge_worktree_caches`
+    /// or `set_memory_profile`), preventing pre-reload clones from recycling stale handles on `Drop`.
+    pool_epoch: Arc<std::sync::atomic::AtomicU64>,
+    /// Epoch of `self.repo`'s underlying `gix::Repository` handle.
+    repo_pool_epoch: u64,
     /// Active memory-for-speed profile (`Greedy` by default).
     memory_profile: Arc<parking_lot::Mutex<tigrs_core::MemoryProfile>>,
     /// Whether this `GitEngine` instance is a cloned worker handle that should be recycled on `Drop`.
@@ -73,9 +79,21 @@ pub struct GitEngine {
 
 impl Clone for GitEngine {
     fn clone(&self) -> Self {
+        let current_epoch = self.pool_epoch.load(std::sync::atomic::Ordering::Acquire);
         let profile = *self.memory_profile.lock();
-        let repo = if let Some(warm_repo) = self.worker_repo_pool.lock().pop() {
-            warm_repo
+        let warm = {
+            let mut pool = self.worker_repo_pool.lock();
+            let mut found = None;
+            while let Some((entry_epoch, candidate)) = pool.pop() {
+                if entry_epoch == current_epoch {
+                    found = Some(candidate);
+                    break;
+                }
+            }
+            found
+        };
+        let (repo, repo_pool_epoch) = if let Some(warm_repo) = warm {
+            (warm_repo, current_epoch)
         } else {
             let mut fresh = (*self.repo).clone();
             configure_repo_caches(
@@ -83,7 +101,7 @@ impl Clone for GitEngine {
                 profile.worker_object_cache_bytes(),
                 profile.worker_delta_pack_cache_bytes(),
             );
-            fresh
+            (fresh, self.repo_pool_epoch)
         };
         Self {
             repo: PooledRepo(Some(repo)),
@@ -93,6 +111,8 @@ impl Clone for GitEngine {
             graph_table: Arc::clone(&self.graph_table),
             cache: Arc::clone(&self.cache),
             worker_repo_pool: Arc::clone(&self.worker_repo_pool),
+            pool_epoch: Arc::clone(&self.pool_epoch),
+            repo_pool_epoch,
             memory_profile: Arc::clone(&self.memory_profile),
             is_pooled_clone: true,
             read_only: Arc::clone(&self.read_only),
@@ -103,11 +123,14 @@ impl Clone for GitEngine {
 impl Drop for GitEngine {
     fn drop(&mut self) {
         if self.is_pooled_clone
+            && self.repo_pool_epoch == self.pool_epoch.load(std::sync::atomic::Ordering::Acquire)
             && let Some(repo) = self.repo.0.take()
         {
             let mut pool = self.worker_repo_pool.lock();
-            if pool.len() < MAX_POOLED_WORKER_REPOS {
-                pool.push(repo);
+            if self.repo_pool_epoch == self.pool_epoch.load(std::sync::atomic::Ordering::Acquire)
+                && pool.len() < MAX_POOLED_WORKER_REPOS
+            {
+                pool.push((self.repo_pool_epoch, repo));
             }
         }
     }
@@ -160,6 +183,8 @@ impl GitEngine {
             worker_repo_pool: Arc::new(parking_lot::Mutex::new(Vec::with_capacity(
                 MAX_POOLED_WORKER_REPOS,
             ))),
+            pool_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            repo_pool_epoch: 0,
             memory_profile: Arc::new(parking_lot::Mutex::new(profile)),
             is_pooled_clone: false,
             read_only: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -192,6 +217,11 @@ impl GitEngine {
     pub fn set_memory_profile(&mut self, profile: tigrs_core::MemoryProfile) {
         *self.memory_profile.lock() = profile;
         self.cache.reconfigure(profile);
+        let epoch = self
+            .pool_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.repo_pool_epoch = epoch;
         self.worker_repo_pool.lock().clear();
         configure_repo_caches(
             &mut self.repo,
@@ -443,6 +473,16 @@ impl GitEngine {
         (inspected_any && total_commits > 0).then_some(total_commits)
     }
 
+    /// Peels an annotated tag (or chain of tags) to its target commit `ObjectId`,
+    /// returning `id` unchanged if it is already a commit or cannot be peeled to one.
+    fn peel_to_commit_id(&self, id: ObjectId) -> ObjectId {
+        self.repo
+            .find_object(id)
+            .ok()
+            .and_then(|obj| obj.peel_to_kind(gix::object::Kind::Commit).ok())
+            .map_or(id, |obj| obj.id)
+    }
+
     /// Parses revision, range, exclusion and path arguments into a [`crate::RevwalkSpec`].
     pub fn parse_rev_args(&self, raw_args: &[String]) -> Result<crate::RevwalkSpec> {
         let mut included = Vec::new();
@@ -474,8 +514,8 @@ impl GitEngine {
             if let Some((left, right)) = arg.split_once("...") {
                 let left_rev = if left.is_empty() { "HEAD" } else { left };
                 let right_rev = if right.is_empty() { "HEAD" } else { right };
-                let left_id = self.resolve_revision(left_rev)?;
-                let right_id = self.resolve_revision(right_rev)?;
+                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?);
+                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?);
                 included.push(left_id);
                 included.push(right_id);
                 if left_id == right_id {
@@ -492,8 +532,8 @@ impl GitEngine {
             if let Some((left, right)) = arg.split_once("..") {
                 let left_rev = if left.is_empty() { "HEAD" } else { left };
                 let right_rev = if right.is_empty() { "HEAD" } else { right };
-                let left_id = self.resolve_revision(left_rev)?;
-                let right_id = self.resolve_revision(right_rev)?;
+                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?);
+                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?);
                 push_unique(&mut excluded, left_id);
                 included.push(right_id);
                 continue;
@@ -501,7 +541,7 @@ impl GitEngine {
 
             // Exclusion ^ref
             if let Some(rev) = arg.strip_prefix('^') {
-                let id = self.resolve_revision(rev)?;
+                let id = self.peel_to_commit_id(self.resolve_revision(rev)?);
                 push_unique(&mut excluded, id);
                 continue;
             }
@@ -509,7 +549,7 @@ impl GitEngine {
             // Revision resolution or bare path check
             match self.resolve_revision(arg) {
                 Ok(id) => {
-                    included.push(id);
+                    included.push(self.peel_to_commit_id(id));
                 }
                 Err(rev_err) => {
                     if dashdash_idx.is_none() && self.work_dir().join(arg).exists() {
@@ -782,8 +822,10 @@ impl GitEngine {
             }
         }
 
-        // Tier 2: reftable repos or fallback via `git log -g`. Fetch up to 201 entries
-        // so even entry #199 can derive its genuine `old_id` from entry #200.
+        // Tier 2: reftable repos or fallback via `git log -g`. Git's format placeholders do not
+        // expose a native previous-OID field or raw reflog Unix epoch without parsing `%(gd:unix)`,
+        // so we fetch up to 201 contiguous entries (deriving `old_id` from entry `idx + 1`, with
+        // null OID at the base) and fall back to the commit timestamp `%ct`.
         let output = crate::path_security::safe_git_command(self.work_dir())
             .args([
                 "log",
@@ -1254,7 +1296,6 @@ impl GitEngine {
     /// Purges in-process repository caches including content-addressed LRUs and increments the generation counter.
     pub fn purge_caches(&mut self) -> Result<u64> {
         self.cache.clear();
-        self.worker_repo_pool.lock().clear();
         self.purge_worktree_caches()
     }
 
@@ -1275,6 +1316,16 @@ impl GitEngine {
             profile.object_cache_bytes(),
             profile.delta_pack_cache_bytes(),
         );
+        // Unconditionally invalidate pooled worker repos whenever `self.repo` is reloaded so
+        // recycled handles never carry stale refs, config, index, or shallow-boundary state, and
+        // in-flight pre-reload clones cannot re-enter the pool on `Drop`.
+        let epoch = self
+            .pool_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            + 1;
+        self.repo_pool_epoch = epoch;
+        self.worker_repo_pool.lock().clear();
+
         let pack_dir = self.info.common_dir.join("objects").join("pack");
         if !self
             .invalidator
@@ -1282,7 +1333,6 @@ impl GitEngine {
             .unwrap_or(false)
         {
             let _ = self.invalidator.record_pack_stamps(&pack_dir);
-            self.worker_repo_pool.lock().clear();
             *self.graph_table.write() = None;
         }
 
@@ -1319,6 +1369,24 @@ impl GitEngine {
     pub fn shrink_object_cache(&mut self, limit_bytes: usize) {
         self.repo.object_cache_size(limit_bytes);
     }
+}
+
+/// Reads up to `buf.len()` bytes at `offset`, retrying on `EINTR` and continuing across short reads.
+fn read_at_prefix(file: &std::fs::File, buf: &mut [u8], mut offset: u64) -> Option<usize> {
+    use std::os::unix::fs::FileExt as _;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.read_at(&mut buf[filled..], offset) {
+            Ok(0) => break,
+            Ok(n) => {
+                filled += n;
+                offset = offset.checked_add(n as u64)?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return None,
+        }
+    }
+    Some(filled)
 }
 
 /// Estimates the commit count in a single `pack-*.idx` file using `.rev` (if present) or sorted `.idx` offset sampling.
@@ -1401,7 +1469,7 @@ fn estimate_single_pack_commits(idx_path: &Path, hash_len: u64) -> Option<usize>
     let is_commit_at_pack_ofs = |mut pack_ofs: u64| -> Option<bool> {
         for _ in 0..64 {
             let mut buf = [0u8; 48];
-            let n_read = pack_file.read_at(&mut buf, pack_ofs).ok()?;
+            let n_read = read_at_prefix(&pack_file, &mut buf, pack_ofs)?;
             let slice = buf.get(..n_read)?;
             if slice.is_empty() {
                 return None;
@@ -2814,6 +2882,20 @@ mod tests {
         for ref_format in ["files", "reftable"] {
             let dir = tempfile::tempdir().unwrap();
             let path = dir.path();
+            if ref_format == "reftable" {
+                let init = Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(["init", "--ref-format=reftable", "-b", "main"])
+                    .current_dir(path)
+                    .output()
+                    .expect("run git init");
+                if !init.status.success() {
+                    eprintln!("git does not support --ref-format=reftable, skipping");
+                    continue;
+                }
+            }
             let git = |args: &[&str]| -> String {
                 let out = Command::new("git")
                     .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -2831,7 +2913,9 @@ mod tests {
                 String::from_utf8_lossy(&out.stdout).trim().to_string()
             };
 
-            git(&["init", &format!("--ref-format={ref_format}"), "-b", "main"]);
+            if ref_format == "files" {
+                git(&["init", "-b", "main"]);
+            }
             git(&["config", "user.name", "Alice Developer"]);
             git(&["config", "user.email", "alice@example.com"]);
             git(&["commit", "--allow-empty", "-m", "c1"]);
@@ -2883,7 +2967,7 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).trim().to_string()
         };
 
-        git(&["init", "--ref-format=files", "-b", "main"]);
+        git(&["init", "-b", "main"]);
         git(&["config", "user.name", "Alice Developer"]);
         git(&["config", "user.email", "alice@example.com"]);
 
@@ -2941,6 +3025,122 @@ mod tests {
         assert_eq!(
             est, 12,
             "pack commit estimator must follow OBJ_REF_DELTA (type 7) chains to count all 12 commits"
+        );
+    }
+
+    #[test]
+    fn test_worker_repo_pool_purged_and_rejects_pre_reload_clone_drop() {
+        let dir = create_test_repo();
+        let mut engine = GitEngine::open(Some(dir.path())).expect("open repo");
+
+        // Warm one handle into the pool, and keep another clone alive across reload.
+        let pre_reload_in_flight = engine.clone();
+        {
+            let short_lived = engine.clone();
+            assert_eq!(short_lived.repo_pool_epoch, 0);
+        }
+        assert_eq!(engine.worker_repo_pool.lock().len(), 1);
+
+        // Purging worktree caches must clear the pool even without packfile changes
+        // and advance the pool epoch so pre-reload clones cannot re-enter on Drop.
+        engine.purge_worktree_caches().expect("purge worktree");
+        assert!(
+            engine.worker_repo_pool.lock().is_empty(),
+            "purge_worktree_caches must unconditionally clear worker_repo_pool"
+        );
+        assert_eq!(engine.repo_pool_epoch, 1);
+
+        // Dropping the pre-reload in-flight worker must NOT poison the pool.
+        drop(pre_reload_in_flight);
+        assert!(
+            engine.worker_repo_pool.lock().is_empty(),
+            "dropping a pre-reload clone must not recycle stale handle into worker_repo_pool"
+        );
+
+        // Post-reload clones do recycle at the new epoch.
+        {
+            let fresh_worker = engine.clone();
+            assert_eq!(fresh_worker.repo_pool_epoch, 1);
+        }
+        let pool = engine.worker_repo_pool.lock();
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].0, 1);
+    }
+
+    #[test]
+    fn test_symmetric_difference_peels_annotated_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+        git(&["commit", "--allow-empty", "-m", "shared base"]);
+        let base_oid = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        git(&["checkout", "-b", "side_a"]);
+        git(&["commit", "--allow-empty", "-m", "commit A"]);
+        let a_oid = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        git(&["tag", "-a", "v1.0", "-m", "Annotated tag v1.0"]);
+
+        git(&["checkout", "main"]);
+        git(&["checkout", "-b", "side_b"]);
+        git(&["commit", "--allow-empty", "-m", "commit B"]);
+        let b_oid = ObjectId::from_hex(git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        git(&["tag", "-a", "v2.0", "-m", "Annotated tag v2.0"]);
+
+        let engine = GitEngine::open(Some(path)).expect("open repo");
+
+        // 1. Two diverging annotated tags must peel to commits so merge-base is excluded.
+        let spec = engine
+            .parse_rev_args(&["v1.0...v2.0".to_string()])
+            .expect("parse tag symmetric diff");
+        assert!(
+            spec.excluded.contains(&base_oid),
+            "v1.0...v2.0 must peel annotated tags and exclude merge base {base_oid}; excluded={:?}",
+            spec.excluded
+        );
+        let walked: Vec<ObjectId> = engine
+            .stream_commits_spec(spec, Some(64), CancellationToken::none())
+            .expect("walk tag symmetric diff")
+            .flat_map(|batch| batch.expect("batch"))
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(walked.len(), 2, "expected only A and B, got {walked:?}");
+        assert!(walked.contains(&a_oid));
+        assert!(walked.contains(&b_oid));
+        assert!(!walked.contains(&base_oid));
+
+        // 2. Annotated tag pointing to HEAD (`v2.0...HEAD`) must compare equal after peeling and yield 0 commits.
+        let same_spec = engine
+            .parse_rev_args(&["v2.0...HEAD".to_string()])
+            .expect("parse v2.0...HEAD");
+        assert!(same_spec.excluded.contains(&b_oid));
+        let walked_same: Vec<ObjectId> = engine
+            .stream_commits_spec(same_spec, Some(64), CancellationToken::none())
+            .expect("walk v2.0...HEAD")
+            .flat_map(|batch| batch.expect("batch"))
+            .map(|c| c.id)
+            .collect();
+        assert!(
+            walked_same.is_empty(),
+            "v2.0...HEAD pointing to the same commit must yield 0 commits, got {walked_same:?}"
         );
     }
 }

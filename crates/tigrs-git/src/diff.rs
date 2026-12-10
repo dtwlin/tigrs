@@ -854,6 +854,9 @@ pub fn compute_commit_diff_cancellable(
                 func_context: None,
                 lines: sub_lines,
             });
+        } else if old_id.is_some() && old_id == new_id && !is_type_change {
+            // Pure mode change (e.g. chmod +x) or 100% rename/copy: blob contents are identical,
+            // so skip size probing/inflation and never emit a false "Binary files ... differ".
         } else if blob_header_exceeds_limit(repo, old_id, MAX_DIFF_BLOB_BYTES)
             || blob_header_exceeds_limit(repo, new_id, MAX_DIFF_BLOB_BYTES)
         {
@@ -1834,10 +1837,10 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         assert_eq!(full.stats.insertions, 1_200);
         assert!(!full.files[0].hunks.is_empty());
 
-        // Sweep cancellation delays across the diff duration; no cancelled attempt
-        // may ever return `Ok` with 0 hunks or poison the diff cache.
+        // Sweep cancellation delays across the diff duration (including immediate step=0);
+        // no cancelled attempt may ever return `Ok` with 0 hunks or poison the diff cache.
         let mut saw_cancelled = false;
-        for step in 1..=20u32 {
+        for step in 0..=20u32 {
             let engine = crate::GitEngine::open(Some(repo_path)).unwrap();
             let (cancel_src, token) = tigrs_core::CancellationToken::new();
             let delay = full_dur * step / 25;
@@ -2124,5 +2127,164 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
             "oversized blob header must mark file binary before inflating payload"
         );
         assert!(diff.files[0].hunks.is_empty());
+    }
+
+    #[test]
+    fn test_diff_pure_mode_change_and_rename_on_oversized_blob_not_binary() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let mktree = |entry: &str| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(["mktree", "--missing"])
+                .current_dir(path)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .and_then(|mut child| {
+                    use std::io::Write as _;
+                    writeln!(child.stdin.as_mut().unwrap(), "{entry}")?;
+                    child.wait_with_output()
+                })
+                .expect("mktree");
+            assert!(
+                out.status.success(),
+                "mktree failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+
+        let huge_hex = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let obj_dir = path.join(".git/objects").join(&huge_hex[..2]);
+        fs::create_dir_all(&obj_dir).unwrap();
+        let raw_header = format!("blob {}\0x", MAX_DIFF_BLOB_BYTES + 10_000_000);
+        fs::write(
+            obj_dir.join(&huge_hex[2..]),
+            zlib_stored(raw_header.as_bytes()),
+        )
+        .unwrap();
+
+        let t1 = mktree(&format!("100644 blob {huge_hex}\thuge.bin"));
+        let c1 = git(&["commit-tree", &t1, "-m", "initial huge"]);
+
+        // 1. Pure chmod +x on the oversized blob (same OID, same file type).
+        let t2 = mktree(&format!("100755 blob {huge_hex}\thuge.bin"));
+        let c2 = git(&["commit-tree", &t2, "-p", &c1, "-m", "chmod +x huge"]);
+        let c2_oid = gix::ObjectId::from_hex(c2.as_bytes()).unwrap();
+
+        // 2. 100% rename of the oversized blob (same OID, same file type).
+        let t3 = mktree(&format!("100755 blob {huge_hex}\thuge_renamed.bin"));
+        let c3 = git(&["commit-tree", &t3, "-p", &c2, "-m", "rename huge"]);
+        let c3_oid = gix::ObjectId::from_hex(c3.as_bytes()).unwrap();
+
+        let (repo, _) = crate::discovery::discover_repository(Some(path)).unwrap();
+
+        let chmod_diff = compute_commit_diff(&repo, c2_oid).expect("chmod diff");
+        assert_eq!(chmod_diff.files.len(), 1);
+        assert!(!chmod_diff.files[0].is_binary);
+        assert_eq!(chmod_diff.files[0].old_mode, Some(0o100_644));
+        assert_eq!(chmod_diff.files[0].new_mode, Some(0o100_755));
+        assert!(chmod_diff.files[0].hunks.is_empty());
+        let chmod_patch = crate::patch::format_patch(&chmod_diff, crate::patch::IndexAbbrev::Full);
+        assert!(
+            !chmod_patch.contains("Binary files"),
+            "pure mode change must not emit Binary files differ:\n{chmod_patch}"
+        );
+
+        let rename_diff = compute_commit_diff(&repo, c3_oid).expect("rename diff");
+        assert_eq!(rename_diff.files.len(), 1);
+        assert!(!rename_diff.files[0].is_binary);
+        assert!(rename_diff.files[0].hunks.is_empty());
+        let rename_patch =
+            crate::patch::format_patch(&rename_diff, crate::patch::IndexAbbrev::Full);
+        assert!(
+            !rename_patch.contains("Binary files"),
+            "100% rename must not emit Binary files differ:\n{rename_patch}"
+        );
+    }
+
+    #[test]
+    fn test_hunk_collector_aborts_deterministically_on_cancellation() {
+        let old_lines: Vec<&[u8]> = vec![b"line1", b"line2", b"line3", b"line4"];
+        let new_lines: Vec<&[u8]> = vec![b"line1", b"line2_mod", b"line3", b"line4_mod"];
+        let (cancel_src, token) = tigrs_core::CancellationToken::new();
+
+        let mut collector = HunkCollector {
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            old_lines,
+            new_lines,
+            old_total_lines: 4,
+            new_total_lines: 4,
+            old_no_newline: false,
+            new_no_newline: false,
+            matcher: Rc::new(FuncMatcher::default_matcher()),
+            last_func_scan: None,
+            cancel: &token,
+        };
+
+        let h1 = HunkHeader {
+            before_hunk_start: 1,
+            before_hunk_len: 2,
+            after_hunk_start: 1,
+            after_hunk_len: 2,
+        };
+        let lines1: &[(GixDiffLineKind, &[u8])] = &[
+            (GixDiffLineKind::Context, b"line1\n"),
+            (GixDiffLineKind::Remove, b"line2\n"),
+            (GixDiffLineKind::Add, b"line2_mod\n"),
+        ];
+        collector
+            .consume_hunk(h1, lines1)
+            .expect("first hunk before cancel succeeds");
+        assert_eq!(collector.hunks.len(), 1);
+
+        // Cancel deterministically before the second hunk is consumed.
+        cancel_src.cancel();
+        let h2 = HunkHeader {
+            before_hunk_start: 3,
+            before_hunk_len: 2,
+            after_hunk_start: 3,
+            after_hunk_len: 2,
+        };
+        let lines2: &[(GixDiffLineKind, &[u8])] = &[
+            (GixDiffLineKind::Context, b"line3\n"),
+            (GixDiffLineKind::Remove, b"line4\n"),
+            (GixDiffLineKind::Add, b"line4_mod\n"),
+        ];
+        let err = collector
+            .consume_hunk(h2, lines2)
+            .expect_err("second hunk after cancel must fail with Interrupted");
+        assert_eq!(err.kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(
+            collector.hunks.len(),
+            1,
+            "cancelled consume_hunk must not append partial hunks"
+        );
     }
 }

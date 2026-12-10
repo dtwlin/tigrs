@@ -71,6 +71,18 @@ pub fn verify_relative_path(path: &str) -> Result<String> {
     Ok(parts.join("/"))
 }
 
+#[inline]
+fn is_path_sep_byte(b: u8) -> bool {
+    #[cfg(unix)]
+    {
+        b == b'/'
+    }
+    #[cfg(not(unix))]
+    {
+        b == b'/' || b == b'\\'
+    }
+}
+
 /// Strictly verifies a repository-supplied relative path, rejecting any `.` or `..`
 /// traversal components, empty paths, absolute paths, NUL bytes, pathspec magic,
 /// and `.git` metadata segments.
@@ -100,6 +112,17 @@ pub fn verify_strict_repo_relative_path(path: &str) -> Result<String> {
     {
         return Err(TigError::Security(format!(
             "Git pathspec magic prefixes are forbidden in repository paths: '{path}'"
+        )));
+    }
+    // `std::path::Path::components()` silently drops interior `.` segments (e.g. `a/./b` -> `a/b`),
+    // so inspect raw separator-delimited segments first.
+    if path
+        .as_bytes()
+        .split(|&b| is_path_sep_byte(b))
+        .any(|seg| seg == b"." || seg == b"..")
+    {
+        return Err(TigError::Security(format!(
+            "Relative dot components ('.' / '..') are forbidden in repository paths: '{path}'"
         )));
     }
 
@@ -329,6 +352,17 @@ pub fn verify_relative_os_path(path: &std::ffi::OsStr) -> Result<PathBuf> {
             path.to_string_lossy()
         )));
     }
+    // `std::path::Path::components()` silently drops interior `.` segments (e.g. `a/./b` -> `a/b`),
+    // so inspect raw separator-delimited segments first.
+    if raw_bytes
+        .split(|&b| is_path_sep_byte(b))
+        .any(|seg| seg == b"." || seg == b"..")
+    {
+        return Err(TigError::Security(format!(
+            "Relative dot components ('.' / '..') are forbidden in repository paths: '{}'",
+            path.to_string_lossy()
+        )));
+    }
 
     let p = Path::new(path);
     let mut parts: Vec<&std::ffi::OsStr> = Vec::new();
@@ -401,6 +435,17 @@ pub fn verify_strict_repo_relative_os_path(path: &std::ffi::OsStr) -> Result<Pat
     {
         return Err(TigError::Security(format!(
             "Git pathspec magic prefixes are forbidden in repository paths: '{}'",
+            path.to_string_lossy()
+        )));
+    }
+    // `std::path::Path::components()` silently drops interior `.` segments (e.g. `a/./b` -> `a/b`),
+    // so inspect raw separator-delimited segments first.
+    if raw_bytes
+        .split(|&b| is_path_sep_byte(b))
+        .any(|seg| seg == b"." || seg == b"..")
+    {
+        return Err(TigError::Security(format!(
+            "Relative dot components ('.' / '..') are forbidden in repository paths: '{}'",
             path.to_string_lossy()
         )));
     }
@@ -2128,6 +2173,8 @@ mod tests {
         );
         assert!(verify_strict_repo_relative_path("").is_err());
         assert!(verify_strict_repo_relative_path("./src/lib.rs").is_err());
+        assert!(verify_strict_repo_relative_path("a/./b").is_err());
+        assert!(verify_strict_repo_relative_path("a/.").is_err());
         assert!(verify_strict_repo_relative_path("src/../src/lib.rs").is_err());
         assert!(verify_strict_repo_relative_path("link_out/../secret.txt").is_err());
         assert!(verify_strict_repo_relative_path("/etc/passwd").is_err());
@@ -2140,6 +2187,8 @@ mod tests {
         );
         assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("a/../b")).is_err());
         assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("./a")).is_err());
+        assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("a/./b")).is_err());
+        assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("a/.")).is_err());
         assert!(verify_strict_repo_relative_os_path(std::ffi::OsStr::new("")).is_err());
     }
 }

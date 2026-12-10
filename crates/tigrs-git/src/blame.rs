@@ -159,6 +159,23 @@ pub fn compute_blame_gix_cancellable(
     path: &str,
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<BlameResult> {
+    let odb = CancellableOdb {
+        inner: &repo.objects,
+        cancel,
+    };
+    compute_blame_gix_with_odb(repo, odb, commit_oid, path, cancel)
+}
+
+fn compute_blame_gix_with_odb<O>(
+    repo: &gix::Repository,
+    odb: O,
+    commit_oid: ObjectId,
+    path: &str,
+    cancel: &tigrs_core::CancellationToken,
+) -> Result<BlameResult>
+where
+    O: gix::objs::Find + gix::objs::FindHeader,
+{
     cancel.check_cancelled()?;
     let clean_path = crate::path_security::verify_relative_path(path)?;
     let bpath = clean_path.as_bytes().as_bstr();
@@ -180,10 +197,6 @@ pub fn compute_blame_gix_cancellable(
         debug_track_path: false,
     };
 
-    let odb = CancellableOdb {
-        inner: &repo.objects,
-        cancel,
-    };
     let outcome = match gix::blame::file(
         odb,
         gix::blame::Start::Commit(commit_oid),
@@ -1107,6 +1120,42 @@ filename current_file.txt\n\
 
     #[test]
     fn test_tier1_blame_propagates_cancellation_mid_walk() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingCancellingOdb<'a, O> {
+            inner: &'a O,
+            calls: &'a AtomicUsize,
+            cancel_on_call: Option<(usize, &'a tigrs_core::cancel::CancellationSource)>,
+        }
+
+        impl<O: gix::objs::Find> gix::objs::Find for CountingCancellingOdb<'_, O> {
+            fn try_find<'a>(
+                &self,
+                id: &gix::hash::oid,
+                buffer: &'a mut Vec<u8>,
+            ) -> gix::Result<Option<gix::objs::Data<'a>>> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some((threshold, src)) = self.cancel_on_call
+                    && n >= threshold
+                {
+                    src.cancel();
+                }
+                self.inner.try_find(id, buffer)
+            }
+        }
+
+        impl<O: gix::objs::FindHeader> gix::objs::FindHeader for CountingCancellingOdb<'_, O> {
+            fn try_header(&self, id: &gix::hash::oid) -> gix::Result<Option<gix::objs::Header>> {
+                let n = self.calls.fetch_add(1, Ordering::AcqRel) + 1;
+                if let Some((threshold, src)) = self.cancel_on_call
+                    && n >= threshold
+                {
+                    src.cancel();
+                }
+                self.inner.try_header(id)
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path();
         let run = |args: &[&str]| {
@@ -1125,11 +1174,11 @@ filename current_file.txt\n\
         run(&["config", "user.email", "alice@example.com"]);
         run(&["config", "user.name", "Alice Developer"]);
 
-        // Build 400 commits modifying one line each via `git fast-import` so Tier-1 blame
-        // walks a long history and takes measurable time (>30ms).
-        let mut import_stream = String::with_capacity(512 * 1024);
-        let mut lines: Vec<String> = (0..400).map(|i| format!("initial line {i}\n")).collect();
-        for commit_idx in 0..400usize {
+        // Build 60 commits modifying one line each via `git fast-import` so a full blame
+        // requires many ODB lookups and cancelling at lookup 5 deterministically aborts mid-walk.
+        let mut import_stream = String::with_capacity(64 * 1024);
+        let mut lines: Vec<String> = (0..60).map(|i| format!("initial line {i}\n")).collect();
+        for commit_idx in 0..60usize {
             use std::fmt::Write as _;
             lines[commit_idx] = format!("modified in commit {commit_idx}\n");
             let body: String = lines.concat();
@@ -1174,29 +1223,59 @@ filename current_file.txt\n\
         let repo = gix::open(path).unwrap();
         let head = repo.head_id().unwrap().detach();
 
-        let t0 = std::time::Instant::now();
-        let full = compute_blame_gix(&repo, head, "history.txt").expect("full tier-1 blame");
-        let full_dur = t0.elapsed();
-        assert_eq!(full.lines.len(), 400);
+        // Measure total ODB lookups for an uncancelled blame walk.
+        let full_calls = AtomicUsize::new(0);
+        let none_token = tigrs_core::CancellationToken::none();
+        let full_counting = CountingCancellingOdb {
+            inner: &repo.objects,
+            calls: &full_calls,
+            cancel_on_call: None,
+        };
+        let full = compute_blame_gix_with_odb(
+            &repo,
+            CancellableOdb {
+                inner: &full_counting,
+                cancel: &none_token,
+            },
+            head,
+            "history.txt",
+            &none_token,
+        )
+        .expect("full tier-1 blame");
+        assert_eq!(full.lines.len(), 60);
+        let total_full_calls = full_calls.load(Ordering::Acquire);
+        assert!(
+            total_full_calls > 50,
+            "expected >50 ODB lookups for 60-commit blame, got {total_full_calls}"
+        );
 
+        // Now trigger cancellation deterministically on the 5th ODB lookup and verify
+        // `CancellableOdb` stops further lookups immediately and returns `TigError::Cancelled`.
+        let cancel_calls = AtomicUsize::new(0);
         let (src, token) = tigrs_core::CancellationToken::new();
-        let trigger = full_dur / 8;
-        let canceller = std::thread::spawn(move || {
-            std::thread::sleep(trigger);
-            src.cancel();
-        });
-        let t1 = std::time::Instant::now();
-        let res = compute_blame_gix_cancellable(&repo, head, "history.txt", &token);
-        let cancel_dur = t1.elapsed();
-        let _ = canceller.join();
-
+        let cancelling_odb = CountingCancellingOdb {
+            inner: &repo.objects,
+            calls: &cancel_calls,
+            cancel_on_call: Some((5, &src)),
+        };
+        let res = compute_blame_gix_with_odb(
+            &repo,
+            CancellableOdb {
+                inner: &cancelling_odb,
+                cancel: &token,
+            },
+            head,
+            "history.txt",
+            &token,
+        );
+        let observed_calls = cancel_calls.load(Ordering::Acquire);
         assert!(
             matches!(res, Err(TigError::Cancelled)),
-            "cancelled Tier-1 blame must return TigError::Cancelled"
+            "cancelled Tier-1 blame must return TigError::Cancelled, got {res:?}"
         );
-        assert!(
-            cancel_dur < full_dur * 2 / 3,
-            "Tier-1 blame must abort mid-walk on cancellation (cancel_dur={cancel_dur:?}, full_dur={full_dur:?})"
+        assert_eq!(
+            observed_calls, 5,
+            "CancellableOdb must stop delegating to inner ODB immediately once cancelled (full={total_full_calls})"
         );
     }
 }
