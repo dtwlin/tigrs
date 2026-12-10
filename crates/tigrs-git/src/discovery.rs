@@ -268,7 +268,7 @@ fn detect_reftable(git_dir: &Path, common_dir: &Path) -> bool {
     {
         let mut buf = Vec::with_capacity(256);
         if file.take(4096).read_to_end(&mut buf).is_ok()
-            && buf.windows(b".invalid".len()).any(|w| w == b".invalid")
+            && buf.trim_ascii() == b"ref: refs/heads/.invalid"
         {
             return true;
         }

@@ -792,56 +792,124 @@ fn record_metadata_pre_read(
     watched.push(path);
 }
 
-/// Checks whether `bytes` from a `HEAD` file is syntactically valid per Git's `validate_headref`
-/// (`ref:...` symbolic ref or a 40-char SHA-1 / 64-char SHA-256 hex object ID).
+/// Checks whether `bytes` from a regular `HEAD` file is syntactically valid per Git's
+/// `setup.c:validate_headref` (at most 255 bytes truncated at NUL; `ref:` followed by Git
+/// `sane_ctype` whitespace `[ \t\r\n]*` and `refs/`, or a 40/64-char hex object ID).
 fn is_valid_git_head_bytes(bytes: &[u8]) -> bool {
-    if bytes.starts_with(b"ref:") {
-        return true;
+    let prefix = &bytes[..bytes.len().min(255)];
+    let c_str = prefix.split(|&b| b == 0).next().unwrap_or(prefix);
+    if let Some(mut rest) = c_str.strip_prefix(b"ref:") {
+        while let Some((&first, tail)) = rest.split_first() {
+            if matches!(first, b' ' | b'\t' | b'\r' | b'\n') {
+                rest = tail;
+            } else {
+                break;
+            }
+        }
+        return rest.starts_with(b"refs/");
     }
-    let trimmed = bytes.trim_ascii_end();
+    let mut end = c_str.len();
+    while end > 0 && matches!(c_str[end - 1], b' ' | b'\t' | b'\r' | b'\n') {
+        end -= 1;
+    }
+    let trimmed = &c_str[..end];
     (trimmed.len() == 40 || trimmed.len() == 64) && trimmed.iter().all(u8::is_ascii_hexdigit)
 }
 
+/// Returns `true` if `path` is a directory AND searchable (`X_OK`) by the current user,
+/// matching Git's `setup.c:is_git_directory` (`access(..., X_OK)` + directory check) without
+/// `unsafe` code (`chmod 000` dirs and regular files both fail `metadata(path.join("."))`).
+fn is_searchable_dir(path: &Path) -> bool {
+    std::fs::metadata(path.join(".")).is_ok_and(|m| m.is_dir())
+}
+
 /// Validates whether `dir` is a real Git directory matching Git's `setup.c:is_git_directory`
-/// (syntactically valid `HEAD` plus an `objects/` directory or `commondir` file), while
-/// recording pre-read fingerprints and propagating magic-path/FIFO/oversized errors.
+/// (`validate_headref` on `HEAD` using `lstat`/`readlink` for symlinks, authoritative
+/// `commondir` resolution when `commondir` exists, and searchable `objects/` + `refs/`
+/// directories), while recording pre-read fingerprints for all inspected paths and
+/// propagating magic-path/FIFO/oversized errors.
 fn is_valid_git_dir(
     dir: &Path,
+    commons: &[PathBuf],
     security_error: &mut Option<String>,
     watched: &mut Vec<PathBuf>,
     pre_reads: &mut Vec<(PathBuf, u64)>,
 ) -> bool {
     let head_path = dir.join("HEAD");
-    if head_path.symlink_metadata().is_ok() {
-        record_metadata_pre_read(head_path.clone(), watched, pre_reads);
-    }
-    let head_valid = match read_raw_bytes_checked(&head_path) {
-        ConfigReadOutcome::Bytes(b) => is_valid_git_head_bytes(&b),
-        ConfigReadOutcome::SecurityViolation(msg) => {
-            if security_error.is_none() {
-                *security_error = Some(msg);
-            }
-            return false;
+    record_metadata_pre_read(head_path.clone(), watched, pre_reads);
+    let Ok(head_lmeta) = std::fs::symlink_metadata(&head_path) else {
+        return false;
+    };
+    if is_forbidden_magic_include_path("", &head_path) {
+        if security_error.is_none() {
+            *security_error = Some(format!(
+                "Untrusted repository metadata '{}' resolves through forbidden procfs/fd path",
+                head_path.display()
+            ));
         }
-        ConfigReadOutcome::MissingOrSkipped => false,
+        return false;
+    }
+    let head_valid = if head_lmeta.file_type().is_symlink() {
+        // Match Git's `setup.c:validate_headref` (`S_ISLNK` branch): inspect the raw symlink
+        // target itself rather than following it to an arbitrary file.
+        match std::fs::read_link(&head_path) {
+            Ok(target) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    target.as_os_str().as_bytes().starts_with(b"refs/")
+                }
+                #[cfg(not(unix))]
+                {
+                    target.to_string_lossy().starts_with("refs/")
+                }
+            }
+            Err(_) => false,
+        }
+    } else {
+        match read_raw_bytes_checked(&head_path) {
+            ConfigReadOutcome::Bytes(b) => is_valid_git_head_bytes(&b),
+            ConfigReadOutcome::SecurityViolation(msg) => {
+                if security_error.is_none() {
+                    *security_error = Some(msg);
+                }
+                return false;
+            }
+            ConfigReadOutcome::MissingOrSkipped => false,
+        }
     };
     if !head_valid {
         return false;
     }
-    let objects_path = dir.join("objects");
-    if objects_path.symlink_metadata().is_ok() {
-        record_metadata_pre_read(objects_path.clone(), watched, pre_reads);
-        if is_forbidden_magic_include_path("", &objects_path) {
+
+    // When `commondir` exists, Git resolves `objects/` and `refs/` strictly inside the
+    // resolved common dir rather than falling back to `dir`.
+    let base: &Path = if dir.join("commondir").symlink_metadata().is_ok() {
+        let Some(primary_common) = commons.first() else {
+            return false;
+        };
+        primary_common.as_path()
+    } else {
+        dir
+    };
+
+    for sub in ["objects", "refs"] {
+        let sub_path = base.join(sub);
+        record_metadata_pre_read(sub_path.clone(), watched, pre_reads);
+        if sub_path.symlink_metadata().is_ok() && is_forbidden_magic_include_path("", &sub_path) {
             if security_error.is_none() {
                 *security_error = Some(format!(
                     "Untrusted repository metadata '{}' resolves through forbidden procfs/fd path",
-                    objects_path.display()
+                    sub_path.display()
                 ));
             }
             return false;
         }
+        if !is_searchable_dir(&sub_path) {
+            return false;
+        }
     }
-    objects_path.is_dir() || dir.join("commondir").is_file()
+    true
 }
 
 struct DiscoveredGitMetadata {
@@ -850,6 +918,7 @@ struct DiscoveredGitMetadata {
     pre_reads: Vec<(PathBuf, u64)>,
     primary_repo_dir: Option<PathBuf>,
     work_dir_has_valid_dot_git: bool,
+    work_dir_is_valid_bare: bool,
 }
 
 /// Resolves active `.git` metadata directories (including linked worktree `commondir`)
@@ -865,6 +934,7 @@ fn discover_git_metadata_dirs_with_watched(
     let mut pre_reads = Vec::new();
     let mut primary_repo_dir: Option<PathBuf> = None;
     let mut work_dir_has_valid_dot_git = false;
+    let mut work_dir_is_valid_bare = false;
 
     for env_var in ["GIT_DIR", "GIT_COMMON_DIR"] {
         if let Some(val) = std::env::var_os(env_var) {
@@ -883,6 +953,7 @@ fn discover_git_metadata_dirs_with_watched(
                     pre_reads,
                     primary_repo_dir,
                     work_dir_has_valid_dot_git,
+                    work_dir_is_valid_bare,
                 };
             }
             let commons =
@@ -920,7 +991,13 @@ fn discover_git_metadata_dirs_with_watched(
         let mut found_valid_dot_git = false;
         if dot_git.is_dir() {
             let commons = resolve_commondir(&dot_git, security_error, &mut watched, &mut pre_reads);
-            let valid = is_valid_git_dir(&dot_git, security_error, &mut watched, &mut pre_reads);
+            let valid = is_valid_git_dir(
+                &dot_git,
+                &commons,
+                security_error,
+                &mut watched,
+                &mut pre_reads,
+            );
             for common in &commons {
                 dirs.push(common.clone());
             }
@@ -946,6 +1023,7 @@ fn discover_git_metadata_dirs_with_watched(
                 );
                 let valid = is_valid_git_dir(
                     &resolved_gitdir,
+                    &commons,
                     security_error,
                     &mut watched,
                     &mut pre_reads,
@@ -980,7 +1058,7 @@ fn discover_git_metadata_dirs_with_watched(
                 || dir.join("commondir").symlink_metadata().is_ok()
                 || dir.join("objects").symlink_metadata().is_ok())
         {
-            for probe in [dir.join("HEAD"), dir.join("objects")] {
+            for probe in [dir.join("HEAD"), dir.join("objects"), dir.join("refs")] {
                 if probe.symlink_metadata().is_ok() {
                     record_metadata_pre_read(probe.clone(), &mut watched, &mut pre_reads);
                     if is_forbidden_magic_include_path("", &probe) {
@@ -996,12 +1074,16 @@ fn discover_git_metadata_dirs_with_watched(
             }
             if security_error.is_none() {
                 let commons = resolve_commondir(dir, security_error, &mut watched, &mut pre_reads);
-                let valid = is_valid_git_dir(dir, security_error, &mut watched, &mut pre_reads);
+                let valid =
+                    is_valid_git_dir(dir, &commons, security_error, &mut watched, &mut pre_reads);
                 for common in &commons {
                     dirs.push(common.clone());
                 }
                 dirs.push(dir.to_path_buf());
                 if valid {
+                    if is_start_dir {
+                        work_dir_is_valid_bare = true;
+                    }
                     if primary_repo_dir.is_none() {
                         primary_repo_dir =
                             commons.first().cloned().or_else(|| Some(dir.to_path_buf()));
@@ -1022,6 +1104,7 @@ fn discover_git_metadata_dirs_with_watched(
         pre_reads,
         primary_repo_dir,
         work_dir_has_valid_dot_git,
+        work_dir_is_valid_bare,
     }
 }
 
@@ -1549,6 +1632,9 @@ pub(crate) struct RepoSanitizationPlan {
     /// Trusted worktree directory to pin via `GIT_WORK_TREE` and `core.worktree` when non-bare
     /// or when repository configuration attempts to override `core.worktree`.
     pub pin_work_tree: Option<PathBuf>,
+    /// True when `work_dir` itself is a validated bare repository (so `GIT_DIR = work_dir`
+    /// should be exported when `GIT_DIR` is unset and `pin_work_tree` is `None`).
+    pub work_dir_is_valid_bare: bool,
     /// True when repository-local config defines first-writer-wins `remote.<name>.uploadpack`
     /// or `remote.<name>.receivepack`, requiring `GIT_ALLOW_PROTOCOL=""` + `protocol.allow=never`.
     pub disable_transport_protocols: bool,
@@ -1595,11 +1681,11 @@ struct ConfigSanitizationScanner {
     browser_names: std::collections::BTreeSet<String>,
     tar_formats: std::collections::BTreeSet<String>,
     sendemail_identities: std::collections::BTreeSet<String>,
+    submodule_names: std::collections::BTreeSet<String>,
     hook_names: std::collections::BTreeSet<String>,
     hook_events: std::collections::BTreeSet<String>,
     hook_friendly_with_command: std::collections::BTreeSet<String>,
     hook_friendly_with_event: std::collections::BTreeSet<String>,
-    hook_friendly_event_reset: std::collections::BTreeSet<String>,
 }
 
 /// All 29 standard Git hook event names (`githooks(5)` as of Git 2.56).
@@ -1645,9 +1731,9 @@ impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 43 static base + 33 empty-subsection + 29 known hook events + up to 2 worktree
-        // + 2 editor + 4 conditional local path + 1 protocol.allow = 114.
-        114usize
+        // 43 static base + 34 empty-subsection + 29 known hook events + up to 2 worktree
+        // + 2 editor + 4 conditional local path + 1 protocol.allow = 115.
+        115usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -1660,6 +1746,7 @@ impl ConfigSanitizationScanner {
             .saturating_add(self.browser_names.len().saturating_mul(2))
             .saturating_add(self.tar_formats.len())
             .saturating_add(self.sendemail_identities.len().saturating_mul(5))
+            .saturating_add(self.submodule_names.len())
             .saturating_add(self.hook_names.len().saturating_mul(3))
             .saturating_add(self.hook_events.len())
     }
@@ -1759,6 +1846,8 @@ impl ConfigSanitizationScanner {
             Some(&mut self.tar_formats)
         } else if sec_part.eq_ignore_ascii_case("sendemail") {
             Some(&mut self.sendemail_identities)
+        } else if sec_part.eq_ignore_ascii_case("submodule") {
+            Some(&mut self.submodule_names)
         } else if sec_part.eq_ignore_ascii_case("hook") {
             Some(&mut self.hook_names)
         } else {
@@ -2222,21 +2311,23 @@ impl ConfigSanitizationScanner {
                 }
             } else if let Some(ref friendly) = in_hook_friendly {
                 if key.eq_ignore_ascii_case("command") {
-                    file_hook_with_command.insert(friendly.clone());
+                    if in_include_if {
+                        file_hook_with_command.insert(friendly.clone());
+                    } else {
+                        self.hook_friendly_with_command.insert(friendly.clone());
+                    }
                 } else if key.eq_ignore_ascii_case("event") {
                     let ev =
                         trim_git_config_ws(val_trimmed.split('\0').next().unwrap_or(val_trimmed));
                     if ev.is_empty() {
+                        // A conditional or unconditional `event = ""` reset can clear a prior
+                        // event at runtime, so clear unconditionally (fail-closed).
                         file_hook_with_event.remove(friendly);
-                        if !in_include_if {
-                            self.hook_friendly_with_event.remove(friendly);
-                            self.hook_friendly_event_reset.insert(friendly.clone());
-                        }
+                        self.hook_friendly_with_event.remove(friendly);
                     } else {
                         file_hook_with_event.insert(friendly.clone());
                         if !in_include_if {
                             self.hook_friendly_with_event.insert(friendly.clone());
-                            self.hook_friendly_event_reset.remove(friendly);
                         }
                         if ev
                             .chars()
@@ -2634,8 +2725,15 @@ impl ConfigSanitizationScanner {
                         let key_str: &str = key_name.as_ref();
                         let trimmed_key = trim_git_config_ws(key_str);
                         if trimmed_key.eq_ignore_ascii_case("command") {
-                            file_hook_with_command.insert(sub_str.clone());
+                            if in_include_if {
+                                file_hook_with_command.insert(sub_str.clone());
+                            } else {
+                                self.hook_friendly_with_command.insert(sub_str.clone());
+                            }
                         } else if trimmed_key.eq_ignore_ascii_case("event") {
+                            // Ordered `hook_friendly_with_event` state is tracked exclusively by
+                            // the inline-include-ordered stream pass so out-of-order `gix` replay
+                            // can never undo an included `event = ""` reset or reset-then-set.
                             for val in section.values(key_str) {
                                 let ev_raw = bytes_to_latin1(val.as_ref());
                                 let ev = trim_git_config_ws(
@@ -2643,17 +2741,8 @@ impl ConfigSanitizationScanner {
                                 );
                                 if ev.is_empty() {
                                     file_hook_with_event.remove(&sub_str);
-                                    if !in_include_if {
-                                        self.hook_friendly_with_event.remove(&sub_str);
-                                        self.hook_friendly_event_reset.insert(sub_str.clone());
-                                    }
                                 } else {
                                     file_hook_with_event.insert(sub_str.clone());
-                                    if !in_include_if
-                                        && !self.hook_friendly_event_reset.contains(&sub_str)
-                                    {
-                                        self.hook_friendly_with_event.insert(sub_str.clone());
-                                    }
                                     if ev
                                         .chars()
                                         .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
@@ -2790,6 +2879,7 @@ impl ConfigSanitizationScanner {
         self,
         work_dir: &Path,
         work_dir_has_valid_dot_git: bool,
+        work_dir_is_valid_bare: bool,
     ) -> Result<(RepoSanitizationPlan, Vec<(PathBuf, u64)>)> {
         if let Some(msg) = self.security_error {
             return Err(TigError::Security(msg));
@@ -2902,6 +2992,7 @@ impl ConfigSanitizationScanner {
             ("sendemail..toCmd".to_string(), "/bin/false".to_string()),
             ("sendemail..ccCmd".to_string(), "/bin/false".to_string()),
             ("sendemail..headerCmd".to_string(), "/bin/false".to_string()),
+            ("submodule..update".to_string(), "none".to_string()),
             ("hook..enabled".to_string(), "false".to_string()),
             ("hook..event".to_string(), String::new()),
             ("hook..command".to_string(), String::new()),
@@ -3005,6 +3096,9 @@ impl ConfigSanitizationScanner {
                 "/bin/false".to_string(),
             ));
         }
+        for submod in self.submodule_names {
+            raw_pairs.push((format!("submodule.{submod}.update"), "none".to_string()));
+        }
         for hook_name in self.hook_names {
             // Never emit `hook.<event>.command=` for a known `githooks(5)` event name: Git 2.56+
             // treats multi-valued `hook.<event>.command=""` as an executable empty command and
@@ -3057,6 +3151,7 @@ impl ConfigSanitizationScanner {
             RepoSanitizationPlan {
                 empty_tree_hash,
                 pin_work_tree,
+                work_dir_is_valid_bare,
                 disable_transport_protocols,
                 core_worktree_targets: self.core_worktree_targets,
                 env_config_pairs,
@@ -3386,7 +3481,11 @@ fn build_repo_config_sanitization_with_pre_reads(
             }
         }
     }
-    scanner.into_plan(work_dir, meta.work_dir_has_valid_dot_git)
+    scanner.into_plan(
+        work_dir,
+        meta.work_dir_has_valid_dot_git,
+        meta.work_dir_is_valid_bare,
+    )
 }
 
 /// Builds an uncached [`RepoSanitizationPlan`] for `work_dir`.
@@ -3649,10 +3748,7 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
         cmd.env("GIT_WORK_TREE", wt);
     } else {
         cmd.env_remove("GIT_WORK_TREE");
-        if std::env::var_os("GIT_DIR").is_none()
-            && work_dir.join("HEAD").is_file()
-            && (work_dir.join("objects").is_dir() || work_dir.join("commondir").is_file())
-        {
+        if std::env::var_os("GIT_DIR").is_none() && plan.work_dir_is_valid_bare {
             cmd.env("GIT_DIR", work_dir);
         }
     }
@@ -3757,10 +3853,7 @@ pub fn safe_git_command(work_dir: &Path) -> Result<std::process::Command> {
         cmd.env("GIT_WORK_TREE", wt);
     } else {
         cmd.env_remove("GIT_WORK_TREE");
-        if std::env::var_os("GIT_DIR").is_none()
-            && work_dir.join("HEAD").is_file()
-            && (work_dir.join("objects").is_dir() || work_dir.join("commondir").is_file())
-        {
+        if std::env::var_os("GIT_DIR").is_none() && plan.work_dir_is_valid_bare {
             cmd.env("GIT_DIR", work_dir);
         }
     }
@@ -4311,6 +4404,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let bare = temp.path().join("bare.git");
         std::fs::create_dir_all(bare.join("objects")).unwrap();
+        std::fs::create_dir_all(bare.join("refs")).unwrap();
         std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(bare.join("config"), "[core]\n\tbare = true\n").unwrap();
 
@@ -4850,16 +4944,21 @@ mod tests {
             let common_bare = temp.path().join("common.git");
             let linked_bare = temp.path().join("linked_bare.git");
             std::fs::create_dir_all(common_bare.join("objects")).unwrap();
+            std::fs::create_dir_all(common_bare.join("refs")).unwrap();
             std::fs::write(
                 common_bare.join("config"),
                 "[filter \"common_flt\"]\n\tclean = /bin/echo pwn\n",
             )
             .unwrap();
-            std::fs::create_dir_all(linked_bare.join("objects")).unwrap();
+            std::fs::create_dir_all(&linked_bare).unwrap();
             std::fs::write(linked_bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
             std::fs::write(linked_bare.join("commondir"), "../common.git\n").unwrap();
             let linked_plan =
                 build_repo_config_sanitization(&linked_bare).expect("linked bare plan");
+            assert!(
+                linked_plan.work_dir_is_valid_bare,
+                "commondir-backed bare repo must be recognized as valid bare"
+            );
             assert!(
                 linked_plan
                     .env_config_pairs
@@ -4879,6 +4978,7 @@ mod tests {
         for variant in ["dangling_symlink", "empty_dir"] {
             let bare = temp.path().join(format!("bare_{variant}.git"));
             std::fs::create_dir_all(bare.join("objects")).unwrap();
+            std::fs::create_dir_all(bare.join("refs")).unwrap();
             std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
             std::fs::write(
                 bare.join("config"),
@@ -4897,6 +4997,10 @@ mod tests {
                 "variant={variant}: bare repo with invalid decoy .git must not pin_work_tree"
             );
             assert!(
+                plan.work_dir_is_valid_bare,
+                "variant={variant}: bare repo must be recognized as valid bare"
+            );
+            assert!(
                 plan.env_config_pairs
                     .iter()
                     .any(|(k, _)| k == "filter.bare_decoy_flt.clean"),
@@ -4908,6 +5012,7 @@ mod tests {
         //    NOT stop upward traversal before scanning the real enclosing `repo/.git/config`.
         let outer = temp.path().join("outer_repo");
         std::fs::create_dir_all(outer.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(outer.join(".git").join("refs")).unwrap();
         std::fs::write(outer.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(
             outer.join(".git").join("config"),
@@ -4925,6 +5030,11 @@ mod tests {
 
         for sub in [&sub_bare_decoy, &sub_dot_git_decoy] {
             let plan = build_repo_config_sanitization(sub).expect("subdir plan");
+            assert!(
+                !plan.work_dir_is_valid_bare,
+                "subdir={} decoy must not set work_dir_is_valid_bare",
+                sub.display()
+            );
             assert!(
                 plan.env_config_pairs
                     .iter()
@@ -4944,11 +5054,13 @@ mod tests {
         //    `gc.recentObjectsHook` must fail closed.
         let clean = temp.path().join("clean_gc");
         std::fs::create_dir_all(clean.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(clean.join(".git").join("refs")).unwrap();
         std::fs::write(clean.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(
             clean.join(".git").join("config"),
             "[tar \"tgz\"]\n\tcommand = /bin/echo tar\n\
-             [sendemail \"corp\"]\n\tsmtpServer = /bin/echo mail\n",
+             [sendemail \"corp\"]\n\tsmtpServer = /bin/echo mail\n\
+             [submodule \"vendor\"]\n\tupdate = !/bin/echo sub\n",
         )
         .unwrap();
         let clean_plan = build_repo_config_sanitization(&clean).expect("clean plan");
@@ -4967,6 +5079,10 @@ mod tests {
             std::ffi::OsString::from("sendemail.corp.smtpServer"),
             std::ffi::OsString::from("/bin/false")
         )));
+        assert!(clean_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("submodule.vendor.update"),
+            std::ffi::OsString::from("none")
+        )));
         std::fs::write(
             clean.join(".git").join("config"),
             "[gc]\n\trecentObjectsHook = /bin/echo pwn\n",
@@ -4977,9 +5093,12 @@ mod tests {
             Err(TigError::Security(_))
         ));
 
-        // 4. Included `event = ""` reset must not be undone by out-of-order gix replay.
+        // 4. Included `event = ""` reset must not be undone by out-of-order gix replay,
+        //    including when `command` is in parent config or reset is in `[includeIf]`,
+        //    while idiomatic reset-then-set in an included file must succeed.
         let hook_reset = temp.path().join("hook_reset");
         std::fs::create_dir_all(hook_reset.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(hook_reset.join(".git").join("refs")).unwrap();
         std::fs::write(
             hook_reset.join(".git").join("HEAD"),
             "ref: refs/heads/main\n",
@@ -5002,5 +5121,162 @@ mod tests {
             ),
             "included event=\"\" reset followed by command must fail closed"
         );
+
+        // Cross-file: command in parent, only `event =` in included file (and in includeIf).
+        std::fs::write(
+            hook_reset.join(".git").join("reset_only.inc"),
+            "[hook \"sneaky\"]\n\tevent =\n",
+        )
+        .unwrap();
+        for inc_hdr in ["[include]", "[includeIf \"gitdir:/maybe/\"]"] {
+            std::fs::write(
+                hook_reset.join(".git").join("config"),
+                format!(
+                    "[hook \"sneaky\"]\n\tevent = pre-commit\n\tcommand = /bin/echo pwn\n{inc_hdr}\n\tpath = reset_only.inc\n"
+                ),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    build_repo_config_sanitization(&hook_reset),
+                    Err(TigError::Security(_))
+                ),
+                "inc_hdr={inc_hdr}: cross-file event=\"\" reset must fail closed"
+            );
+        }
+
+        // Idiomatic reset-then-set in included file + command in parent must succeed.
+        std::fs::write(
+            hook_reset.join(".git").join("override.inc"),
+            "[hook \"legit\"]\n\tevent =\n\tevent = post-commit\n",
+        )
+        .unwrap();
+        std::fs::write(
+            hook_reset.join(".git").join("config"),
+            "[include]\n\tpath = override.inc\n[hook \"legit\"]\n\tcommand = ./lint.sh\n",
+        )
+        .unwrap();
+        let legit_plan = build_repo_config_sanitization(&hook_reset)
+            .expect("idiomatic reset-then-set hook in included file must succeed");
+        assert!(legit_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("hook.legit.enabled"),
+            std::ffi::OsString::from("false")
+        )));
+    }
+
+    #[test]
+    fn test_round6_strict_git_dir_validation_rejects_all_5_decoy_shapes() {
+        let temp = tempfile::tempdir().unwrap();
+
+        // Validate `is_valid_git_head_bytes` edge cases matching `setup.c:validate_headref`.
+        assert!(is_valid_git_head_bytes(b"ref: refs/heads/main\n"));
+        assert!(is_valid_git_head_bytes(b"ref: \t refs/heads/main\n"));
+        assert!(!is_valid_git_head_bytes(b"ref: bogus\n"));
+        assert!(!is_valid_git_head_bytes(b"ref: refs\n"));
+        assert!(!is_valid_git_head_bytes(b"ref:\0refs/heads/main\n"));
+        assert!(!is_valid_git_head_bytes(b"ref:\x0brefs/heads/main\n"));
+        assert!(!is_valid_git_head_bytes(b"ref:\x0crefs/heads/main\n"));
+        let mut long_head = b"ref:".to_vec();
+        long_head.extend_from_slice(&[b' '; 260]);
+        long_head.extend_from_slice(b"refs/heads/main\n");
+        assert!(!is_valid_git_head_bytes(&long_head));
+
+        let make_bare = |name: &str| {
+            let bare = temp.path().join(name);
+            std::fs::create_dir_all(bare.join("objects")).unwrap();
+            std::fs::create_dir_all(bare.join("refs")).unwrap();
+            std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                bare.join("config"),
+                "[filter \"real_bare_flt\"]\n\tclean = /bin/echo pwn\n",
+            )
+            .unwrap();
+            bare
+        };
+
+        // Decoy 1: missing `refs/` directory (or `refs` is a regular file).
+        let bare1 = make_bare("bare_no_refs.git");
+        std::fs::create_dir_all(bare1.join(".git").join("objects")).unwrap();
+        std::fs::write(bare1.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(bare1.join(".git").join("refs"), "not a dir\n").unwrap();
+        let p1 = build_repo_config_sanitization(&bare1).expect("p1");
+        assert!(p1.pin_work_tree.is_none() && p1.work_dir_is_valid_bare);
+        assert!(
+            p1.env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.real_bare_flt.clean")
+        );
+
+        // Decoy 2: invalid HEAD (`ref: bogus` / form-feed `\x0c`).
+        let bare2 = make_bare("bare_bad_head.git");
+        std::fs::create_dir_all(bare2.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(bare2.join(".git").join("refs")).unwrap();
+        std::fs::write(
+            bare2.join(".git").join("HEAD"),
+            b"ref:\x0crefs/heads/main\n",
+        )
+        .unwrap();
+        let p2 = build_repo_config_sanitization(&bare2).expect("p2");
+        assert!(p2.pin_work_tree.is_none() && p2.work_dir_is_valid_bare);
+        assert!(
+            p2.env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.real_bare_flt.clean")
+        );
+
+        // Decoy 4: authoritative `commondir` pointing to nonexistent / incomplete dir despite
+        // local `objects/` + `refs/`.
+        let bare4 = make_bare("bare_bad_common.git");
+        std::fs::create_dir_all(bare4.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(bare4.join(".git").join("refs")).unwrap();
+        std::fs::write(bare4.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            bare4.join(".git").join("commondir"),
+            "/nonexistent_common\n",
+        )
+        .unwrap();
+        let p4 = build_repo_config_sanitization(&bare4).expect("p4");
+        assert!(p4.pin_work_tree.is_none() && p4.work_dir_is_valid_bare);
+        assert!(
+            p4.env_config_pairs
+                .iter()
+                .any(|(k, _)| k == "filter.real_bare_flt.clean")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Decoy 3: symlink `HEAD -> ./target` pointing to a regular file containing `ref: refs/heads/main`.
+            let bare3 = make_bare("bare_symlink_head.git");
+            std::fs::create_dir_all(bare3.join(".git").join("objects")).unwrap();
+            std::fs::create_dir_all(bare3.join(".git").join("refs")).unwrap();
+            std::fs::write(bare3.join(".git").join("target"), "ref: refs/heads/main\n").unwrap();
+            std::os::unix::fs::symlink("./target", bare3.join(".git").join("HEAD")).unwrap();
+            let p3 = build_repo_config_sanitization(&bare3).expect("p3");
+            assert!(p3.pin_work_tree.is_none() && p3.work_dir_is_valid_bare);
+            assert!(
+                p3.env_config_pairs
+                    .iter()
+                    .any(|(k, _)| k == "filter.real_bare_flt.clean")
+            );
+
+            // Decoy 5: unsearchable `chmod 000` `objects/` directory.
+            let bare5 = make_bare("bare_chmod000.git");
+            let decoy_objs = bare5.join(".git").join("objects");
+            std::fs::create_dir_all(&decoy_objs).unwrap();
+            std::fs::create_dir_all(bare5.join(".git").join("refs")).unwrap();
+            std::fs::write(bare5.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::set_permissions(&decoy_objs, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let p5 = build_repo_config_sanitization(&bare5).expect("p5");
+            // Restore permissions so tempdir cleanup succeeds.
+            let _ = std::fs::set_permissions(&decoy_objs, std::fs::Permissions::from_mode(0o700));
+            assert!(p5.pin_work_tree.is_none() && p5.work_dir_is_valid_bare);
+            assert!(
+                p5.env_config_pairs
+                    .iter()
+                    .any(|(k, _)| k == "filter.real_bare_flt.clean")
+            );
+        }
     }
 }
