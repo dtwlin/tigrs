@@ -417,17 +417,39 @@ pub struct InputReader {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-/// Returns `true` when the controlling terminal (`stdin` or `/dev/tty` in piped mode)
-/// reports `EIO` (hangup), indicating the terminal has vanished even if `SIGHUP` was masked.
-fn is_controlling_tty_hung_up() -> bool {
-    let sin = stdin();
-    if isatty(&sin) {
-        return tcgetattr(&sin).is_err_and(|e| e == Errno::IO);
+/// Sends an event to `tx` without ever blocking indefinitely while `pause()` or `Drop`
+/// is waiting on the reader thread (avoiding full-channel AB-BA deadlocks).
+///
+/// Returns `false` if the receiver has disconnected or the reader is shutting down.
+fn send_event_interruptible(
+    tx: &crossbeam_channel::Sender<Event>,
+    mut ev: Event,
+    state: &(Mutex<ReaderSyncState>, Condvar),
+) -> bool {
+    loop {
+        match tx.try_send(ev) {
+            Ok(()) => return true,
+            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
+            Err(crossbeam_channel::TrySendError::Full(returned)) => {
+                let still_active = state.0.lock().is_ok_and(|g| !g.paused && !g.shutdown);
+                if !still_active {
+                    return state.0.lock().is_ok_and(|g| !g.shutdown);
+                }
+                match tx.send_timeout(returned, Duration::from_millis(10)) {
+                    Ok(()) => return true,
+                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
+                    Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
+                        ev = returned;
+                    }
+                }
+            }
+        }
     }
-    match std::fs::File::open("/dev/tty") {
-        Ok(tty) => tcgetattr(&tty).is_err_and(|e| e == Errno::IO),
-        Err(err) => err.raw_os_error() == Some(Errno::IO.raw_os_error()),
-    }
+}
+
+/// Checks whether an already-opened controlling TTY fd has hung up (`EIO`/`ENXIO`/`ENOTTY`).
+fn tty_fd_hung_up<Fd: rustix::fd::AsFd>(fd: Fd) -> bool {
+    tcgetattr(&fd).is_err_and(|e| matches!(e, Errno::IO | Errno::NXIO | Errno::NOTTY))
 }
 
 impl InputReader {
@@ -441,6 +463,27 @@ impl InputReader {
         let thread = std::thread::Builder::new()
             .name("tigrs-input".to_string())
             .spawn(move || {
+                // Guarantee `pause()` waiters are always woken even if the thread unwinds.
+                let _on_exit = scopeguard::guard(Arc::clone(&state_clone), |st| {
+                    let (lock, cvar) = &*st;
+                    let mut guard = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    guard.shutdown = true;
+                    guard.is_parked = true;
+                    cvar.notify_all();
+                });
+
+                // When stdin is piped, open `/dev/tty` once for periodic hangup probes
+                // instead of opening/closing it 20 times per second.
+                let stdin_is_tty = isatty(stdin());
+                let dev_tty = if stdin_is_tty {
+                    None
+                } else {
+                    std::fs::File::open("/dev/tty").ok()
+                };
+                let mut last_hangup_check = std::time::Instant::now();
+
                 loop {
                     {
                         let (lock, cvar) = &*state_clone;
@@ -479,7 +522,8 @@ impl InputReader {
                             if let Ok(ev) = event::read() {
                                 let still_active =
                                     state_clone.0.lock().is_ok_and(|g| !g.paused && !g.shutdown);
-                                if still_active && tx.send(ev).is_err() {
+                                if still_active && !send_event_interruptible(&tx, ev, &state_clone)
+                                {
                                     break;
                                 }
                             } else {
@@ -487,25 +531,37 @@ impl InputReader {
                             }
                         }
                         Ok(false) => {
-                            // Detect a hung-up controlling terminal (`EIO` on `tcgetattr`)
-                            // in case `SIGHUP` was blocked or ignored by the parent environment,
-                            // checking `/dev/tty` when stdin is piped.
-                            if is_controlling_tty_hung_up() {
-                                break;
+                            // Periodically detect a hung-up/revoked controlling terminal
+                            // (`EIO`/`ENXIO`/`ENOTTY`) in case `SIGHUP` was blocked or ignored.
+                            if last_hangup_check.elapsed() >= Duration::from_millis(500) {
+                                last_hangup_check = std::time::Instant::now();
+                                let hung_up = if stdin_is_tty {
+                                    tty_fd_hung_up(stdin())
+                                } else if let Some(ref tty) = dev_tty {
+                                    tty_fd_hung_up(tty)
+                                } else {
+                                    false
+                                };
+                                if hung_up {
+                                    break;
+                                }
                             }
                         }
                         Err(_) => break,
                     }
                 }
-
-                let (lock, cvar) = &*state_clone;
-                if let Ok(mut guard) = lock.lock() {
-                    guard.shutdown = true;
-                    guard.is_parked = true;
-                    cvar.notify_all();
-                }
             })
             .ok();
+
+        if thread.is_none() {
+            let (lock, cvar) = &*state;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.shutdown = true;
+            guard.is_parked = true;
+            cvar.notify_all();
+        }
 
         Self { rx, state, thread }
     }
@@ -514,17 +570,25 @@ impl InputReader {
     /// until the background reader thread confirms it is parked outside `event::poll`/`read`.
     pub fn pause(&self) {
         let (lock, cvar) = &*self.state;
-        let mut guard = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.paused = true;
-        cvar.notify_all();
-        while !guard.is_parked && !guard.shutdown {
-            guard = cvar
-                .wait(guard)
+        {
+            let mut guard = lock
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.paused = true;
+            cvar.notify_all();
         }
-        drop(guard);
+        // Drain before waiting so a worker blocked on a full channel immediately unblocks.
+        self.drain();
+        {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !guard.is_parked && !guard.shutdown {
+                guard = cvar
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+        }
         self.drain();
     }
 
@@ -566,6 +630,8 @@ impl Drop for InputReader {
             guard.shutdown = true;
             cvar.notify_all();
         }
+        // Drain queued events so a worker sending into a full channel unblocks promptly.
+        self.drain();
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -654,6 +720,14 @@ impl<'a> TtyHandoverGuard<'a> {
         // documentation for why the foreground process group is never moved.
         let mut child = cmd.spawn().map_err(TigError::Io)?;
         wait_with_job_control(&mut child)
+    }
+
+    /// Disarms the guard without restoring raw mode or the alternate screen.
+    ///
+    /// Used when an interactive child command with `RunFlags::EXIT` succeeds and the
+    /// process is exiting immediately, avoiding an unnecessary alt-screen flash.
+    pub fn disarm(&mut self) {
+        self.active = false;
     }
 
     /// Restores the TUI and resumes the input reader.
@@ -1010,5 +1084,74 @@ mod tests {
         write_teardown_sequences(&mut buf_mouse, true).expect("mouse teardown");
         assert!(buf_mouse.starts_with(b"\x1b[?2026l\x1b[0m"));
         assert!(buf_mouse.len() > buf_plain.len());
+    }
+
+    #[test]
+    fn test_input_reader_pause_and_drop_never_deadlock_when_channel_is_full() {
+        let (tx, rx) = bounded::<Event>(1);
+        // Pre-fill the channel so the next send blocks if not interruptible.
+        tx.send(Event::FocusGained).unwrap();
+
+        let state = Arc::new((Mutex::new(ReaderSyncState::default()), Condvar::new()));
+        let worker_state = Arc::clone(&state);
+        let entered_send = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered_send);
+
+        let handle = std::thread::spawn(move || {
+            let _on_exit = scopeguard::guard(Arc::clone(&worker_state), |st| {
+                let (lock, cvar) = &*st;
+                let mut g = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.shutdown = true;
+                g.is_parked = true;
+                cvar.notify_all();
+            });
+            worker_entered.store(true, Ordering::SeqCst);
+            // Attempt to send into a full channel while pause()/drop() is called concurrently.
+            let _ = send_event_interruptible(&tx, Event::FocusLost, &worker_state);
+            let (lock, cvar) = &*worker_state;
+            let mut g = lock.lock().unwrap();
+            if g.paused {
+                g.is_parked = true;
+                cvar.notify_all();
+                while g.paused && !g.shutdown {
+                    g = cvar.wait(g).unwrap();
+                }
+            }
+        });
+
+        while !entered_send.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(15));
+
+        let reader = InputReader {
+            rx,
+            state,
+            thread: Some(handle),
+        };
+        reader.pause();
+        drop(reader);
+    }
+
+    #[test]
+    fn test_input_reader_pause_returns_immediately_when_spawn_failed() {
+        let (_tx, rx) = bounded::<Event>(1);
+        let state = Arc::new((
+            Mutex::new(ReaderSyncState {
+                paused: false,
+                is_parked: true,
+                shutdown: true,
+            }),
+            Condvar::new(),
+        ));
+        let reader = InputReader {
+            rx,
+            state,
+            thread: None,
+        };
+        reader.pause();
+        assert!(reader.is_paused());
     }
 }

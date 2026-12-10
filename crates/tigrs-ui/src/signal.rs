@@ -166,15 +166,19 @@ impl SignalCoordinator {
     /// Discards interactive signal events (`SIGINT`, `SIGTSTP`, `SIGWINCH`) queued during handover,
     /// while preserving genuine process termination signals (`SIGTERM`, `SIGHUP`).
     pub fn drain(&self) {
-        self.pending_flags.store(0, Ordering::SeqCst);
+        // Drain the wakeup channel *before* clearing `pending_flags` so a signal
+        // arriving concurrently can never lose its wakeup token.
         while self.wakeup_rx.try_recv().is_ok() {}
+        self.pending_flags.store(0, Ordering::SeqCst);
+        // Only clear an interactive `SIGINT`; never clobber a concurrently recorded `SIGTERM`/`SIGHUP`.
+        let _ =
+            self.last_quit_signo
+                .compare_exchange(SIGINT, 0, Ordering::SeqCst, Ordering::SeqCst);
         let term_sig = self.terminated_signo.load(Ordering::SeqCst);
         if term_sig != 0 {
             self.last_quit_signo.store(term_sig, Ordering::SeqCst);
             self.pending_flags.fetch_or(FLAG_QUIT, Ordering::SeqCst);
             let _ = self.wakeup_tx.try_send(());
-        } else {
-            self.last_quit_signo.store(0, Ordering::SeqCst);
         }
     }
 }
@@ -191,6 +195,11 @@ impl Drop for SignalCoordinator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    /// Serializes tests that install process-wide signal handlers and raise signals
+    /// to `getpid()`, preventing parallel test interference.
+    static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_ui_signal_variants() {
@@ -210,6 +219,9 @@ mod tests {
 
     #[test]
     fn test_signal_coordinator_lifecycle() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let coordinator = SignalCoordinator::new().expect("create signal coordinator");
         assert!(coordinator.receiver().is_empty());
         // Dropping must close handle and join worker thread cleanly
@@ -218,6 +230,9 @@ mod tests {
 
     #[test]
     fn test_sequential_signal_coordinators() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Verify multiple coordinator lifecycles in sequence cleanly teardown and re-register
         for _ in 0..3 {
             let coordinator = SignalCoordinator::new().expect("sequential signal coordinator");
@@ -228,6 +243,9 @@ mod tests {
 
     #[test]
     fn test_drain_discards_queued_signals() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let coordinator = SignalCoordinator::new().expect("create signal coordinator");
 
         // Stand in for a Ctrl-C the user aimed at an editor running in tigrs'
@@ -244,8 +262,10 @@ mod tests {
 
         rustix::process::kill_process(rustix::process::getpid(), rustix::process::Signal::WINCH)
             .expect("raise SIGWINCH again");
-        // Give the signal thread a moment to enqueue before draining.
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        coordinator
+            .receiver()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second SIGWINCH delivered before drain");
 
         coordinator.drain();
         assert!(coordinator.receiver().is_empty());
@@ -263,27 +283,66 @@ mod tests {
 
     #[test]
     fn test_sigwinch_burst_never_drops_subsequent_signal() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let coordinator = SignalCoordinator::new().expect("create signal coordinator");
         let pid = rustix::process::getpid();
 
-        // Send >64 SIGWINCH signals with tiny pauses so the signal thread reads and
-        // coalesces them without the consumer draining — previously overflowed bounded(64).
+        // Send >64 SIGWINCH signals so the signal thread coalesces them without
+        // the consumer draining — previously overflowed bounded(64).
         for _ in 0..80 {
             rustix::process::kill_process(pid, rustix::process::Signal::WINCH)
                 .expect("raise SIGWINCH");
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::yield_now();
         }
 
         // Now send SIGCONT (representing a distinct critical signal such as SIGTERM/SIGCONT).
         rustix::process::kill_process(pid, rustix::process::Signal::CONT).expect("raise SIGCONT");
-        std::thread::sleep(std::time::Duration::from_millis(50));
 
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut saw_resize = false;
+        let mut saw_resume = false;
+        while !(saw_resize && saw_resume) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for coalesced signals (saw_resize={saw_resize}, saw_resume={saw_resume})"
+            );
+            let _ = coordinator
+                .receiver()
+                .recv_timeout(remaining.min(std::time::Duration::from_millis(50)));
+            for sig in coordinator.take_pending() {
+                if sig == UiSignal::Resize {
+                    saw_resize = true;
+                }
+                if sig == UiSignal::Resume {
+                    saw_resume = true;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_drain_preserves_sigterm_exit_signal_and_requeues_quit() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coordinator = SignalCoordinator::new().expect("create signal coordinator");
+
+        // Simulate a sticky SIGTERM recorded during child handover alongside an interactive SIGINT.
+        coordinator
+            .terminated_signo
+            .store(SIGTERM, Ordering::SeqCst);
+        coordinator.last_quit_signo.store(SIGTERM, Ordering::SeqCst);
+        coordinator
+            .pending_flags
+            .fetch_or(FLAG_RESIZE | FLAG_QUIT, Ordering::SeqCst);
+        let _ = coordinator.wakeup_tx.try_send(());
+
+        coordinator.drain();
+        assert_eq!(coordinator.exit_signal(), Some(SIGTERM));
         assert!(coordinator.receiver().try_recv().is_ok());
-        let pending = coordinator.take_pending();
-        assert!(
-            pending.contains(&UiSignal::Resume),
-            "SIGWINCH burst must never drop a subsequent distinct signal (got {pending:?})"
-        );
-        assert!(pending.contains(&UiSignal::Resize));
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Quit]);
     }
 }
