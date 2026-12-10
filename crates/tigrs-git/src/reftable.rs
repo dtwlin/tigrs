@@ -37,7 +37,7 @@ pub struct HeadState {
 /// error, so a freshly initialized repository opens and renders an empty log
 /// exactly like one using the files ref backend.
 pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
-    let output = crate::path_security::safe_git_command(repo_dir)
+    let output = crate::path_security::safe_git_command(repo_dir)?
         .args(["rev-parse", "HEAD", "--abbrev-ref", "HEAD"])
         .output()
         .map_err(|err| TigError::Git(format!("Failed to execute 'git rev-parse': {err}")))?;
@@ -94,6 +94,7 @@ pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
 /// detached `HEAD` or outside a repository.
 fn symbolic_head_via_cli(repo_dir: &Path) -> Option<String> {
     let output = crate::path_security::safe_git_command(repo_dir)
+        .ok()?
         .args(["symbolic-ref", "--short", "HEAD"])
         .output()
         .ok()?;
@@ -113,7 +114,7 @@ pub fn resolve_rev_via_cli(repo_dir: &Path, rev: &str) -> Result<ObjectId> {
             "Revision cannot start with dash: '{rev}'"
         )));
     }
-    let output = crate::path_security::safe_git_command(repo_dir)
+    let output = crate::path_security::safe_git_command(repo_dir)?
         .args(["rev-parse", "--verify", "--end-of-options", rev])
         .output()
         .map_err(|err| TigError::Git(format!("Failed to execute 'git rev-parse': {err}")))?;

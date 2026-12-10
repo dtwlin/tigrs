@@ -550,7 +550,7 @@ pub(crate) fn scan_status_cli(
     work_dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<StatusBuckets> {
-    let mut cmd = crate::path_security::safe_git_command(work_dir);
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args(["status", "--porcelain=v2", "-z", "-uall"]);
     let output = run_command_cancellable(&mut cmd, cancel)?;
 
@@ -722,37 +722,25 @@ pub fn compute_status_item_diff_cancellable(
     cancel: &CancellationToken,
 ) -> Result<CommitDiff> {
     cancel.check_cancelled()?;
-    let clean_path = crate::path_security::verify_strict_repo_relative_os_path(item.os_path())?;
-    if let Some(parent) = clean_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        crate::path_security::verify_worktree_os_path_safety(work_dir, parent.as_os_str())?;
-    }
+    let clean_path = crate::path_security::RepoRelOsPath::parse(item.os_path())?;
+    clean_path.verify_parent_in_worktree(work_dir)?;
     let clean_old = if let Some(old_os) = item.os_old_path() {
-        let clean = crate::path_security::verify_strict_repo_relative_os_path(old_os)?;
-        if let Some(parent) = clean.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            crate::path_security::verify_worktree_os_path_safety(work_dir, parent.as_os_str())?;
-        }
+        let clean = crate::path_security::RepoRelOsPath::parse(old_os)?;
+        clean.verify_parent_in_worktree(work_dir)?;
         Some(clean)
     } else {
         None
     };
-    #[cfg(unix)]
-    let clean_raw_bytes: Vec<u8> = {
-        use std::os::unix::ffi::OsStrExt;
-        clean_path.as_os_str().as_bytes().to_vec()
-    };
-    #[cfg(not(unix))]
-    let clean_raw_bytes: Vec<u8> = clean_path.to_string_lossy().into_owned().into_bytes();
+    let clean_raw_bytes = clean_path.to_raw_bytes();
 
     match item.section {
         StatusSection::Staged => {
-            let mut cmd = crate::path_security::safe_git_command(work_dir);
+            let mut cmd = crate::path_security::safe_git_command(work_dir)?;
             cmd.args([
                 "diff",
                 "-U3",
+                "--inter-hunk-context=0",
+                "--submodule=short",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -764,9 +752,9 @@ pub fn compute_status_item_diff_cancellable(
                 "--",
             ]);
             if let Some(ref old_os) = clean_old {
-                cmd.arg(old_os).arg(&clean_path);
+                cmd.arg(old_os.as_os_str()).arg(clean_path.as_os_str());
             } else {
-                cmd.arg(&clean_path);
+                cmd.arg(clean_path.as_os_str());
             }
             let output = run_command_cancellable(&mut cmd, cancel).map_err(|err| match err {
                 TigError::Cancelled => TigError::Cancelled,
@@ -792,10 +780,12 @@ pub fn compute_status_item_diff_cancellable(
             ))
         }
         StatusSection::Unstaged | StatusSection::Unmerged => {
-            let mut cmd = crate::path_security::safe_git_command(work_dir);
+            let mut cmd = crate::path_security::safe_git_command(work_dir)?;
             cmd.args([
                 "diff",
                 "-U3",
+                "--inter-hunk-context=0",
+                "--submodule=short",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -806,9 +796,9 @@ pub fn compute_status_item_diff_cancellable(
                 "--",
             ]);
             if let Some(ref old_os) = clean_old {
-                cmd.arg(old_os).arg(&clean_path);
+                cmd.arg(old_os.as_os_str()).arg(clean_path.as_os_str());
             } else {
-                cmd.arg(&clean_path);
+                cmd.arg(clean_path.as_os_str());
             }
             let output = run_command_cancellable(&mut cmd, cancel).map_err(|err| match err {
                 TigError::Cancelled => TigError::Cancelled,
@@ -831,11 +821,8 @@ pub fn compute_status_item_diff_cancellable(
             ))
         }
         StatusSection::Untracked => {
-            if !work_dir.join(&clean_path).is_symlink() {
-                crate::path_security::verify_worktree_os_path_safety(
-                    work_dir,
-                    clean_path.as_os_str(),
-                )?;
+            if !work_dir.join(clean_path.as_path()).is_symlink() {
+                clean_path.verify_in_worktree(work_dir)?;
             }
             let file_diff = untracked_file_diff_bytes(work_dir, &clean_raw_bytes);
             Ok(wrap_status_diff(
@@ -882,26 +869,14 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         hunks: Vec::new(),
     };
 
-    #[cfg(unix)]
-    let os_path = {
-        use std::os::unix::ffi::OsStrExt;
-        std::ffi::OsStr::from_bytes(raw_path)
-    };
-    #[cfg(not(unix))]
-    let os_path = std::ffi::OsStr::new(&display_path);
-
-    let Ok(clean_path) = crate::path_security::verify_strict_repo_relative_os_path(os_path) else {
+    let Ok(clean_path) = crate::path_security::RepoRelOsPath::from_bytes(raw_path) else {
         return empty_diff();
     };
-    if let Some(parent) = clean_path.parent()
-        && !parent.as_os_str().is_empty()
-        && crate::path_security::verify_worktree_os_path_safety(work_dir, parent.as_os_str())
-            .is_err()
-    {
+    if clean_path.verify_parent_in_worktree(work_dir).is_err() {
         return empty_diff();
     }
 
-    let full_path = work_dir.join(&clean_path);
+    let full_path = work_dir.join(clean_path.as_path());
     let Ok(meta) = std::fs::symlink_metadata(&full_path) else {
         return empty_diff();
     };
@@ -915,12 +890,8 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
     } else if !file_type.is_file() || meta.len() > crate::diff::MAX_DIFF_BLOB_BYTES as u64 {
         // Reject FIFOs, sockets, device nodes, and files > 50 MiB
         (Vec::new(), 0o100_644, true)
-    } else if crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())
-        .is_err()
-    {
-        (Vec::new(), 0o100_644, false)
-    } else {
-        let bytes = std::fs::read(&full_path).unwrap_or_default();
+    } else if let Ok(safe_path) = clean_path.verify_in_worktree(work_dir) {
+        let bytes = std::fs::read(safe_path.as_path()).unwrap_or_default();
         let bin = bytes.iter().take(8000).any(|&b| b == 0);
         #[cfg(unix)]
         let file_mode = {
@@ -934,6 +905,8 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         #[cfg(not(unix))]
         let file_mode = 0o100_644;
         (bytes, file_mode, bin)
+    } else {
+        (Vec::new(), 0o100_644, false)
     };
 
     let hunks = if is_binary || content.is_empty() {
@@ -971,17 +944,9 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         vec![hunk]
     };
 
-    #[cfg(unix)]
-    let clean_raw_path = {
-        use std::os::unix::ffi::OsStrExt;
-        clean_path.as_os_str().as_bytes()
-    };
-    #[cfg(not(unix))]
-    let clean_raw_path_owned = clean_path.to_string_lossy().into_owned();
-    #[cfg(not(unix))]
-    let clean_raw_path = clean_raw_path_owned.as_bytes();
-    let final_raw_path = (clean_raw_path != display_path.as_bytes())
-        .then(|| clean_raw_path.to_vec().into_boxed_slice());
+    let clean_raw_path = clean_path.to_raw_bytes();
+    let final_raw_path = (clean_raw_path.as_slice() != display_path.as_bytes())
+        .then(|| clean_raw_path.into_boxed_slice());
 
     let additions = hunks.iter().map(|h| h.lines.len()).sum();
     FileDiff {
@@ -1039,6 +1004,8 @@ pub fn compute_status_section_diff_cancellable(
             let mut args = vec![
                 "diff",
                 "-U3",
+                "--inter-hunk-context=0",
+                "--submodule=short",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--no-color",
@@ -1050,7 +1017,7 @@ pub fn compute_status_section_diff_cancellable(
             if staged {
                 args.push("--cached");
             }
-            let mut cmd = crate::path_security::safe_git_command(work_dir);
+            let mut cmd = crate::path_security::safe_git_command(work_dir)?;
             cmd.args(&args);
             let output = run_command_cancellable(&mut cmd, cancel)?;
             if !output.status.success() {

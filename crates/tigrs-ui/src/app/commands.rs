@@ -25,9 +25,13 @@ pub fn run_git_grep(
     use std::io::Read as _;
 
     let dir = work_dir.unwrap_or_else(|| std::path::Path::new("."));
-    let mut cmd = tigrs_git::safe_git_command(dir);
+    let mut cmd = tigrs_git::safe_git_command(dir)?;
     cmd.args([
         "grep",
+        "--no-color",
+        "--no-heading",
+        "--no-break",
+        "--no-column",
         "--no-textconv",
         "-n",
         "-I",
@@ -294,7 +298,10 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
             .stderr(std::process::Stdio::null());
         if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
             child_cmd.current_dir(&work_dir);
-            tigrs_git::apply_untrusted_repo_env(&mut child_cmd, &work_dir);
+            if let Err(err) = tigrs_git::apply_untrusted_repo_env(&mut child_cmd, &work_dir) {
+                app.status_message = Some(format!("Command blocked: {err}"));
+                return Flow::Continue;
+            }
         }
         match child_cmd.spawn() {
             Ok(mut child) => {
@@ -312,7 +319,10 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
         child_cmd.stdin(std::process::Stdio::null());
         if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
             child_cmd.current_dir(&work_dir);
-            tigrs_git::apply_untrusted_repo_env(&mut child_cmd, &work_dir);
+            if let Err(err) = tigrs_git::apply_untrusted_repo_env(&mut child_cmd, &work_dir) {
+                app.status_message = Some(format!("Command blocked: {err}"));
+                return Flow::Continue;
+            }
         }
         let output = child_cmd.output();
         match output {

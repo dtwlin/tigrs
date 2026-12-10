@@ -446,8 +446,8 @@ fn active_branch_loose_ref_path(git_dir: &Path, common_dir: &Path) -> Option<Pat
     if !target.starts_with("refs/") {
         return None;
     }
-    let clean = crate::path_security::verify_strict_repo_relative_path(target).ok()?;
-    Some(common_dir.join(clean))
+    let clean = crate::path_security::RepoRelPath::parse(target).ok()?;
+    Some(common_dir.join(clean.as_path()))
 }
 
 /// Polls target file paths (including presence/deletion and the active branch loose ref)

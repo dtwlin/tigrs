@@ -381,8 +381,8 @@ pub fn read_blob_raw_lines(repo: &gix::Repository, oid: ObjectId) -> Result<Arc<
 
 /// Reads a working-tree file (or symlink target) after verifying path safety and returns a [`BlobContent`].
 pub fn read_worktree_blob(work_dir: &Path, path: &str) -> Result<BlobContent> {
-    let safe_path = crate::path_security::verify_worktree_path_safety(work_dir, path)?;
-    let meta = std::fs::symlink_metadata(&safe_path)
+    let safe_path = crate::path_security::WorktreeSafePath::verify(work_dir, path)?;
+    let meta = std::fs::symlink_metadata(safe_path.as_path())
         .map_err(|e| TigError::Git(format!("Failed to stat worktree file '{path}': {e}")))?;
     let oid = ObjectId::null(gix::hash::Kind::Sha1);
     if meta.file_type().is_symlink() {
@@ -431,8 +431,8 @@ pub fn read_worktree_blob(work_dir: &Path, path: &str) -> Result<BlobContent> {
 
 /// Reads a working-tree file after verifying path safety and splits into raw lines matching diff line splitting.
 pub fn read_worktree_raw_lines(work_dir: &Path, path: &str) -> Result<Arc<[Arc<str>]>> {
-    let safe_path = crate::path_security::verify_worktree_path_safety(work_dir, path)?;
-    let Ok(meta) = std::fs::symlink_metadata(&safe_path) else {
+    let safe_path = crate::path_security::WorktreeSafePath::verify(work_dir, path)?;
+    let Ok(meta) = std::fs::symlink_metadata(safe_path.as_path()) else {
         return Ok(Arc::from([]));
     };
     if !meta.is_file() || meta.len() > MAX_DIFF_CONTEXT_BLOB_BYTES as u64 {

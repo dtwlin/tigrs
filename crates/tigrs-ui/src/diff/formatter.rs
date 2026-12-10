@@ -50,7 +50,7 @@ pub fn run_external_formatter(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if let Ok(cwd) = std::env::current_dir() {
-        tigrs_git::apply_untrusted_repo_env(&mut cmd, &cwd);
+        tigrs_git::apply_untrusted_repo_env(&mut cmd, &cwd)?;
     }
     #[cfg(unix)]
     cmd.process_group(0);

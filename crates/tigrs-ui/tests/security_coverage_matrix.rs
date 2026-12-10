@@ -138,26 +138,58 @@ fn init_repo(dir: &Path, ref_format: &str) -> bool {
     true
 }
 
-/// The `-c key=value` overrides `safe_git_command` injects for `repo`.
+/// The `GIT_CONFIG_KEY_<N>=<VALUE>` overrides `safe_git_command` injects for `repo`,
+/// asserting that no duplicate `-c` flags are emitted on the command line.
 fn hardened_cli_overrides(repo: &Path) -> Vec<String> {
-    tigrs_git::safe_git_command(repo)
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect()
+    let cmd = tigrs_git::safe_git_command(repo).expect("safe_git_command");
+    assert!(
+        !cmd.get_args().any(|arg| arg == "-c"),
+        "safe_git_command must inject overrides via GIT_CONFIG_COUNT only, not duplicate -c args"
+    );
+    let envs: std::collections::HashMap<String, Option<String>> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|val| val.to_string_lossy().into_owned()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        envs.get("GIT_CONFIG_PARAMETERS"),
+        Some(&None),
+        "safe_git_command must strip GIT_CONFIG_PARAMETERS"
+    );
+    let count: usize = envs
+        .get("GIT_CONFIG_COUNT")
+        .and_then(|v| v.as_deref())
+        .expect("GIT_CONFIG_COUNT present")
+        .parse()
+        .expect("GIT_CONFIG_COUNT numeric");
+    let mut pairs = Vec::with_capacity(count);
+    for idx in 0..count {
+        if let (Some(Some(k)), Some(Some(v))) = (
+            envs.get(&format!("GIT_CONFIG_KEY_{idx}")),
+            envs.get(&format!("GIT_CONFIG_VALUE_{idx}")),
+        ) {
+            pairs.push(format!("{k}={v}"));
+        }
+    }
+    pairs
 }
 
-/// Asserts that `-c <expected>` is present in a hardened argument vector.
-fn assert_override(args: &[String], expected: &str) {
+/// Asserts that `key=value` is present in the `GIT_CONFIG_KEY_<N>` / `GIT_CONFIG_VALUE_<N>` pairs.
+fn assert_override(overrides: &[String], expected: &str) {
     assert!(
-        args.windows(2)
-            .any(|pair| pair[0] == "-c" && pair[1] == expected),
-        "missing hardening override `-c {expected}`; got {args:?}"
+        overrides.iter().any(|pair| pair == expected),
+        "missing hardening override `{expected}`; got {overrides:?}"
     );
 }
 
 /// Reads a config value back through the hardened command builder.
 fn hardened_config_get(repo: &Path, key: &str) -> String {
     let out = tigrs_git::safe_git_command(repo)
+        .expect("safe_git_command")
         .args(["config", "--get", key])
         .output()
         .expect("git config --get");
@@ -569,7 +601,7 @@ fn test_command_executing_config_keys_are_neutralized_exhaustively() {
 
     // The same plan must be applied by the shell-handover helper.
     let mut shell = Command::new("sh");
-    tigrs_git::apply_untrusted_repo_env(&mut shell, &repo);
+    tigrs_git::apply_untrusted_repo_env(&mut shell, &repo).expect("apply_untrusted_repo_env");
     let env_keys: Vec<String> = shell
         .get_envs()
         .filter_map(|(key, value)| value.map(|_| key.to_string_lossy().into_owned()))
@@ -821,7 +853,7 @@ fn test_shell_handover_sites_apply_untrusted_repo_env() {
         .arg("-c")
         .arg("git evilalias >/dev/null 2>&1; git log -1 >/dev/null 2>&1; git commit -q -a -m handover >/dev/null 2>&1; true")
         .current_dir(&repo);
-    tigrs_git::apply_untrusted_repo_env(&mut shell, &repo);
+    tigrs_git::apply_untrusted_repo_env(&mut shell, &repo).expect("apply_untrusted_repo_env");
     let status = shell.status().expect("run handover shell");
     assert!(status.success(), "handover shell must complete");
 
@@ -986,6 +1018,7 @@ fn test_config_include_bomb_and_cycle_terminate_and_are_scanned() {
 
     // Git itself fails closed on the cycle rather than honouring anything.
     let out = tigrs_git::safe_git_command(&bomb)
+        .expect("safe_git_command")
         .args(["config", "--get", "core.fsmonitor"])
         .output()
         .expect("git config --get");
@@ -1290,7 +1323,7 @@ fn test_bom_and_crlf_attribute_bindings_are_still_discovered() {
     // `core.attributesFile` and the system attributes file must both be off.
     assert_override(&args, "core.attributesFile=/dev/null");
     let mut probe = Command::new("sh");
-    tigrs_git::apply_untrusted_repo_env(&mut probe, &repo);
+    tigrs_git::apply_untrusted_repo_env(&mut probe, &repo).expect("apply_untrusted_repo_env");
     let attr_env: Vec<(String, String)> = probe
         .get_envs()
         .filter_map(|(key, value)| {
@@ -1321,6 +1354,7 @@ fn test_bom_and_crlf_attribute_bindings_are_still_discovered() {
     // neutralized by the `-c` overrides asserted above).
     fs::write(repo.join("lib.rs"), "fn main() {}\n").unwrap();
     let out = tigrs_git::safe_git_command(&repo)
+        .expect("safe_git_command")
         .args(["check-attr", "filter", "diff", "merge", "--", "lib.rs"])
         .output()
         .expect("git check-attr");
@@ -2027,7 +2061,7 @@ fn test_s0_config_home_fallback_and_editor_control_char_argument_injection() {
             "pathspec magic {magic:?} must be rejected by verify_relative_path"
         );
     }
-    let git_cmd = tigrs_git::path_security::safe_git_command(&repo);
+    let git_cmd = tigrs_git::path_security::safe_git_command(&repo).expect("safe_git_command");
     let envs: std::collections::HashMap<_, _> = git_cmd.get_envs().collect();
     assert_eq!(
         envs.get(std::ffi::OsStr::new("GIT_LITERAL_PATHSPECS"))

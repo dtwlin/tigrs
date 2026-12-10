@@ -25,20 +25,20 @@ pub fn stage_file_os(
     path: &std::ffi::OsStr,
     old_path: Option<&std::ffi::OsStr>,
 ) -> Result<()> {
-    let clean_path = crate::path_security::verify_strict_repo_relative_os_path(path)?;
-    crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())?;
+    let clean_path = crate::path_security::RepoRelOsPath::parse(path)?;
+    clean_path.verify_in_worktree(work_dir)?;
     let clean_old = if let Some(old) = old_path {
-        let clean = crate::path_security::verify_strict_repo_relative_os_path(old)?;
-        crate::path_security::verify_worktree_os_path_safety(work_dir, clean.as_os_str())?;
+        let clean = crate::path_security::RepoRelOsPath::parse(old)?;
+        clean.verify_in_worktree(work_dir)?;
         Some(clean)
     } else {
         None
     };
 
-    let mut cmd = crate::path_security::safe_git_command(work_dir);
-    cmd.args(["add", "-A", "--"]).arg(&clean_path);
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args(["add", "-A", "--"]).arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {
-        cmd.arg(old);
+        cmd.arg(old.as_os_str());
     }
 
     let output = cmd
@@ -47,8 +47,10 @@ pub fn stage_file_os(
 
     if !output.status.success() {
         if clean_old.is_some() {
-            let mut retry_cmd = crate::path_security::safe_git_command(work_dir);
-            retry_cmd.args(["add", "-A", "--"]).arg(&clean_path);
+            let mut retry_cmd = crate::path_security::safe_git_command(work_dir)?;
+            retry_cmd
+                .args(["add", "-A", "--"])
+                .arg(clean_path.as_os_str());
             if let Ok(retry_out) = retry_cmd.output()
                 && retry_out.status.success()
             {
@@ -77,21 +79,22 @@ pub fn unstage_file_os(
     path: &std::ffi::OsStr,
     old_path: Option<&std::ffi::OsStr>,
 ) -> Result<()> {
-    let clean_path = crate::path_security::verify_strict_repo_relative_os_path(path)?;
-    crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())?;
+    let clean_path = crate::path_security::RepoRelOsPath::parse(path)?;
+    clean_path.verify_in_worktree(work_dir)?;
     let clean_old = if let Some(old) = old_path {
-        let clean = crate::path_security::verify_strict_repo_relative_os_path(old)?;
-        crate::path_security::verify_worktree_os_path_safety(work_dir, clean.as_os_str())?;
+        let clean = crate::path_security::RepoRelOsPath::parse(old)?;
+        clean.verify_in_worktree(work_dir)?;
         Some(clean)
     } else {
         None
     };
 
     // 1. Try git restore --staged
-    let mut cmd = crate::path_security::safe_git_command(work_dir);
-    cmd.args(["restore", "--staged", "--"]).arg(&clean_path);
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args(["restore", "--staged", "--"])
+        .arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {
-        cmd.arg(old);
+        cmd.arg(old.as_os_str());
     }
 
     if let Ok(output) = cmd.output()
@@ -101,12 +104,12 @@ pub fn unstage_file_os(
     }
 
     // 2. Fallback for older Git versions with a valid HEAD: git reset -q HEAD -- <path>
-    let mut reset_cmd = crate::path_security::safe_git_command(work_dir);
+    let mut reset_cmd = crate::path_security::safe_git_command(work_dir)?;
     reset_cmd
         .args(["reset", "-q", "HEAD", "--"])
-        .arg(&clean_path);
+        .arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {
-        reset_cmd.arg(old);
+        reset_cmd.arg(old.as_os_str());
     }
 
     if let Ok(output) = reset_cmd.output()
@@ -116,12 +119,12 @@ pub fn unstage_file_os(
     }
 
     // 3. Fallback for unborn branches (no HEAD commit yet): git rm --cached -r --quiet
-    let mut rm_cmd = crate::path_security::safe_git_command(work_dir);
+    let mut rm_cmd = crate::path_security::safe_git_command(work_dir)?;
     rm_cmd
         .args(["rm", "--cached", "-r", "--quiet", "--"])
-        .arg(&clean_path);
+        .arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {
-        rm_cmd.arg(old);
+        rm_cmd.arg(old.as_os_str());
     }
 
     let output = rm_cmd
@@ -151,21 +154,22 @@ pub fn discard_file_changes_os(
     path: &std::ffi::OsStr,
     old_path: Option<&std::ffi::OsStr>,
 ) -> Result<()> {
-    let clean_path = crate::path_security::verify_strict_repo_relative_os_path(path)?;
-    crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())?;
+    let clean_path = crate::path_security::RepoRelOsPath::parse(path)?;
+    clean_path.verify_in_worktree(work_dir)?;
     let clean_old = if let Some(old) = old_path {
-        let clean = crate::path_security::verify_strict_repo_relative_os_path(old)?;
-        crate::path_security::verify_worktree_os_path_safety(work_dir, clean.as_os_str())?;
+        let clean = crate::path_security::RepoRelOsPath::parse(old)?;
+        clean.verify_in_worktree(work_dir)?;
         Some(clean)
     } else {
         None
     };
 
     // 1. Try git restore --worktree
-    let mut cmd = crate::path_security::safe_git_command(work_dir);
-    cmd.args(["restore", "--worktree", "--"]).arg(&clean_path);
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args(["restore", "--worktree", "--"])
+        .arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {
-        cmd.arg(old);
+        cmd.arg(old.as_os_str());
     }
 
     if let Ok(output) = cmd.output()
@@ -175,10 +179,10 @@ pub fn discard_file_changes_os(
     }
 
     // 2. Fallback: git checkout -- <path>
-    let mut co_cmd = crate::path_security::safe_git_command(work_dir);
-    co_cmd.args(["checkout", "--"]).arg(&clean_path);
+    let mut co_cmd = crate::path_security::safe_git_command(work_dir)?;
+    co_cmd.args(["checkout", "--"]).arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {
-        co_cmd.arg(old);
+        co_cmd.arg(old.as_os_str());
     }
 
     let output = co_cmd
@@ -204,11 +208,12 @@ pub fn discard_file_changes(work_dir: &Path, path: &str, old_path: Option<&str>)
 
 /// Discards an untracked file or directory using raw OS path bytes.
 pub fn discard_untracked_file_os(work_dir: &Path, path: &std::ffi::OsStr) -> Result<()> {
-    let clean_path = crate::path_security::verify_strict_repo_relative_os_path(path)?;
-    let _ = crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())?;
+    let clean_path = crate::path_security::RepoRelOsPath::parse(path)?;
+    let _ = clean_path.verify_in_worktree(work_dir)?;
 
-    let mut cmd = crate::path_security::safe_git_command(work_dir);
-    cmd.args(["clean", "-f", "-d", "--"]).arg(&clean_path);
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args(["clean", "-f", "-d", "--"])
+        .arg(clean_path.as_os_str());
 
     let output = cmd
         .output()
@@ -553,41 +558,20 @@ pub fn synthesize_line_patch(file: &FileDiff, hunk: &DiffHunk, line_idx: usize) 
     synthesize_lines_patch_directed(file, hunk, &[line_idx], false)
 }
 
-fn verify_hunk_target_path(work_dir: &Path, raw_path: &[u8]) -> Result<Vec<u8>> {
-    #[cfg(unix)]
-    let os_path = {
-        use std::os::unix::ffi::OsStrExt;
-        std::ffi::OsStr::from_bytes(raw_path)
-    };
-    #[cfg(not(unix))]
-    let os_path_buf = String::from_utf8_lossy(raw_path).into_owned();
-    #[cfg(not(unix))]
-    let os_path = std::ffi::OsStr::new(&os_path_buf);
-
-    let clean_path = crate::path_security::verify_strict_repo_relative_os_path(os_path)?;
-    if let Some(parent) = clean_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        crate::path_security::verify_worktree_os_path_safety(work_dir, parent.as_os_str())?;
-    }
-    if !work_dir.join(&clean_path).is_symlink() {
-        crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())?;
-    } else if let Ok(target) = std::fs::read_link(work_dir.join(&clean_path)) {
+fn verify_hunk_target_path(
+    work_dir: &Path,
+    raw_path: &[u8],
+) -> Result<crate::path_security::RepoRelOsPath> {
+    let clean_path = crate::path_security::RepoRelOsPath::from_bytes(raw_path)?;
+    clean_path.verify_parent_in_worktree(work_dir)?;
+    if !work_dir.join(clean_path.as_path()).is_symlink() {
+        clean_path.verify_in_worktree(work_dir)?;
+    } else if std::fs::read_link(work_dir.join(clean_path.as_path())).is_ok() {
         // Reject leaf symlinks pointing into `.git` or escaping outside `work_dir` when
         // applying regular-file hunks, while allowing in-repo relative symlinks (`120000`).
-        let _ =
-            crate::path_security::verify_worktree_os_path_safety(work_dir, clean_path.as_os_str())?;
-        let _ = target;
+        let _ = clean_path.verify_in_worktree(work_dir)?;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::OsStrExt;
-        Ok(clean_path.as_os_str().as_bytes().to_vec())
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(clean_path.to_string_lossy().into_owned().into_bytes())
-    }
+    Ok(clean_path)
 }
 
 /// Applies a raw-byte patch directly to the index or working tree using `git apply`.
@@ -597,7 +581,7 @@ pub fn apply_patch_bytes(
     reverse: bool,
     cached: bool,
 ) -> Result<()> {
-    let mut cmd = crate::path_security::safe_git_command(work_dir);
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.arg("apply");
     if cached {
         cmd.arg("--cached");
@@ -607,7 +591,7 @@ pub fn apply_patch_bytes(
         // `convert_to_working_tree` -> `git_check_attr`. When `GIT_ATTR_SOURCE` is set,
         // `read_attr` calls `read_attr_from_tree(istate->repo, ...)` and dereferences
         // `NULL->repo` (`SIGSEGV`). Worktree `.gitattributes` and `.git/info/attributes`
-        // drivers are already neutralized via `-c filter.<name>.*=` in `safe_git_command`.
+        // drivers are already neutralized via `GIT_CONFIG_COUNT` in `safe_git_command`.
         cmd.env_remove("GIT_ATTR_SOURCE");
     }
     cmd.args(["--unidiff-zero", "--whitespace=nowarn"]);
@@ -671,25 +655,37 @@ pub fn apply_patch(work_dir: &Path, patch: &str, reverse: bool, cached: bool) ->
 
 /// Stages a single hunk into the index.
 pub fn stage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    let hunk_patch =
-        synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, file.old_mode, file.new_mode);
+    let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(
+        &clean_path.to_raw_bytes(),
+        hunk,
+        file.old_mode,
+        file.new_mode,
+    );
     apply_patch_bytes(work_dir, &hunk_patch, false, true)
 }
 
 /// Unstages a single hunk from the index.
 pub fn unstage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    let hunk_patch =
-        synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, file.old_mode, file.new_mode);
+    let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(
+        &clean_path.to_raw_bytes(),
+        hunk,
+        file.old_mode,
+        file.new_mode,
+    );
     apply_patch_bytes(work_dir, &hunk_patch, true, true)
 }
 
 /// Discards a single unstaged hunk in the working tree.
 pub fn discard_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    let hunk_patch =
-        synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, file.old_mode, file.new_mode);
+    let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(
+        &clean_path.to_raw_bytes(),
+        hunk,
+        file.old_mode,
+        file.new_mode,
+    );
     apply_patch_bytes(work_dir, &hunk_patch, true, false)
 }
 
@@ -700,9 +696,9 @@ pub fn stage_lines(
     hunk: &DiffHunk,
     line_indices: &[usize],
 ) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
     if let Some(line_patch) = synthesize_lines_patch_directed_bytes_with_mode(
-        &clean_raw,
+        &clean_path.to_raw_bytes(),
         hunk,
         line_indices,
         false,
@@ -722,9 +718,9 @@ pub fn unstage_lines(
     hunk: &DiffHunk,
     line_indices: &[usize],
 ) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
     if let Some(line_patch) = synthesize_lines_patch_directed_bytes_with_mode(
-        &clean_raw,
+        &clean_path.to_raw_bytes(),
         hunk,
         line_indices,
         true,

@@ -139,7 +139,7 @@ python3 scripts/bench_side_by_side.py /path/to/any/git/repo
 
 ### Build from Source (Linux & macOS)
 
-Requires [Rust](https://rustup.rs/) (`1.95+`) and `git` (`2.28+`, or `2.45+` for `reftable` repositories). No C compiler or system libraries are needed:
+Requires [Rust](https://rustup.rs/) (`1.95+`) and `git` (`2.32+`, or `2.45+` for `reftable` repositories). No C compiler or system libraries are needed:
 
 ```bash
 git clone https://github.com/dtwlin/tigrs.git

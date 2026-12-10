@@ -385,7 +385,7 @@ impl GitEngine {
             return Ok(0);
         }
 
-        let mut cmd = crate::path_security::safe_git_command(self.work_dir());
+        let mut cmd = crate::path_security::safe_git_command(self.work_dir())?;
         cmd.args(["rev-list", "--count"]);
         for id in &spec.included {
             cmd.arg(id.to_string());
@@ -676,7 +676,7 @@ impl GitEngine {
 
     /// Lists all branches (local and remote) and tags in the repository.
     pub fn list_refs(&self) -> Result<Vec<crate::RefEntry>> {
-        let output = crate::path_security::safe_git_command(self.work_dir())
+        let output = crate::path_security::safe_git_command(self.work_dir())?
             .args([
                 "for-each-ref",
                 "--sort=-creatordate",
@@ -739,8 +739,13 @@ impl GitEngine {
 
     /// Lists stashes from `refs/stash` in descending order (`stash@{0}`, etc.).
     pub fn list_stashes(&self) -> Result<Vec<crate::StashEntry>> {
-        let output = crate::path_security::safe_git_command(self.work_dir())
-            .args(["stash", "list", "--pretty=format:%H%x00%ct%x00%gs"])
+        let output = crate::path_security::safe_git_command(self.work_dir())?
+            .args([
+                "stash",
+                "list",
+                "--no-show-signature",
+                "--pretty=format:%H%x00%ct%x00%gs",
+            ])
             .output()
             .map_err(|e| TigError::Git(format!("Failed to run 'git stash list': {e}")))?;
 
@@ -833,12 +838,13 @@ impl GitEngine {
         // expose a native previous-OID field or raw reflog Unix epoch without parsing `%(gd:unix)`,
         // so we fetch up to 201 contiguous entries (deriving `old_id` from entry `idx + 1`, with
         // null OID at the base) and fall back to the commit timestamp `%ct`.
-        let output = crate::path_security::safe_git_command(self.work_dir())
+        let output = crate::path_security::safe_git_command(self.work_dir())?
             .args([
                 "log",
                 "-g",
                 "-n",
                 "201",
+                "--no-show-signature",
                 "--no-ext-diff",
                 "--no-textconv",
                 "--pretty=format:%H%x00%ct%x00%gn%x00%an%x00%gs",

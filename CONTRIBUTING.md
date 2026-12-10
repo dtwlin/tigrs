@@ -9,7 +9,7 @@ Thank you for your interest in contributing to `tigrs`! This document outlines t
 ### Prerequisites
 
 - **Rust Toolchain:** Rust `1.95` or newer (Rust 2024 Edition) with `rustfmt` and `clippy`.
-- **Git:** Standard `git` CLI (`>= 2.28`, or `>= 2.45` for `reftable` repository tests) for running differential parity tests and staging integration tests.
+- **Git:** Standard `git` CLI (`>= 2.32`, or `>= 2.45` for `reftable` repository tests) for running differential parity tests and staging integration tests.
 
 ### Building & Running
 

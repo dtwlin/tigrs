@@ -397,7 +397,7 @@ pub fn compute_blame_via_cli_cancellable(
             "Repository directory is required for git blame".to_string(),
         ));
     };
-    let mut cmd = crate::path_security::safe_git_command(cwd);
+    let mut cmd = crate::path_security::safe_git_command(cwd)?;
     // `--porcelain` repeats a commit's header block only once, unlike
     // `--line-porcelain` which repeats it for every annotated line. On a file
     // with many lines per commit that is an order of magnitude less output to

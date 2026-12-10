@@ -1139,7 +1139,8 @@ fn test_untrusted_repo_env_blocks_malicious_core_editor_and_hooks_on_handover() 
         .arg("git commit -m 'msg'")
         .current_dir(&repo_root)
         .env("GIT_EDITOR", "true");
-    tigrs_git::apply_untrusted_repo_env(&mut shell_cmd, &repo_root);
+    tigrs_git::apply_untrusted_repo_env(&mut shell_cmd, &repo_root)
+        .expect("apply_untrusted_repo_env");
 
     let status = shell_cmd.status().expect("run git commit in shell");
     assert!(status.success(), "git commit should succeed");
@@ -1284,7 +1285,10 @@ fn test_chained_symlink_escape_with_nonexistent_leaf_and_decoy_dot_git_blocked()
 
     // Running `safe_git_command` or `apply_untrusted_repo_env` from `sub_dir` must walk past
     // the decoy `sub/.git` (which has no HEAD/config) and neutralize `repo/.git/config`!
-    let _ = tigrs_git::safe_git_command(&sub_dir).arg("status").status();
+    let _ = tigrs_git::safe_git_command(&sub_dir)
+        .expect("safe_git_command")
+        .arg("status")
+        .status();
     assert!(
         !marker_file.exists(),
         "decoy sub/.git directory must not blind discover_git_metadata_dirs from scanning parent .git/config"
@@ -1292,7 +1296,8 @@ fn test_chained_symlink_escape_with_nonexistent_leaf_and_decoy_dot_git_blocked()
 
     let mut alias_cmd = Command::new("sh");
     alias_cmd.arg("-c").arg("git st").current_dir(&sub_dir);
-    tigrs_git::apply_untrusted_repo_env(&mut alias_cmd, &sub_dir);
+    tigrs_git::apply_untrusted_repo_env(&mut alias_cmd, &sub_dir)
+        .expect("apply_untrusted_repo_env");
     let _ = alias_cmd.status();
     assert!(
         !marker_file.exists(),
@@ -1460,7 +1465,7 @@ fn test_pager_subcommand_and_interactive_difffilter_neutralized() {
     cmd.arg("-c")
         .arg("test \"$GIT_PAGER\" = \"cat\" && test \"$(git config --get pager.log)\" = \"false\" && test -z \"$(git config --get interactive.diffFilter)\"")
         .current_dir(&repo_root);
-    tigrs_git::apply_untrusted_repo_env(&mut cmd, &repo_root);
+    tigrs_git::apply_untrusted_repo_env(&mut cmd, &repo_root).expect("apply_untrusted_repo_env");
     let status = cmd.status().expect("run env verification");
     assert!(
         status.success(),
