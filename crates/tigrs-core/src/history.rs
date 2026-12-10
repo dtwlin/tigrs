@@ -1,20 +1,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
-//! Persistent command and search history manager for tigrs.
+//! Persistent command and search history manager for `tigrs`.
 //!
 //! Manages historical command and search prompt inputs with deduplication,
 //! bounded capacity, interactive navigation (`Up`/`Down`), and persistent
-//! disk storage matching Tig's standard paths (`$XDG_DATA_HOME/tig/history` or `~/.tig_history`).
+//! disk storage at `$TIGRS_HISTORY`, `$XDG_DATA_HOME/tigrs/history`, or
+//! `$HOME/.local/share/tigrs/history`.
 
 use crate::error::{Result, TigError};
+use std::borrow::Cow;
 use std::env;
-use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 /// Default maximum number of history entries retained in memory and on disk.
 pub const DEFAULT_HISTORY_SIZE: usize = 500;
+
+/// Maximum allowed history file size (4 MiB) to prevent OOM or special-file hangs.
+const MAX_HISTORY_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Manages interactive command and search prompt history.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -60,15 +63,30 @@ impl HistoryManager {
         }
     }
 
-    /// Resolves the default persistent history file path according to Tig conventions:
+    /// Resolves the default persistent history file path using `tigrs`-specific locations only:
     ///
-    /// 1. `$TIG_HISTORY` environment variable if set.
-    /// 2. `$XDG_DATA_HOME/tig/history` if `$XDG_DATA_HOME` is set.
-    /// 3. `$HOME/.local/share/tig/history` if `$HOME` is set and directory exists or can be created.
-    /// 4. Fallback to `$HOME/.tig_history`.
+    /// 1. `$TIGRS_HISTORY` if set to an absolute path.
+    /// 2. `$XDG_DATA_HOME/tigrs/history` if `$XDG_DATA_HOME` is set to an absolute path.
+    /// 3. `$HOME/.local/share/tigrs/history` if `$HOME` is set to an absolute path.
+    #[must_use]
     pub fn default_history_path() -> Option<PathBuf> {
-        if let Ok(tig_hist) = env::var("TIG_HISTORY") {
-            let trimmed = tig_hist.trim();
+        let tigrs_hist = env::var("TIGRS_HISTORY").ok();
+        let xdg_data_home = env::var("XDG_DATA_HOME").ok();
+        let home = env::var("HOME").ok();
+        Self::default_history_path_from(
+            tigrs_hist.as_deref(),
+            xdg_data_home.as_deref(),
+            home.as_deref(),
+        )
+    }
+
+    fn default_history_path_from(
+        tigrs_history: Option<&str>,
+        xdg_data_home: Option<&str>,
+        home: Option<&str>,
+    ) -> Option<PathBuf> {
+        if let Some(raw) = tigrs_history {
+            let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let p = PathBuf::from(trimmed);
                 if p.is_absolute() {
@@ -77,30 +95,28 @@ impl HistoryManager {
             }
         }
 
-        if let Ok(xdg) = env::var("XDG_DATA_HOME") {
-            let trimmed = xdg.trim();
+        if let Some(raw) = xdg_data_home {
+            let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let base = PathBuf::from(trimmed);
                 if base.is_absolute() {
-                    return Some(base.join("tig").join("history"));
+                    return Some(base.join("tigrs").join("history"));
                 }
             }
         }
 
-        if let Ok(home) = env::var("HOME") {
-            let trimmed = home.trim();
+        if let Some(raw) = home {
+            let trimmed = raw.trim();
             if !trimmed.is_empty() {
                 let home_path = PathBuf::from(trimmed);
                 if home_path.is_absolute() {
-                    let xdg_fallback = home_path
-                        .join(".local")
-                        .join("share")
-                        .join("tig")
-                        .join("history");
-                    if xdg_fallback.parent().is_some_and(Path::is_dir) {
-                        return Some(xdg_fallback);
-                    }
-                    return Some(home_path.join(".tig_history"));
+                    return Some(
+                        home_path
+                            .join(".local")
+                            .join("share")
+                            .join("tigrs")
+                            .join("history"),
+                    );
                 }
             }
         }
@@ -137,13 +153,19 @@ impl HistoryManager {
 
     /// Adds a new command or search query to the history.
     ///
+    /// - Strips embedded `\r` and `\n` characters so entries remain single-line.
     /// - Trims leading and trailing whitespace.
     /// - Ignores empty entries.
     /// - Deduplicates consecutive identical entries.
     /// - Discards oldest entries if `max_entries` is exceeded.
     /// - Resets navigation state.
     pub fn add(&mut self, entry: &str) {
-        let trimmed = entry.trim();
+        let single_line: Cow<'_, str> = if entry.contains(['\r', '\n']) {
+            Cow::Owned(entry.chars().filter(|&c| c != '\r' && c != '\n').collect())
+        } else {
+            Cow::Borrowed(entry)
+        };
+        let trimmed = single_line.trim();
         if trimmed.is_empty() {
             return;
         }
@@ -222,7 +244,7 @@ impl HistoryManager {
         self.draft.clear();
     }
 
-    /// Loads history entries from the configured persistent file path.
+    /// Loads history entries from the configured persistent file path, sanitizing ANSI and control sequences.
     pub fn load(&mut self) -> Result<()> {
         if let Some(path) = self.path.clone() {
             self.load_from_path(&path)
@@ -231,64 +253,22 @@ impl HistoryManager {
         }
     }
 
-    /// Maximum allowed history file size (4 MiB) to prevent OOM or special-file hangs.
-    pub const MAX_HISTORY_FILE_BYTES: u64 = 4 * 1024 * 1024;
-
     /// Loads history entries from a specific file path.
-    pub fn load_from_path(&mut self, path: &Path) -> Result<()> {
-        if !path.exists() {
-            return Ok(());
-        }
+    fn load_from_path(&mut self, path: &Path) -> Result<()> {
+        let bytes = match crate::fs::read_bounded_file(path, MAX_HISTORY_FILE_BYTES, "history") {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(TigError::Io(err)),
+        };
 
-        let file = File::open(path).map_err(|e| {
-            TigError::Io(std::io::Error::new(
-                e.kind(),
-                format!("Failed to open history file '{}': {e}", path.display()),
-            ))
-        })?;
-        let meta = file.metadata().map_err(|e| {
-            TigError::Io(std::io::Error::new(
-                e.kind(),
-                format!("Failed to stat history file '{}': {e}", path.display()),
-            ))
-        })?;
-        if !meta.is_file() {
-            return Err(TigError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!(
-                    "Failed to open history file '{}': not a regular file",
-                    path.display()
-                ),
-            )));
-        }
-        if meta.len() > Self::MAX_HISTORY_FILE_BYTES {
-            return Err(TigError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "Failed to read history file '{}': file size ({} bytes) exceeds 4 MiB limit",
-                    path.display(),
-                    meta.len()
-                ),
-            )));
-        }
-
-        let mut reader = BufReader::new(std::io::Read::take(file, Self::MAX_HISTORY_FILE_BYTES));
         let mut loaded = Vec::new();
-        let mut raw_line = Vec::new();
-
-        loop {
-            raw_line.clear();
-            let n = reader.read_until(b'\n', &mut raw_line).map_err(|e| {
-                TigError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("Failed to read history line from '{}': {e}", path.display()),
-                ))
-            })?;
-            if n == 0 {
-                break;
+        for raw_line in bytes.split(|&b| b == b'\n') {
+            if raw_line.is_empty() {
+                continue;
             }
-            let line = String::from_utf8_lossy(&raw_line);
-            let trimmed = line.trim();
+            let decoded = String::from_utf8_lossy(raw_line);
+            let sanitized = crate::ansi::strip_control_chars(&decoded);
+            let trimmed = sanitized.trim();
             if !trimmed.is_empty() && loaded.last().map(String::as_str) != Some(trimmed) {
                 loaded.push(trimmed.to_string());
             }
@@ -305,7 +285,7 @@ impl HistoryManager {
         Ok(())
     }
 
-    /// Saves the current history entries to the configured persistent file path.
+    /// Saves the current history entries atomically to the configured persistent file path.
     pub fn save(&self) -> Result<()> {
         if let Some(path) = &self.path {
             self.save_to_path(path)
@@ -314,99 +294,27 @@ impl HistoryManager {
         }
     }
 
-    /// Saves the current history entries atomically to a specific file path with `0600` permissions.
-    pub fn save_to_path(&self, path: &Path) -> Result<()> {
-        let target_path = crate::config::resolve_symlink_target(path);
-        let existing_meta = fs::metadata(&target_path).ok();
-
-        let parent = target_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if !parent.exists() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                let _ = fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o700)
-                    .create(parent);
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = fs::create_dir_all(parent);
-            }
-        }
-
-        let file_name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("history");
-        let prefix = format!(".{file_name}.tmp.");
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(&prefix);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = existing_meta
-                .map_or_else(|| fs::Permissions::from_mode(0o600), |m| m.permissions());
-            builder.permissions(perms);
-        }
-
-        let mut tmp = builder.tempfile_in(parent).map_err(|e| {
-            TigError::Io(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "Failed to open history file '{}' for writing: {e}",
-                    target_path.display()
-                ),
-            ))
-        })?;
-
+    /// Saves the current history entries atomically to a specific file path with `0600` permissions
+    /// (creating missing parent directories with mode `0700` on Unix).
+    fn save_to_path(&self, path: &Path) -> Result<()> {
         let mut buf = String::new();
         for entry in &self.entries {
-            buf.push_str(entry);
+            for ch in entry.chars() {
+                if ch != '\r' && ch != '\n' {
+                    buf.push(ch);
+                }
+            }
             buf.push('\n');
         }
-        tmp.write_all(buf.as_bytes()).map_err(|e| {
-            TigError::Io(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "Failed to write history entry to '{}': {e}",
-                    target_path.display()
-                ),
-            ))
-        })?;
-        tmp.as_file().sync_all().map_err(|e| {
-            TigError::Io(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "Failed to sync history file '{}': {e}",
-                    target_path.display()
-                ),
-            ))
-        })?;
-        tmp.persist(&target_path).map_err(|e| {
-            TigError::Io(std::io::Error::new(
-                e.error.kind(),
-                format!(
-                    "Failed to atomically replace history file '{}': {}",
-                    target_path.display(),
-                    e.error
-                ),
-            ))
-        })?;
-        if let Ok(dir_file) = File::open(parent) {
-            let _ = dir_file.sync_all();
-        }
-
-        Ok(())
+        crate::fs::atomic_write_private(path, buf.as_bytes(), "history", "history")
+            .map_err(TigError::Io)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
 
     #[test]
     fn test_history_dedup_and_bounds() {
@@ -449,9 +357,10 @@ mod tests {
     }
 
     #[test]
-    fn test_history_file_roundtrip() {
-        let temp_dir = std::env::temp_dir().join(format!("tigrs_hist_test_{}", std::process::id()));
-        let hist_file = temp_dir.join("history");
+    fn test_history_file_roundtrip_and_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested_dir = dir.path().join("tigrs_data");
+        let hist_file = nested_dir.join("history");
 
         let mut hist = HistoryManager::with_path(hist_file.clone(), 5);
         hist.add("echo hello");
@@ -459,11 +368,82 @@ mod tests {
         hist.add("git log");
         hist.save().unwrap();
 
-        let mut reloaded = HistoryManager::with_path(hist_file.clone(), 5);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "history dir must be created with 0o700");
+            let file_mode = fs::metadata(&hist_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600, "history file must be created with 0o600");
+        }
+
+        let mut reloaded = HistoryManager::with_path(hist_file, 5);
         reloaded.load().unwrap();
         assert_eq!(reloaded.entries(), &["echo hello", "git status", "git log"]);
+    }
 
-        let _ = fs::remove_dir_all(&temp_dir);
+    #[test]
+    fn test_history_strips_newlines_on_add_and_sanitizes_ansi_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist_file = dir.path().join("history");
+
+        let mut hist = HistoryManager::with_path(hist_file.clone(), 10);
+        hist.add("first\r\nline");
+        hist.add("second\npart");
+        assert_eq!(hist.entries(), &["firstline", "secondpart"]);
+        hist.save().unwrap();
+
+        // Poison the on-disk history file with ANSI escapes, OSC title injection, and BiDi overrides.
+        fs::write(
+            &hist_file,
+            "clean cmd\n\x1b[31mred\x1b[2J\x1b]0;pwn\x07\u{202E}bidi\x00nul\n",
+        )
+        .unwrap();
+
+        let mut loaded = HistoryManager::with_path(hist_file, 10);
+        loaded.load().unwrap();
+        assert_eq!(loaded.entries(), &["clean cmd", "redbidinul"]);
+    }
+
+    #[test]
+    fn test_default_history_path_precedence_and_tigrs_only_paths() {
+        // 1. $TIGRS_HISTORY wins over XDG_DATA_HOME and HOME
+        assert_eq!(
+            HistoryManager::default_history_path_from(
+                Some("/var/tmp/custom_hist"),
+                Some("/xdg/data"),
+                Some("/home/alice"),
+            ),
+            Some(PathBuf::from("/var/tmp/custom_hist"))
+        );
+
+        // 2. $XDG_DATA_HOME/tigrs/history wins over HOME
+        assert_eq!(
+            HistoryManager::default_history_path_from(None, Some("/xdg/data"), Some("/home/alice")),
+            Some(PathBuf::from("/xdg/data/tigrs/history"))
+        );
+
+        // 3. $HOME/.local/share/tigrs/history (even when dir does not yet exist; never ~/.tigrs_history)
+        assert_eq!(
+            HistoryManager::default_history_path_from(None, None, Some("/home/alice")),
+            Some(PathBuf::from("/home/alice/.local/share/tigrs/history"))
+        );
+
+        // 4. Relative paths are rejected (CWE-114)
+        assert_eq!(
+            HistoryManager::default_history_path_from(
+                Some("relative/hist"),
+                Some(".local/share"),
+                Some("."),
+            ),
+            None
+        );
+
+        // 5. All unset returns None
+        assert_eq!(
+            HistoryManager::default_history_path_from(None, None, None),
+            None
+        );
     }
 
     #[test]
@@ -474,7 +454,7 @@ mod tests {
 
         // Blank and empty entries must be ignored
         hist.add("");
-        hist.add("   \t  ");
+        hist.add("   \t\r\n  ");
         assert!(hist.is_empty());
 
         // Navigation on empty history
@@ -527,10 +507,8 @@ mod tests {
 
     #[test]
     fn test_history_load_exceeds_max_entries() {
-        let temp_dir =
-            std::env::temp_dir().join(format!("tigrs_hist_trunc_{}", std::process::id()));
-        let hist_file = temp_dir.join("history");
-        fs::create_dir_all(&temp_dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let hist_file = dir.path().join("history");
 
         // Write 10 entries to the file directly
         let entries = (0..10)
@@ -544,17 +522,15 @@ mod tests {
         hist.load().unwrap();
         assert_eq!(hist.len(), 3);
         assert_eq!(hist.entries(), &["command_7", "command_8", "command_9"]);
-
-        let _ = fs::remove_dir_all(&temp_dir);
     }
 
     #[test]
     fn test_history_io_errors() {
-        let temp_dir = std::env::temp_dir().join(format!("tigrs_hist_err_{}", std::process::id()));
-        fs::create_dir_all(&temp_dir).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let temp_dir = dir.path();
 
         // Loading from a directory instead of a file produces an error
-        let mut hist_dir = HistoryManager::with_path(temp_dir.clone(), 5);
+        let mut hist_dir = HistoryManager::with_path(temp_dir.to_path_buf(), 5);
         assert!(hist_dir.load().is_err());
 
         // Saving to an invalid path (where a parent component is a file, not a directory)
@@ -568,20 +544,14 @@ mod tests {
         // Oversized history file (> 4 MiB) is rejected before reading into memory
         let oversize_path = temp_dir.join("oversize_history");
         let f = File::create(&oversize_path).unwrap();
-        f.set_len(HistoryManager::MAX_HISTORY_FILE_BYTES + 1)
-            .unwrap();
+        f.set_len(MAX_HISTORY_FILE_BYTES + 1).unwrap();
         drop(f);
-        let mut hist_oversize = HistoryManager::default();
-        let err = hist_oversize.load_from_path(&oversize_path).unwrap_err();
+        let mut hist_oversize = HistoryManager::with_path(oversize_path, 5);
+        let err = hist_oversize.load().unwrap_err();
         assert!(err.to_string().contains("exceeds 4 MiB limit"));
 
         // Non-existent file is a clean no-op
-        assert!(
-            hist_oversize
-                .load_from_path(&temp_dir.join("missing_history"))
-                .is_ok()
-        );
-
-        let _ = fs::remove_dir_all(&temp_dir);
+        let mut hist_missing = HistoryManager::with_path(temp_dir.join("missing_history"), 5);
+        assert!(hist_missing.load().is_ok());
     }
 }

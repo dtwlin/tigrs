@@ -15,6 +15,7 @@ pub mod cgroup;
 pub mod config;
 pub mod config_enums;
 pub mod error;
+mod fs;
 pub mod history;
 pub mod line_buffer;
 pub mod macro_ctx;

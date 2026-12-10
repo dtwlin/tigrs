@@ -560,46 +560,14 @@ impl Config {
 
     /// Reads a regular file up to [`Self::MAX_CONFIG_FILE_BYTES`] into a UTF-8 string.
     fn read_bounded_config_string(path: &Path) -> Result<String> {
-        let file = std::fs::File::open(path).map_err(|e| {
+        let bytes = crate::fs::read_bounded_file(path, Self::MAX_CONFIG_FILE_BYTES, "config")
+            .map_err(|e| TigError::Config(e.to_string()))?;
+        String::from_utf8(bytes).map_err(|e| {
             TigError::Config(format!(
-                "Failed to read config file '{}': {e}",
+                "Failed to read config file '{}': invalid UTF-8 ({e})",
                 path.display()
             ))
-        })?;
-        let meta = file.metadata().map_err(|e| {
-            TigError::Config(format!(
-                "Failed to stat config file '{}': {e}",
-                path.display()
-            ))
-        })?;
-        if !meta.is_file() {
-            return Err(TigError::Config(format!(
-                "Failed to read config file '{}': not a regular file",
-                path.display()
-            )));
-        }
-        if meta.len() > Self::MAX_CONFIG_FILE_BYTES {
-            return Err(TigError::Config(format!(
-                "Failed to read config file '{}': file size ({} bytes) exceeds 4 MiB limit",
-                path.display(),
-                meta.len()
-            )));
-        }
-        let mut content = String::new();
-        let mut bounded = std::io::Read::take(file, Self::MAX_CONFIG_FILE_BYTES + 1);
-        std::io::Read::read_to_string(&mut bounded, &mut content).map_err(|e| {
-            TigError::Config(format!(
-                "Failed to read config file '{}': {e}",
-                path.display()
-            ))
-        })?;
-        if content.len() as u64 > Self::MAX_CONFIG_FILE_BYTES {
-            return Err(TigError::Config(format!(
-                "Failed to read config file '{}': file exceeds 4 MiB limit",
-                path.display()
-            )));
-        }
-        Ok(content)
+        })
     }
 
     /// Loads and parses configuration from a specific TOML file path.
@@ -859,9 +827,8 @@ impl Config {
         path: &Path,
         minimal: bool,
     ) -> Result<usize> {
-        let target_path = resolve_symlink_target(path);
-        let existing_meta = std::fs::metadata(&target_path).ok();
-        let existing_content = if existing_meta.is_some() {
+        let target_path = crate::fs::resolve_symlink_target(path);
+        let existing_content = if std::fs::metadata(&target_path).is_ok() {
             Some(Self::read_bounded_config_string(&target_path)?)
         } else {
             None
@@ -870,64 +837,8 @@ impl Config {
         let (rendered, count) =
             self.render_merged_toml(default_baseline, existing_content.as_deref(), minimal)?;
 
-        let parent = target_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        if !parent.exists() {
-            std::fs::create_dir_all(parent).map_err(|e| {
-                TigError::Config(format!(
-                    "Failed to create config directory '{}': {e}",
-                    parent.display()
-                ))
-            })?;
-        }
-
-        let file_name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("config.toml");
-        let prefix = format!(".{file_name}.tmp.");
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(&prefix);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = existing_meta.map_or_else(
-                || std::fs::Permissions::from_mode(0o600),
-                |m| m.permissions(),
-            );
-            builder.permissions(perms);
-        }
-
-        let mut tmp = builder.tempfile_in(parent).map_err(|e| {
-            TigError::Config(format!(
-                "Failed to create temporary config in '{}': {e}",
-                parent.display()
-            ))
-        })?;
-        std::io::Write::write_all(&mut tmp, rendered.as_bytes()).map_err(|e| {
-            TigError::Config(format!(
-                "Failed to write temporary config in '{}': {e}",
-                parent.display()
-            ))
-        })?;
-        tmp.as_file().sync_all().map_err(|e| {
-            TigError::Config(format!(
-                "Failed to sync temporary config in '{}': {e}",
-                parent.display()
-            ))
-        })?;
-        tmp.persist(&target_path).map_err(|e| {
-            TigError::Config(format!(
-                "Failed to atomically replace config '{}': {}",
-                target_path.display(),
-                e.error
-            ))
-        })?;
-        if let Ok(dir_file) = std::fs::File::open(parent) {
-            let _ = dir_file.sync_all();
-        }
+        crate::fs::atomic_write_private(&target_path, rendered.as_bytes(), "config.toml", "config")
+            .map_err(|e| TigError::Config(e.to_string()))?;
 
         Ok(count)
     }
@@ -942,28 +853,6 @@ fn toml_value_to_edit_value(v: &toml::Value) -> Option<toml_edit::Value> {
         toml::Value::Boolean(b) => Some(toml_edit::Value::from(*b)),
         _ => None,
     }
-}
-
-/// Resolves up to 40 levels of symbolic links on `path` so atomic file replacement
-/// writes next to and replaces the symlink's target rather than replacing the symlink itself.
-#[must_use]
-pub fn resolve_symlink_target(path: &Path) -> PathBuf {
-    let mut current = path.to_path_buf();
-    for _ in 0..40 {
-        match std::fs::read_link(&current) {
-            Ok(target) => {
-                if target.is_absolute() {
-                    current = target;
-                } else if let Some(parent) = current.parent() {
-                    current = parent.join(target);
-                } else {
-                    current = target;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    current
 }
 
 #[cfg(test)]
@@ -1387,7 +1276,7 @@ cursor = "black green bold"
             let loop_b = dir.path().join("loop_b.toml");
             std::os::unix::fs::symlink("loop_b.toml", &loop_a).expect("loop_a");
             std::os::unix::fs::symlink("loop_a.toml", &loop_b).expect("loop_b");
-            let resolved_loop = resolve_symlink_target(&loop_a);
+            let resolved_loop = crate::fs::resolve_symlink_target(&loop_a);
             assert!(
                 resolved_loop.ends_with("loop_a.toml") || resolved_loop.ends_with("loop_b.toml")
             );
