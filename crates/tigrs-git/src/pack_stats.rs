@@ -68,6 +68,7 @@ pub(crate) fn estimate_single_pack_commits(_idx_path: &Path, _hash_len: u64) -> 
 /// Decodes a Git `OBJ_OFS_DELTA` variable-length negative offset from `slice` starting at the
 /// first delta-offset byte (immediately after the object type/size varint), using checked
 /// arithmetic so corrupt continuation chains never overflow or wrap.
+#[cfg(any(unix, test))]
 fn decode_ofs_delta_rel(slice: &[u8], start_idx: usize) -> Option<u64> {
     let mut i = start_idx;
     let mut b = *slice.get(i)?;

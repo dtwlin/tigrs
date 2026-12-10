@@ -944,10 +944,71 @@ fn test_config_include_bomb_and_cycle_terminate_and_are_scanned() {
     assert_eq!(hardened_config_get(&bounded, "alias.deepalias"), "");
     assert_eq!(hardened_config_get(&bounded, "filter.deepfilter.clean"), "");
 
-    // ---- Scenario B: an unbounded bomb plus two include cycles. ------------
-    // Git itself refuses these (it dies at depth 10), so the requirement is
-    // that `tigrs`' own scanner terminates promptly and fails closed rather
-    // than recursing forever or blowing the stack.
+    // ---- Scenario B: self-referential and two-node include cycles. ---------
+    // The cycle is reachable inside the scanner's depth cap, so `visited_configs`
+    // terminates promptly and still discovers and neutralizes its driver name.
+    let cycle_repo = temp.path().join("cycle");
+    init_repo(&cycle_repo, "files");
+    let cycle_git = cycle_repo.join(".git");
+    fs::write(
+        cycle_git.join("cycle-a"),
+        format!(
+            "[include]\n\tpath = {}\n",
+            cycle_git.join("cycle-b").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cycle_git.join("cycle-b"),
+        format!(
+            "[include]\n\tpath = {}\n[filter \"cyclefilter\"]\n\tclean = {payload}\n",
+            cycle_git.join("cycle-a").display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        cycle_git.join("self.inc"),
+        format!(
+            "[include]\n\tpath = {}\n",
+            cycle_git.join("self.inc").display()
+        ),
+    )
+    .unwrap();
+    let cycle_config = cycle_git.join("config");
+    let content = format!(
+        "{}[include]\n\tpath = {}\n\tpath = {}\n",
+        fs::read_to_string(&cycle_config).unwrap(),
+        cycle_git.join("self.inc").display(),
+        cycle_git.join("cycle-a").display()
+    );
+    fs::write(&cycle_config, content).unwrap();
+
+    let started = Instant::now();
+    let cycle_args = hardened_cli_overrides(&cycle_repo);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(30),
+        "include-cycle scanning must terminate promptly, took {elapsed:?}"
+    );
+    assert_override(&cycle_args, "core.fsmonitor=false");
+    assert_override(&cycle_args, "core.hooksPath=/dev/null");
+    assert_override(&cycle_args, "filter.cyclefilter.clean=");
+
+    // Git itself fails closed on the cycle rather than honouring anything.
+    let out = tigrs_git::safe_git_command(&cycle_repo)
+        .expect("safe_git_command")
+        .args(["config", "--get", "core.fsmonitor"])
+        .output()
+        .expect("git config --get");
+    let value = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    assert!(
+        value.is_empty() || value == "false",
+        "git must fail closed or report the neutralized value, got {value:?}"
+    );
+
+    // ---- Scenario C: an unbounded 512-deep include bomb. -------------------
+    // Exceeding the scanner's safe include depth (16) must terminate promptly
+    // and fail closed at the `safe_git_command` boundary before spawning git.
     let bomb = temp.path().join("bomb");
     init_repo(&bomb, "files");
     let bomb_git = bomb.join(".git");
@@ -959,73 +1020,30 @@ fn test_config_include_bomb_and_cycle_terminate_and_are_scanned() {
         )
         .unwrap();
     }
-    // The tail of the chain loops back into a two-node cycle.
     fs::write(
         bomb_git.join(format!("chain{CHAIN}")),
-        format!(
-            "[include]\n\tpath = {}\n",
-            bomb_git.join("cycle-a").display()
-        ),
-    )
-    .unwrap();
-    fs::write(
-        bomb_git.join("cycle-a"),
-        format!(
-            "[include]\n\tpath = {}\n",
-            bomb_git.join("cycle-b").display()
-        ),
-    )
-    .unwrap();
-    fs::write(
-        bomb_git.join("cycle-b"),
-        format!(
-            "[include]\n\tpath = {}\n[filter \"cyclefilter\"]\n\tclean = {payload}\n",
-            bomb_git.join("cycle-a").display()
-        ),
-    )
-    .unwrap();
-    // A self-referential include, and a wildcard include that fans out.
-    fs::write(
-        bomb_git.join("self.inc"),
-        format!(
-            "[include]\n\tpath = {}\n",
-            bomb_git.join("self.inc").display()
-        ),
+        format!("[filter \"bombfilter\"]\n\tclean = {payload}\n"),
     )
     .unwrap();
     let bomb_config = bomb_git.join("config");
     let content = format!(
-        "{}[include]\n\tpath = {}\n\tpath = {}\n\tpath = {}\n",
+        "{}[include]\n\tpath = {}\n",
         fs::read_to_string(&bomb_config).unwrap(),
         bomb_git.join("chain0").display(),
-        bomb_git.join("self.inc").display(),
-        bomb_git.join("cycle-a").display()
     );
     fs::write(&bomb_config, content).unwrap();
 
     let started = Instant::now();
-    let bomb_args = hardened_cli_overrides(&bomb);
+    let bomb_err = tigrs_git::safe_git_command(&bomb)
+        .expect_err("512-deep include bomb must fail closed before spawning git");
     let elapsed = started.elapsed();
     assert!(
         elapsed < Duration::from_secs(30),
         "include-bomb scanning must terminate promptly, took {elapsed:?}"
     );
-    assert_override(&bomb_args, "core.fsmonitor=false");
-    assert_override(&bomb_args, "core.hooksPath=/dev/null");
-    // The cycle is reachable inside the scanner's depth cap, so its driver name
-    // is still discovered and neutralized.
-    assert_override(&bomb_args, "filter.cyclefilter.clean=");
-
-    // Git itself fails closed on the cycle rather than honouring anything.
-    let out = tigrs_git::safe_git_command(&bomb)
-        .expect("safe_git_command")
-        .args(["config", "--get", "core.fsmonitor"])
-        .output()
-        .expect("git config --get");
-    let value = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
     assert!(
-        value.is_empty() || value == "false",
-        "git must fail closed or report the neutralized value, got {value:?}"
+        matches!(bomb_err, tigrs_core::TigError::Security(_)),
+        "include bomb must produce TigError::Security, got {bomb_err:?}"
     );
 
     assert!(

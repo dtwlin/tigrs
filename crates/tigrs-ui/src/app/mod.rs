@@ -315,6 +315,29 @@ impl AppState {
         }
     }
 
+    /// Returns `true` when `kind` is currently visible as the active pane or either half of a split.
+    #[must_use]
+    pub fn is_view_visible(&self, kind: ViewKind) -> bool {
+        self.active_view() == Some(kind)
+            || self
+                .split_views()
+                .is_some_and(|(primary, secondary)| primary == kind || secondary == kind)
+    }
+
+    /// Returns `true` when `kind` is live on the view stack or pinned as the split base pane.
+    #[must_use]
+    pub fn is_view_on_stack(&self, kind: ViewKind) -> bool {
+        self.views.view_stack.contains(&kind) || self.views.split_base == Some(kind)
+    }
+
+    /// Cancels in-flight diff and speculative prefetch tasks before resetting history views.
+    fn cancel_in_flight_diff_and_prefetch(&mut self) {
+        self.pending_diff_target = None;
+        self.diff_task.cancel_in_flight();
+        self.pending_speculative_prefetch = None;
+        self.cancels.cancel_prefetch();
+    }
+
     /// Synchronously reloads open history views (`MainView`, `LogView`) using the current
     /// [`ViewOptions::commit_order`] and [`Self::active_revwalk_spec`].
     pub fn reload_history_sync(&mut self) {
@@ -326,6 +349,9 @@ impl AppState {
         let Ok(resolved_spec) = engine.resolve_spec_tips(spec) else {
             return;
         };
+
+        self.cancel_in_flight_diff_and_prefetch();
+        self.log_task.cancel_in_flight();
 
         if let Some(ref mut main) = self.views.main_view {
             main.clear_for_reload();
@@ -339,25 +365,108 @@ impl AppState {
         }
 
         if self.views.log_view.is_some() {
-            if self.active_view() == Some(ViewKind::Log) {
+            if self.is_view_on_stack(ViewKind::Log) {
                 self.rebuild_log_view_from_order(&engine, &resolved_spec);
             } else {
-                // Drop stale inactive LogView so next `l` rebuilds from the newly ordered MainView.
                 self.views.log_view = None;
+                self.ensure_view_stack();
             }
         }
+
+        dispatch::sync_split_diff_if_open(self);
     }
 
-    /// Rebuilds the active `LogView` using the ordered commits from `MainView` or `resolved_spec`.
+    /// Rebuilds the live `LogView` using `resolved_spec`, streaming asynchronously through
+    /// `self.log_task` when background workers are enabled and preserving the view's title.
     pub(crate) fn rebuild_log_view_from_order(
         &mut self,
         engine: &GitEngine,
         resolved_spec: &tigrs_git::RevwalkSpec,
     ) {
         const MAX_LOG_VIEW_WINDOW: usize = 4096;
-        let branch = engine
-            .current_branch()
-            .unwrap_or_else(|_| "HEAD".to_string());
+
+        self.log_task.cancel_in_flight();
+
+        let branch = self.views.log_view.as_ref().map_or_else(
+            || {
+                engine
+                    .current_branch()
+                    .unwrap_or_else(|_| "HEAD".to_string())
+            },
+            |l| l.branch_name().to_string(),
+        );
+
+        if self.log_task.has_sender() {
+            let cached_refs = self
+                .views
+                .main_view
+                .as_ref()
+                .map(MainView::ref_names_by_commit)
+                .filter(|m| !m.is_empty());
+            self.views.log_view = Some(LogView::new(branch));
+            if let (req_id, token, Some(worker_tx)) = self.log_task.begin_request() {
+                let eng = engine.clone();
+                let spec = resolved_spec.clone();
+                tigrs_core::global_compute_pool().spawn(move || {
+                    let refs_by_commit = cached_refs.unwrap_or_else(|| {
+                        let refs_list = eng.list_refs().ok().unwrap_or_default();
+                        let mut map: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
+                            std::collections::HashMap::new();
+                        for r in refs_list {
+                            map.entry(r.commit_id).or_default().push(r.name);
+                        }
+                        map
+                    });
+                    let Ok(stream) = eng.stream_commits_spec(spec, Some(16), token.clone()) else {
+                        return;
+                    };
+                    let mut total = 0usize;
+                    let mut first_batch = true;
+                    let mut batch = Vec::with_capacity(16);
+                    for chunk_res in stream {
+                        let Ok(commits) = chunk_res else { return };
+                        for c in commits {
+                            if token.is_cancelled() || total >= MAX_LOG_VIEW_WINDOW {
+                                return;
+                            }
+                            let ref_names = refs_by_commit.get(&c.id).cloned();
+                            if let Ok(diff) = eng.compute_commit_diff_cancellable(c.id, &token) {
+                                batch.push((diff, ref_names));
+                                total += 1;
+                                let flush_limit = if first_batch { 4 } else { 16 };
+                                if batch.len() >= flush_limit {
+                                    first_batch = false;
+                                    let to_send = std::mem::take(&mut batch);
+                                    if !tigrs_core::send_or_yield(
+                                        &worker_tx,
+                                        LogWorkerResponse {
+                                            request_id: req_id,
+                                            diffs: to_send,
+                                        },
+                                        &token,
+                                    ) {
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !batch.is_empty() && !token.is_cancelled() {
+                        let _ = tigrs_core::send_or_yield(
+                            &worker_tx,
+                            LogWorkerResponse {
+                                request_id: req_id,
+                                diffs: batch,
+                            },
+                            &token,
+                        );
+                    }
+                });
+            }
+            return;
+        }
+
+        // Synchronous path (used in headless unit tests without background worker channels).
         let mut log = LogView::new(branch);
         let commit_ids: Vec<tigrs_git::ObjectId> = if let Some(ref main) = self.views.main_view
             && main.commit_count() > 0
@@ -398,18 +507,13 @@ impl AppState {
                 map
             };
 
-        let eager_count = commit_ids.len().min(20);
-        for &cid in &commit_ids[..eager_count] {
+        for &cid in &commit_ids {
             let ref_names = refs_by_commit.get(&cid).map(Vec::as_slice);
             if let Ok(diff) = engine.compute_commit_diff(cid) {
                 log.append_commit_diff(&diff, ref_names);
             } else {
                 log.append_commit_placeholder(cid, ref_names);
             }
-        }
-        for &cid in &commit_ids[eager_count..] {
-            let ref_names = refs_by_commit.get(&cid).map(Vec::as_slice);
-            log.append_commit_placeholder(cid, ref_names);
         }
         self.views.log_view = Some(log);
     }
@@ -438,8 +542,9 @@ impl AppState {
     /// Applies an option menu entry activation, setting the status message and
     /// refreshing only the affected views.
     pub fn apply_menu_action(&mut self, action: crate::options::MenuAction) {
-        use crate::options::MenuAction;
+        use crate::options::{MenuAction, OptionEffect};
 
+        let prev_order = self.options.commit_order;
         let (msg, effect) = self.options.apply_menu_action(action);
         if matches!(action, MenuAction::ResetAll) {
             self.options = std::mem::take(&mut self.options).with_capabilities(&self.caps);
@@ -460,6 +565,9 @@ impl AppState {
             self.invalidate_screen();
         }
         self.apply_option_effect(effect);
+        if self.options.commit_order != prev_order && effect != OptionEffect::ReloadHistory {
+            self.apply_option_effect(OptionEffect::ReloadHistory);
+        }
         self.status_message = Some(msg);
     }
 
@@ -521,6 +629,7 @@ impl AppState {
                     new_opts.read_only = ro_override;
                 }
                 let _ = self.keymap.apply_config(&cfg.keybindings);
+                let prev_order = self.options.commit_order;
                 self.options = new_opts.clone();
                 self.saved_options_baseline = new_opts;
                 self.loaded_config = cfg;
@@ -529,6 +638,9 @@ impl AppState {
                 self.invalidate_screen();
                 self.apply_changes_rows();
                 self.apply_option_effect(crate::options::OptionEffect::RefreshSyntax);
+                if self.options.commit_order != prev_order {
+                    self.apply_option_effect(crate::options::OptionEffect::ReloadHistory);
+                }
                 self.status_message = Some(format!(
                     "Sourced configuration from {}",
                     target_path.display()
@@ -1146,11 +1258,20 @@ pub fn run_app(
     engine: Option<GitEngine>,
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
-    run_app_with_spec(main_view, commit_rx, cancel_source, engine, config, None)
+    run_app_with_spec(
+        main_view,
+        commit_rx,
+        cancel_source,
+        engine,
+        config,
+        None,
+        None,
+    )
 }
 
 /// Runs the interactive main view application loop, retaining `active_spec` so runtime
-/// `commit-order` changes preserve the initial revision range and pathspecs.
+/// `commit-order` changes preserve the initial revision range and pathspecs, and cancelling
+/// `initial_walk_cancel` immediately if the user reloads history before startup streaming finishes.
 pub fn run_app_with_spec(
     main_view: MainView,
     commit_rx: &Receiver<Vec<CommitSummary>>,
@@ -1158,9 +1279,11 @@ pub fn run_app_with_spec(
     engine: Option<GitEngine>,
     config: Option<&tigrs_core::Config>,
     active_spec: Option<tigrs_git::RevwalkSpec>,
+    initial_walk_cancel: Option<CancellationSource>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
     app.active_revwalk_spec = active_spec;
+    app.history_reload_cancel = initial_walk_cancel;
     app.views.main_view = Some(main_view);
     run_app_with_state(app, commit_rx, cancel_source)
 }
@@ -1271,7 +1394,20 @@ pub fn run_log_app(
     engine: Option<GitEngine>,
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
+    run_log_app_with_spec(log_view, cancel_source, engine, config, None)
+}
+
+/// Runs the interactive standalone log view loop while preserving `active_spec` across
+/// runtime `commit-order` changes and switches to `MainView`.
+pub fn run_log_app_with_spec(
+    log_view: LogView,
+    cancel_source: &CancellationSource,
+    engine: Option<GitEngine>,
+    config: Option<&tigrs_core::Config>,
+    active_spec: Option<tigrs_git::RevwalkSpec>,
+) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
+    app.active_revwalk_spec = active_spec;
     app.views.log_view = Some(log_view);
     run_standalone_view(app, cancel_source)
 }
@@ -1668,6 +1804,7 @@ pub fn run_app_with_state(
 
     let mut is_streaming = app.views.main_view.is_some();
     let mut active_commit_rx = commit_rx.clone();
+    let mut pending_split_sync_after_reload = false;
     let mut needs_render = true;
     let mut pending_input_render = false;
     let mut painted_content = false;
@@ -1774,11 +1911,15 @@ pub fn run_app_with_state(
             if let Some(ref prev_cancel) = app.history_reload_cancel {
                 prev_cancel.cancel();
             }
+            app.cancel_in_flight_diff_and_prefetch();
+            app.log_task.cancel_in_flight();
+
             let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
             spec.order = app.options.commit_order;
             if let Ok(resolved_spec) = engine.resolve_spec_tips(spec) {
                 if let Some(ref mut main) = app.views.main_view {
                     main.clear_for_reload();
+                    pending_split_sync_after_reload = true;
                     let (reload_cancel_src, reload_token) = CancellationToken::new();
                     app.history_reload_cancel = Some(reload_cancel_src);
                     let (tx, rx) = bounded::<Vec<CommitSummary>>(64);
@@ -1803,10 +1944,11 @@ pub fn run_app_with_state(
                     });
                 }
                 if app.views.log_view.is_some() {
-                    if app.active_view() == Some(ViewKind::Log) {
+                    if app.is_view_on_stack(ViewKind::Log) {
                         app.rebuild_log_view_from_order(&engine, &resolved_spec);
                     } else {
                         app.views.log_view = None;
+                        app.ensure_view_stack();
                     }
                 }
                 needs_render = true;
@@ -2194,9 +2336,13 @@ pub fn run_app_with_state(
                             Err(_) => break,
                         }
                     }
-                    if app.active_view() == Some(ViewKind::Main) {
+                    if app.is_view_visible(ViewKind::Main) {
                         needs_render = true;
                     }
+                }
+                if pending_split_sync_after_reload {
+                    pending_split_sync_after_reload = false;
+                    dispatch::sync_split_diff_if_open(&mut app);
                 }
             } else {
                 active_commit_rx = crossbeam_channel::never();
@@ -2205,7 +2351,11 @@ pub fn run_app_with_state(
                     if let Some(ref mut main) = app.views.main_view {
                         main.set_finished();
                     }
-                    if app.active_view() == Some(ViewKind::Main) {
+                    if pending_split_sync_after_reload {
+                        pending_split_sync_after_reload = false;
+                        dispatch::sync_split_diff_if_open(&mut app);
+                    }
+                    if app.is_view_visible(ViewKind::Main) {
                         needs_render = true;
                     }
                 }
@@ -2442,10 +2592,20 @@ fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
     if app.log_task.is_current(resp.request_id)
         && let Some(ref mut log) = app.views.log_view
     {
+        let was_empty = log.is_empty();
         for (diff, refs) in resp.diffs {
             log.fill_commit_diff(&diff, refs.as_deref());
         }
-        if app.active_view() == Some(ViewKind::Log) {
+        let now_non_empty = !log.is_empty();
+        if was_empty
+            && now_non_empty
+            && app
+                .split_views()
+                .is_some_and(|(p, s)| p == ViewKind::Log && s == ViewKind::Diff)
+        {
+            dispatch::sync_split_diff_if_open(app);
+        }
+        if app.is_view_visible(ViewKind::Log) {
             return true;
         }
     }

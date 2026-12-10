@@ -1022,11 +1022,8 @@ impl GitEngine {
         commit_oid: ObjectId,
         path: &str,
     ) -> Option<Arc<crate::blame::BlameResult>> {
-        let clean_path = crate::path_security::verify_relative_path(path).ok()?;
-        if clean_path.is_empty() {
-            return None;
-        }
-        self.cache.get_blame(&commit_oid, &clean_path)
+        let clean_path = crate::path_security::RepoRelPath::parse(path).ok()?;
+        self.cache.get_blame(&commit_oid, clean_path.as_str())
     }
 
     /// Computes blame annotation for a file at a specific commit, returning a cached `Arc`.
@@ -1057,7 +1054,7 @@ impl GitEngine {
             clean_path.as_str(),
             cancel,
         )?);
-        if !self.repo.is_shallow().unwrap_or(false) {
+        if !self.repo.is_shallow().unwrap_or(true) {
             self.cache
                 .insert_blame(commit_oid, clean_path.as_str(), Arc::clone(&res));
         }

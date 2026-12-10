@@ -49,9 +49,12 @@ pub fn run_external_formatter(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if let Ok(cwd) = std::env::current_dir() {
-        tigrs_git::apply_untrusted_repo_env(&mut cmd, &cwd)?;
-    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        TigError::Command(format!(
+            "Failed to resolve working directory for formatter: {e}"
+        ))
+    })?;
+    tigrs_git::apply_untrusted_repo_env(&mut cmd, &cwd)?;
     #[cfg(unix)]
     cmd.process_group(0);
 

@@ -104,49 +104,85 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
     Ok((repo, info))
 }
 
-/// Normalizes `path` even when its leaf components do not yet exist on disk by
-/// canonicalizing the longest existing ancestor prefix and lexically folding the
-/// remaining components (`..` pops, `.` ignored).
-fn resolve_path_even_if_missing(path: &Path) -> std::path::PathBuf {
+/// Resolves `path` component-by-component following symlinks (including dangling symlinks)
+/// *before* folding `..` segments, preventing symlink-before-`..` escapes (`../escape/../missing`)
+/// and dangling-symlink escapes (`../dangling -> /outside/missing`).
+///
+/// Fails closed with [`TigError::Security`] if symlink resolution exceeds 40 hops.
+fn resolve_path_even_if_missing(path: &Path) -> Result<std::path::PathBuf> {
+    use std::collections::VecDeque;
     use std::path::{Component, PathBuf};
 
-    if let Ok(canon) = path.canonicalize() {
-        return canon;
-    }
+    let mut pending: VecDeque<PathBuf> = path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut cur = PathBuf::new();
+    let mut symlink_hops = 0usize;
 
-    // First lexically fold any `.` / `..` components so `<repo>/.git/../../outside`
-    // does not falsely retain `<repo>` as a prefix.
-    let mut folded = PathBuf::new();
-    for comp in path.components() {
+    while let Some(part) = pending.pop_front() {
+        let mut comps = part.components();
+        let Some(comp) = comps.next() else {
+            continue;
+        };
         match comp {
+            Component::Prefix(pref) => {
+                cur = PathBuf::from(pref.as_os_str());
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                folded.pop();
+                cur.pop();
             }
-            c => folded.push(c.as_os_str()),
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    symlink_hops += 1;
+                    if symlink_hops > 40 {
+                        return Err(TigError::Security(format!(
+                            "Symlink loop or excessive symlink depth resolving '{}'",
+                            path.display()
+                        )));
+                    }
+                    let target = std::fs::read_link(&cur).map_err(|e| {
+                        TigError::Security(format!(
+                            "Failed to read symlink '{}' while validating core.worktree: {e}",
+                            cur.display()
+                        ))
+                    })?;
+                    if target.is_absolute() {
+                        cur.clear();
+                    } else {
+                        cur.pop();
+                    }
+                    let target_parts: Vec<PathBuf> = target
+                        .components()
+                        .map(|c| PathBuf::from(c.as_os_str()))
+                        .collect();
+                    for tp in target_parts.into_iter().rev() {
+                        pending.push_front(tp);
+                    }
+                }
+            }
         }
     }
 
-    // Walk up to the longest existing ancestor, canonicalize it (resolving symlinks),
-    // and re-append the non-existent tail.
-    let mut tail = Vec::new();
-    let mut probe = folded.as_path();
-    while !probe.exists() {
-        let Some(name) = probe.file_name() else {
-            break;
-        };
-        tail.push(name.to_os_string());
-        let Some(parent) = probe.parent() else {
-            break;
-        };
-        probe = parent;
-    }
+    Ok(cur)
+}
 
-    let mut base = probe.canonicalize().unwrap_or_else(|_| probe.to_path_buf());
-    for seg in tail.into_iter().rev() {
-        base.push(seg);
-    }
-    base
+/// Returns `true` if any path component inside `rel` equals `.git` (ASCII case-insensitive),
+/// catching `.git`, `.GIT` on case-insensitive volumes, and nested `sub/.git`.
+fn has_dot_git_component(rel: &Path) -> bool {
+    rel.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".git")
+        )
+    })
 }
 
 /// Validates that `.git/config`, `config.worktree`, and any recursively included config files
@@ -159,8 +195,8 @@ fn verify_untrusted_core_worktree(
     common_dir: &Path,
     work_dir: Option<&Path>,
 ) -> Result<()> {
-    let canon_git_dir = resolve_path_even_if_missing(git_dir);
-    let canon_common_dir = resolve_path_even_if_missing(common_dir);
+    let canon_git_dir = resolve_path_even_if_missing(git_dir)?;
+    let canon_common_dir = resolve_path_even_if_missing(common_dir)?;
 
     for resolved in crate::path_security::collect_core_worktree_targets(git_dir, common_dir)? {
         let Some(repo_root) = work_dir else {
@@ -169,10 +205,12 @@ fn verify_untrusted_core_worktree(
                 resolved.display()
             )));
         };
-        let configured_tree = resolve_path_even_if_missing(&resolved);
-        let dot_git = repo_root.join(".git");
-        if !configured_tree.starts_with(repo_root)
-            || configured_tree.starts_with(&dot_git)
+        let configured_tree = resolve_path_even_if_missing(&resolved)?;
+        let escapes_or_dot_git = match configured_tree.strip_prefix(repo_root) {
+            Ok(rel) => has_dot_git_component(rel),
+            Err(_) => true,
+        };
+        if escapes_or_dot_git
             || configured_tree.starts_with(&canon_git_dir)
             || configured_tree.starts_with(&canon_common_dir)
         {
@@ -333,5 +371,50 @@ mod tests {
         let err = discover_repository(Some(&repo_root))
             .expect_err("config bomb in discovery must fail closed");
         assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // 4. Case-insensitive `.GIT/hooks` and nested `sub/.git` must be rejected.
+        for bad_wt in ["../.GIT/hooks", "../sub/.git"] {
+            std::fs::write(
+                repo_root.join(".git").join("config"),
+                format!("[core]\n\tworktree = {bad_wt}\n"),
+            )
+            .unwrap();
+            let err = discover_repository(Some(&repo_root))
+                .expect_err("case-insensitive or nested .git worktree must be rejected");
+            assert!(
+                matches!(err, TigError::Security(_)),
+                "wt={bad_wt} got: {err:?}"
+            );
+        }
+
+        // 5. Symlink-before-`..` and dangling symlink escapes must be rejected.
+        #[cfg(unix)]
+        {
+            let outside_sub = temp.path().join("outside").join("sub");
+            std::fs::create_dir_all(&outside_sub).unwrap();
+            std::os::unix::fs::symlink(&outside_sub, repo_root.join("escape")).unwrap();
+            std::fs::write(
+                repo_root.join(".git").join("config"),
+                "[core]\n\tworktree = ../escape/../nonexistent_outside\n",
+            )
+            .unwrap();
+            let err = discover_repository(Some(&repo_root))
+                .expect_err("symlink-before-.. escape must be rejected");
+            assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+            std::os::unix::fs::symlink(
+                temp.path().join("outside").join("dangling_target"),
+                repo_root.join("dangling"),
+            )
+            .unwrap();
+            std::fs::write(
+                repo_root.join(".git").join("config"),
+                "[core]\n\tworktree = ../dangling\n",
+            )
+            .unwrap();
+            let err = discover_repository(Some(&repo_root))
+                .expect_err("dangling symlink worktree escape must be rejected");
+            assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+        }
     }
 }

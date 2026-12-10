@@ -986,17 +986,20 @@ impl ViewOptions {
 
     /// Resets a single option to its value in `ViewOptions::default()`.
     pub fn reset_by_id(&mut self, id: OptionId) -> (String, OptionEffect) {
+        let prev_val = self.option_value_string(id);
         let def = Self::default();
         let val = def.option_value_string(id);
         let desc = id.descriptor();
         let _ = (desc.set)(self, desc.canonical_name, &val);
+        let new_val = self.option_value_string(id);
+        let effect = if new_val == prev_val && desc.effect == OptionEffect::ReloadHistory {
+            OptionEffect::None
+        } else {
+            desc.effect
+        };
         (
-            format!(
-                ":reset {} = {}",
-                desc.canonical_name,
-                self.option_value_string(id)
-            ),
-            desc.effect,
+            format!(":reset {} = {new_val}", desc.canonical_name),
+            effect,
         )
     }
 
@@ -1754,10 +1757,15 @@ impl ViewOptions {
         value: &str,
     ) -> Result<(String, OptionEffect), String> {
         if let Ok(order) = value.parse::<CommitOrder>() {
+            let changed = self.commit_order != order;
             self.commit_order = order;
             Ok((
                 format!(":set commit-order = {}", order.as_str()),
-                OptionId::CommitOrder.descriptor().effect,
+                if changed {
+                    OptionId::CommitOrder.descriptor().effect
+                } else {
+                    OptionEffect::None
+                },
             ))
         } else {
             Err(format!(

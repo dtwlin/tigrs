@@ -353,7 +353,13 @@ impl<'a> CommitIdSource<'a> {
         let cancel_pred = cancel.clone();
         let walk = walk_platform
             .selected(move |_| !cancel_pred.is_cancelled())
-            .map_err(|err| TigError::Git(format!("Revwalk initialization failed: {err}")))?;
+            .map_err(|err| {
+                if cancel.is_cancelled() {
+                    TigError::Cancelled
+                } else {
+                    TigError::Git(format!("Revwalk initialization failed: {err}"))
+                }
+            })?;
         cancel.check_cancelled()?;
 
         match spec.order {
@@ -373,6 +379,9 @@ impl<'a> CommitIdSource<'a> {
                             entries.push((info.id, parents));
                         }
                         Err(err) => {
+                            if cancel.is_cancelled() {
+                                return Err(TigError::Cancelled);
+                            }
                             return Err(TigError::Git(format!("Revwalk error: {err}")));
                         }
                     }
@@ -399,6 +408,9 @@ impl<'a> CommitIdSource<'a> {
                             nodes.push((info.id, parents, author_time));
                         }
                         Err(err) => {
+                            if cancel.is_cancelled() {
+                                return Err(TigError::Cancelled);
+                            }
                             return Err(TigError::Git(format!("Revwalk error: {err}")));
                         }
                     }

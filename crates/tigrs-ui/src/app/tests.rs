@@ -6201,4 +6201,102 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         .map(|c| c.summary.as_ref())
         .collect();
     assert_eq!(main_after, vec!["first_commit", "second_commit"]);
+
+    // Verify reachability and push-status flags survive clear_for_reload() + Reverse order!
+    let head_oid = app.engine.as_ref().unwrap().head_commit_id().unwrap();
+    let first_oid = app.views.main_view.as_ref().unwrap().commits()[0].id;
+    app.views
+        .main_view
+        .as_mut()
+        .unwrap()
+        .set_head_and_upstream(Some(head_oid), Some(first_oid));
+    let _ = execute_parsed_command(
+        &mut app,
+        ParsedCommand::parse("set commit-order = topo"),
+        24,
+    );
+    let topo_main = app.views.main_view.as_ref().unwrap();
+    assert_ne!(
+        topo_main.highlight_meta(0).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+        0,
+        "ahead commit must retain FLAG_UNPUSHED after topo reload"
+    );
+    assert_ne!(
+        topo_main.highlight_meta(1).unwrap().flags
+            & crate::view::main_view::FLAG_REACHABLE_FROM_HEAD,
+        0,
+        "ancestor commit must retain FLAG_REACHABLE_FROM_HEAD after topo reload"
+    );
+    let _ = execute_parsed_command(
+        &mut app,
+        ParsedCommand::parse("set commit-order = reverse"),
+        24,
+    );
+    let rev_main = app.views.main_view.as_ref().unwrap();
+    assert_ne!(
+        rev_main.highlight_meta(0).unwrap().flags
+            & crate::view::main_view::FLAG_REACHABLE_FROM_HEAD,
+        0,
+        "root commit in Reverse order must retain FLAG_REACHABLE_FROM_HEAD"
+    );
+    assert_ne!(
+        rev_main.highlight_meta(1).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+        0,
+        "ahead commit in Reverse order must retain FLAG_UNPUSHED"
+    );
+
+    // Split LogView (primary) + DiffView (focused secondary): changing commit-order must
+    // preserve LogView on the stack, preserve its title, and update its order.
+    let mut log_app = AppState::with_engine_and_config(app.engine.clone(), None);
+    let log = crate::view::LogView::new("HEAD~1..HEAD");
+    log_app.views.log_view = Some(log);
+    log_app.push_view(ViewKind::Log);
+    let diff = log_app
+        .engine
+        .as_ref()
+        .unwrap()
+        .compute_commit_diff(head_oid)
+        .unwrap();
+    log_app.views.diff_view = Some(log_app.create_diff_view(diff));
+    log_app.views.split_base = Some(ViewKind::Log);
+    log_app.push_view(ViewKind::Diff);
+    log_app.views.maximized = false;
+
+    let _ = execute_parsed_command(
+        &mut log_app,
+        ParsedCommand::parse("set commit-order = reverse"),
+        24,
+    );
+    assert!(
+        log_app.views.log_view.is_some(),
+        "split primary LogView must never be dropped when DiffView is focused"
+    );
+    assert_eq!(
+        log_app.views.log_view.as_ref().unwrap().branch_name(),
+        "HEAD~1..HEAD",
+        "reloaded LogView must preserve its title"
+    );
+    assert_eq!(
+        log_app
+            .views
+            .log_view
+            .as_ref()
+            .unwrap()
+            .selected_commit_id(),
+        Some(first_oid),
+        "reloaded LogView in reverse order must start at first_commit"
+    );
+
+    // MenuAction::ResetAll must reload history back to default order.
+    log_app.apply_menu_action(crate::options::MenuAction::ResetAll);
+    assert_eq!(
+        log_app
+            .views
+            .log_view
+            .as_ref()
+            .unwrap()
+            .selected_commit_id(),
+        Some(head_oid),
+        "MenuAction::ResetAll must reload LogView back to default commit-order"
+    );
 }

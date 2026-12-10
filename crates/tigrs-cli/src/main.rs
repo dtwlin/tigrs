@@ -31,8 +31,8 @@ use tigrs_git::{GrepMatch, run_git_grep};
 use tigrs_ui::{
     BlameView, BlobView, DiffView, GrepView, LogView, MainView, PagerView, ReflogView, RefsView,
     StashView, StatusView, TreeView, run_app_with_spec, run_blame_app, run_blob_app, run_diff_app,
-    run_grep_app, run_log_app, run_pager_app, run_reflog_app, run_refs_app, run_stash_app,
-    run_status_app, run_tree_app,
+    run_grep_app, run_log_app_with_spec, run_pager_app, run_reflog_app, run_refs_app,
+    run_stash_app, run_status_app, run_tree_app,
 };
 
 #[cfg(test)]
@@ -525,6 +525,7 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         for r in refs_list {
             refs_by_commit.entry(r.commit_id).or_default().push(r.name);
         }
+        let spec_for_log = spec.clone();
         let mut loaded = 0usize;
         if let Ok(stream) = engine.stream_commits_spec(spec, Some(20), token) {
             for batch in stream {
@@ -550,7 +551,13 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
             log_view.set_cursor(line_no.saturating_sub(1), 24);
         }
 
-        return match run_log_app(log_view, &cancel_src, Some(engine), Some(&config)) {
+        return match run_log_app_with_spec(
+            log_view,
+            &cancel_src,
+            Some(engine),
+            Some(&config),
+            Some(spec_for_log),
+        ) {
             Ok(()) => 0,
             Err(err) => {
                 eprintln!("tigrs: {err}");
@@ -595,7 +602,8 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         raw_args.join(" ")
     };
 
-    let (cancel_src, token) = CancellationToken::new();
+    let (cancel_src, _app_token) = CancellationToken::new();
+    let (walk_cancel_src, token) = CancellationToken::new();
     let (tx, rx) = bounded::<Vec<CommitSummary>>(CHANNEL_DEPTH);
     let mut view = MainView::new(branch_name);
     if let Some(line_no) = initial_line {
@@ -680,10 +688,12 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         Some(engine),
         Some(&config),
         Some(spec_for_ui),
+        Some(walk_cancel_src.clone()),
     );
 
     // Order matters: cancel first, then hang up the channel so any parked send
     // fails immediately rather than waiting out its poll interval.
+    walk_cancel_src.cancel();
     cancel_src.cancel();
     drop(rx);
     let _ = worker.join();

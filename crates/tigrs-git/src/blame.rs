@@ -92,6 +92,7 @@ pub fn compute_blame_cancellable(
     match compute_blame_gix_cancellable(repo, commit_oid, path, cancel) {
         Ok(result) => Ok(result),
         Err(TigError::Cancelled) => Err(TigError::Cancelled),
+        Err(TigError::Security(msg)) => Err(TigError::Security(msg)),
         Err(_err) => {
             let fallback_dir = work_dir
                 .or_else(|| repo.workdir())

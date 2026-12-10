@@ -433,6 +433,17 @@ impl MainView {
         self.graph_builder = GraphRowBuilder::new();
         self.nav = ViewportCursor::new();
         self.is_loading = true;
+        // Re-seed streaming reachability frontiers from retained HEAD / upstream OIDs so
+        // reloaded commits compute `FLAG_REACHABLE_FROM_HEAD`, `FLAG_UNPUSHED`, and
+        // `FLAG_UNMERGED` identically to the initial load.
+        self.reachable_frontier.clear();
+        if let Some(hid) = self.head_commit_id {
+            self.reachable_frontier.insert(hid);
+        }
+        self.upstream_reachable.clear();
+        if let Some(uid) = self.upstream_commit_id {
+            self.upstream_reachable.insert(uid);
+        }
     }
 
     /// Configures the current Git user identity (`user.name` and `user.email`) for `"me"` commit highlighting (`P3`).
@@ -564,33 +575,56 @@ impl MainView {
     }
 
     fn recompute_reachability_and_push_status(&mut self) {
+        use std::collections::{HashSet, VecDeque};
+
         self.reachable_frontier.clear();
         self.upstream_reachable.clear();
 
         let effective_head = self
             .head_commit_id
             .or_else(|| self.commits.first().map(|c| c.id));
+
+        // Order-independent BFS over `commit_index_by_id` so reachability and push status
+        // are exact in every `CommitOrder`, including `CommitOrder::Reverse` (parents first).
+        let mut head_reached: HashSet<ObjectId> = HashSet::new();
+        let mut queue: VecDeque<ObjectId> = VecDeque::new();
         if let Some(hid) = effective_head {
-            self.reachable_frontier.insert(hid);
+            head_reached.insert(hid);
+            queue.push_back(hid);
         }
+        while let Some(oid) = queue.pop_front() {
+            if let Some(idx) = self.commit_index_for_id(&oid) {
+                for &p in &self.commits[idx].parents {
+                    if head_reached.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            } else {
+                self.reachable_frontier.insert(oid);
+            }
+        }
+
+        let mut upstream_reached: HashSet<ObjectId> = HashSet::new();
         if let Some(uid) = self.upstream_commit_id {
-            self.upstream_reachable.insert(uid);
+            upstream_reached.insert(uid);
+            queue.push_back(uid);
+        }
+        while let Some(oid) = queue.pop_front() {
+            if let Some(idx) = self.commit_index_for_id(&oid) {
+                for &p in &self.commits[idx].parents {
+                    if upstream_reached.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            } else {
+                self.upstream_reachable.insert(oid);
+            }
         }
 
         let has_upstream = self.upstream_commit_id.is_some();
         for (idx, commit) in self.commits.iter().enumerate() {
-            let is_head_reach = self.reachable_frontier.remove(&commit.id);
-            if is_head_reach {
-                for &p in &commit.parents {
-                    self.reachable_frontier.insert(p);
-                }
-            }
-            let is_up_reach = self.upstream_reachable.remove(&commit.id);
-            if is_up_reach {
-                for &p in &commit.parents {
-                    self.upstream_reachable.insert(p);
-                }
-            }
+            let is_head_reach = head_reached.contains(&commit.id);
+            let is_up_reach = upstream_reached.contains(&commit.id);
 
             if let Some(meta) = self.highlight_meta.get_mut(idx) {
                 meta.flags &= !(FLAG_REACHABLE_FROM_HEAD | FLAG_UNPUSHED | FLAG_UNMERGED);
@@ -903,6 +937,20 @@ impl MainView {
     /// Marks that commit streaming has finished.
     pub fn set_finished(&mut self) {
         self.is_loading = false;
+        // When commits arrived parents-first (e.g., `CommitOrder::Reverse`), frontier entries
+        // inserted when HEAD/upstream appeared still refer to earlier indices in `self.commits`;
+        // run the order-independent BFS once to finalize reachability and push-status flags.
+        let needs_bfs = self
+            .reachable_frontier
+            .iter()
+            .any(|oid| self.commit_index_for_id(oid).is_some())
+            || self
+                .upstream_reachable
+                .iter()
+                .any(|oid| self.commit_index_for_id(oid).is_some());
+        if needs_bfs {
+            self.recompute_reachability_and_push_status();
+        }
         if let Some(target_line) = self.initial_target_line.take() {
             let len = self.changes.len() + self.commits.len();
             if len > 0 {

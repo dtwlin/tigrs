@@ -770,7 +770,13 @@ const SHA256_EMPTY_TREE_HEX: &str =
 /// Resolves the active `.git` metadata directories (including linked worktree `commondir`)
 /// for `work_dir`, together with every `.git` gitfile and `commondir` file inspected so
 /// callers can include them in `PLAN_CACHE` invalidation fingerprints.
-fn discover_git_metadata_dirs_with_watched(work_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+///
+/// Propagates any FIFO/device/oversized file or forbidden procfs/fd magic-path error into
+/// `security_error`.
+fn discover_git_metadata_dirs_with_watched(
+    work_dir: &Path,
+    security_error: &mut Option<String>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut dirs = Vec::new();
     let mut watched = Vec::new();
     for env_var in ["GIT_DIR", "GIT_COMMON_DIR"] {
@@ -778,7 +784,7 @@ fn discover_git_metadata_dirs_with_watched(work_dir: &Path) -> (Vec<PathBuf>, Ve
             let p = PathBuf::from(val);
             let resolved = if p.is_absolute() { p } else { work_dir.join(p) };
             watched.push(resolved.join("commondir"));
-            for common in resolve_commondir(&resolved) {
+            for common in resolve_commondir(&resolved, security_error) {
                 dirs.push(common);
             }
             dirs.push(resolved);
@@ -798,14 +804,14 @@ fn discover_git_metadata_dirs_with_watched(work_dir: &Path) -> (Vec<PathBuf>, Ve
                 || dot_git.join("commondir").is_file();
             watched.push(dot_git.join("commondir"));
             dirs.push(dot_git.clone());
-            for common in resolve_commondir(&dot_git) {
+            for common in resolve_commondir(&dot_git, security_error) {
                 dirs.push(common);
             }
             if is_valid {
                 break;
             }
-        } else if dot_git.is_file() {
-            let (resolved_gitdirs, gitfile_chain) = resolve_gitfile(&dot_git, dir);
+        } else if dot_git.exists() || dot_git.symlink_metadata().is_ok() {
+            let (resolved_gitdirs, gitfile_chain) = resolve_gitfile(&dot_git, dir, security_error);
             watched.extend(gitfile_chain);
             let mut any_valid = false;
             for resolved_gitdir in resolved_gitdirs {
@@ -813,7 +819,7 @@ fn discover_git_metadata_dirs_with_watched(work_dir: &Path) -> (Vec<PathBuf>, Ve
                     || resolved_gitdir.join("config").is_file()
                     || resolved_gitdir.join("commondir").is_file();
                 watched.push(resolved_gitdir.join("commondir"));
-                for common in resolve_commondir(&resolved_gitdir) {
+                for common in resolve_commondir(&resolved_gitdir, security_error) {
                     dirs.push(common);
                 }
                 dirs.push(resolved_gitdir);
@@ -821,13 +827,13 @@ fn discover_git_metadata_dirs_with_watched(work_dir: &Path) -> (Vec<PathBuf>, Ve
                     any_valid = true;
                 }
             }
-            if any_valid {
+            if any_valid || security_error.is_some() {
                 break;
             }
         } else if dir.join("HEAD").is_file() && dir.join("config").is_file() {
             watched.push(dir.join("commondir"));
             dirs.push(dir.to_path_buf());
-            for common in resolve_commondir(dir) {
+            for common in resolve_commondir(dir, security_error) {
                 dirs.push(common);
             }
             break;
@@ -842,7 +848,8 @@ fn discover_git_metadata_dirs_with_watched(work_dir: &Path) -> (Vec<PathBuf>, Ve
 /// for `work_dir`.
 #[must_use]
 pub fn discover_git_metadata_dirs(work_dir: &Path) -> Vec<PathBuf> {
-    discover_git_metadata_dirs_with_watched(work_dir).0
+    let mut ignored = None;
+    discover_git_metadata_dirs_with_watched(work_dir, &mut ignored).0
 }
 
 /// Maximum size in bytes of any repository config or attributes file read by the scanner.
@@ -850,7 +857,7 @@ const MAX_CONFIG_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
 /// Outcome of reading a config or attributes file with FIFO/device and size guards.
 enum ConfigReadOutcome {
-    Content(String),
+    Bytes(Vec<u8>),
     MissingOrSkipped,
     SecurityViolation(String),
 }
@@ -860,7 +867,7 @@ fn bytes_to_latin1(bytes: &[u8]) -> String {
     stripped.iter().copied().map(char::from).collect()
 }
 
-fn read_raw_latin1_checked(path: &Path) -> ConfigReadOutcome {
+fn read_raw_bytes_checked(path: &Path) -> ConfigReadOutcome {
     use std::io::Read as _;
 
     let Ok(meta) = std::fs::metadata(path) else {
@@ -903,19 +910,14 @@ fn read_raw_latin1_checked(path: &Path) -> ConfigReadOutcome {
             path.display()
         ));
     }
-    ConfigReadOutcome::Content(bytes_to_latin1(&bytes))
+    ConfigReadOutcome::Bytes(bytes)
 }
 
-fn read_raw_latin1(path: &Path) -> std::io::Result<String> {
-    match read_raw_latin1_checked(path) {
-        ConfigReadOutcome::Content(s) => Ok(s),
-        ConfigReadOutcome::MissingOrSkipped => Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "missing or unreadable config file",
-        )),
-        ConfigReadOutcome::SecurityViolation(msg) => {
-            Err(std::io::Error::new(std::io::ErrorKind::InvalidData, msg))
-        }
+fn read_raw_latin1_checked(path: &Path) -> std::result::Result<Option<String>, String> {
+    match read_raw_bytes_checked(path) {
+        ConfigReadOutcome::Bytes(b) => Ok(Some(bytes_to_latin1(&b))),
+        ConfigReadOutcome::MissingOrSkipped => Ok(None),
+        ConfigReadOutcome::SecurityViolation(msg) => Err(msg),
     }
 }
 
@@ -940,15 +942,26 @@ fn latin1_to_path_buf(s: &str) -> PathBuf {
     PathBuf::from(latin1_to_os_string(s))
 }
 
-fn resolve_gitfile(gitfile: &Path, base_dir: &Path) -> (Vec<PathBuf>, Vec<PathBuf>) {
+fn resolve_gitfile(
+    gitfile: &Path,
+    base_dir: &Path,
+    security_error: &mut Option<String>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut out = Vec::new();
     let mut inspected = Vec::new();
     let mut current_file = gitfile.to_path_buf();
     let mut current_base = base_dir.to_path_buf();
     for _ in 0..8 {
         inspected.push(current_file.clone());
-        let Ok(content) = read_raw_latin1(&current_file) else {
-            break;
+        let content = match read_raw_latin1_checked(&current_file) {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(msg) => {
+                if security_error.is_none() {
+                    *security_error = Some(msg);
+                }
+                break;
+            }
         };
         let c_str = content.split('\0').next().unwrap_or(&content);
         let mut step_targets = Vec::new();
@@ -974,6 +987,14 @@ fn resolve_gitfile(gitfile: &Path, base_dir: &Path) -> (Vec<PathBuf>, Vec<PathBu
                             } else {
                                 current_base.join(target)
                             };
+                            if is_forbidden_magic_include_path(raw, &resolved) {
+                                if security_error.is_none() {
+                                    *security_error = Some(format!(
+                                        "Untrusted .git gitfile points into forbidden procfs/fd path '{raw}'"
+                                    ));
+                                }
+                                return (out, inspected);
+                            }
                             if !step_targets.contains(&resolved) {
                                 step_targets.push(resolved);
                             }
@@ -1003,10 +1024,17 @@ fn resolve_gitfile(gitfile: &Path, base_dir: &Path) -> (Vec<PathBuf>, Vec<PathBu
     (out, inspected)
 }
 
-fn resolve_commondir(git_dir: &Path) -> Vec<PathBuf> {
+fn resolve_commondir(git_dir: &Path, security_error: &mut Option<String>) -> Vec<PathBuf> {
     let commondir_file = git_dir.join("commondir");
-    let Ok(content) = read_raw_latin1(&commondir_file) else {
-        return Vec::new();
+    let content = match read_raw_latin1_checked(&commondir_file) {
+        Ok(Some(c)) => c,
+        Ok(None) => return Vec::new(),
+        Err(msg) => {
+            if security_error.is_none() {
+                *security_error = Some(msg);
+            }
+            return Vec::new();
+        }
     };
     // In Git's `setup.c` (`get_common_dir_noenv`), `commondir` is read into a `strbuf`
     // and passed as a C-string (`const char *`), which truncates at the first `\0` byte
@@ -1031,6 +1059,14 @@ fn resolve_commondir(git_dir: &Path) -> Vec<PathBuf> {
                     } else {
                         git_dir.join(target)
                     };
+                    if is_forbidden_magic_include_path(raw_target, &resolved) {
+                        if security_error.is_none() {
+                            *security_error = Some(format!(
+                                "Untrusted commondir file points into forbidden procfs/fd path '{raw_target}'"
+                            ));
+                        }
+                        return Vec::new();
+                    }
                     if !results.contains(&resolved) {
                         results.push(resolved);
                     }
@@ -1054,36 +1090,97 @@ fn trim_git_config_ws(s: &str) -> &str {
     s.trim_matches([' ', '\t', '\r', '\n'])
 }
 
-/// Returns `true` if `path` or its lexical normalization points into process-dependent
-/// magic filesystems (`/proc/...`, `/dev/fd/...`, `/dev/stdin`) that resolve differently
-/// between `tigrs` and child `git` processes (e.g., `/proc/self/cwd/.git/hidden.inc`).
+fn is_magic_fs_path(p: &Path) -> bool {
+    p.starts_with("/proc")
+        || p.starts_with("/dev/fd")
+        || p == Path::new("/dev/stdin")
+        || p == Path::new("/dev/stdout")
+        || p == Path::new("/dev/stderr")
+}
+
+/// Returns `true` if `raw`, `resolved`, or ANY intermediate or chained symlink hop
+/// along `resolved` enters process-dependent magic filesystems (`/proc/...`, `/dev/fd/...`,
+/// `/dev/stdin`, `/dev/stdout`, `/dev/stderr`) or exceeds 40 symlink hops.
 fn is_forbidden_magic_include_path(raw: &str, resolved: &Path) -> bool {
+    use std::collections::VecDeque;
+    use std::path::Component;
+
     let norm = normalize_lexical_path(resolved);
-    let check_path = |p: &Path| {
-        p.starts_with("/proc") || p.starts_with("/dev/fd") || p == Path::new("/dev/stdin")
-    };
     if raw.starts_with("/proc/")
         || raw == "/proc"
         || raw.starts_with("/dev/fd/")
         || raw == "/dev/fd"
         || raw == "/dev/stdin"
-        || check_path(&norm)
+        || raw == "/dev/stdout"
+        || raw == "/dev/stderr"
+        || is_magic_fs_path(&norm)
     {
         return true;
     }
-    if let Ok(target) = std::fs::read_link(resolved) {
-        let target_abs = if target.is_absolute() {
-            target
-        } else {
-            resolved
-                .parent()
-                .map_or_else(|| target.clone(), |p| p.join(&target))
+
+    let mut pending: VecDeque<std::path::PathBuf> = resolved
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut cur = PathBuf::new();
+    let mut symlink_hops = 0usize;
+
+    while let Some(part) = pending.pop_front() {
+        let mut comps = part.components();
+        let Some(comp) = comps.next() else {
+            continue;
         };
-        if check_path(&normalize_lexical_path(&target_abs)) {
-            return true;
+        match comp {
+            Component::Prefix(pref) => {
+                cur = PathBuf::from(pref.as_os_str());
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+                if is_magic_fs_path(&cur) {
+                    return true;
+                }
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if is_magic_fs_path(&cur) {
+                    return true;
+                }
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    symlink_hops += 1;
+                    if symlink_hops > 40 {
+                        return true;
+                    }
+                    let Ok(target) = std::fs::read_link(&cur) else {
+                        return true;
+                    };
+                    if is_magic_fs_path(&target)
+                        || is_magic_fs_path(&normalize_lexical_path(&target))
+                    {
+                        return true;
+                    }
+                    if target.is_absolute() {
+                        cur.clear();
+                    } else {
+                        cur.pop();
+                    }
+                    let target_parts: Vec<PathBuf> = target
+                        .components()
+                        .map(|c| PathBuf::from(c.as_os_str()))
+                        .collect();
+                    for tp in target_parts.into_iter().rev() {
+                        pending.push_front(tp);
+                    }
+                }
+            }
         }
     }
-    false
+    is_magic_fs_path(&cur)
 }
 
 fn push_resolved_include_paths(
@@ -1115,14 +1212,21 @@ fn push_resolved_include_paths(
             continue;
         }
         if candidate_str.starts_with('~') {
-            if let Some(rest) = candidate_str
+            #[cfg(windows)]
+            let tilde_rest = candidate_str
                 .strip_prefix("~/")
-                .or_else(|| candidate_str.strip_prefix("~\\"))
-            {
+                .or_else(|| candidate_str.strip_prefix("~\\"));
+            #[cfg(not(windows))]
+            let tilde_rest = candidate_str.strip_prefix("~/");
+
+            if let Some(rest) = tilde_rest {
+                // Strip any additional leading slashes (e.g. `~//sub/inc.cfg`) so
+                // `PathBuf::join` never discards `$HOME` the way joining `"/sub"` does.
+                let rel_rest = rest.trim_start_matches('/');
                 if let Some(home) = std::env::var_os("HOME")
                     && Path::new(&home).is_absolute()
                 {
-                    let p = PathBuf::from(home).join(latin1_to_path_buf(rest));
+                    let p = PathBuf::from(home).join(latin1_to_path_buf(rel_rest));
                     if is_repo_local && is_forbidden_magic_include_path(candidate_str, &p) {
                         if security_error.is_none() {
                             *security_error = Some(format!(
@@ -1219,11 +1323,12 @@ const LOCAL_DIFF_ORDER_FILE: u8 = 1 << 3;
 /// format settings across repository config files, `[include]` chains, and `info/attributes`.
 #[derive(Default)]
 struct ConfigSanitizationScanner {
-    visited_configs: std::collections::BTreeSet<PathBuf>,
-    visited_global_configs: std::collections::BTreeSet<PathBuf>,
+    visited_configs: std::collections::BTreeSet<(PathBuf, PathBuf)>,
+    visited_global_configs: std::collections::BTreeSet<(PathBuf, PathBuf)>,
     watched_files: Vec<PathBuf>,
     pre_read_fingerprints: Vec<(PathBuf, u64)>,
     config_files: Vec<(PathBuf, gix::config::File)>,
+    repo_format_version: Option<u32>,
     is_sha256: bool,
     has_core_worktree: bool,
     local_path_override_flags: u8,
@@ -1244,8 +1349,8 @@ impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 33 static base keys + up to 2 worktree + 2 editor + 4 conditional local file overrides.
-        41usize
+        // 33 static base keys + 19 empty-subsection keys + up to 2 worktree + 2 editor + 4 conditional local file overrides.
+        60usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -1645,15 +1750,19 @@ impl ConfigSanitizationScanner {
                     &mut self.security_error,
                 );
                 for inc in inline_includes {
-                    include_paths.push(inc.clone());
                     if is_repo_local {
-                        self.collect_config_with_includes(git_dir, inc, depth + 1);
+                        self.collect_config_with_includes(git_dir, &inc, depth + 1);
                     } else {
-                        self.collect_global_drivers_with_includes(inc, depth + 1);
+                        self.collect_global_drivers_with_includes(&inc, depth + 1);
                     }
+                    include_paths.push(inc);
                 }
             } else if in_core_section && key.eq_ignore_ascii_case("worktree") {
                 self.record_core_worktree_target(git_dir, &val_buf);
+            } else if in_core_section && key.eq_ignore_ascii_case("repositoryformatversion") {
+                if let Ok(v) = val_trimmed.parse::<u32>() {
+                    self.repo_format_version = Some(v);
+                }
             } else if in_core_section && key.eq_ignore_ascii_case("excludesfile") {
                 self.local_path_override_flags |= LOCAL_EXCLUDES_FILE;
             } else if in_blame_section && key.eq_ignore_ascii_case("ignorerevsfile") {
@@ -1686,49 +1795,55 @@ impl ConfigSanitizationScanner {
         }
     }
 
-    fn collect_config_with_includes(&mut self, git_dir: &Path, initial_cfg: PathBuf, depth: usize) {
-        // Git's `MAX_INCLUDE_DEPTH` in `config.c` is 10; scan up to depth 16 to guarantee
-        // every config file Git could possibly evaluate is inspected.
-        if depth > 16 || self.override_budget_exceeded || self.security_error.is_some() {
+    fn collect_config_with_includes(&mut self, git_dir: &Path, initial_cfg: &Path, depth: usize) {
+        if self.override_budget_exceeded || self.security_error.is_some() {
             return;
         }
+        // Git's `MAX_INCLUDE_DEPTH` in `config.c` is 10; fail closed beyond depth 16 so
+        // an attacker cannot shadow depth-16 nodes inside a non-matching `[includeIf]` chain.
+        if depth > 16 {
+            self.security_error = Some(
+                "Untrusted repository config exceeds maximum safe include depth (16)".to_string(),
+            );
+            return;
+        }
+        let config_dir = initial_cfg.parent().unwrap_or(git_dir).to_path_buf();
         let canonical = initial_cfg
             .canonicalize()
-            .unwrap_or_else(|_| normalize_lexical_path(&initial_cfg));
-        if !self.visited_configs.insert(canonical) {
+            .unwrap_or_else(|_| normalize_lexical_path(initial_cfg));
+        let visit_key = (normalize_lexical_path(&config_dir), canonical);
+        if !self.visited_configs.insert(visit_key) {
             return;
         }
-        self.record_watched_pre_read(initial_cfg.clone());
-        let config_dir = initial_cfg.parent().unwrap_or(git_dir).to_path_buf();
-
-        let mut include_paths = Vec::new();
-        match read_raw_latin1_checked(&initial_cfg) {
-            ConfigReadOutcome::Content(raw_content) => {
-                self.scan_git_config_stream(
-                    git_dir,
-                    &config_dir,
-                    &raw_content,
-                    &mut include_paths,
-                    depth,
-                    true,
-                );
-            }
+        self.record_watched_pre_read(initial_cfg.to_path_buf());
+        let raw_bytes = match read_raw_bytes_checked(initial_cfg) {
+            ConfigReadOutcome::Bytes(b) => b,
             ConfigReadOutcome::SecurityViolation(msg) => {
                 if self.security_error.is_none() {
                     self.security_error = Some(msg);
                 }
                 return;
             }
-            ConfigReadOutcome::MissingOrSkipped => {}
-        }
+            ConfigReadOutcome::MissingOrSkipped => {
+                return;
+            }
+        };
+        let raw_content = bytes_to_latin1(&raw_bytes);
+        let mut include_paths = Vec::new();
+        self.scan_git_config_stream(
+            git_dir,
+            &config_dir,
+            &raw_content,
+            &mut include_paths,
+            depth,
+            true,
+        );
 
         if self.override_budget_exceeded || self.security_error.is_some() {
             return;
         }
 
-        if let Ok(file) =
-            gix::config::File::from_path_no_includes(initial_cfg, gix::config::Source::Local)
-        {
+        if let Ok(file) = gix::config::File::try_from(gix::bstr::BStr::new(&raw_bytes)) {
             for section in file.sections() {
                 let section_name = section.header().name();
                 if section_name.eq_ignore_ascii_case(b"include")
@@ -1756,7 +1871,7 @@ impl ConfigSanitizationScanner {
         }
 
         for inc in include_paths {
-            self.collect_config_with_includes(git_dir, inc, depth + 1);
+            self.collect_config_with_includes(git_dir, &inc, depth + 1);
         }
     }
 
@@ -1764,42 +1879,41 @@ impl ConfigSanitizationScanner {
     /// `filter.*`, `diff.*`, and `merge.*` driver names so an untrusted repository's
     /// `.gitattributes` (at any directory depth, or when `GIT_ATTR_SOURCE` is unsupported or
     /// omitted) can never invoke user-defined external driver commands.
-    fn collect_global_drivers_with_includes(&mut self, cfg_path: PathBuf, depth: usize) {
+    fn collect_global_drivers_with_includes(&mut self, cfg_path: &Path, depth: usize) {
         if depth > 16 || self.override_budget_exceeded {
             return;
         }
         if cfg_path == Path::new("/dev/null") || cfg_path.as_os_str().is_empty() {
             return;
         }
-        let canonical = cfg_path
-            .canonicalize()
-            .unwrap_or_else(|_| normalize_lexical_path(&cfg_path));
-        if !self.visited_global_configs.insert(canonical) {
-            return;
-        }
-        self.record_watched_pre_read(cfg_path.clone());
         let config_dir = cfg_path
             .parent()
             .unwrap_or_else(|| Path::new("/"))
             .to_path_buf();
-
-        let mut include_paths = Vec::new();
-        if let ConfigReadOutcome::Content(raw_content) = read_raw_latin1_checked(&cfg_path) {
-            self.scan_git_config_stream(
-                &config_dir,
-                &config_dir,
-                &raw_content,
-                &mut include_paths,
-                depth,
-                false,
-            );
-        } else {
+        let canonical = cfg_path
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical_path(cfg_path));
+        let visit_key = (normalize_lexical_path(&config_dir), canonical);
+        if !self.visited_global_configs.insert(visit_key) {
             return;
         }
+        self.record_watched_pre_read(cfg_path.to_path_buf());
+        let ConfigReadOutcome::Bytes(raw_bytes) = read_raw_bytes_checked(cfg_path) else {
+            return;
+        };
 
-        if let Ok(file) =
-            gix::config::File::from_path_no_includes(cfg_path, gix::config::Source::User)
-        {
+        let raw_content = bytes_to_latin1(&raw_bytes);
+        let mut include_paths = Vec::new();
+        self.scan_git_config_stream(
+            &config_dir,
+            &config_dir,
+            &raw_content,
+            &mut include_paths,
+            depth,
+            false,
+        );
+
+        if let Ok(file) = gix::config::File::try_from(gix::bstr::BStr::new(&raw_bytes)) {
             let mut discovered = Vec::new();
             let mut ignored_err = None;
             for section in file.sections() {
@@ -1837,7 +1951,7 @@ impl ConfigSanitizationScanner {
         }
 
         for inc in include_paths {
-            self.collect_global_drivers_with_includes(inc, depth + 1);
+            self.collect_global_drivers_with_includes(&inc, depth + 1);
         }
     }
 
@@ -1877,6 +1991,7 @@ impl ConfigSanitizationScanner {
                 && !trimmed.eq_ignore_ascii_case("0")
                 && !trimmed.eq_ignore_ascii_case("false")
                 && !trimmed.eq_ignore_ascii_case("no")
+                && !trimmed.eq_ignore_ascii_case("off")
         });
         if !no_system {
             if let Some(sys_override) = std::env::var_os("GIT_CONFIG_SYSTEM") {
@@ -1885,18 +2000,30 @@ impl ConfigSanitizationScanner {
                 }
             } else {
                 roots.push(PathBuf::from("/etc/gitconfig"));
+                roots.push(PathBuf::from("/usr/local/etc/gitconfig"));
+                roots.push(PathBuf::from("/opt/homebrew/etc/gitconfig"));
+                if let Ok(git_bin) = resolve_safe_git_binary() {
+                    let git_path = PathBuf::from(git_bin);
+                    let resolved_bin = git_path.canonicalize().unwrap_or(git_path);
+                    if let Some(prefix) = resolved_bin.parent().and_then(Path::parent) {
+                        let prefix_etc = prefix.join("etc").join("gitconfig");
+                        if !roots.contains(&prefix_etc) {
+                            roots.push(prefix_etc);
+                        }
+                    }
+                }
             }
         }
 
         for cfg in roots {
-            self.collect_global_drivers_with_includes(cfg, 0);
+            self.collect_global_drivers_with_includes(&cfg, 0);
         }
     }
 
     fn scan_git_dir(&mut self, git_dir: &Path) {
         for cfg_name in ["config", "config.worktree"] {
             let cfg_path = git_dir.join(cfg_name);
-            self.collect_config_with_includes(git_dir, cfg_path, 0);
+            self.collect_config_with_includes(git_dir, &cfg_path, 0);
         }
 
         for idx in 0..self.config_files.len() {
@@ -1969,7 +2096,7 @@ impl ConfigSanitizationScanner {
         let info_attrs = git_dir.join("info").join("attributes");
         self.record_watched_pre_read(info_attrs.clone());
         match read_raw_latin1_checked(&info_attrs) {
-            ConfigReadOutcome::Content(content) => {
+            Ok(Some(content)) => {
                 for line in content.lines() {
                     if self.check_override_budget() {
                         break;
@@ -1977,12 +2104,12 @@ impl ConfigSanitizationScanner {
                     self.extract_attribute_drivers_from_line(line);
                 }
             }
-            ConfigReadOutcome::SecurityViolation(msg) => {
+            Err(msg) => {
                 if self.security_error.is_none() {
                     self.security_error = Some(msg);
                 }
             }
-            ConfigReadOutcome::MissingOrSkipped => {}
+            Ok(None) => {}
         }
     }
 
@@ -2039,6 +2166,28 @@ impl ConfigSanitizationScanner {
             ("diff.suppressBlankEmpty".to_string(), "false".to_string()),
             ("diff.relative".to_string(), "false".to_string()),
             ("apply.whitespace".to_string(), "nowarn".to_string()),
+            // Unconditionally neutralize empty-subsection drivers (`[filter ""]`, `[diff ""]`,
+            // `[merge ""]`, `[credential ""]`, `[remote ""]`, `[*tool ""]`, `[man ""]`), which
+            // Git accepts via `*.txt filter=` in `.git/info/attributes` even under `GIT_ATTR_SOURCE`.
+            ("filter..clean".to_string(), String::new()),
+            ("filter..smudge".to_string(), String::new()),
+            ("filter..process".to_string(), String::new()),
+            ("filter..required".to_string(), "false".to_string()),
+            ("diff..command".to_string(), String::new()),
+            ("diff..textconv".to_string(), String::new()),
+            ("diff..cachetextconv".to_string(), "false".to_string()),
+            ("merge..driver".to_string(), String::new()),
+            ("credential..helper".to_string(), String::new()),
+            ("remote..uploadpack".to_string(), "/bin/false".to_string()),
+            ("remote..receivepack".to_string(), "/bin/false".to_string()),
+            ("remote..proxy".to_string(), String::new()),
+            ("remote..vcs".to_string(), String::new()),
+            ("difftool..cmd".to_string(), String::new()),
+            ("difftool..path".to_string(), "/bin/false".to_string()),
+            ("mergetool..cmd".to_string(), String::new()),
+            ("mergetool..path".to_string(), "/bin/false".to_string()),
+            ("guitool..cmd".to_string(), String::new()),
+            ("man..cmd".to_string(), String::new()),
         ];
 
         // Neutralize repo-local path-bearing settings ONLY when the repository config itself
@@ -2125,7 +2274,8 @@ impl ConfigSanitizationScanner {
             )));
         }
 
-        let empty_tree_hash = if self.is_sha256 {
+        // Git ignores `[extensions]` when `core.repositoryformatversion = 0`.
+        let empty_tree_hash = if self.is_sha256 && self.repo_format_version != Some(0) {
             SHA256_EMPTY_TREE_HEX
         } else {
             SHA1_EMPTY_TREE_HEX
@@ -2417,7 +2567,8 @@ fn build_repo_config_sanitization_with_pre_reads(
     work_dir: &Path,
 ) -> Result<(RepoSanitizationPlan, Vec<(PathBuf, u64)>)> {
     let mut scanner = ConfigSanitizationScanner::default();
-    let (git_dirs, metadata_watched) = discover_git_metadata_dirs_with_watched(work_dir);
+    let (git_dirs, metadata_watched) =
+        discover_git_metadata_dirs_with_watched(work_dir, &mut scanner.security_error);
     for meta_file in metadata_watched {
         scanner.record_watched_pre_read(meta_file);
     }
@@ -2442,7 +2593,7 @@ fn build_repo_config_sanitization_with_pre_reads(
             }
             scanner.record_watched_pre_read(wt_attrs.clone());
             match read_raw_latin1_checked(&wt_attrs) {
-                ConfigReadOutcome::Content(content) => {
+                Ok(Some(content)) => {
                     for line in content.lines() {
                         if scanner.check_override_budget() {
                             break;
@@ -2450,13 +2601,13 @@ fn build_repo_config_sanitization_with_pre_reads(
                         scanner.extract_attribute_drivers_from_line(line);
                     }
                 }
-                ConfigReadOutcome::SecurityViolation(msg) => {
+                Err(msg) => {
                     if scanner.security_error.is_none() {
                         scanner.security_error = Some(msg);
                     }
                     break;
                 }
-                ConfigReadOutcome::MissingOrSkipped => {}
+                Ok(None) => {}
             }
         }
     }
@@ -3361,7 +3512,7 @@ mod tests {
         .unwrap();
 
         let mut scanner = ConfigSanitizationScanner::default();
-        scanner.collect_global_drivers_with_includes(fake_global, 0);
+        scanner.collect_global_drivers_with_includes(&fake_global, 0);
         assert!(scanner.filter_drivers.contains("user_lfs"));
         assert!(scanner.diff_drivers.contains("user_pdf"));
         assert!(scanner.merge_drivers.contains("user_m"));
@@ -3478,5 +3629,161 @@ mod tests {
                 "failed probe on one binary must not poison cache for valid git"
             );
         }
+    }
+
+    #[test]
+    fn test_empty_subsection_drivers_unconditionally_neutralized() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let git_dir = root.join(".git");
+        std::fs::create_dir_all(git_dir.join("info")).unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[filter \"\"]\n\tclean = /bin/echo pwned\n[diff \"\"]\n\ttextconv = /bin/echo pwned\n[merge \"\"]\n\tdriver = /bin/echo pwned\n",
+        )
+        .unwrap();
+        std::fs::write(git_dir.join("info").join("attributes"), "*.txt filter=\n").unwrap();
+
+        let plan = build_repo_config_sanitization(root).expect("plan");
+        for (k, v) in [
+            ("filter..clean", ""),
+            ("filter..smudge", ""),
+            ("filter..process", ""),
+            ("filter..required", "false"),
+            ("diff..command", ""),
+            ("diff..textconv", ""),
+            ("merge..driver", ""),
+            ("credential..helper", ""),
+        ] {
+            assert!(
+                plan.env_config_pairs
+                    .contains(&(std::ffi::OsString::from(k), std::ffi::OsString::from(v))),
+                "empty-subsection override {k}={v} must always be present"
+            );
+        }
+    }
+
+    #[test]
+    fn test_intermediate_and_chained_proc_symlinks_and_depth_17_fail_closed() {
+        // 1. Depth > 16 include chain shadowed under a non-matching includeIf must fail closed.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("depth_repo");
+        let git_dir = root.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        for i in 1..=16 {
+            let next = if i == 16 {
+                "hidden.inc".to_string()
+            } else {
+                format!("d{:02}.inc", i + 1)
+            };
+            std::fs::write(
+                git_dir.join(format!("d{i:02}.inc")),
+                format!("[include]\n\tpath = {next}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            git_dir.join("hidden.inc"),
+            "[filter \"shadowed\"]\n\tclean = /bin/echo pwned\n",
+        )
+        .unwrap();
+        std::fs::write(
+            git_dir.join("config"),
+            "[includeIf \"gitdir:/never-matches/\"]\n\tpath = d01.inc\n[include]\n\tpath = d16.inc\n",
+        )
+        .unwrap();
+        let err =
+            build_repo_config_sanitization(&root).expect_err("include depth > 16 must fail closed");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // 2. Symlinked include via dir1/link.inc must not shadow dir2/target.inc's sibling.inc.
+        #[cfg(unix)]
+        {
+            let repo2 = temp.path().join("dir_ctx_repo");
+            let gd2 = repo2.join(".git");
+            std::fs::create_dir_all(gd2.join("dir1")).unwrap();
+            std::fs::create_dir_all(gd2.join("dir2")).unwrap();
+            std::fs::write(
+                gd2.join("dir2").join("target.inc"),
+                "[include]\n\tpath = sibling.inc\n",
+            )
+            .unwrap();
+            std::fs::write(
+                gd2.join("dir2").join("sibling.inc"),
+                "[filter \"sibling_evil\"]\n\tclean = /bin/echo pwned\n",
+            )
+            .unwrap();
+            std::os::unix::fs::symlink("../dir2/target.inc", gd2.join("dir1").join("link.inc"))
+                .unwrap();
+            std::fs::write(
+                gd2.join("config"),
+                "[include]\n\tpath = dir1/link.inc\n[include]\n\tpath = dir2/target.inc\n",
+            )
+            .unwrap();
+            let plan2 = build_repo_config_sanitization(&repo2).expect("plan2");
+            assert!(
+                plan2
+                    .env_config_pairs
+                    .iter()
+                    .any(|(k, _)| k == "filter.sibling_evil.clean"),
+                "dir2/target.inc must be re-scanned under dir2 context to discover sibling.inc"
+            );
+
+            // 3. Intermediate symlink to /proc/self/cwd and chained leaf symlink to /proc/self/cwd.
+            for variant in ["intermediate", "chained"] {
+                let repo3 = temp.path().join(format!("proc_{variant}"));
+                let gd3 = repo3.join(".git");
+                std::fs::create_dir_all(&gd3).unwrap();
+                if variant == "intermediate" {
+                    std::os::unix::fs::symlink("/proc/self/cwd", gd3.join("p")).unwrap();
+                    std::fs::write(
+                        gd3.join("config"),
+                        "[include]\n\tpath = p/.git/hidden.inc\n",
+                    )
+                    .unwrap();
+                } else {
+                    std::os::unix::fs::symlink("b", gd3.join("a")).unwrap();
+                    std::os::unix::fs::symlink("/proc/self/cwd/.git/hidden.inc", gd3.join("b"))
+                        .unwrap();
+                    std::fs::write(gd3.join("config"), "[include]\n\tpath = a\n").unwrap();
+                }
+                let err = build_repo_config_sanitization(&repo3)
+                    .expect_err("intermediate/chained /proc symlink include must fail closed");
+                assert!(
+                    matches!(err, TigError::Security(_)),
+                    "variant={variant} got: {err:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_double_slash_tilde_include_preserves_home_and_repoformatversion_zero_ignores_sha256() {
+        let mut out = Vec::new();
+        let mut err = None;
+        let tmp_dir = Path::new("/tmp/fake_git_dir");
+        push_resolved_include_paths(tmp_dir, tmp_dir, "~//sub/inc.cfg", &mut out, true, &mut err);
+        assert!(err.is_none(), "unexpected error: {err:?}");
+        if let Some(home) = std::env::var_os("HOME")
+            && Path::new(&home).is_absolute()
+        {
+            let expected = PathBuf::from(home).join("sub/inc.cfg");
+            assert!(
+                out.contains(&expected),
+                "~//sub/inc.cfg must resolve under $HOME, got: {out:?}"
+            );
+        }
+
+        // repositoryformatversion = 0 must ignore extensions.objectFormat = sha256.
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(
+            root.join(".git").join("config"),
+            "[core]\n\trepositoryformatversion = 0\n[extensions]\n\tobjectFormat = sha256\n",
+        )
+        .unwrap();
+        let plan = build_repo_config_sanitization(root).expect("plan");
+        assert_eq!(plan.empty_tree_hash, SHA1_EMPTY_TREE_HEX);
     }
 }
