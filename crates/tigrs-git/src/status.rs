@@ -212,6 +212,17 @@ pub fn scan_status(
         crate::path_security::verify_git_index_and_shared_indexes_nonblocking(repo.git_dir())?;
         let idx = repo.open_index().ok();
         crate::path_security::verify_worktree_status_files_nonblocking(work_dir, idx.as_ref())?;
+        if let Some(cid) = head_commit
+            && let Ok(head_commit_obj) = repo.find_commit(cid)
+            && let Ok(tid) = head_commit_obj.tree_id()
+        {
+            crate::path_security::verify_tree_dag_bounded_in_repo(
+                repo,
+                tid.detach(),
+                None,
+                cancel,
+            )?;
+        }
         scan_status_cli(work_dir, cancel)?
     } else {
         match scan_status_gix(repo, cancel) {
@@ -227,6 +238,14 @@ pub fn scan_status(
                     work_dir,
                     idx.as_ref(),
                 )?;
+                let fallback_head_tree = head_commit
+                    .and_then(|cid| repo.find_commit(cid).ok())
+                    .and_then(|c| c.tree_id().ok())
+                    .map(gix::Id::detach)
+                    .or_else(|| repo.head_tree_id_or_empty().ok().map(Into::into));
+                if let Some(tid) = fallback_head_tree {
+                    crate::path_security::verify_tree_dag_bounded_in_repo(repo, tid, None, cancel)?;
+                }
                 scan_status_cli(work_dir, cancel)?
             }
         }
@@ -419,6 +438,10 @@ pub(crate) fn scan_status_gix(
             record_index_worktree_item(&item, &mut unstaged, &mut untracked, &mut unmerged);
         }
         return Ok((staged, unstaged, untracked, unmerged));
+    }
+
+    if let Some(tid) = head_tree_id {
+        crate::path_security::verify_tree_dag_bounded_in_repo(repo, tid, Some(&obj_dirs), cancel)?;
     }
 
     let iter = platform

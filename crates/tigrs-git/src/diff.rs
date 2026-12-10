@@ -749,6 +749,13 @@ pub fn compute_commit_diff_cancellable(
     // parent directory is currently a symlink or `.git` in the worktree.
     let mut id_only_cache: Option<gix::diff::blob::Platform> = None;
 
+    crate::path_security::verify_tree_diff_dag_bounded_in_repo(
+        repo,
+        old_tree.id,
+        new_tree.id,
+        cancel,
+    )?;
+
     let mut old_changes = old_tree
         .changes()
         .map_err(|e| TigError::Git(format!("Failed to initialize tree diff: {e}")))?;

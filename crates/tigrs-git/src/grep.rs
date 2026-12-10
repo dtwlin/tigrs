@@ -45,6 +45,7 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
         "--no-column",
         "--no-textconv",
         "--no-recurse-submodules",
+        "--threads=1",
         "--full-name",
         "-n",
         "-I",

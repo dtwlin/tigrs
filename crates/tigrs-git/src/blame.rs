@@ -94,6 +94,28 @@ pub fn compute_blame_cancellable(
         Err(TigError::Cancelled) => Err(TigError::Cancelled),
         Err(TigError::Security(msg)) => Err(TigError::Security(msg)),
         Err(_err) => {
+            if let Ok(commit_obj) = repo.find_commit(commit_oid)
+                && let Ok(ctid) = commit_obj.tree_id()
+            {
+                let ctree = ctid.detach();
+                let mut parents = commit_obj.parent_ids();
+                if let Some(first_parent) = parents.next() {
+                    if let Ok(pcommit) = repo.find_commit(first_parent.detach())
+                        && let Ok(ptid) = pcommit.tree_id()
+                    {
+                        crate::path_security::verify_tree_diff_dag_bounded_in_repo(
+                            repo,
+                            ptid.detach(),
+                            ctree,
+                            cancel,
+                        )?;
+                    }
+                } else {
+                    crate::path_security::verify_tree_dag_bounded_in_repo(
+                        repo, ctree, None, cancel,
+                    )?;
+                }
+            }
             let fallback_dir = work_dir
                 .or_else(|| repo.workdir())
                 .or_else(|| Some(repo.git_dir()));
@@ -125,13 +147,125 @@ pub fn compute_blame_gix(
     )
 }
 
-/// Thin ODB wrapper that aborts `gix::blame::file` promptly when `cancel` is triggered.
-struct CancellableOdb<'a, O> {
-    inner: &'a O,
-    cancel: &'a tigrs_core::CancellationToken,
+/// Maximum total tree object fetches permitted inside a single `gix::blame::file` traversal.
+const MAX_BLAME_TREE_FETCHES: usize = 250_000;
+/// Maximum cumulative raw tree object bytes served inside a single `gix::blame::file` traversal.
+const MAX_BLAME_TREE_BYTES_SERVED: u64 = 128 * 1024 * 1024;
+/// Recent commit root trees retained so repeated-subtree triggers validate commit-level diffs
+/// even if hundreds of unrelated sibling subtrees were visited in between.
+const BLAME_RECENT_COMMITS_CAP: usize = 32;
+/// Maximum cached commit -> tree OID entries retained during a blame walk.
+const BLAME_COMMIT_TREE_CACHE_CAP: usize = 65_536;
+
+struct BlameOdbGuardState {
+    tree_fetches: usize,
+    total_tree_bytes: u64,
+    cumulative_dag_obj_bytes: u64,
+    seen_trees: std::collections::HashSet<ObjectId>,
+    commit_trees: std::collections::HashMap<ObjectId, ObjectId>,
+    recent_commit_trees: std::collections::VecDeque<ObjectId>,
+    recent_commit_edges: std::collections::VecDeque<(ObjectId, Vec<ObjectId>)>,
+    dag_memo: crate::path_security::TreeDagMemo,
+    security_error: Option<String>,
 }
 
-impl<O: gix::objs::Find> gix::objs::Find for CancellableOdb<'_, O> {
+impl BlameOdbGuardState {
+    fn new() -> Self {
+        Self {
+            tree_fetches: 0,
+            total_tree_bytes: 0,
+            cumulative_dag_obj_bytes: 0,
+            seen_trees: std::collections::HashSet::new(),
+            commit_trees: std::collections::HashMap::new(),
+            recent_commit_trees: std::collections::VecDeque::with_capacity(
+                BLAME_RECENT_COMMITS_CAP,
+            ),
+            recent_commit_edges: std::collections::VecDeque::with_capacity(
+                BLAME_RECENT_COMMITS_CAP,
+            ),
+            dag_memo: crate::path_security::TreeDagMemo::new(),
+            security_error: None,
+        }
+    }
+
+    fn record_commit(&mut self, commit_id: ObjectId, tree_id: ObjectId, parents: Vec<ObjectId>) {
+        if self.commit_trees.len() < BLAME_COMMIT_TREE_CACHE_CAP {
+            self.commit_trees.insert(commit_id, tree_id);
+        }
+        if self.recent_commit_trees.back().copied() != Some(tree_id) {
+            if self.recent_commit_trees.len() >= BLAME_RECENT_COMMITS_CAP {
+                self.recent_commit_trees.pop_front();
+            }
+            self.recent_commit_trees.push_back(tree_id);
+        }
+        if self.recent_commit_edges.len() >= BLAME_RECENT_COMMITS_CAP {
+            self.recent_commit_edges.pop_front();
+        }
+        self.recent_commit_edges.push_back((tree_id, parents));
+    }
+}
+
+/// Thin ODB wrapper that aborts `gix::blame::file` promptly on cancellation, oversized objects,
+/// loose-object FIFOs, or exponential tree-DAG bombs.
+struct CancellableOdb<'a, O> {
+    inner: &'a O,
+    repo: &'a gix::Repository,
+    cancel: &'a tigrs_core::CancellationToken,
+    state: Arc<parking_lot::Mutex<BlameOdbGuardState>>,
+}
+
+impl<O: gix::objs::Find + gix::objs::FindHeader> CancellableOdb<'_, O> {
+    fn resolve_commit_tree_id(
+        &self,
+        commit_id: ObjectId,
+        guard: &mut BlameOdbGuardState,
+    ) -> std::result::Result<Option<ObjectId>, String> {
+        if let Some(&tid) = guard.commit_trees.get(&commit_id) {
+            return Ok(Some(tid));
+        }
+        crate::path_security::verify_loose_object_in_repo_nonblocking(self.repo, commit_id)?;
+        let mut buf = Vec::new();
+        if let Ok(Some(data)) = self.inner.try_find(&commit_id, &mut buf)
+            && data.kind == gix::objs::Kind::Commit
+            && let Ok(tid) =
+                gix::objs::CommitRefIter::from_bytes(data.data, commit_id.kind()).tree_id()
+        {
+            if guard.commit_trees.len() < BLAME_COMMIT_TREE_CACHE_CAP {
+                guard.commit_trees.insert(commit_id, tid);
+            }
+            return Ok(Some(tid));
+        }
+        Ok(None)
+    }
+
+    fn validate_pair(
+        &self,
+        lhs: Option<ObjectId>,
+        rhs: Option<ObjectId>,
+        state: &mut BlameOdbGuardState,
+    ) -> gix::Result<()> {
+        match crate::path_security::verify_tree_diff_dag_bounded_with_odb(
+            self.inner,
+            Some(self.repo),
+            None,
+            lhs,
+            rhs,
+            &mut state.dag_memo,
+            &mut state.cumulative_dag_obj_bytes,
+            self.cancel,
+        ) {
+            Ok(_) => Ok(()),
+            Err(TigError::Security(msg)) => {
+                state.security_error = Some(msg);
+                Err(gix::error::message("blame security violation").into())
+            }
+            Err(TigError::Cancelled) => Err(gix::error::message("blame cancelled").into()),
+            Err(_) => Err(gix::error::message("blame tree validation failed").into()),
+        }
+    }
+}
+
+impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for CancellableOdb<'_, O> {
     fn try_find<'a>(
         &self,
         id: &gix::hash::oid,
@@ -140,7 +274,122 @@ impl<O: gix::objs::Find> gix::objs::Find for CancellableOdb<'_, O> {
         if self.cancel.is_cancelled() {
             return Err(gix::error::message("blame cancelled").into());
         }
-        self.inner.try_find(id, buffer)
+        if self.state.lock().security_error.is_some() {
+            return Err(gix::error::message("blame security violation").into());
+        }
+        let oid = id.to_owned();
+        if let Err(msg) =
+            crate::path_security::verify_loose_object_in_repo_nonblocking(self.repo, oid)
+        {
+            self.state.lock().security_error = Some(msg);
+            return Err(gix::error::message("blame security violation").into());
+        }
+        if let Ok(Some(hdr)) = self.inner.try_header(id) {
+            if hdr.kind == gix::objs::Kind::Tree
+                && hdr.size > crate::path_security::MAX_SINGLE_TREE_OBJECT_BYTES
+            {
+                let msg = format!(
+                    "Untrusted repository tree object {oid} exceeds maximum safe size ({} bytes)",
+                    crate::path_security::MAX_SINGLE_TREE_OBJECT_BYTES
+                );
+                self.state.lock().security_error = Some(msg);
+                return Err(gix::error::message("blame security violation").into());
+            }
+            if hdr.kind == gix::objs::Kind::Blob
+                && hdr.size > crate::diff::MAX_DIFF_BLOB_BYTES as u64
+            {
+                let msg = format!(
+                    "Untrusted repository blob object {oid} exceeds maximum safe size ({} bytes)",
+                    crate::diff::MAX_DIFF_BLOB_BYTES
+                );
+                self.state.lock().security_error = Some(msg);
+                return Err(gix::error::message("blame security violation").into());
+            }
+        }
+        if self.cancel.is_cancelled() {
+            return Err(gix::error::message("blame cancelled").into());
+        }
+
+        let found = self.inner.try_find(id, buffer)?;
+        let commit_info = found.as_ref().and_then(|d| {
+            if d.kind != gix::objs::Kind::Commit {
+                return None;
+            }
+            let mut iter = gix::objs::CommitRefIter::from_bytes(d.data, oid.kind());
+            let tree_id = iter.tree_id().ok()?;
+            let mut parents = Vec::new();
+            for token in iter {
+                match token {
+                    Ok(gix::objs::commit::ref_iter::Token::Parent { id }) => {
+                        parents.push(id);
+                        if parents.len() >= 16 {
+                            break;
+                        }
+                    }
+                    Ok(gix::objs::commit::ref_iter::Token::Author { .. }) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            Some((tree_id, parents))
+        });
+        let tree_len = found
+            .as_ref()
+            .and_then(|d| (d.kind == gix::objs::Kind::Tree).then_some(d.data.len() as u64));
+
+        if let Some((tree_id, parents)) = commit_info {
+            self.state.lock().record_commit(oid, tree_id, parents);
+        }
+
+        if let Some(len) = tree_len {
+            let mut guard = self.state.lock();
+            guard.tree_fetches += 1;
+            guard.total_tree_bytes = guard.total_tree_bytes.saturating_add(len);
+            if guard.tree_fetches > MAX_BLAME_TREE_FETCHES
+                || guard.total_tree_bytes > MAX_BLAME_TREE_BYTES_SERVED
+            {
+                let msg = format!(
+                    "Untrusted repository blame tree traversal exceeded safe budget ({MAX_BLAME_TREE_FETCHES} trees / {MAX_BLAME_TREE_BYTES_SERVED} bytes)"
+                );
+                guard.security_error = Some(msg);
+                return Err(gix::error::message("blame security violation").into());
+            }
+            let repeated = !guard.seen_trees.insert(oid);
+            if repeated {
+                // Validate recent commit-level tree diffs (skipping unchanged subtrees in O(1))
+                // plus the repeated subtree itself so exponential DAG bombs are caught immediately
+                // even if hundreds of unrelated sibling subtrees were visited beforehand.
+                let edges: Vec<(ObjectId, Vec<ObjectId>)> =
+                    guard.recent_commit_edges.drain(..).collect();
+                let recent_roots: Vec<ObjectId> =
+                    guard.recent_commit_trees.iter().copied().collect();
+                let state = &mut *guard;
+                for (child_tree, parents) in edges {
+                    if parents.is_empty() {
+                        self.validate_pair(None, Some(child_tree), state)?;
+                    } else {
+                        for parent_cid in parents {
+                            match self.resolve_commit_tree_id(parent_cid, state) {
+                                Ok(Some(parent_tree)) => {
+                                    self.validate_pair(Some(parent_tree), Some(child_tree), state)?;
+                                }
+                                Ok(None) => {}
+                                Err(msg) => {
+                                    state.security_error = Some(msg);
+                                    return Err(
+                                        gix::error::message("blame security violation").into()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                for pair in recent_roots.windows(2) {
+                    self.validate_pair(Some(pair[0]), Some(pair[1]), state)?;
+                }
+                self.validate_pair(None, Some(oid), state)?;
+            }
+        }
+        Ok(found)
     }
 }
 
@@ -148,6 +397,15 @@ impl<O: gix::objs::FindHeader> gix::objs::FindHeader for CancellableOdb<'_, O> {
     fn try_header(&self, id: &gix::hash::oid) -> gix::Result<Option<gix::objs::Header>> {
         if self.cancel.is_cancelled() {
             return Err(gix::error::message("blame cancelled").into());
+        }
+        if self.state.lock().security_error.is_some() {
+            return Err(gix::error::message("blame security violation").into());
+        }
+        if let Err(msg) =
+            crate::path_security::verify_loose_object_in_repo_nonblocking(self.repo, id.to_owned())
+        {
+            self.state.lock().security_error = Some(msg);
+            return Err(gix::error::message("blame security violation").into());
         }
         self.inner.try_header(id)
     }
@@ -160,11 +418,30 @@ pub fn compute_blame_gix_cancellable(
     path: &str,
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<BlameResult> {
+    let guard_state = Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new()));
+    if let Ok(commit) = repo.find_commit(commit_oid)
+        && let Ok(tid) = commit.tree_id()
+    {
+        let parents: Vec<ObjectId> = commit.parent_ids().take(16).map(gix::Id::detach).collect();
+        guard_state
+            .lock()
+            .record_commit(commit_oid, tid.detach(), parents);
+    }
     let odb = CancellableOdb {
         inner: &repo.objects,
+        repo,
         cancel,
+        state: Arc::clone(&guard_state),
     };
-    compute_blame_gix_with_odb(repo, odb, commit_oid, path, cancel)
+    match compute_blame_gix_with_odb(repo, odb, commit_oid, path, cancel) {
+        Ok(res) => Ok(res),
+        Err(err) => {
+            if let Some(msg) = guard_state.lock().security_error.take() {
+                return Err(TigError::Security(msg));
+            }
+            Err(err)
+        }
+    }
 }
 
 fn compute_blame_gix_with_odb<O>(
@@ -186,9 +463,22 @@ where
     let cache = repo
         .commit_graph_if_enabled()
         .map_err(|e| TigError::Git(format!("gix blame commit-graph failed: {e}")))?;
-    let mut resource_cache = repo
-        .diff_resource_cache_for_tree_diff()
-        .map_err(|e| TigError::Git(format!("gix blame resource cache failed: {e}")))?;
+    let index = repo
+        .index_or_empty()
+        .map_err(|e| TigError::Git(format!("gix blame index failed: {e}")))?;
+    let attr_stack = repo
+        .attributes_only(
+            &index,
+            gix::worktree::stack::state::attributes::Source::IdMapping,
+        )
+        .map_err(|e| TigError::Git(format!("gix blame attributes failed: {e}")))?;
+    let mut resource_cache = gix::diff::resource_cache(
+        repo,
+        gix::diff::blob::pipeline::Mode::ToGit,
+        attr_stack.detach(),
+        gix::diff::blob::pipeline::WorktreeRoots::default(),
+    )
+    .map_err(|e| TigError::Git(format!("gix blame resource cache failed: {e}")))?;
     let diff_algorithm = repo
         .diff_algorithm()
         .map_err(|e| TigError::Git(format!("gix blame diff algorithm failed: {e}")))?;
@@ -1242,7 +1532,9 @@ filename current_file.txt\n\
             &repo,
             CancellableOdb {
                 inner: &full_counting,
+                repo: &repo,
                 cancel: &none_token,
+                state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new())),
             },
             head,
             "history.txt",
@@ -1269,7 +1561,9 @@ filename current_file.txt\n\
             &repo,
             CancellableOdb {
                 inner: &cancelling_odb,
+                repo: &repo,
                 cancel: &token,
+                state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new())),
             },
             head,
             "history.txt",
