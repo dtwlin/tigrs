@@ -1162,8 +1162,42 @@ impl UiPalette {
             Color::BrightMagenta => (214, 112, 214),
             Color::BrightCyan => (41, 184, 219),
             Color::BrightWhite => (255, 255, 255),
-            Color::Ansi256(n) => (n, n, n),
+            Color::Ansi256(n) => Self::ansi256_to_rgb(n),
             Color::Rgb(r, g, b) => (r, g, b),
+        }
+    }
+
+    #[must_use]
+    const fn ansi256_to_rgb(n: u8) -> (u8, u8, u8) {
+        const CUBE: [u8; 6] = [0, 95, 135, 175, 215, 255];
+        match n {
+            0 => Self::color_to_rgb(Color::Black),
+            1 => Self::color_to_rgb(Color::Red),
+            2 => Self::color_to_rgb(Color::Green),
+            3 => Self::color_to_rgb(Color::Yellow),
+            4 => Self::color_to_rgb(Color::Blue),
+            5 => Self::color_to_rgb(Color::Magenta),
+            6 => Self::color_to_rgb(Color::Cyan),
+            7 => Self::color_to_rgb(Color::White),
+            8 => Self::color_to_rgb(Color::BrightBlack),
+            9 => Self::color_to_rgb(Color::BrightRed),
+            10 => Self::color_to_rgb(Color::BrightGreen),
+            11 => Self::color_to_rgb(Color::BrightYellow),
+            12 => Self::color_to_rgb(Color::BrightBlue),
+            13 => Self::color_to_rgb(Color::BrightMagenta),
+            14 => Self::color_to_rgb(Color::BrightCyan),
+            15 => Self::color_to_rgb(Color::BrightWhite),
+            16..=231 => {
+                let idx = n - 16;
+                let r = (idx / 36) as usize;
+                let g = ((idx / 6) % 6) as usize;
+                let b = (idx % 6) as usize;
+                (CUBE[r], CUBE[g], CUBE[b])
+            }
+            232..=255 => {
+                let v = 8 + (n - 232) * 10;
+                (v, v, v)
+            }
         }
     }
 
@@ -1409,5 +1443,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_color_to_rgb_decodes_ansi256_palette_correctly() {
+        // Ansi256(232) is the darkest grayscale step (8, 8, 8), NOT light gray (232, 232, 232).
+        assert_eq!(UiPalette::color_to_rgb(Color::Ansi256(232)), (8, 8, 8));
+        assert_eq!(
+            UiPalette::color_to_rgb(Color::Ansi256(255)),
+            (238, 238, 238)
+        );
+        // Ansi256(196) is pure bright red in the 6x6x6 cube (255, 0, 0).
+        assert_eq!(UiPalette::color_to_rgb(Color::Ansi256(196)), (255, 0, 0));
+        // Ansi256(21) is pure blue in the 6x6x6 cube (0, 0, 255).
+        assert_eq!(UiPalette::color_to_rgb(Color::Ansi256(21)), (0, 0, 255));
+        // Ansi256(46) is pure green in the 6x6x6 cube (0, 255, 0).
+        assert_eq!(UiPalette::color_to_rgb(Color::Ansi256(46)), (0, 255, 0));
+        // Ansi256(0..=15) map to the standard 16 ANSI colors.
+        assert_eq!(
+            UiPalette::color_to_rgb(Color::Ansi256(0)),
+            UiPalette::color_to_rgb(Color::Black)
+        );
+        assert_eq!(
+            UiPalette::color_to_rgb(Color::Ansi256(15)),
+            UiPalette::color_to_rgb(Color::BrightWhite)
+        );
+        // Luminance of Ansi256(232) must be very low (dark), not bright.
+        assert!(UiPalette::relative_luminance(Color::Ansi256(232)) < 0.01);
     }
 }

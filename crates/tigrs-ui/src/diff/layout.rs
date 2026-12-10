@@ -1912,7 +1912,9 @@ impl FileSyntaxHighlighter {
         Arc<[crate::highlight::SyntaxSpan]>,
         Arc<[crate::highlight::SyntaxSpan]>,
     ) {
-        if let Some(old_hl) = self.old_hl.as_mut() {
+        if *budget > 0
+            && let Some(old_hl) = self.old_hl.as_mut()
+        {
             let _ = old_hl.highlight_line_spans(text);
         }
         let spans = Self::highlight_with(&mut self.new_hl, text, budget);
@@ -1953,7 +1955,8 @@ fn build_unified_lines(
                 line.new_lineno.or(line.old_lineno),
             );
             if let Some(ref mut highlighter) = hl {
-                cell.syntax_spans = highlighter.highlight_new(&expanded_text, hl_budget);
+                let (_, new_spans) = highlighter.highlight_context(&expanded_text, hl_budget);
+                cell.syntax_spans = new_spans;
             }
             rows.push(RowPair::unified(
                 cell,
@@ -2862,5 +2865,122 @@ mod tests {
             lines: vec![],
         };
         assert_eq!(format_real_hunk_header(&hunk_no_ctx), "@@ -10,4 +12,6 @@");
+    }
+
+    #[test]
+    fn test_build_unified_lines_advances_old_highlighter_across_context_lines() {
+        use tigrs_git::{DiffSummaryStats, HunkLine};
+        let oid1 = ObjectId::from_bytes_or_panic(&[1u8; 20]);
+        let oid2 = ObjectId::from_bytes_or_panic(&[2u8; 20]);
+        // Hunk where a deleted line opens a block comment, a context line closes it (`*/`),
+        // and a subsequent deleted line contains real Rust code (`fn real_code() -> i32 { 42 }`).
+        // If `build_unified_lines` only advances `new_hl` on context lines instead of calling
+        // `highlight_context`, `old_hl` stays stuck in block-comment state and mis-highlights
+        // `fn real_code() -> i32 { 42 }` differently from side-by-side mode.
+        let diff = CommitDiff {
+            is_shallow: false,
+            commit_id: oid2,
+            parent_ids: vec![oid1],
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("Block comment context test"),
+            body: None,
+            files: vec![FileDiff {
+                path: "src/lib.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                old_id: Some(oid1),
+                new_id: Some(oid2),
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 2,
+                deletions: 2,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 3,
+                    new_start: 1,
+                    new_len: 3,
+                    func_context: None,
+                    lines: vec![
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "/* old block comment".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "/* new block comment".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Context,
+                            content: "*/".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "fn real_code() -> i32 { 42 }".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "fn real_code() -> i32 { 99 }".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                    ],
+                }],
+            }],
+            stats: DiffSummaryStats {
+                files_changed: 1,
+                insertions: 2,
+                deletions: 2,
+            },
+        };
+
+        let caps = TerminalCapabilities {
+            color_profile: crate::ColorProfile::TrueColor,
+            ..Default::default()
+        };
+        let unified_opts = ViewOptions {
+            syntax_highlighting: true,
+            diff_layout: crate::options::DiffLayout::Unified,
+            ..Default::default()
+        };
+        let sbs_opts = ViewOptions {
+            syntax_highlighting: true,
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            ..Default::default()
+        };
+
+        let unified_doc = build_diff_document(&diff, &unified_opts, &caps, None);
+        let sbs_doc = build_diff_document(&diff, &sbs_opts, &caps, None);
+
+        let unified_del = unified_doc
+            .rows
+            .iter()
+            .find_map(|r| {
+                r.left
+                    .as_ref()
+                    .filter(|c| c.text.as_ref() == "fn real_code() -> i32 { 42 }")
+            })
+            .expect("unified deleted code line");
+        let sbs_del = sbs_doc
+            .rows
+            .iter()
+            .find_map(|r| {
+                r.left
+                    .as_ref()
+                    .filter(|c| c.text.as_ref() == "fn real_code() -> i32 { 42 }")
+            })
+            .expect("sbs deleted code line");
+
+        assert_eq!(
+            unified_del.syntax_spans, sbs_del.syntax_spans,
+            "build_unified_lines must advance old_hl across context lines via highlight_context"
+        );
     }
 }

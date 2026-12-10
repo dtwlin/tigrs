@@ -37,6 +37,15 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
+/// Cached check of the `TIGRS_FRAME_STATS` environment variable so per-frame
+/// rendering never acquires the global env lock or scans `environ`.
+static ENV_FRAME_STATS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+#[inline]
+fn env_frame_stats_enabled() -> bool {
+    *ENV_FRAME_STATS.get_or_init(|| std::env::var_os("TIGRS_FRAME_STATS").is_some())
+}
+
 /// Renders the currently active view of `app` to `writer`.
 pub fn render_active<W: Write>(
     app: &AppState,
@@ -47,7 +56,7 @@ pub fn render_active<W: Write>(
     let t0 = Instant::now();
     let log_stats = app.debug_frame_stats
         || GLOBAL_DEBUG_FRAME_STATS.load(Ordering::Relaxed)
-        || std::env::var_os("TIGRS_FRAME_STATS").is_some();
+        || env_frame_stats_enabled();
     let mut counting = CountingWriter {
         inner: writer,
         bytes_written: 0,

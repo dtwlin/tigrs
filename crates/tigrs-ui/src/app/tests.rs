@@ -5859,3 +5859,86 @@ fn test_create_diff_view_honors_diff_collapse_generated_false() {
         "from_arc_and_document must honor diff_collapse_generated=false instead of hardcoding ViewOptions::default()"
     );
 }
+
+#[test]
+fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
+    let oid = ObjectId::from_bytes_or_panic(&[0x33; 20]);
+    let make_res = || tigrs_git::BlameResult {
+        commit_id: oid,
+        path: "src/main.rs".to_string(),
+        is_binary: false,
+        lines: vec![tigrs_git::BlameLine {
+            line_number: 1,
+            commit_id: oid,
+            short_commit_id: Arc::from("33333333"),
+            author: Arc::from("Alice Developer"),
+            author_date: Arc::from("2026-09-01"),
+            summary: Arc::from("init"),
+            content: "fn main() {}".to_string(),
+            is_hunk_start: true,
+            parent_commit_id: None,
+            source_path: None,
+            source_line_number: 1,
+        }],
+    };
+
+    // 1. With syntax_highlighting = true, on_blame_result must highlight ONCE (not twice).
+    let mut app = AppState::with_engine_and_config(None, None);
+    app.options.syntax_highlighting = true;
+    let blame = BlameView::from_result(tigrs_git::BlameResult {
+        commit_id: oid,
+        path: "src/main.rs".to_string(),
+        is_binary: false,
+        lines: vec![],
+    });
+    blame.reset_highlight_pass_count();
+    app.views.blame_view = Some(blame);
+    app.blame_task.active_request_id = 1;
+    assert!(on_blame_result(
+        &mut app,
+        BlameWorkerResponse {
+            commit_id: Some(oid),
+            path: "src/main.rs".to_string(),
+            request_id: 1,
+            nav: BlameNavKind::Initial,
+            result: Ok(make_res()),
+        },
+    ));
+    assert_eq!(
+        app.views
+            .blame_view
+            .as_ref()
+            .unwrap()
+            .highlight_pass_count(),
+        1,
+        "on_blame_result must highlight blame lines exactly once, not redundantly twice"
+    );
+
+    // 2. With syntax_highlighting = false, on_blame_result must perform 0 highlighting passes.
+    app.options.syntax_highlighting = false;
+    app.views
+        .blame_view
+        .as_ref()
+        .unwrap()
+        .reset_highlight_pass_count();
+    app.blame_task.active_request_id = 2;
+    assert!(on_blame_result(
+        &mut app,
+        BlameWorkerResponse {
+            commit_id: Some(oid),
+            path: "src/main.rs".to_string(),
+            request_id: 2,
+            nav: BlameNavKind::Initial,
+            result: Ok(make_res()),
+        },
+    ));
+    assert_eq!(
+        app.views
+            .blame_view
+            .as_ref()
+            .unwrap()
+            .highlight_pass_count(),
+        0,
+        "on_blame_result must perform 0 highlighting passes when syntax_highlighting=false"
+    );
+}

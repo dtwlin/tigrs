@@ -47,6 +47,9 @@ pub struct BlameView {
     status_message: Option<String>,
     /// Navigation history stack for parent jumping (`,`) and jumping back.
     history: Vec<BlameHistoryEntry>,
+    /// Test-only counter tracking how many full syntax-highlighting passes were executed.
+    #[cfg(test)]
+    highlight_passes: std::sync::atomic::AtomicUsize,
 }
 
 impl BlameView {
@@ -86,6 +89,10 @@ impl BlameView {
             is_binary: result.is_binary,
             status_message: None,
             history: Vec::new(),
+            #[cfg(test)]
+            highlight_passes: std::sync::atomic::AtomicUsize::new(usize::from(
+                !result.is_binary && total > 0 && total <= MAX_HIGHLIGHT_LINES,
+            )),
         }
     }
 
@@ -144,11 +151,24 @@ impl BlameView {
             is_binary,
             status_message: None,
             history: Vec::new(),
+            #[cfg(test)]
+            highlight_passes: std::sync::atomic::AtomicUsize::new(usize::from(
+                !is_binary && total > 0 && total <= MAX_HIGHLIGHT_LINES,
+            )),
         }
     }
 
-    /// Applies computed blame results to the view when available.
+    /// Applies computed blame results to the view using default display options.
     pub fn apply_blame_result(&mut self, result: BlameResult) {
+        self.apply_blame_result_with_options(result, &crate::options::ViewOptions::default());
+    }
+
+    /// Applies computed blame results to the view, highlighting once according to `options`.
+    pub fn apply_blame_result_with_options(
+        &mut self,
+        result: BlameResult,
+        options: &crate::options::ViewOptions,
+    ) {
         if result.commit_id != self.commit_oid || result.path != self.path {
             return;
         }
@@ -157,41 +177,6 @@ impl BlameView {
         self.is_loading = false;
 
         if !result.is_binary {
-            let total = result.lines.len();
-            let (highlighter, highlighted_lines) = if total == 0 {
-                (None, Vec::new())
-            } else if total > MAX_HIGHLIGHT_LINES {
-                (
-                    None,
-                    result.lines.iter().map(|l| l.content.clone()).collect(),
-                )
-            } else {
-                let mut inc = IncrementalHighlighter::new(&result.path);
-                let initial_count = total.min(128);
-                let mut hl = Vec::with_capacity(total);
-                for line in &result.lines[..initial_count] {
-                    hl.push(inc.highlight_next(&line.content));
-                }
-                let hl_opt = if initial_count < total {
-                    Some(inc)
-                } else {
-                    None
-                };
-                (hl_opt, hl)
-            };
-
-            let mut highlighter_guard = match self.highlighter.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *highlighter_guard = highlighter;
-
-            let mut highlighted_lines_guard = match self.highlighted_lines.lock() {
-                Ok(g) => g,
-                Err(p) => p.into_inner(),
-            };
-            *highlighted_lines_guard = highlighted_lines;
-
             self.lines = result.lines;
         }
 
@@ -203,6 +188,8 @@ impl BlameView {
             self.nav.cursor = self.nav.cursor.min(max_idx);
             self.nav.scroll_offset = self.nav.scroll_offset.min(self.nav.cursor);
         }
+
+        self.refresh_highlighting(options);
     }
 
     /// Rebuilds syntax highlighting for all visible lines when `syntax_highlighting` or `syntax_theme` changes.
@@ -223,6 +210,9 @@ impl BlameView {
         }
 
         let mut inc = IncrementalHighlighter::with_theme(&self.path, &options.syntax_theme);
+        #[cfg(test)]
+        self.highlight_passes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let initial_count = (self.scroll_offset() + 128).min(total);
         let mut hl = Vec::with_capacity(total);
         for line in &self.lines[..initial_count] {
@@ -275,6 +265,18 @@ impl BlameView {
     #[must_use]
     pub fn highlighted_lines_len(&self) -> usize {
         self.highlighted_lines.lock().map_or(0, |l| l.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn highlight_pass_count(&self) -> usize {
+        self.highlight_passes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_highlight_pass_count(&self) {
+        self.highlight_passes
+            .store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Returns the commit ID being blamed.
@@ -385,10 +387,27 @@ impl BlameView {
         result: BlameResult,
         visible_height: usize,
     ) {
+        self.navigate_back_to_with_options(
+            prev,
+            result,
+            &crate::options::ViewOptions::default(),
+            visible_height,
+        );
+    }
+
+    /// Restores blame state to a previous history entry, highlighting once according to `options`.
+    pub fn navigate_back_to_with_options(
+        &mut self,
+        prev: BlameHistoryEntry,
+        result: BlameResult,
+        options: &crate::options::ViewOptions,
+        visible_height: usize,
+    ) {
         self.commit_oid = prev.commit_oid;
         self.path = prev.path;
         self.clear_status_message();
-        self.apply_blame_result(result);
+        self.nav = ViewportCursor::with_coordinates(prev.cursor_line, prev.scroll_offset);
+        self.apply_blame_result_with_options(result, options);
         self.set_cursor(prev.cursor_line, visible_height);
     }
 
@@ -572,6 +591,10 @@ impl BlameView {
                         truncate_display_width(&line.author, 12),
                         12,
                     );
+                    let sep = match options.line_graphics {
+                        crate::options::LineGraphics::Ascii => '|',
+                        crate::options::LineGraphics::Utf8 => '│',
+                    };
                     if is_cursor {
                         // Highlighted cursor row
                         if w >= 65 {
@@ -591,13 +614,13 @@ impl BlameView {
                         // Normal row with colored metadata and dim gutter separator
                         write!(
                             writer,
-                            "\x1b[36m{:<8} {author_padded} {:<10}\x1b[0m \x1b[2m{line_num:>gutter_w$} │\x1b[0m {line_content}\x1b[0m",
+                            "\x1b[36m{:<8} {author_padded} {:<10}\x1b[0m \x1b[2m{line_num:>gutter_w$} {sep}\x1b[0m {line_content}\x1b[0m",
                             line.short_commit_id, line.author_date
                         )?;
                     } else {
                         write!(
                             writer,
-                            "\x1b[36m{:<8}\x1b[0m \x1b[2m{line_num:>gutter_w$} │\x1b[0m {line_content}\x1b[0m",
+                            "\x1b[36m{:<8}\x1b[0m \x1b[2m{line_num:>gutter_w$} {sep}\x1b[0m {line_content}\x1b[0m",
                             line.short_commit_id
                         )?;
                     }
@@ -1027,5 +1050,30 @@ mod tests {
         let mut empty_buf = Vec::new();
         empty_view.render(&mut empty_buf, 80, 10).unwrap();
         assert!(String::from_utf8_lossy(&empty_buf).contains("Empty file"));
+    }
+
+    #[test]
+    fn test_blame_view_respects_ascii_line_graphics() {
+        let res = dummy_blame_result();
+        let view = BlameView::from_result(res);
+        let opts = crate::options::ViewOptions {
+            line_graphics: crate::options::LineGraphics::Ascii,
+            ..Default::default()
+        };
+
+        for width in [90u16, 50u16] {
+            let mut buf = Vec::new();
+            view.render_with_options(&mut buf, width, 10, &opts)
+                .unwrap();
+            let rendered = String::from_utf8_lossy(&buf);
+            assert!(
+                !rendered.contains('│'),
+                "BlameView with line_graphics=Ascii (width={width}) must not emit Unicode '│'"
+            );
+            assert!(
+                rendered.contains('|'),
+                "BlameView with line_graphics=Ascii (width={width}) must emit ASCII '|' separator"
+            );
+        }
     }
 }

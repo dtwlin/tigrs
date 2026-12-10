@@ -2383,7 +2383,7 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
             if let Some(ref mut blame) = app.views.blame_view {
                 match resp.nav {
                     BlameNavKind::Initial => {
-                        blame.apply_blame_result(res);
+                        blame.apply_blame_result_with_options(res, &app.options);
                     }
                     BlameNavKind::Parent {
                         commit_id,
@@ -2392,7 +2392,7 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
                         visible_height,
                     } => {
                         blame.navigate_to(commit_id, path, cursor);
-                        blame.apply_blame_result(res);
+                        blame.apply_blame_result_with_options(res, &app.options);
                         blame.set_cursor(cursor, visible_height);
                     }
                     BlameNavKind::Back {
@@ -2400,10 +2400,14 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
                         visible_height,
                     } => {
                         let _ = blame.pop_history();
-                        blame.navigate_back_to(prev_entry, res, visible_height);
+                        blame.navigate_back_to_with_options(
+                            prev_entry,
+                            res,
+                            &app.options,
+                            visible_height,
+                        );
                     }
                 }
-                blame.refresh_highlighting(&app.options);
                 return true;
             }
         }
