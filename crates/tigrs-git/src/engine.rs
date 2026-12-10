@@ -644,16 +644,17 @@ impl GitEngine {
     }
 
     /// Marks files with `linguist-generated=true` in `.gitattributes` on Tier-2 status diffs
-    /// so generated-file folding matches Tier-1 commit diffs.
-    fn populate_status_generated_flags(&self, diff: &mut crate::diff::CommitDiff) {
+    /// so generated-file folding matches Tier-1 commit diffs, failing closed on unsafe
+    /// worktree `.gitattributes` files.
+    fn populate_status_generated_flags(&self, diff: &mut crate::diff::CommitDiff) -> Result<()> {
         if diff.files.is_empty() {
-            return;
+            return Ok(());
         }
-        let mut drivers = crate::userdiff::DriverResolver::new(&self.repo);
+        let mut drivers = crate::userdiff::DriverResolver::try_new(&self.repo)?;
         for file in &mut diff.files {
-            let attr_path = String::from_utf8_lossy(file.raw_path_bytes());
-            file.is_generated = drivers.is_linguist_generated(&attr_path);
+            file.is_generated = drivers.try_is_linguist_generated_bytes(file.raw_path_bytes())?;
         }
+        Ok(())
     }
 
     /// Computes a viewable [`CommitDiff`](crate::diff::CommitDiff) for a selected [`StatusItem`](crate::status::StatusItem).
@@ -672,7 +673,7 @@ impl GitEngine {
     ) -> Result<crate::diff::CommitDiff> {
         let mut diff =
             crate::status::compute_status_item_diff_cancellable(self.work_dir(), item, cancel)?;
-        self.populate_status_generated_flags(&mut diff);
+        self.populate_status_generated_flags(&mut diff)?;
         Ok(diff)
     }
 
@@ -701,7 +702,7 @@ impl GitEngine {
             items,
             cancel,
         )?;
-        self.populate_status_generated_flags(&mut diff);
+        self.populate_status_generated_flags(&mut diff)?;
         Ok(diff)
     }
 

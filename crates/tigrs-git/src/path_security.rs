@@ -2667,6 +2667,13 @@ fn verify_git_dir_metadata_nonblocking(
     for base in [common_dir, git_dir] {
         verify_regular_git_metadata_file(&base.join("packed-refs"), Some(MAX_PACKED_REFS_BYTES))?;
         verify_regular_git_metadata_file(&base.join("shallow"), Some(MAX_PACKED_REFS_BYTES))?;
+        // Defense-in-depth: validate `.gitattributes` / `.gitignore` directly inside `.git/` so
+        // no `WorktreeThenIdMapping` lookup traversing `.git/` can ever block on a planted FIFO.
+        verify_regular_git_metadata_file(
+            &base.join(".gitattributes"),
+            Some(MAX_CONFIG_FILE_BYTES),
+        )?;
+        verify_regular_git_metadata_file(&base.join(".gitignore"), Some(MAX_CONFIG_FILE_BYTES))?;
         let info_dir = base.join("info");
         verify_regular_git_metadata_file(&info_dir.join("exclude"), Some(MAX_CONFIG_FILE_BYTES))?;
         verify_regular_git_metadata_file(
@@ -3130,12 +3137,135 @@ pub(crate) fn verify_status_pre_index_nonblocking(repo: &gix::Repository) -> Res
         .map_err(TigError::Security)
 }
 
+/// Outcome of non-blockingly validating `<worktree>/.gitattributes` and every parent directory's
+/// `.gitattributes` along a repository-relative path before querying a `WorktreeThenIdMapping`
+/// attribute stack.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorktreeAttrSafety {
+    /// Safe to query `WorktreeThenIdMapping` for this path.
+    SafeForWorktree,
+    /// A parent component along the path is a symlink, `.git`, or non-normal relative path in the
+    /// worktree; fall back to `IdMapping`-only attributes so symlinks and `.git/` are never read.
+    UseIdMappingOnly,
+}
+
+/// Non-blockingly validates `<work_dir>/.gitattributes` and every existing non-symlink parent
+/// directory's `.gitattributes` along `rela_path` (across both raw and NFC-precomposed paths),
+/// memoizing validated directories in `checked_dirs`.
+///
+/// Fails closed with [`TigError::Security`] on any FIFO, device, socket, procfs symlink, or
+/// oversized `.gitattributes` file, and returns [`WorktreeAttrSafety::UseIdMappingOnly`] if any
+/// parent component along `rela_path` is currently a symlink, `.git`, or non-normal path segment.
+pub(crate) fn verify_worktree_gitattributes_for_path_cached(
+    work_dir: &Path,
+    rela_path: &[u8],
+    checked_dirs: &mut std::collections::HashSet<PathBuf>,
+) -> Result<WorktreeAttrSafety> {
+    use std::path::Component;
+
+    let wd_candidates =
+        expand_with_precomposed_paths(std::slice::from_ref(&work_dir.to_path_buf()));
+    let mut check_dir_gitattrs = |dir: &Path| -> Result<()> {
+        if checked_dirs.contains(dir) {
+            return Ok(());
+        }
+        verify_regular_git_metadata_file(&dir.join(".gitattributes"), Some(MAX_CONFIG_FILE_BYTES))
+            .map_err(TigError::Security)?;
+        checked_dirs.insert(dir.to_path_buf());
+        Ok(())
+    };
+
+    for root in &wd_candidates {
+        check_dir_gitattrs(root)?;
+    }
+
+    if rela_path.is_empty() {
+        return Ok(WorktreeAttrSafety::SafeForWorktree);
+    }
+    if rela_path.contains(&0) {
+        return Ok(WorktreeAttrSafety::UseIdMappingOnly);
+    }
+    #[cfg(windows)]
+    if rela_path.contains(&b'\\') {
+        return Ok(WorktreeAttrSafety::UseIdMappingOnly);
+    }
+
+    let pre = gix::utils::str::precompose_bstr(std::borrow::Cow::Borrowed(gix::bstr::BStr::new(
+        rela_path,
+    )));
+    let mut rel_variants: Vec<&[u8]> = Vec::with_capacity(2);
+    rel_variants.push(rela_path);
+    if pre.as_ref() != rela_path {
+        rel_variants.push(pre.as_ref());
+    }
+
+    let mut safety = WorktreeAttrSafety::SafeForWorktree;
+    for raw in rel_variants {
+        let rel_pb = raw_bytes_to_path_buf(raw);
+        let mut normal_segs: Vec<&std::ffi::OsStr> = Vec::new();
+        for comp in rel_pb.components() {
+            match comp {
+                Component::Normal(seg) => normal_segs.push(seg),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Ok(WorktreeAttrSafety::UseIdMappingOnly);
+                }
+            }
+        }
+        if normal_segs.len() <= 1 {
+            continue;
+        }
+        let parent_segs = &normal_segs[..normal_segs.len() - 1];
+        for root in &wd_candidates {
+            let mut cur = root.clone();
+            for &seg in parent_segs {
+                if seg == ".git"
+                    || (os_eq_ignore_ascii_case(seg, ".git")
+                        && is_same_existing_path(&cur.join(seg), &cur.join(".git")))
+                {
+                    safety = WorktreeAttrSafety::UseIdMappingOnly;
+                    break;
+                }
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        safety = WorktreeAttrSafety::UseIdMappingOnly;
+                        break;
+                    }
+                    Ok(meta) if meta.file_type().is_dir() => {
+                        check_dir_gitattrs(&cur)?;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
+    Ok(safety)
+}
+
+/// Fast zero-allocation pre-filter checking whether raw index path bytes contain any `/`
+/// (or `\` on Windows) delimited segment equal to `.git` ASCII case-insensitively.
+#[inline]
+fn raw_path_has_dot_git_segment_ignore_case(raw: &[u8]) -> bool {
+    raw.split(|&b| {
+        #[cfg(windows)]
+        {
+            b == b'/' || b == b'\\'
+        }
+        #[cfg(not(windows))]
+        {
+            b == b'/'
+        }
+    })
+    .any(|seg| seg.eq_ignore_ascii_case(b".git"))
+}
+
 /// Validates worktree `.gitignore`, `.gitattributes`, `.gitmodules`, and untracked nested
 /// `<subdir>/.git` entries (root and nested subdirectories via zero-lstat `d_type` traversal,
 /// ASCII case-insensitive for macOS APFS parity, plus NFC-precomposed worktree paths) AND
-/// checks every tracked `Mode::FILE_EXECUTABLE` (`100755`) index entry (including `:!...` and
-/// `.GIT/...` paths) so planted FIFOs, devices, or sockets cannot hang `gix::Repository::status`
-/// or `git status`.
+/// checks every index entry for canonical Git modes, forbidden `.git` path components, and
+/// tracked `Mode::FILE_EXECUTABLE` (`100755`) FIFOs/devices/sockets so crafted static indexes
+/// cannot hang `gix::Repository::status` or `git status`.
 pub(crate) fn verify_worktree_status_files_nonblocking(
     wd: &Path,
     index: Option<&gix::index::File>,
@@ -3149,11 +3279,53 @@ pub(crate) fn verify_worktree_status_files_nonblocking(
                 .map_err(TigError::Security)?;
         }
         if let Some(idx) = index {
+            use gix::index::entry::Mode;
             for entry in idx.entries() {
-                if entry.mode != gix::index::entry::Mode::FILE_EXECUTABLE {
-                    continue;
+                let mode = entry.mode;
+                if mode != Mode::FILE
+                    && mode != Mode::FILE_EXECUTABLE
+                    && mode != Mode::SYMLINK
+                    && mode != Mode::COMMIT
+                    && mode != Mode::DIR
+                {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository index entry '{}' has non-canonical mode 0o{:06o}",
+                        entry.path(idx),
+                        mode.bits()
+                    )));
                 }
                 let raw_path: &[u8] = entry.path(idx).as_ref();
+                if raw_path_has_dot_git_segment_ignore_case(raw_path) {
+                    let pre = gix::utils::str::precompose_bstr(std::borrow::Cow::Borrowed(
+                        gix::bstr::BStr::new(raw_path),
+                    ));
+                    let mut variants: Vec<&[u8]> = Vec::with_capacity(2);
+                    variants.push(raw_path);
+                    if pre.as_ref() != raw_path {
+                        variants.push(pre.as_ref());
+                    }
+                    for v in variants {
+                        let pb = raw_bytes_to_path_buf(v);
+                        let mut cur = root.clone();
+                        for comp in pb.components() {
+                            if let std::path::Component::Normal(seg) = comp {
+                                if seg == ".git"
+                                    || (os_eq_ignore_ascii_case(seg, ".git")
+                                        && is_same_existing_path(&cur.join(seg), &cur.join(".git")))
+                                {
+                                    return Err(TigError::Security(format!(
+                                        "Untrusted repository index entry '{}' traverses forbidden .git path component",
+                                        entry.path(idx)
+                                    )));
+                                }
+                                cur.push(seg);
+                            }
+                        }
+                    }
+                }
+                if mode != Mode::FILE_EXECUTABLE {
+                    continue;
+                }
                 let pre = gix::utils::str::precompose_bstr(std::borrow::Cow::Borrowed(
                     gix::bstr::BStr::new(raw_path),
                 ));
@@ -13746,5 +13918,172 @@ mod tests {
             verify_modules_dir_nonblocking(&r_p2.join(".git"), &r_p2.join(".git")).is_ok(),
             "R18 P2: benign 10 MiB .git/modules/bigsub/index must be allowed (256 MiB cap)"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn test_round19_noncanonical_index_mode_dot_git_index_and_diff_gitattributes() {
+        let temp = tempfile::tempdir().unwrap();
+        let mkfifo = |p: &Path| {
+            let status = std::process::Command::new("mkfifo")
+                .arg(p)
+                .status()
+                .expect("mkfifo");
+            assert!(status.success(), "mkfifo failed for {}", p.display());
+        };
+        let run_git = |cwd: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let write_v2_index =
+            |index_path: &Path, mode: u32, oid_bytes: [u8; 20], rel_path: &[u8]| {
+                let mut buf = Vec::new();
+                buf.extend_from_slice(b"DIRC");
+                buf.extend_from_slice(&2u32.to_be_bytes()); // version 2
+                buf.extend_from_slice(&1u32.to_be_bytes()); // 1 entry
+                // 10 x u32 stat/meta fields: ctime_s, ctime_ns, mtime_s, mtime_ns, dev, ino, mode, uid, gid, size
+                for _ in 0..6 {
+                    buf.extend_from_slice(&0u32.to_be_bytes());
+                }
+                buf.extend_from_slice(&mode.to_be_bytes());
+                for _ in 0..3 {
+                    buf.extend_from_slice(&0u32.to_be_bytes());
+                }
+                buf.extend_from_slice(&oid_bytes);
+                let flags = (rel_path.len().min(0x0FFF)) as u16;
+                buf.extend_from_slice(&flags.to_be_bytes());
+                buf.extend_from_slice(rel_path);
+                buf.push(0);
+                let entry_len = 62 + rel_path.len() + 1;
+                let pad = (8 - (entry_len % 8)) % 8;
+                buf.extend(std::iter::repeat_n(0u8, pad));
+                let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+                hasher.update(&buf);
+                let digest = hasher.try_finalize().unwrap();
+                buf.extend_from_slice(digest.as_bytes());
+                std::fs::write(index_path, &buf).unwrap();
+            };
+
+        // 1. P0-1 Variant A & B: Non-canonical `.git/index` mode (`0o100000`) targeting a FIFO
+        //    or symlink to `/dev/zero` must fail closed immediately in `load_status`.
+        let r1 = temp.path().join("r19_p0_1_noncanonical_mode");
+        std::fs::create_dir_all(&r1).unwrap();
+        run_git(&r1, &["init", "--ref-format=files"]);
+        let blob_hex = run_git(&r1, &["hash-object", "-w", "/dev/null"]);
+        let blob_oid = gix::ObjectId::from_hex(blob_hex.as_bytes()).unwrap();
+        let mut oid20 = [0u8; 20];
+        oid20.copy_from_slice(blob_oid.as_bytes());
+        write_v2_index(&r1.join(".git/index"), 0o100_000, oid20, b"trap");
+        mkfifo(&r1.join("trap"));
+        let eng_r1 = crate::engine::GitEngine::open(Some(&r1)).unwrap();
+        assert!(
+            matches!(
+                eng_r1.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R19 P0-1a: non-canonical mode 0o100000 FIFO must fail closed in load_status"
+        );
+        std::fs::remove_file(r1.join("trap")).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", r1.join("trap")).unwrap();
+        assert!(
+            matches!(
+                eng_r1.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R19 P0-1b: non-canonical mode 0o100000 symlink->/dev/zero must fail closed in load_status"
+        );
+
+        // 2. P0-2: Crafted canonical `Mode::FILE` index entry traversing `.git/foo` must fail
+        //    closed in `load_status` AND `.git/.gitattributes` FIFO must fail closed in `discover_repository`.
+        let r2 = temp.path().join("r19_p0_2_dot_git_index_entry");
+        std::fs::create_dir_all(&r2).unwrap();
+        run_git(&r2, &["init", "--ref-format=files"]);
+        let b2_hex = run_git(&r2, &["hash-object", "-w", "/dev/null"]);
+        let b2_oid = gix::ObjectId::from_hex(b2_hex.as_bytes()).unwrap();
+        let mut oid2 = [0u8; 20];
+        oid2.copy_from_slice(b2_oid.as_bytes());
+        std::fs::write(r2.join(".git/foo"), "").unwrap();
+        write_v2_index(&r2.join(".git/index"), 0o100_644, oid2, b".git/foo");
+        let eng_r2 = crate::engine::GitEngine::open(Some(&r2)).unwrap();
+        assert!(
+            matches!(
+                eng_r2.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R19 P0-2a: index entry traversing .git/foo must fail closed in load_status"
+        );
+        mkfifo(&r2.join(".git/.gitattributes"));
+        assert!(
+            matches!(
+                crate::discovery::discover_repository(Some(&r2)),
+                Err(TigError::Security(_))
+            ),
+            "R19 P0-2b: .git/.gitattributes FIFO must fail closed in discover_repository"
+        );
+
+        // 3. P0-3 Variants A, B, C: `compute_commit_diff` with FIFO at `<wt>/.gitattributes`,
+        //    FIFO at `<wt>/sub/.gitattributes`, and historical path whose parent became a symlink
+        //    pointing to a directory containing a `.gitattributes` FIFO.
+        let r3 = temp.path().join("r19_p0_3_diff_gitattributes");
+        std::fs::create_dir_all(r3.join("sub")).unwrap();
+        std::fs::create_dir_all(r3.join("sym")).unwrap();
+        run_git(&r3, &["init", "--ref-format=files"]);
+        std::fs::write(r3.join("sub/a.txt"), "hello\n").unwrap();
+        std::fs::write(r3.join("sym/b.txt"), "world\n").unwrap();
+        run_git(&r3, &["add", "sub/a.txt", "sym/b.txt"]);
+        run_git(&r3, &["commit", "-m", "initial"]);
+        let head_hex = run_git(&r3, &["rev-parse", "HEAD"]);
+        let head_oid = gix::ObjectId::from_hex(head_hex.as_bytes()).unwrap();
+
+        // Variant A: root `.gitattributes` FIFO
+        mkfifo(&r3.join(".gitattributes"));
+        let eng_r3 = crate::engine::GitEngine::open(Some(&r3)).unwrap();
+        assert!(
+            matches!(
+                eng_r3.compute_commit_diff(head_oid),
+                Err(TigError::Security(_))
+            ),
+            "R19 P0-3a: root .gitattributes FIFO must fail closed in compute_commit_diff"
+        );
+        std::fs::remove_file(r3.join(".gitattributes")).unwrap();
+
+        // Variant B: nested `sub/.gitattributes` FIFO
+        mkfifo(&r3.join("sub/.gitattributes"));
+        assert!(
+            matches!(
+                eng_r3.compute_commit_diff(head_oid),
+                Err(TigError::Security(_))
+            ),
+            "R19 P0-3b: sub/.gitattributes FIFO must fail closed in compute_commit_diff"
+        );
+        std::fs::remove_file(r3.join("sub/.gitattributes")).unwrap();
+
+        // Variant C: historical path `sym/b.txt` where worktree `sym` is now a symlink to an
+        // external dir with a `.gitattributes` FIFO -> must NOT hang and must cleanly diff via
+        // `IdMapping`-only attributes!
+        let ext_fifo_dir = temp.path().join("r19_ext_fifo_dir");
+        std::fs::create_dir_all(&ext_fifo_dir).unwrap();
+        mkfifo(&ext_fifo_dir.join(".gitattributes"));
+        std::fs::remove_dir_all(r3.join("sym")).unwrap();
+        std::os::unix::fs::symlink(&ext_fifo_dir, r3.join("sym")).unwrap();
+        let diff_ok = eng_r3
+            .compute_commit_diff(head_oid)
+            .expect("R19 P0-3c: historical diff over symlinked worktree dir must succeed via IdMapping fallback");
+        assert_eq!(diff_ok.files.len(), 2);
     }
 }

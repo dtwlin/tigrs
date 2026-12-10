@@ -227,9 +227,14 @@ fn translate_pattern(pattern: &str) -> String {
 /// would dominate the diff itself.
 pub struct DriverResolver<'repo> {
     repo: &'repo gix::Repository,
-    /// `None` when the repository has no usable attribute source, in which case
-    /// every path gets the default matcher — which is what Git does too.
-    stack: Option<gix::AttributeStack<'repo>>,
+    /// Worktree-backed attribute stack (`Source::WorktreeThenIdMapping`), used only for paths
+    /// validated by [`crate::path_security::verify_worktree_gitattributes_for_path_cached`].
+    worktree_stack: Option<gix::AttributeStack<'repo>>,
+    /// Safe fallback attribute stack (`Source::IdMapping`) that never touches worktree files
+    /// (used for bare repos and for historical paths whose worktree parent is now a symlink/`.git`).
+    id_stack: Option<gix::AttributeStack<'repo>>,
+    /// Worktree directories whose `.gitattributes` were already verified non-blockingly.
+    checked_attr_dirs: std::collections::HashSet<std::path::PathBuf>,
     outcome: gix::attrs::search::Outcome,
     /// Compiled matchers by driver name. `None` records a name that has no
     /// usable pattern, so it is not looked up again.
@@ -240,21 +245,31 @@ pub struct DriverResolver<'repo> {
 }
 
 impl<'repo> DriverResolver<'repo> {
-    /// Builds a resolver for `repo`.
-    ///
-    /// Attributes come from the worktree when there is one, falling back to the
-    /// index, mirroring what `git diff-tree` reads by default.
-    pub fn new(repo: &'repo gix::Repository) -> Self {
+    /// Builds a resolver for `repo`, non-blockingly validating `<worktree>/.gitattributes`
+    /// upfront so planted FIFOs, devices, or oversized files fail closed with
+    /// [`tigrs_core::error::TigError::Security`].
+    pub fn try_new(repo: &'repo gix::Repository) -> tigrs_core::error::Result<Self> {
         use gix::worktree::stack::state::attributes::Source;
 
-        let stack = if repo.workdir().is_some() {
-            let empty_index = gix::index::State::new(repo.object_hash());
-            repo.attributes_only(&empty_index, Source::WorktreeThenIdMapping)
-                .ok()
+        let mut checked_attr_dirs = std::collections::HashSet::new();
+        let empty_index = gix::index::State::new(repo.object_hash());
+        let (worktree_stack, id_stack) = if let Some(wd) = repo.workdir() {
+            crate::path_security::verify_worktree_gitattributes_for_path_cached(
+                wd,
+                b"",
+                &mut checked_attr_dirs,
+            )?;
+            let wt = repo
+                .attributes_only(&empty_index, Source::WorktreeThenIdMapping)
+                .ok();
+            let id = repo.attributes_only(&empty_index, Source::IdMapping).ok();
+            (wt, id)
         } else {
-            repo.index_or_empty()
+            let id = repo
+                .index_or_empty()
                 .ok()
-                .and_then(|index| repo.attributes_only(&index, Source::IdMapping).ok())
+                .and_then(|index| repo.attributes_only(&index, Source::IdMapping).ok());
+            (None, id)
         };
 
         let mut outcome = gix::attrs::search::Outcome::default();
@@ -263,76 +278,151 @@ impl<'repo> DriverResolver<'repo> {
             ["diff", "linguist-generated"],
         );
 
-        Self {
+        Ok(Self {
             repo,
-            stack,
+            worktree_stack,
+            id_stack,
+            checked_attr_dirs,
             outcome,
             by_name: std::collections::HashMap::new(),
             custom_drivers_compiled: 0,
             default: std::rc::Rc::new(FuncMatcher::default_matcher()),
+        })
+    }
+
+    /// Builds a resolver for `repo`.
+    ///
+    /// Attributes come from the worktree when there is one, falling back to `IdMapping`-only
+    /// attributes if worktree root `.gitattributes` fails non-blocking security validation.
+    pub fn new(repo: &'repo gix::Repository) -> Self {
+        if let Ok(resolver) = Self::try_new(repo) {
+            resolver
+        } else {
+            use gix::worktree::stack::state::attributes::Source;
+            let empty_index = gix::index::State::new(repo.object_hash());
+            let id_stack = repo.attributes_only(&empty_index, Source::IdMapping).ok();
+            let mut outcome = gix::attrs::search::Outcome::default();
+            outcome.initialize_with_selection(
+                &gix::attrs::search::MetadataCollection::default(),
+                ["diff", "linguist-generated"],
+            );
+            Self {
+                repo,
+                worktree_stack: None,
+                id_stack,
+                checked_attr_dirs: std::collections::HashSet::new(),
+                outcome,
+                by_name: std::collections::HashMap::new(),
+                custom_drivers_compiled: 0,
+                default: std::rc::Rc::new(FuncMatcher::default_matcher()),
+            }
         }
+    }
+
+    /// Selects the safe attribute stack for `rela_path` after validating all parent `.gitattributes`
+    /// files non-blockingly, falling back to `id_stack` when a parent component is a symlink or `.git`.
+    fn lookup_attributes(&mut self, rela_path: &[u8]) -> tigrs_core::error::Result<bool> {
+        let use_worktree = if let Some(wd) = self.repo.workdir()
+            && self.worktree_stack.is_some()
+        {
+            crate::path_security::verify_worktree_gitattributes_for_path_cached(
+                wd,
+                rela_path,
+                &mut self.checked_attr_dirs,
+            )? == crate::path_security::WorktreeAttrSafety::SafeForWorktree
+        } else {
+            false
+        };
+        let stack = if use_worktree {
+            self.worktree_stack.as_mut()
+        } else {
+            self.id_stack.as_mut()
+        };
+        let Some(stack) = stack else {
+            return Ok(false);
+        };
+        let Ok(platform) = stack.at_entry(
+            gix::bstr::BStr::new(rela_path),
+            Some(gix::index::entry::Mode::FILE),
+        ) else {
+            return Ok(false);
+        };
+        self.outcome.reset();
+        platform.matching_attributes(&mut self.outcome);
+        Ok(true)
+    }
+
+    /// Returns the matcher for `rela_path` based on `.gitattributes`, failing closed with
+    /// [`tigrs_core::error::TigError::Security`] on unsafe `.gitattributes`.
+    pub fn try_matcher_for_bytes(
+        &mut self,
+        rela_path: &[u8],
+    ) -> tigrs_core::error::Result<std::rc::Rc<FuncMatcher>> {
+        let Some(name) = self.try_driver_name_bytes(rela_path)? else {
+            return Ok(self.default.clone());
+        };
+        if let Some(cached) = self.by_name.get(&name) {
+            return Ok(cached.clone().unwrap_or_else(|| self.default.clone()));
+        }
+        let matcher = self.compile(&name).map(std::rc::Rc::new);
+        self.by_name.insert(name, matcher.clone());
+        Ok(matcher.unwrap_or_else(|| self.default.clone()))
     }
 
     /// Returns the matcher for `rela_path` based on `.gitattributes`.
     pub fn matcher_for(&mut self, rela_path: &str) -> std::rc::Rc<FuncMatcher> {
-        let Some(name) = self.driver_name(rela_path) else {
-            return self.default.clone();
-        };
-        if let Some(cached) = self.by_name.get(&name) {
-            return cached.clone().unwrap_or_else(|| self.default.clone());
-        }
-        let matcher = self.compile(&name).map(std::rc::Rc::new);
-        self.by_name.insert(name, matcher.clone());
-        matcher.unwrap_or_else(|| self.default.clone())
+        self.try_matcher_for_bytes(rela_path.as_bytes())
+            .unwrap_or_else(|_| self.default.clone())
     }
 
-    /// Returns `true` when `rela_path` has the `linguist-generated` attribute set in `.gitattributes`.
-    pub fn is_linguist_generated(&mut self, rela_path: &str) -> bool {
-        let Self { stack, outcome, .. } = self;
-        let Some(stack) = stack.as_mut() else {
-            return false;
-        };
-        let Ok(platform) = stack.at_entry(rela_path, Some(gix::index::entry::Mode::FILE)) else {
-            return false;
-        };
-        outcome.reset();
-        platform.matching_attributes(outcome);
-        for attr in outcome.iter_selected() {
+    /// Returns `true` when `rela_path` has the `linguist-generated` attribute set in `.gitattributes`,
+    /// failing closed with [`tigrs_core::error::TigError::Security`] on unsafe `.gitattributes`.
+    pub fn try_is_linguist_generated_bytes(
+        &mut self,
+        rela_path: &[u8],
+    ) -> tigrs_core::error::Result<bool> {
+        if !self.lookup_attributes(rela_path)? {
+            return Ok(false);
+        }
+        for attr in self.outcome.iter_selected() {
             if attr.assignment.name.as_str() == "linguist-generated" {
                 use gix::attrs::StateRef;
                 use gix::bstr::ByteSlice;
-                return match attr.assignment.state {
+                return Ok(match attr.assignment.state {
                     StateRef::Set => true,
                     StateRef::Value(v) => {
                         let s = v.as_bstr().to_str_lossy();
                         s.eq_ignore_ascii_case("true") || s == "1"
                     }
                     StateRef::Unset | StateRef::Unspecified => false,
-                };
+                });
             }
         }
-        false
+        Ok(false)
+    }
+
+    /// Returns `true` when `rela_path` has the `linguist-generated` attribute set in `.gitattributes`.
+    pub fn is_linguist_generated(&mut self, rela_path: &str) -> bool {
+        self.try_is_linguist_generated_bytes(rela_path.as_bytes())
+            .unwrap_or(false)
     }
 
     /// Reads the value of the `diff` attribute for `rela_path`, if it has one.
-    ///
-    /// A bare `diff` or `-diff` yields no name: the first means "text, default
-    /// driver" and the second is handled upstream by `gix`, which reports such
-    /// paths as binary.
-    fn driver_name(&mut self, rela_path: &str) -> Option<String> {
-        // Destructured so the attribute stack and the search outcome are
-        // borrowed as disjoint fields rather than through `self`.
-        let Self { stack, outcome, .. } = self;
-        let stack = stack.as_mut()?;
-        let platform = stack
-            .at_entry(rela_path, Some(gix::index::entry::Mode::FILE))
-            .ok()?;
-        outcome.reset();
-        platform.matching_attributes(outcome);
-        let attr = outcome
+    fn try_driver_name_bytes(
+        &mut self,
+        rela_path: &[u8],
+    ) -> tigrs_core::error::Result<Option<String>> {
+        if !self.lookup_attributes(rela_path)? {
+            return Ok(None);
+        }
+        let Some(attr) = self
+            .outcome
             .iter_selected()
-            .find(|a| a.assignment.name.as_str() == "diff")?;
-        attr.assignment.state.as_bstr().map(ToString::to_string)
+            .find(|a| a.assignment.name.as_str() == "diff")
+        else {
+            return Ok(None);
+        };
+        Ok(attr.assignment.state.as_bstr().map(ToString::to_string))
     }
 
     /// Compiles the driver called `name`.
