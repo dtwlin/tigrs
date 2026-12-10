@@ -597,296 +597,252 @@ pub fn compute_commit_diff_cancellable(
     let mut total_deletions = 0;
     let mut cancelled = false;
 
-    old_changes
-        .for_each_to_obtain_tree(&new_tree, |change| {
-            if cancel.is_cancelled() {
-                cancelled = true;
-                return Ok(std::ops::ControlFlow::Break(()));
-            }
-            // Ignore directory tree entries; process blobs, symlinks, and submodule commits (0o160000).
-            if change.entry_mode().is_tree() {
-                return Ok(std::ops::ControlFlow::Continue(()));
-            }
+    let walk_res = old_changes.for_each_to_obtain_tree(&new_tree, |change| {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+        // Ignore directory tree entries; process blobs, symlinks, and submodule commits (0o160000).
+        if change.entry_mode().is_tree() {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
 
-            let path = strip_control_chars(&change.location().to_str_lossy()).into_owned();
-            let (status, old_id, new_id, old_mode, new_mode) = match change {
-                gix::object::tree::diff::Change::Addition { entry_mode, id, .. } => (
-                    FileChangeStatus::Added,
-                    None,
+        let path = strip_control_chars(&change.location().to_str_lossy()).into_owned();
+        let (status, old_id, new_id, old_mode, new_mode) = match change {
+            gix::object::tree::diff::Change::Addition { entry_mode, id, .. } => (
+                FileChangeStatus::Added,
+                None,
+                Some(id.detach()),
+                None,
+                Some(u32::from(entry_mode.value())),
+            ),
+            gix::object::tree::diff::Change::Deletion { entry_mode, id, .. } => (
+                FileChangeStatus::Deleted,
+                Some(id.detach()),
+                None,
+                Some(u32::from(entry_mode.value())),
+                None,
+            ),
+            gix::object::tree::diff::Change::Modification {
+                previous_entry_mode,
+                previous_id,
+                entry_mode,
+                id,
+                ..
+            } => {
+                let st = if previous_entry_mode == entry_mode {
+                    FileChangeStatus::Modified
+                } else {
+                    FileChangeStatus::TypeChanged
+                };
+                (
+                    st,
+                    Some(previous_id.detach()),
                     Some(id.detach()),
-                    None,
+                    Some(u32::from(previous_entry_mode.value())),
                     Some(u32::from(entry_mode.value())),
-                ),
-                gix::object::tree::diff::Change::Deletion { entry_mode, id, .. } => (
-                    FileChangeStatus::Deleted,
+                )
+            }
+            gix::object::tree::diff::Change::Rewrite {
+                source_location,
+                source_entry_mode,
+                source_id,
+                entry_mode,
+                id,
+                copy,
+                similarity,
+                ..
+            } => {
+                let pct = similarity.map_or(100, |s| u32::from(s.percentage()));
+                let clean_source_path =
+                    strip_control_chars(&source_location.to_str_lossy()).into_owned();
+                let st = if copy {
+                    FileChangeStatus::Copied {
+                        source_path: clean_source_path,
+                        similarity_pct: pct,
+                    }
+                } else {
+                    FileChangeStatus::Renamed {
+                        source_path: clean_source_path,
+                        similarity_pct: pct,
+                    }
+                };
+                (
+                    st,
+                    Some(source_id.detach()),
                     Some(id.detach()),
-                    None,
+                    Some(u32::from(source_entry_mode.value())),
                     Some(u32::from(entry_mode.value())),
-                    None,
-                ),
-                gix::object::tree::diff::Change::Modification {
-                    previous_entry_mode,
-                    previous_id,
-                    entry_mode,
-                    id,
-                    ..
-                } => {
-                    let st = if previous_entry_mode == entry_mode {
-                        FileChangeStatus::Modified
-                    } else {
-                        FileChangeStatus::TypeChanged
-                    };
-                    (
-                        st,
-                        Some(previous_id.detach()),
-                        Some(id.detach()),
-                        Some(u32::from(previous_entry_mode.value())),
-                        Some(u32::from(entry_mode.value())),
-                    )
-                }
-                gix::object::tree::diff::Change::Rewrite {
-                    source_location,
-                    source_entry_mode,
-                    source_id,
-                    entry_mode,
-                    id,
-                    copy,
-                    similarity,
-                    ..
-                } => {
-                    let pct = similarity.map_or(100, |s| u32::from(s.percentage()));
-                    let clean_source_path =
-                        strip_control_chars(&source_location.to_str_lossy()).into_owned();
-                    let st = if copy {
-                        FileChangeStatus::Copied {
-                            source_path: clean_source_path,
-                            similarity_pct: pct,
-                        }
-                    } else {
-                        FileChangeStatus::Renamed {
-                            source_path: clean_source_path,
-                            similarity_pct: pct,
-                        }
-                    };
-                    (
-                        st,
-                        Some(source_id.detach()),
-                        Some(id.detach()),
-                        Some(u32::from(source_entry_mode.value())),
-                        Some(u32::from(entry_mode.value())),
-                    )
-                }
-            };
+                )
+            }
+        };
 
-            let mut hunks = Vec::new();
-            let mut additions = 0;
-            let mut deletions = 0;
-            let mut is_binary = false;
-            // Populated only when the entry type changed, so the delete/add
-            // pair can be synthesized from the original blob contents.
-            let mut type_change_buffers: Option<(Vec<u8>, Vec<u8>)> = None;
+        let mut hunks = Vec::new();
+        let mut additions = 0;
+        let mut deletions = 0;
+        let mut is_binary = false;
+        // Populated only when the entry type changed, so the delete/add
+        // pair can be synthesized from the original blob contents.
+        let mut type_change_buffers: Option<(Vec<u8>, Vec<u8>)> = None;
 
-            let old_is_sub = old_mode == Some(0o160_000);
-            let new_is_sub = new_mode == Some(0o160_000);
-            if old_is_sub || new_is_sub {
-                let mut sub_lines = Vec::new();
-                if let (true, Some(oid)) = (old_is_sub, old_id) {
-                    sub_lines.push(HunkLine {
-                        kind: DiffLineKind::Remove,
-                        content: format!("Subproject commit {oid}"),
-                        no_newline_at_eof: false,
-                    });
-                    deletions += 1;
-                }
-                if let (true, Some(oid)) = (new_is_sub, new_id) {
-                    sub_lines.push(HunkLine {
-                        kind: DiffLineKind::Add,
-                        content: format!("Subproject commit {oid}"),
-                        no_newline_at_eof: false,
-                    });
-                    additions += 1;
-                }
-                hunks.push(DiffHunk {
-                    old_start: u32::from(old_is_sub),
-                    old_len: u32::from(old_is_sub),
-                    new_start: u32::from(new_is_sub),
-                    new_len: u32::from(new_is_sub),
-                    func_context: None,
-                    lines: sub_lines,
+        let old_is_sub = old_mode == Some(0o160_000);
+        let new_is_sub = new_mode == Some(0o160_000);
+        if old_is_sub || new_is_sub {
+            let mut sub_lines = Vec::new();
+            if let (true, Some(oid)) = (old_is_sub, old_id) {
+                sub_lines.push(HunkLine {
+                    kind: DiffLineKind::Remove,
+                    content: format!("Subproject commit {oid}"),
+                    no_newline_at_eof: false,
                 });
-            } else if let Ok(diff_platform) = change.diff(&mut cache) {
-                diff_platform
-                    .resource_cache
-                    .options
-                    .skip_internal_diff_if_external_is_configured = false;
-                if let Ok(prep) = diff_platform.resource_cache.prepare_diff() {
-                    match prep.operation {
-                        Operation::InternalDiff { algorithm, .. } => {
-                            // Git only prints `\ No newline at end of file` for
-                            // the final line of a side, so the collector needs
-                            // both the line count and the terminator state of
-                            // each blob to place the marker correctly.
-                            let old_buf = prep.old.data.as_slice().unwrap_or_default();
-                            let new_buf = prep.new.data.as_slice().unwrap_or_default();
+                deletions += 1;
+            }
+            if let (true, Some(oid)) = (new_is_sub, new_id) {
+                sub_lines.push(HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: format!("Subproject commit {oid}"),
+                    no_newline_at_eof: false,
+                });
+                additions += 1;
+            }
+            hunks.push(DiffHunk {
+                old_start: u32::from(old_is_sub),
+                old_len: u32::from(old_is_sub),
+                new_start: u32::from(new_is_sub),
+                new_len: u32::from(new_is_sub),
+                func_context: None,
+                lines: sub_lines,
+            });
+        } else if let Ok(diff_platform) = change.diff(&mut cache) {
+            diff_platform
+                .resource_cache
+                .options
+                .skip_internal_diff_if_external_is_configured = false;
+            if let Ok(prep) = diff_platform.resource_cache.prepare_diff() {
+                match prep.operation {
+                    Operation::InternalDiff { algorithm, .. } => {
+                        // Git only prints `\ No newline at end of file` for
+                        // the final line of a side, so the collector needs
+                        // both the line count and the terminator state of
+                        // each blob to place the marker correctly.
+                        let old_buf = prep.old.data.as_slice().unwrap_or_default();
+                        let new_buf = prep.new.data.as_slice().unwrap_or_default();
 
-                            if old_buf.len() > MAX_DIFF_BLOB_BYTES
-                                || new_buf.len() > MAX_DIFF_BLOB_BYTES
-                            {
-                                is_binary = true;
-                            } else {
-                                // A symlink/file swap needs both blobs verbatim so
-                                // the delete/add pair can be rebuilt below.
-                                if matches!((old_mode, new_mode), (Some(o), Some(n))
+                        if old_buf.len() > MAX_DIFF_BLOB_BYTES
+                            || new_buf.len() > MAX_DIFF_BLOB_BYTES
+                        {
+                            is_binary = true;
+                        } else {
+                            // A symlink/file swap needs both blobs verbatim so
+                            // the delete/add pair can be rebuilt below.
+                            if matches!((old_mode, new_mode), (Some(o), Some(n))
                                     if (o & 0o170_000) != (n & 0o170_000))
-                                {
-                                    type_change_buffers =
-                                        Some((old_buf.to_vec(), new_buf.to_vec()));
-                                }
+                            {
+                                type_change_buffers = Some((old_buf.to_vec(), new_buf.to_vec()));
+                            }
 
-                                let is_gen = drivers.is_linguist_generated(&path);
-                                crate::userdiff::mark_path_linguist_generated(&path, is_gen);
+                            let is_gen = drivers.is_linguist_generated(&path);
+                            crate::userdiff::mark_path_linguist_generated(&path, is_gen);
 
-                                if old_buf.is_empty() {
-                                    let (h, a) = whole_file_hunk(new_buf, true);
-                                    hunks = h;
-                                    additions = a;
-                                } else if new_buf.is_empty() {
-                                    let (h, d) = whole_file_hunk(old_buf, false);
-                                    hunks = h;
-                                    deletions = d;
-                                } else {
-                                    let old_lines = split_lines(old_buf);
-                                    let new_lines = split_lines(new_buf);
-                                    let old_tokens = split_lines_inclusive(old_buf);
-                                    let new_tokens = split_lines_inclusive(new_buf);
+                            if old_buf.is_empty() {
+                                let (h, a) = whole_file_hunk(new_buf, true);
+                                hunks = h;
+                                additions = a;
+                            } else if new_buf.is_empty() {
+                                let (h, d) = whole_file_hunk(old_buf, false);
+                                hunks = h;
+                                deletions = d;
+                            } else {
+                                let old_lines = split_lines(old_buf);
+                                let new_lines = split_lines(new_buf);
+                                let old_tokens = split_lines_inclusive(old_buf);
+                                let new_tokens = split_lines_inclusive(new_buf);
 
-                                    // Tokenize here rather than using `prep.interned_input()`:
-                                    // `gix`'s line tokenizer strips a trailing `\r` along with
-                                    // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
-                                    // token and a pure LF->CRLF conversion produces no hunks at
-                                    // all. Git treats `\r` as ordinary content, so the lines
-                                    // must differ. Furthermore, keeping the trailing `\n` on
-                                    // each token ensures that an EOF line without a trailing
-                                    // newline (`"foo"`) does not intern to the same token as a
-                                    // newline-terminated line (`"foo\n"`).
-                                    let mut input: InternedInput<&[u8]> = InternedInput::default();
-                                    input.update_before(old_tokens.iter().copied());
-                                    input.update_after(new_tokens.iter().copied());
+                                // Tokenize here rather than using `prep.interned_input()`:
+                                // `gix`'s line tokenizer strips a trailing `\r` along with
+                                // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
+                                // token and a pure LF->CRLF conversion produces no hunks at
+                                // all. Git treats `\r` as ordinary content, so the lines
+                                // must differ. Furthermore, keeping the trailing `\n` on
+                                // each token ensures that an EOF line without a trailing
+                                // newline (`"foo"`) does not intern to the same token as a
+                                // newline-terminated line (`"foo\n"`).
+                                let mut input: InternedInput<&[u8]> = InternedInput::default();
+                                input.update_before(old_tokens.iter().copied());
+                                input.update_after(new_tokens.iter().copied());
 
-                                    let diff = gix::diff::blob::diff_with_slider_heuristics(
-                                        algorithm, &input,
-                                    );
-                                    let collector = HunkCollector {
-                                        hunks: Vec::new(),
-                                        additions: 0,
-                                        deletions: 0,
-                                        old_total_lines: count_lines(old_buf),
-                                        new_total_lines: count_lines(new_buf),
-                                        old_no_newline: lacks_trailing_newline(old_buf),
-                                        new_no_newline: lacks_trailing_newline(new_buf),
-                                        old_lines,
-                                        new_lines,
-                                        matcher: drivers.matcher_for(&path),
-                                        last_func_scan: None,
-                                        cancel,
-                                    };
-                                    let unified = gix::diff::blob::UnifiedDiff::new(
-                                        &diff,
-                                        &input,
-                                        collector,
-                                        ContextSize::symmetrical(3),
-                                    );
+                                let diff =
+                                    gix::diff::blob::diff_with_slider_heuristics(algorithm, &input);
+                                let collector = HunkCollector {
+                                    hunks: Vec::new(),
+                                    additions: 0,
+                                    deletions: 0,
+                                    old_total_lines: count_lines(old_buf),
+                                    new_total_lines: count_lines(new_buf),
+                                    old_no_newline: lacks_trailing_newline(old_buf),
+                                    new_no_newline: lacks_trailing_newline(new_buf),
+                                    old_lines,
+                                    new_lines,
+                                    matcher: drivers.matcher_for(&path),
+                                    last_func_scan: None,
+                                    cancel,
+                                };
+                                let unified = gix::diff::blob::UnifiedDiff::new(
+                                    &diff,
+                                    &input,
+                                    collector,
+                                    ContextSize::symmetrical(3),
+                                );
 
-                                    if let Ok((h, a, d)) = unified.consume() {
+                                match unified.consume() {
+                                    Ok((h, a, d)) => {
                                         hunks = h;
                                         additions = a;
                                         deletions = d;
                                     }
+                                    Err(err)
+                                        if err.kind() == std::io::ErrorKind::Interrupted
+                                            || cancel.is_cancelled() =>
+                                    {
+                                        cancelled = true;
+                                        cache.clear_resource_cache_keep_allocation();
+                                        return Ok(std::ops::ControlFlow::Break(()));
+                                    }
+                                    Err(_) => {}
                                 }
                             }
                         }
-                        Operation::SourceOrDestinationIsBinary => {
-                            is_binary = true;
-                        }
-                        Operation::ExternalCommand { .. } | Operation::NeitherExists => {}
                     }
+                    Operation::SourceOrDestinationIsBinary => {
+                        is_binary = true;
+                    }
+                    Operation::ExternalCommand { .. } | Operation::NeitherExists => {}
                 }
             }
+        }
 
-            total_insertions += additions;
-            total_deletions += deletions;
+        total_insertions += additions;
+        total_deletions += deletions;
 
-            // Git never renders a symlink/regular-file swap as a single
-            // modification. It emits a deletion of the old object followed by
-            // an addition of the new one, because the two blobs are not
-            // meaningfully comparable line-by-line.
-            let is_type_change = match (old_mode, new_mode) {
-                (Some(o), Some(n)) => (o & 0o170_000) != (n & 0o170_000),
-                _ => false,
-            };
+        // Git never renders a symlink/regular-file swap as a single
+        // modification. It emits a deletion of the old object followed by
+        // an addition of the new one, because the two blobs are not
+        // meaningfully comparable line-by-line.
+        let is_type_change = match (old_mode, new_mode) {
+            (Some(o), Some(n)) => (o & 0o170_000) != (n & 0o170_000),
+            _ => false,
+        };
 
-            if is_type_change && let Some((old_content, new_content)) = type_change_buffers.take() {
-                let (del_hunks, del_count) = whole_file_hunk(&old_content, false);
-                let (add_hunks, add_count) = whole_file_hunk(&new_content, true);
+        if is_type_change && let Some((old_content, new_content)) = type_change_buffers.take() {
+            let (del_hunks, del_count) = whole_file_hunk(&old_content, false);
+            let (add_hunks, add_count) = whole_file_hunk(&new_content, true);
 
-                // Replace the single modification's counts with the
-                // delete-plus-add totals the split representation implies.
-                total_insertions = total_insertions - additions + add_count;
-                total_deletions = total_deletions - deletions + del_count;
+            // Replace the single modification's counts with the
+            // delete-plus-add totals the split representation implies.
+            total_insertions = total_insertions - additions + add_count;
+            total_deletions = total_deletions - deletions + del_count;
 
-                for h in &del_hunks {
-                    crate::patch::record_hunk_file_mode(
-                        path.as_bytes(),
-                        h.old_start,
-                        h.old_len,
-                        h.new_start,
-                        h.new_len,
-                        old_mode,
-                        None,
-                    );
-                }
-                for h in &add_hunks {
-                    crate::patch::record_hunk_file_mode(
-                        path.as_bytes(),
-                        h.old_start,
-                        h.old_len,
-                        h.new_start,
-                        h.new_len,
-                        None,
-                        new_mode,
-                    );
-                }
-
-                files.push(FileDiff {
-                    path: path.clone(),
-                    status: FileChangeStatus::Deleted,
-                    old_id,
-                    new_id: None,
-                    old_mode,
-                    new_mode: None,
-                    is_binary,
-                    additions: 0,
-                    deletions: del_count,
-                    hunks: del_hunks,
-                });
-                files.push(FileDiff {
-                    path,
-                    status: FileChangeStatus::Added,
-                    old_id: None,
-                    new_id,
-                    old_mode: None,
-                    new_mode,
-                    is_binary,
-                    additions: add_count,
-                    deletions: 0,
-                    hunks: add_hunks,
-                });
-
-                cache.clear_resource_cache_keep_allocation();
-                return Ok(std::ops::ControlFlow::Continue(()));
-            }
-
-            for h in &hunks {
+            for h in &del_hunks {
                 crate::patch::record_hunk_file_mode(
                     path.as_bytes(),
                     h.old_start,
@@ -894,31 +850,84 @@ pub fn compute_commit_diff_cancellable(
                     h.new_start,
                     h.new_len,
                     old_mode,
+                    None,
+                );
+            }
+            for h in &add_hunks {
+                crate::patch::record_hunk_file_mode(
+                    path.as_bytes(),
+                    h.old_start,
+                    h.old_len,
+                    h.new_start,
+                    h.new_len,
+                    None,
                     new_mode,
                 );
             }
 
             files.push(FileDiff {
-                path,
-                status,
+                path: path.clone(),
+                status: FileChangeStatus::Deleted,
                 old_id,
-                new_id,
+                new_id: None,
                 old_mode,
+                new_mode: None,
+                is_binary,
+                additions: 0,
+                deletions: del_count,
+                hunks: del_hunks,
+            });
+            files.push(FileDiff {
+                path,
+                status: FileChangeStatus::Added,
+                old_id: None,
+                new_id,
+                old_mode: None,
                 new_mode,
                 is_binary,
-                additions,
-                deletions,
-                hunks,
+                additions: add_count,
+                deletions: 0,
+                hunks: add_hunks,
             });
 
             cache.clear_resource_cache_keep_allocation();
-            Ok(std::ops::ControlFlow::Continue(()))
-        })
-        .map_err(|e| TigError::Git(format!("Diff traversal failed: {e}")))?;
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
 
-    if cancelled {
+        for h in &hunks {
+            crate::patch::record_hunk_file_mode(
+                path.as_bytes(),
+                h.old_start,
+                h.old_len,
+                h.new_start,
+                h.new_len,
+                old_mode,
+                new_mode,
+            );
+        }
+
+        files.push(FileDiff {
+            path,
+            status,
+            old_id,
+            new_id,
+            old_mode,
+            new_mode,
+            is_binary,
+            additions,
+            deletions,
+            hunks,
+        });
+
+        cache.clear_resource_cache_keep_allocation();
+        Ok(std::ops::ControlFlow::Continue(()))
+    });
+
+    if cancelled || cancel.is_cancelled() {
         return Err(TigError::Cancelled);
     }
+
+    walk_res.map_err(|e| TigError::Git(format!("Diff traversal failed: {e}")))?;
 
     // Git emits patch entries in path order. Its tree walk recurses in place, so
     // a byte-wise compare of full paths reproduces it exactly: a directory's
@@ -1628,5 +1637,106 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         assert_eq!(diff.files.len(), 1);
         assert_eq!(diff.files[0].path, "root.txt");
         assert_eq!(diff.stats.insertions, 2);
+    }
+
+    #[test]
+    fn test_cancel_during_unified_consume_never_caches_empty_hunk_diff() {
+        let dir = TempDir::new().unwrap();
+        let repo_path = dir.path();
+
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(repo_path)
+                .output()
+                .expect("run git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["config", "user.name", "Alice Developer"]);
+        git(&["config", "user.email", "alice@example.com"]);
+
+        // Build a large single-file diff with many distinct hunks so `unified.consume()`
+        // spends measurable time iterating `HunkCollector::consume_hunk`.
+        let mut v1 = String::with_capacity(256 * 1024);
+        let mut v2 = String::with_capacity(256 * 1024);
+        for i in 0..12_000usize {
+            use std::fmt::Write as _;
+            let _ = writeln!(v1, "line_{i:05}_content_alpha");
+            if i % 10 == 0 {
+                let _ = writeln!(v2, "line_{i:05}_content_beta_modified");
+            } else {
+                let _ = writeln!(v2, "line_{i:05}_content_alpha");
+            }
+        }
+        fs::write(repo_path.join("big.txt"), &v1).unwrap();
+        git(&["add", "big.txt"]);
+        git(&["commit", "-m", "v1"]);
+
+        fs::write(repo_path.join("big.txt"), &v2).unwrap();
+        git(&["add", "big.txt"]);
+        git(&["commit", "-m", "v2"]);
+        let head_hex = git(&["rev-parse", "HEAD"]);
+        let head_oid = gix::ObjectId::from_hex(head_hex.as_bytes()).unwrap();
+
+        // First measure how long the uncancelled diff takes so we pick a cancel delay
+        // right in the middle of `unified.consume()`.
+        let probe_engine = crate::GitEngine::open(Some(repo_path)).unwrap();
+        let t0 = std::time::Instant::now();
+        let full = probe_engine.compute_commit_diff(head_oid).unwrap();
+        let full_dur = t0.elapsed();
+        assert_eq!(full.files.len(), 1);
+        assert_eq!(full.stats.insertions, 1_200);
+        assert!(!full.files[0].hunks.is_empty());
+
+        // Sweep cancellation delays across the diff duration; no cancelled attempt
+        // may ever return `Ok` with 0 hunks or poison the diff cache.
+        let mut saw_cancelled = false;
+        for step in 1..=20u32 {
+            let engine = crate::GitEngine::open(Some(repo_path)).unwrap();
+            let (cancel_src, token) = tigrs_core::CancellationToken::new();
+            let delay = full_dur * step / 25;
+            let canceller = std::thread::spawn(move || {
+                std::thread::sleep(delay);
+                cancel_src.cancel();
+            });
+
+            let res = engine.compute_commit_diff_cached_cancellable(head_oid, &token);
+            let _ = canceller.join();
+
+            match res {
+                Err(TigError::Cancelled) => {
+                    saw_cancelled = true;
+                    // Subsequent uncancelled cached lookup must return the full diff,
+                    // never a poisoned 0-hunk entry.
+                    let after = engine
+                        .compute_commit_diff_cached(head_oid)
+                        .expect("uncancelled diff after cancel");
+                    assert_eq!(after.files.len(), 1);
+                    assert_eq!(after.stats.insertions, 1_200);
+                    assert!(!after.files[0].hunks.is_empty());
+                }
+                Ok(diff) => {
+                    assert_eq!(
+                        diff.stats.insertions, 1_200,
+                        "cancelled unified.consume() must not return Ok with truncated/0-hunk diff (step={step})"
+                    );
+                    assert!(
+                        !diff.files[0].hunks.is_empty(),
+                        "cancelled unified.consume() must not return Ok with empty hunks (step={step})"
+                    );
+                }
+                Err(other) => panic!("unexpected error: {other}"),
+            }
+        }
+        assert!(
+            saw_cancelled,
+            "expected at least one cancellation during diff sweep (full_dur={full_dur:?})"
+        );
     }
 }
