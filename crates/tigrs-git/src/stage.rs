@@ -19,6 +19,52 @@ use std::process::Command;
 use std::process::Stdio;
 use tigrs_core::error::{Result, TigError};
 
+/// Rejects passing a directory (or any descendant directory) containing a nested `.git` entry
+/// to `git add -A`, which would otherwise spawn child `git status` inside the nested repository.
+fn reject_directory_containing_nested_git(root: &Path, display_rel: &Path) -> Result<()> {
+    const MAX_SCAN_DIRS: usize = 4_096;
+    const MAX_SCAN_DEPTH: usize = 32;
+    if !root
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
+    {
+        return Ok(());
+    }
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back((root.to_path_buf(), 0usize));
+    let mut visited = 0usize;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if depth > MAX_SCAN_DEPTH || visited >= MAX_SCAN_DIRS {
+            return Err(TigError::Security(format!(
+                "Directory '{}' exceeds safe nesting/size limit while checking for nested repositories before staging",
+                display_rel.display()
+            )));
+        }
+        visited += 1;
+        if dir.join(".git").symlink_metadata().is_ok() {
+            return Err(TigError::Security(format!(
+                "Refusing to pass directory '{}' containing a nested repository to git add",
+                display_rel.display()
+            )));
+        }
+        let entries = std::fs::read_dir(&dir).map_err(|err| {
+            TigError::Security(format!(
+                "Failed to inspect directory '{}' for nested repositories before staging: {err}",
+                display_rel.display()
+            ))
+        })?;
+        for entry in entries.flatten() {
+            if entry
+                .file_type()
+                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
+            {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Stages an entire file (unstaged or untracked) using raw OS path bytes.
 pub fn stage_file_os(
     work_dir: &Path,
@@ -50,28 +96,22 @@ pub fn stage_file_os(
         && target_full.join(".git").symlink_metadata().is_ok()
     {
         crate::path_security::verify_nested_git_nonblocking(&target_full)?;
-        let sub_repo = gix::open_opts(
+        let head_oid_hex = match gix::open_opts(
             &target_full,
             crate::discovery::isolated_hardened_open_options(),
         )
-        .map_err(|err| {
-            TigError::Git(format!(
-                "Cannot open nested repository '{}' safely to stage gitlink: {err}",
-                clean_path.as_path().display()
-            ))
-        })?;
-        let head_oid = sub_repo.head_id().map_err(|err| {
-            TigError::Git(format!(
-                "Cannot resolve HEAD commit for nested repository '{}': {err}",
-                clean_path.as_path().display()
-            ))
-        })?;
+        .ok()
+        .and_then(|sub_repo| sub_repo.head_id().ok().map(|oid| oid.to_string()))
+        {
+            Some(oid) => oid,
+            None => crate::path_security::resolve_nested_head_oid_locked(&target_full)?,
+        };
         cmd.args([
             "update-index",
             "--add",
             "--cacheinfo",
             "160000",
-            &head_oid.to_string(),
+            &head_oid_hex,
         ])
         .arg(clean_path.as_os_str());
         let output = cmd
@@ -103,18 +143,12 @@ pub fn stage_file_os(
         return Ok(());
     }
 
+    // Refuse passing any directory containing a nested `.git` (either as `path` or `old_path`)
+    // to `git add -A`, which would otherwise invoke child `git status` inside the nested repo.
+    reject_directory_containing_nested_git(&target_full, clean_path.as_path())?;
     if let Some(ref old) = clean_old {
         let old_full = work_dir.join(old.as_path());
-        if old_full
-            .symlink_metadata()
-            .is_ok_and(|m| m.file_type().is_dir())
-            && old_full.join(".git").symlink_metadata().is_ok()
-        {
-            return Err(TigError::Security(format!(
-                "Refusing to pass nested repository '{}' as rename source to git add",
-                old.as_path().display()
-            )));
-        }
+        reject_directory_containing_nested_git(&old_full, old.as_path())?;
     }
 
     cmd.args(["add", "-A", "--"]).arg(clean_path.as_os_str());
