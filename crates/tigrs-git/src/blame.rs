@@ -390,13 +390,8 @@ pub fn compute_blame_via_cli_cancellable(
     // with many lines per commit that is an order of magnitude less output to
     // pipe and parse; `parse_line_porcelain_blame` understands both.
     // `-c core.quotePath=false` prevents octal quoting of non-ASCII filenames.
-    cmd.args([
-        "-c",
-        "core.quotePath=false",
-        "blame",
-        "--no-textconv",
-        "--porcelain",
-    ]);
+    cmd.args(["-c", "core.quotePath=false"]);
+    cmd.args(["blame", "--no-textconv", "--porcelain"]);
     if let Some(cid) = commit_oid {
         cmd.arg(cid.to_hex().to_string());
     }
