@@ -78,7 +78,7 @@ impl FuncMatcher {
             };
             let regex = RegexBuilder::new(&translate_pattern(body))
                 .case_insensitive(case_insensitive)
-                .size_limit(1 << 20)
+                .size_limit(256 * 1024)
                 .build()
                 .ok()?;
             out.push(Alternative { negate, regex });
