@@ -60,10 +60,13 @@ fn reject_directory_containing_nested_git(root: &Path, display_rel: &Path) -> Re
                     display_rel.display()
                 ))
             })?;
-            if entry
-                .file_type()
-                .is_ok_and(|ft| ft.is_dir() && !ft.is_symlink())
-            {
+            let ft = entry.file_type().map_err(|err| {
+                TigError::Security(format!(
+                    "Failed to inspect directory entry type under '{}' before staging: {err}",
+                    display_rel.display()
+                ))
+            })?;
+            if ft.is_dir() && !ft.is_symlink() {
                 queue.push_back((entry.path(), depth + 1));
             }
         }
@@ -101,16 +104,27 @@ pub fn stage_file_os(
         .is_ok_and(|m| m.file_type().is_dir())
         && target_full.join(".git").symlink_metadata().is_ok()
     {
-        crate::path_security::verify_nested_git_nonblocking(&target_full)?;
+        let obj_dirs = crate::path_security::verify_nested_git_nonblocking(&target_full)?;
         let head_oid_hex = match gix::open_opts(
             &target_full,
             crate::discovery::isolated_hardened_open_options(),
-        )
-        .ok()
-        .and_then(|sub_repo| sub_repo.head_id().ok().map(|oid| oid.to_string()))
-        {
-            Some(oid) => oid,
-            None => crate::path_security::resolve_nested_head_oid_locked(&target_full)?,
+        ) {
+            Ok(sub_repo) => {
+                match crate::path_security::resolve_head_commit_oid_nonblocking(
+                    &sub_repo, &obj_dirs,
+                ) {
+                    Ok(Some(oid)) => oid.to_string(),
+                    Ok(None) => {
+                        return Err(TigError::Git(format!(
+                            "Cannot stage nested repository '{}' with unborn HEAD",
+                            clean_path.as_path().display()
+                        )));
+                    }
+                    Err(e @ TigError::Security(_)) => return Err(e),
+                    Err(_) => crate::path_security::resolve_nested_head_oid_locked(&target_full)?,
+                }
+            }
+            Err(_) => crate::path_security::resolve_nested_head_oid_locked(&target_full)?,
         };
         cmd.args([
             "update-index",
