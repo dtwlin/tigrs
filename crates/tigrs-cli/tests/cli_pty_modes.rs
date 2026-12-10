@@ -391,8 +391,8 @@ fn test_pty_piped_stdin_with_explicit_log_subcommand_opens_log_view() {
         panic!("tigrs log with piped stdin never painted first frame");
     }
 
-    // Wait briefly for content to paint
-    let _ = screen.wait_for("second commit", 1, Duration::from_secs(2));
+    // Wait for content to paint
+    let _ = screen.wait_for("second commit", 1, Duration::from_secs(5));
 
     master.write_all(b"Q").expect("send quit");
     master.flush().expect("flush");
@@ -471,7 +471,7 @@ fn test_pty_piped_mode_preserves_non_utf8_and_long_lines_in_pager() {
     // Jump to bottom to inspect the trailing marker after non-UTF-8 and >64 KiB lines
     let _ = master.write_all(b"G");
     let _ = master.flush();
-    let _ = screen.wait_for("final_after_long_line_marker", 1, Duration::from_secs(2));
+    let _ = screen.wait_for("final_after_long_line_marker", 1, Duration::from_secs(5));
 
     master.write_all(b"Q").expect("send quit");
     master.flush().expect("flush");
@@ -502,6 +502,18 @@ fn test_pty_main_view_propagates_revwalk_error_to_nonzero_exit() {
     let dir = tempfile::tempdir().expect("temp dir");
     let fake_home = tempfile::tempdir().expect("temp home");
     init_comprehensive_repo(dir.path());
+
+    // Keep the worktree clean so `MainView` transitions deterministically from
+    // `"Loading commits..."` to `"No commits found."` once the revwalk worker errors and exits.
+    let checkout_st = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["checkout", "--", "hello.txt"])
+        .current_dir(dir.path())
+        .status()
+        .expect("clean worktree");
+    assert!(checkout_st.success());
 
     // Delete the root commit loose object (without a shallow file) so HEAD resolves
     // cleanly, but the background revwalk encounters a missing parent object.
@@ -551,8 +563,15 @@ fn test_pty_main_view_propagates_revwalk_error_to_nonzero_exit() {
         panic!("tigrs never painted first frame on corrupt repo");
     }
 
-    // Give the background revwalk thread a moment to hit the missing parent object
-    std::thread::sleep(Duration::from_millis(200));
+    // Wait until the background revwalk worker terminates with the missing-parent error
+    // (dropping `tx` flips `MainView` from `"Loading commits..."` to `"No commits found."`).
+    if !screen.wait_for("No commits found.", 1, Duration::from_secs(5)) {
+        quit(&mut child);
+        panic!(
+            "background revwalk did not finish on corrupt repo, screen:\n{}",
+            tigrs_core::ansi::strip_control_chars(&screen.contents())
+        );
+    }
 
     master.write_all(b"Q").expect("send quit");
     master.flush().expect("flush");

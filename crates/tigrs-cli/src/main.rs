@@ -149,7 +149,11 @@ fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
 /// Returns `true` when `tigrs` should read piped stdin in pager mode rather
 /// than opening a Git repository view.
 fn should_use_piped_mode(stdin_is_tty: bool, explicit_subcommand: bool, args: &CliArgs) -> bool {
-    !stdin_is_tty && !explicit_subcommand && args.subcommand == "log" && args.rev_args.is_empty()
+    !stdin_is_tty
+        && !explicit_subcommand
+        && args.directory.is_none()
+        && args.subcommand == "log"
+        && args.rev_args.is_empty()
 }
 
 /// Prints version information to stdout, exiting cleanly on `BrokenPipe`.
@@ -171,9 +175,9 @@ fn open_configured_engine(
     args: &CliArgs,
     config: &tigrs_core::Config,
 ) -> tigrs_core::error::Result<GitEngine> {
-    let mut engine = GitEngine::open(args.directory.as_deref())?;
+    let engine =
+        GitEngine::open_with_profile(args.directory.as_deref(), config.performance.memory_profile)?;
     engine.set_read_only(config.general.read_only);
-    engine.set_memory_profile(config.performance.memory_profile);
     Ok(engine)
 }
 
@@ -711,14 +715,18 @@ fn read_piped_lines<R: BufRead>(
     while lines.len() < max_lines {
         raw.clear();
         let read_limit = (max_line_bytes as u64).saturating_add(1);
-        let bytes_read = loop {
-            match (&mut *reader).take(read_limit).read_until(b'\n', &mut raw) {
-                Ok(n) => break n,
+        loop {
+            let remaining = read_limit.saturating_sub(raw.len() as u64);
+            if remaining == 0 {
+                break;
+            }
+            match (&mut *reader).take(remaining).read_until(b'\n', &mut raw) {
+                Ok(_) => break,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return lines,
             }
-        };
-        if bytes_read == 0 {
+        }
+        if raw.is_empty() {
             break;
         }
 
@@ -1227,6 +1235,71 @@ only/path/and/line.rs:99
 
         let with_rev = CliArgs::try_parse_from(["tigrs", "log", "HEAD"]).unwrap();
         assert!(!should_use_piped_mode(false, false, &with_rev));
+
+        let with_dir = CliArgs::try_parse_from(["tigrs", "-C", "/tmp/repo"]).unwrap();
+        assert!(
+            !should_use_piped_mode(false, false, &with_dir),
+            "explicit -C <dir> must open repository mode rather than piped stdin pager"
+        );
+    }
+
+    #[test]
+    fn test_read_piped_lines_bounds_line_budget_across_eintr() {
+        struct EintrBufReader {
+            chunks: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+            current: Vec<u8>,
+            pos: usize,
+        }
+
+        impl std::io::Read for EintrBufReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let buf = self.fill_buf()?;
+                let n = buf.len().min(out.len());
+                out[..n].copy_from_slice(&buf[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+
+        impl std::io::BufRead for EintrBufReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if self.pos >= self.current.len() {
+                    match self.chunks.pop_front() {
+                        Some(Ok(next)) => {
+                            self.current = next;
+                            self.pos = 0;
+                        }
+                        Some(Err(err)) => return Err(err),
+                        None => return Ok(&[]),
+                    }
+                }
+                Ok(&self.current[self.pos..])
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.pos = (self.pos + amt).min(self.current.len());
+            }
+        }
+
+        let mut reader = EintrBufReader {
+            chunks: std::collections::VecDeque::from([
+                Ok(b"01234567".to_vec()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "EINTR",
+                )),
+                Ok(b"89ABCDEFoverflow_ignored\n".to_vec()),
+                Ok(b"tail".to_vec()),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "EINTR",
+                )),
+            ]),
+            current: Vec::new(),
+            pos: 0,
+        };
+        let lines = read_piped_lines(&mut reader, 10, 16);
+        assert_eq!(lines, vec!["0123456789ABCDEF", "tail"]);
     }
 
     #[test]

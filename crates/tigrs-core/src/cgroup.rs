@@ -522,7 +522,8 @@ mod tests {
 
     #[test]
     fn test_cgroup_v2_max_falls_back_to_meminfo() {
-        let tmp = std::env::temp_dir().join(format!("tigrs_cg_v2_max_{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
         let sub = tmp.join("user.slice").join("app.slice");
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("memory.current"), "52428800\n").unwrap();
@@ -533,17 +534,16 @@ mod tests {
         fs::write(&meminfo, "MemTotal: 1000 kB\nMemAvailable: 100 kB\n").unwrap();
 
         let u =
-            read_cgroup_memory_usage_from(&tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
+            read_cgroup_memory_usage_from(tmp, Some(Path::new("user.slice/app.slice")), &meminfo)
                 .unwrap();
         assert_eq!(u.limit_bytes, Some(1000 * 1024));
         assert_eq!(u.pressure_level(), MemoryPressureLevel::Critical);
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn test_cgroup_v1_uses_rel_path_and_treats_page_counter_max_as_unlimited() {
-        let tmp = std::env::temp_dir().join(format!("tigrs_cg_v1_rel_{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
         let root_mem = tmp.join("memory");
         let leaf_mem = root_mem.join("docker").join("abc");
         fs::create_dir_all(&leaf_mem).unwrap();
@@ -561,7 +561,7 @@ mod tests {
         let meminfo = tmp.join("meminfo");
         fs::write(&meminfo, "MemTotal: 2000 kB\nMemAvailable: 200 kB\n").unwrap();
 
-        let u = read_cgroup_memory_usage_from(&tmp, Some(Path::new("docker/abc")), &meminfo)
+        let u = read_cgroup_memory_usage_from(tmp, Some(Path::new("docker/abc")), &meminfo)
             .expect("read cgroup v1 leaf");
         assert_eq!(u.current_bytes, 900);
         assert_eq!(u.limit_bytes, Some(1000));
@@ -572,11 +572,9 @@ mod tests {
             "9223372036854771712\n",
         )
         .unwrap();
-        let u_unlim = read_cgroup_memory_usage_from(&tmp, Some(Path::new("docker/abc")), &meminfo)
+        let u_unlim = read_cgroup_memory_usage_from(tmp, Some(Path::new("docker/abc")), &meminfo)
             .expect("fallback to meminfo");
         assert_eq!(u_unlim.limit_bytes, Some(2000 * 1024));
         assert_eq!(u_unlim.pressure_level(), MemoryPressureLevel::Critical);
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 }
