@@ -363,11 +363,11 @@ impl<'repo> DriverResolver<'repo> {
                 .map(|value| value.to_string())
                 .filter(|value| value.len() <= MAX_PATTERN_BYTES);
             if let Some(pattern) = configured {
+                self.custom_drivers_compiled += 1;
                 let alternatives: Vec<&str> = pattern.split('\n').collect();
                 if alternatives.len() <= MAX_ALTERNATIVES
                     && let Some(matcher) = FuncMatcher::from_patterns(&alternatives, false)
                 {
-                    self.custom_drivers_compiled += 1;
                     return Some(matcher);
                 }
             }

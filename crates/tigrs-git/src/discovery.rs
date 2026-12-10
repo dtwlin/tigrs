@@ -255,15 +255,23 @@ fn verify_untrusted_core_worktree(
 /// 1. Presence of `.git/reftable/` or `common_dir/reftable/` directory.
 /// 2. Or `.git/HEAD` containing `ref: refs/heads/.invalid`.
 fn detect_reftable(git_dir: &Path, common_dir: &Path) -> bool {
+    use std::io::Read as _;
+
     if git_dir.join("reftable").is_dir() || common_dir.join("reftable").is_dir() {
         return true;
     }
 
     let head_file = git_dir.join("HEAD");
-    if let Ok(content) = std::fs::read_to_string(&head_file)
-        && content.contains(".invalid")
+    if let Ok(meta) = std::fs::metadata(&head_file)
+        && meta.is_file()
+        && let Ok(file) = std::fs::File::open(&head_file)
     {
-        return true;
+        let mut buf = Vec::with_capacity(256);
+        if file.take(4096).read_to_end(&mut buf).is_ok()
+            && buf.windows(b".invalid".len()).any(|w| w == b".invalid")
+        {
+            return true;
+        }
     }
 
     false
