@@ -344,3 +344,221 @@ fn test_pty_piped_mode() {
         }
     }
 }
+
+#[test]
+fn test_pty_piped_stdin_with_explicit_log_subcommand_opens_log_view() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    init_comprehensive_repo(dir.path());
+    let fake_home = tempfile::tempdir().expect("temp home");
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let mut child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg("sh")
+        .arg("-c")
+        .arg(format!(
+            "printf 'PIPED_SENTINEL_DO_NOT_SHOW\\n' | '{}' log",
+            env!("CARGO_BIN_EXE_tigrs")
+        ))
+        .current_dir(dir.path())
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .env("TERM", "xterm-256color")
+        .spawn()
+        .expect("spawn tigrs log with piped stdin");
+
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    let quit = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    if !screen.wait_for(ALT_SCREEN, 1, Duration::from_secs(10)) {
+        quit(&mut child);
+        panic!("tigrs log with piped stdin never painted first frame");
+    }
+
+    // Wait briefly for content to paint
+    let _ = screen.wait_for("second commit", 1, Duration::from_secs(2));
+
+    master.write_all(b"Q").expect("send quit");
+    master.flush().expect("flush");
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "tigrs log failed: {status}");
+
+    let raw = screen.contents();
+    let clean = tigrs_core::ansi::strip_control_chars(&raw);
+    assert!(
+        clean.contains("second commit"),
+        "explicit `tigrs log` with piped stdin must open LogView showing commit history, got:\n{clean}"
+    );
+    assert!(
+        !clean.contains("PIPED_SENTINEL_DO_NOT_SHOW"),
+        "explicit `tigrs log` with piped stdin must not enter piped mode, got:\n{clean}"
+    );
+}
+
+#[test]
+fn test_pty_piped_mode_preserves_non_utf8_and_long_lines_in_pager() {
+    if !tool_exists("setsid") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    let input_path = dir.path().join("piped_input.bin");
+
+    // Build payload with valid UTF-8, invalid UTF-8 bytes, a >64 KiB single line,
+    // and a trailing marker line that must still be readable.
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"first_valid_line\n");
+    payload.extend_from_slice(b"non_utf8_\xff\xfe_marker\n");
+    payload.extend(std::iter::repeat_n(b'A', 70 * 1024));
+    payload.push(b'\n');
+    payload.extend_from_slice(b"final_after_long_line_marker\n");
+    std::fs::write(&input_path, &payload).expect("write piped payload");
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let mut child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg("sh")
+        .arg("-c")
+        .arg(format!(
+            "'{}' < '{}'",
+            env!("CARGO_BIN_EXE_tigrs"),
+            input_path.display()
+        ))
+        .current_dir(dir.path())
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .env("TERM", "xterm-256color")
+        .spawn()
+        .expect("spawn tigrs piped with non-utf8 + long line");
+
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    let quit = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    if !screen.wait_for(ALT_SCREEN, 1, Duration::from_secs(10)) {
+        quit(&mut child);
+        panic!("tigrs piped mode never painted first frame");
+    }
+
+    // Jump to bottom to inspect the trailing marker after non-UTF-8 and >64 KiB lines
+    let _ = master.write_all(b"G");
+    let _ = master.flush();
+    let _ = screen.wait_for("final_after_long_line_marker", 1, Duration::from_secs(2));
+
+    master.write_all(b"Q").expect("send quit");
+    master.flush().expect("flush");
+    let status = child.wait().expect("wait child");
+    assert!(status.success(), "tigrs piped mode failed: {status}");
+
+    let raw = screen.contents();
+    let clean = tigrs_core::ansi::strip_control_chars(&raw);
+    assert!(
+        clean.contains("final_after_long_line_marker"),
+        "piped mode must not truncate after non-UTF-8 or >64 KiB lines, got:\n{clean}"
+    );
+    assert!(
+        !clean.contains("[main]"),
+        "piped mode should open PagerView rather than MainView, got:\n{clean}"
+    );
+}
+
+#[test]
+fn test_pty_main_view_propagates_revwalk_error_to_nonzero_exit() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    init_comprehensive_repo(dir.path());
+
+    // Delete the root commit loose object (without a shallow file) so HEAD resolves
+    // cleanly, but the background revwalk encounters a missing parent object.
+    let root_out = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["rev-list", "--max-parents=0", "HEAD"])
+        .current_dir(dir.path())
+        .output()
+        .expect("find root commit");
+    assert!(root_out.status.success());
+    let root_hex = String::from_utf8_lossy(&root_out.stdout).trim().to_string();
+    let root_obj = dir
+        .path()
+        .join(".git/objects")
+        .join(&root_hex[..2])
+        .join(&root_hex[2..]);
+    assert!(root_obj.is_file(), "expected loose root commit object");
+    std::fs::remove_file(&root_obj).expect("remove root commit object");
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let mut child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg(env!("CARGO_BIN_EXE_tigrs"))
+        .current_dir(dir.path())
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .env("TERM", "xterm-256color")
+        .spawn()
+        .expect("spawn tigrs on corrupt repo");
+
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    let quit = |child: &mut std::process::Child| {
+        let _ = child.kill();
+        let _ = child.wait();
+    };
+
+    if !screen.wait_for(ALT_SCREEN, 1, Duration::from_secs(10)) {
+        quit(&mut child);
+        panic!("tigrs never painted first frame on corrupt repo");
+    }
+
+    // Give the background revwalk thread a moment to hit the missing parent object
+    std::thread::sleep(Duration::from_millis(200));
+
+    master.write_all(b"Q").expect("send quit");
+    master.flush().expect("flush");
+    let status = child.wait().expect("wait child");
+    assert!(
+        !status.success(),
+        "tigrs must exit non-zero when background revwalk reports a walk_error, got: {status}"
+    );
+}

@@ -211,6 +211,24 @@ fn test_cli_completions_and_man_broken_pipe_resilience() {
         status_man.success(),
         "tigrs man must exit 0 on BrokenPipe, got: {status_man:?}"
     );
+
+    // 3. Test `tigrs version` with a deterministically closed stdout pipe (`EPIPE`)
+    let (ver_reader, ver_writer) = std::io::pipe().expect("create pipe");
+    drop(ver_reader);
+    let mut ver_cmd = Command::new(TIGRS_BIN);
+    isolate_tigrs_env(&mut ver_cmd, fake_home.path());
+    let output_ver = ver_cmd
+        .arg("version")
+        .stdout(Stdio::from(ver_writer))
+        .stderr(Stdio::piped())
+        .output()
+        .expect("run tigrs version with closed stdout");
+    assert!(
+        output_ver.status.success(),
+        "tigrs version must exit 0 on BrokenPipe, got: {:?}, stderr: {}",
+        output_ver.status,
+        String::from_utf8_lossy(&output_ver.stderr)
+    );
 }
 
 #[test]

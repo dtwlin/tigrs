@@ -5,6 +5,11 @@ All notable changes to `tigrs` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- **CLI & Piped Mode (`tigrs-cli`)**: Handle `BrokenPipe` cleanly in `tigrs version`, avoid entering piped mode when an explicit subcommand such as `tigrs log` is invoked with redirected stdin, route piped stdin to `PagerView` with lossy UTF-8 decoding and oversized-line draining instead of silent truncation, apply `performance.memory_profile` to `GitEngine` at startup, and return a non-zero exit code when the background revwalk reports an error.
+
 ## [0.2.0] - 2026-11-28
 
 ### Changed

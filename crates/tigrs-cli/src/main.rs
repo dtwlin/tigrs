@@ -27,10 +27,10 @@ use tigrs_git::{CommitSummary, GitEngine};
 #[cfg(test)]
 use tigrs_ui::parse_git_grep_output;
 use tigrs_ui::{
-    BlameView, BlobView, DiffView, GrepMatch, GrepView, LogView, MainView, ReflogView, RefsView,
-    StashView, StatusView, TreeView, run_app, run_blame_app, run_blob_app, run_diff_app,
-    run_git_grep, run_grep_app, run_log_app, run_reflog_app, run_refs_app, run_stash_app,
-    run_status_app, run_tree_app,
+    BlameView, BlobView, DiffView, GrepMatch, GrepView, LogView, MainView, PagerView, ReflogView,
+    RefsView, StashView, StatusView, TreeView, run_app, run_blame_app, run_blob_app, run_diff_app,
+    run_git_grep, run_grep_app, run_log_app, run_pager_app, run_reflog_app, run_refs_app,
+    run_stash_app, run_status_app, run_tree_app,
 };
 
 fn run_cli_grep(
@@ -56,8 +56,7 @@ fn main() -> ! {
 
     // Version display subcommand: `tigrs version`
     if args.subcommand == "version" {
-        println!("tigrs {}", tigrs_core::APP_VERSION);
-        std::process::exit(0);
+        std::process::exit(run_version());
     }
 
     // Shell completions generation: `tigrs completions [shell]`
@@ -74,11 +73,11 @@ fn main() -> ! {
         tigrs_ui::set_debug_frame_stats(true);
     }
 
-    // Dual-Stream TTY: a non-terminal stdin with default arguments means
-    // we were handed piped data to page (e.g. `git diff | tigrs`) rather than
-    // an explicit repository view to browse, matching upstream Tig.
-    let is_piped =
-        !isatty(std::io::stdin()) && args.subcommand == "log" && args.rev_args.is_empty();
+    // Dual-Stream TTY: a non-terminal stdin with default arguments (and no
+    // explicit subcommand like `tigrs log`) means we were handed piped data to
+    // page (e.g. `git diff | tigrs`) rather than an explicit repository view.
+    let explicit_subcommand = CliArgs::is_explicit_subcommand_from(std::env::args_os());
+    let is_piped = should_use_piped_mode(isatty(std::io::stdin()), explicit_subcommand, &args);
     let code = if is_piped {
         run_piped_mode(&args)
     } else {
@@ -147,6 +146,37 @@ fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
     (filtered, initial_line)
 }
 
+/// Returns `true` when `tigrs` should read piped stdin in pager mode rather
+/// than opening a Git repository view.
+fn should_use_piped_mode(stdin_is_tty: bool, explicit_subcommand: bool, args: &CliArgs) -> bool {
+    !stdin_is_tty && !explicit_subcommand && args.subcommand == "log" && args.rev_args.is_empty()
+}
+
+/// Prints version information to stdout, exiting cleanly on `BrokenPipe`.
+fn run_version() -> i32 {
+    use std::io::Write;
+    let line = format!("tigrs {}\n", tigrs_core::APP_VERSION);
+    if let Err(err) = std::io::stdout().write_all(line.as_bytes()) {
+        if err.kind() == std::io::ErrorKind::BrokenPipe {
+            return 0;
+        }
+        eprintln!("tigrs: failed to write version: {err}");
+        return 1;
+    }
+    0
+}
+
+/// Opens `GitEngine` for `args.directory` and applies startup settings from `config`.
+fn open_configured_engine(
+    args: &CliArgs,
+    config: &tigrs_core::Config,
+) -> tigrs_core::error::Result<GitEngine> {
+    let mut engine = GitEngine::open(args.directory.as_deref())?;
+    engine.set_read_only(config.general.read_only);
+    engine.set_memory_profile(config.performance.memory_profile);
+    Ok(engine)
+}
+
 /// Browses a Git repository interactively.
 fn run_repository_mode(args: &CliArgs) -> i32 {
     let config = match load_cli_config(args) {
@@ -157,15 +187,13 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         }
     };
 
-    let engine = match GitEngine::open(args.directory.as_deref()) {
+    let engine = match open_configured_engine(args, &config) {
         Ok(engine) => engine,
         Err(err) => {
             eprintln!("tigrs: {err}");
             return 1;
         }
     };
-
-    engine.set_read_only(config.general.read_only);
 
     // Direct status view mode: `tigrs status`
     if args.subcommand == "status" {
@@ -645,12 +673,17 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
     drop(rx);
     let _ = worker.join();
 
-    if let Some(err) = walk_error.lock().ok().and_then(|mut slot| slot.take()) {
+    let had_walk_error = if let Some(err) = walk_error.lock().ok().and_then(|mut slot| slot.take())
+    {
         eprintln!("tigrs: {err}");
-    }
+        true
+    } else {
+        false
+    };
 
     match result {
-        Ok(()) => 0,
+        Ok(()) if !had_walk_error => 0,
+        Ok(()) => 1,
         Err(err) => {
             eprintln!("tigrs: {err}");
             1
@@ -661,11 +694,71 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
 /// Maximum number of lines buffered in piped stdin mode to prevent OOM.
 const MAX_PIPED_LINES: usize = 500_000;
 /// Maximum byte length of a single line read in piped stdin mode (64 KiB).
-const MAX_PIPED_LINE_BYTES: u64 = 64 * 1024;
+const MAX_PIPED_LINE_BYTES: usize = 64 * 1024;
 
-/// Consumes piped input from `stdin` and displays it interactively in the TUI.
-fn run_piped_mode(args: &CliArgs) -> i32 {
+/// Reads lines from a buffered byte stream without failing on non-UTF-8 bytes
+/// and without splitting oversized lines into phantom lines.
+fn read_piped_lines<R: BufRead>(
+    reader: &mut R,
+    max_lines: usize,
+    max_line_bytes: usize,
+) -> Vec<String> {
     use std::io::Read as _;
+
+    let mut lines = Vec::new();
+    let mut raw = Vec::new();
+
+    while lines.len() < max_lines {
+        raw.clear();
+        let read_limit = (max_line_bytes as u64).saturating_add(1);
+        let bytes_read = loop {
+            match (&mut *reader).take(read_limit).read_until(b'\n', &mut raw) {
+                Ok(n) => break n,
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return lines,
+            }
+        };
+        if bytes_read == 0 {
+            break;
+        }
+
+        let ended_with_newline = raw.last() == Some(&b'\n');
+        if !ended_with_newline && raw.len() > max_line_bytes {
+            raw.truncate(max_line_bytes);
+            // Discard remaining bytes of this oversized line until the next '\n' or EOF.
+            loop {
+                match reader.fill_buf() {
+                    Ok([]) => break,
+                    Ok(buf) => {
+                        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                            reader.consume(pos + 1);
+                            break;
+                        }
+                        let len = buf.len();
+                        reader.consume(len);
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
+        } else if raw.len() > max_line_bytes {
+            // Line had `max_line_bytes` content bytes plus the trailing '\n'.
+            raw.truncate(max_line_bytes);
+        }
+
+        while matches!(raw.last(), Some(b'\n' | b'\r')) {
+            raw.pop();
+        }
+
+        let text = String::from_utf8_lossy(&raw);
+        lines.push(filter_sgr_only(&text).into_owned());
+    }
+
+    lines
+}
+
+/// Consumes piped input from `stdin` and displays it interactively in [`PagerView`].
+fn run_piped_mode(args: &CliArgs) -> i32 {
     let config = match load_cli_config(args) {
         Ok(cfg) => cfg,
         Err(err) => {
@@ -676,46 +769,12 @@ fn run_piped_mode(args: &CliArgs) -> i32 {
 
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
-    let mut line = String::new();
-    let mut rows = Vec::new();
+    let lines = read_piped_lines(&mut reader, MAX_PIPED_LINES, MAX_PIPED_LINE_BYTES);
 
-    let dummy_id = ObjectId::empty_tree(gix::hash::Kind::Sha1);
-    let origin: Arc<str> = Arc::from("stdin");
-    let now = i64::try_from(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs()),
-    )
-    .unwrap_or(0);
-
-    while rows.len() < MAX_PIPED_LINES
-        && (&mut reader)
-            .take(MAX_PIPED_LINE_BYTES)
-            .read_line(&mut line)
-            .unwrap_or(0)
-            > 0
-    {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        rows.push(CommitSummary {
-            id: dummy_id,
-            parents: tigrs_git::ParentIds::new(),
-            author_name: Arc::clone(&origin),
-            author_time_secs: now,
-            summary: Box::from(filter_sgr_only(trimmed)),
-        });
-        line.clear();
-    }
-
-    let mut view = MainView::new("stdin".to_string());
-    view.append_commits(rows);
-    view.set_finished();
-
+    let view = PagerView::new("stdin".to_string(), lines);
     let (cancel_src, _token) = CancellationToken::new();
-    // No producer: the sender is dropped immediately so the view reports a
-    // completed stream rather than waiting on a channel that will never fill.
-    let (_, rx) = bounded::<Vec<CommitSummary>>(1);
 
-    if let Err(err) = run_app(view, &rx, &cancel_src, None, Some(&config)) {
+    if let Err(err) = run_pager_app(view, &cancel_src, None, Some(&config)) {
         eprintln!("tigrs: {err}");
         return 1;
     }
@@ -1155,5 +1214,59 @@ only/path/and/line.rs:99
         assert_eq!(matches[1].path, "other.rs");
         assert_eq!(matches[1].line_num, 7);
         assert_eq!(matches[1].content, "clean line");
+    }
+
+    #[test]
+    fn test_should_use_piped_mode_respects_explicit_log() {
+        let default_args = CliArgs::try_parse_from(["tigrs"]).unwrap();
+        assert!(should_use_piped_mode(false, false, &default_args));
+        assert!(!should_use_piped_mode(true, false, &default_args));
+
+        let explicit_log = CliArgs::try_parse_from(["tigrs", "log"]).unwrap();
+        assert!(!should_use_piped_mode(false, true, &explicit_log));
+
+        let with_rev = CliArgs::try_parse_from(["tigrs", "log", "HEAD"]).unwrap();
+        assert!(!should_use_piped_mode(false, false, &with_rev));
+    }
+
+    #[test]
+    fn test_read_piped_lines_handles_non_utf8_and_oversized_lines() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"hello\r\n");
+        input.extend_from_slice(b"bad\xff\xfeutf8\n");
+        input.extend_from_slice(b"0123456789ABCDEFoverflow_tail\n");
+        input.extend_from_slice(b"after_overflow\n");
+
+        let mut cursor = std::io::Cursor::new(input);
+        let lines = read_piped_lines(&mut cursor, 10, 16);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "hello");
+        assert_eq!(lines[1], "bad\u{FFFD}\u{FFFD}utf8");
+        assert_eq!(lines[2], "0123456789ABCDEF");
+        assert_eq!(lines[3], "after_overflow");
+    }
+
+    #[test]
+    fn test_open_configured_engine_applies_memory_profile_and_read_only() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let repo_path = temp_dir.path();
+        let st = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "-b", "main"])
+            .current_dir(repo_path)
+            .status()
+            .unwrap();
+        assert!(st.success());
+
+        let args = CliArgs::try_parse_from(["tigrs", "-C", repo_path.to_str().unwrap()]).unwrap();
+        let mut config = tigrs_core::Config::default();
+        config.general.read_only = true;
+        config.performance.memory_profile = tigrs_core::MemoryProfile::Lean;
+
+        let engine = open_configured_engine(&args, &config).expect("open engine");
+        assert!(engine.is_read_only());
+        assert_eq!(engine.memory_profile(), tigrs_core::MemoryProfile::Lean);
     }
 }
