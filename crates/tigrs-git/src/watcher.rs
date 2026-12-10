@@ -133,29 +133,55 @@ impl RepoChangeEvent {
             _ => None,
         });
         let first = comps.next().unwrap_or("");
+        let is_root_entry = comps.next().is_none();
         let name = rel.file_name().and_then(|f| f.to_str()).unwrap_or("");
-        if first == "HEAD" || first == "HEAD.lock" || name == "HEAD" || name == "HEAD.lock" {
-            Self::Head
-        } else if first == "index"
-            || first == "index.lock"
-            || name == "index"
-            || name == "index.lock"
-        {
-            Self::Index
-        } else if matches!(
-            first,
-            "MERGE_HEAD" | "rebase-merge" | "rebase-apply" | "CHERRY_PICK_HEAD" | "REVERT_HEAD"
-        ) || matches!(name, "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD")
-        {
-            Self::Status
-        } else if matches!(first, "packed-refs" | "refs" | "reftable") {
+
+        // Check top-level git subdirectories first so paths like `refs/remotes/origin/HEAD`
+        // or a branch named `refs/heads/index` are classified as `Refs`, never `Head`/`Index`.
+        if matches!(first, "packed-refs" | "refs" | "reftable") {
             Self::Refs
         } else if first == "objects" || name.starts_with("pack-") {
             Self::Objects
+        } else if matches!(first, "rebase-merge" | "rebase-apply") {
+            Self::Status
+        } else if is_root_entry && matches!(first, "HEAD" | "HEAD.lock") {
+            Self::Head
+        } else if is_root_entry && matches!(first, "index" | "index.lock") {
+            Self::Index
+        } else if is_root_entry
+            && matches!(first, "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD")
+        {
+            Self::Status
         } else {
             Self::Generic
         }
     }
+}
+
+/// Strips any matching canonical or raw `git_dir`/`common_dir` prefix from `path`.
+///
+/// On macOS, `tempfile` and symlinked workspaces pass `/var/...` while `FSEvents` delivers
+/// canonical `/private/var/...` paths; checking both avoids fallback to unstripped ancestors.
+fn strip_any_git_prefix<'a>(
+    path: &'a Path,
+    gd_canon: &Path,
+    cd_canon: &Path,
+    gd_raw: &Path,
+    cd_raw: &Path,
+) -> &'a Path {
+    path.strip_prefix(gd_canon)
+        .or_else(|_| path.strip_prefix(cd_canon))
+        .or_else(|_| path.strip_prefix(gd_raw))
+        .or_else(|_| path.strip_prefix(cd_raw))
+        .unwrap_or(path)
+}
+
+/// Messages sent from the `notify` callback to the background watcher thread for dynamic `refs/` maintenance.
+enum RefDirOp {
+    /// Register (or re-register after recreate) non-recursive watches on `path` and its subdirs.
+    Watch(PathBuf),
+    /// Prune watches for a removed `refs/` subdirectory so recreation on a new inode is re-watched.
+    Prune(PathBuf),
 }
 
 /// Maximum number of subdirectories under `refs/` to register with inotify.
@@ -163,10 +189,14 @@ const MAX_WATCHED_REF_DIRS: usize = 512;
 
 /// Walks `refs_dir` without following symlinks and registers `NonRecursive` watches on up to
 /// `MAX_WATCHED_REF_DIRS` real directories total (tracked across `watched_dirs`).
+///
+/// When `force_rewatch` is `true`, directories under `refs_dir` are re-registered even if
+/// their paths were previously tracked (handling Linux inotify `rmdir` + `mkdir` inode replacement).
 fn watch_refs_bounded(
     watcher: &mut RecommendedWatcher,
     refs_dir: &Path,
     watched_dirs: &mut HashSet<PathBuf>,
+    force_rewatch: bool,
 ) {
     let Ok(meta) = std::fs::symlink_metadata(refs_dir) else {
         return;
@@ -176,10 +206,11 @@ fn watch_refs_bounded(
     }
     let mut stack = vec![refs_dir.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        if watched_dirs.len() >= MAX_WATCHED_REF_DIRS {
+        if !watched_dirs.contains(&dir) && watched_dirs.len() >= MAX_WATCHED_REF_DIRS {
             break;
         }
-        if watched_dirs.insert(dir.clone()) {
+        let inserted = watched_dirs.insert(dir.clone());
+        if inserted || force_rewatch {
             let _ = watcher.watch(&dir, RecursiveMode::NonRecursive);
         }
         if let Ok(entries) = std::fs::read_dir(&dir) {
@@ -214,41 +245,60 @@ impl RepoWatcher {
         let (tx, rx) = bounded::<RepoChangeEvent>(1);
         let pending_mask = Arc::new(AtomicU8::new(0));
         let (shutdown_tx, shutdown_rx) = bounded::<()>(0);
-        let (new_ref_dir_tx, new_ref_dir_rx) = bounded::<PathBuf>(64);
+        let (ref_dir_tx, ref_dir_rx) = bounded::<RefDirOp>(64);
+
+        // Canonicalize `git_dir` / `common_dir` so macOS FSEvents (`/private/var/...`)
+        // and symlinked Linux workspaces match reliably while keeping raw fallbacks.
+        let gd_canon = std::fs::canonicalize(git_dir).unwrap_or_else(|_| git_dir.to_path_buf());
+        let cd_canon =
+            std::fs::canonicalize(common_dir).unwrap_or_else(|_| common_dir.to_path_buf());
+        let gd_raw = git_dir.to_path_buf();
+        let cd_raw = common_dir.to_path_buf();
 
         // 1. Configure inotify / OS filesystem watcher (degrading gracefully to the
         // 1.5s heartbeat fallback if `inotify_init1` hits `EMFILE`).
         let tx_notify = tx.clone();
         let mask_notify = Arc::clone(&pending_mask);
-        let gd_notify = git_dir.to_path_buf();
-        let cd_notify = common_dir.to_path_buf();
-        let gd_refs_notify = gd_notify.join("refs");
-        let cd_refs_notify = cd_notify.join("refs");
+        let gd_notify = gd_canon.clone();
+        let cd_notify = cd_canon.clone();
+        let gd_raw_notify = gd_raw;
+        let cd_raw_notify = cd_raw;
 
         let mut watcher = RecommendedWatcher::new(
             move |res: std::result::Result<Event, notify::Error>| {
                 if let Ok(event) = res {
                     match event.kind {
                         EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_) => {
-                            let is_create = matches!(event.kind, EventKind::Create(_));
+                            let is_remove = matches!(event.kind, EventKind::Remove(_));
+                            let may_create_dir = matches!(
+                                event.kind,
+                                EventKind::Create(_)
+                                    | EventKind::Modify(notify::event::ModifyKind::Name(_))
+                            );
                             let mut batch_seen_mask: u8 = 0;
                             for path in &event.paths {
-                                if RepoChangeEvent::should_ignore_git_relative_path(
-                                    path, &gd_notify, &cd_notify,
-                                ) {
+                                let rel = strip_any_git_prefix(
+                                    path,
+                                    &gd_notify,
+                                    &cd_notify,
+                                    &gd_raw_notify,
+                                    &cd_raw_notify,
+                                );
+                                if RepoChangeEvent::should_ignore_relative(rel) {
                                     continue;
                                 }
-                                if is_create
-                                    && (path.starts_with(&cd_refs_notify)
-                                        || path.starts_with(&gd_refs_notify))
-                                    && std::fs::symlink_metadata(path)
-                                        .is_ok_and(|m| m.file_type().is_dir())
-                                {
-                                    let _ = new_ref_dir_tx.try_send(path.clone());
+                                let is_under_refs = rel.starts_with("refs");
+                                if is_under_refs {
+                                    if is_remove {
+                                        let _ = ref_dir_tx.try_send(RefDirOp::Prune(path.clone()));
+                                    } else if may_create_dir
+                                        && std::fs::symlink_metadata(path)
+                                            .is_ok_and(|m| m.file_type().is_dir())
+                                    {
+                                        let _ = ref_dir_tx.try_send(RefDirOp::Watch(path.clone()));
+                                    }
                                 }
-                                let change = RepoChangeEvent::from_git_relative_path(
-                                    path, &gd_notify, &cd_notify,
-                                );
+                                let change = RepoChangeEvent::classify_relative(rel);
                                 let bit = change.bit();
                                 if (batch_seen_mask & bit) == 0 {
                                     batch_seen_mask |= bit;
@@ -267,14 +317,14 @@ impl RepoWatcher {
         // Watch primary top-level git_dir immediately (single inotify_add_watch syscall)
         // and defer bounded `.git/refs` directory registration to the background thread.
         if let Some(ref mut w) = watcher {
-            let _ = w.watch(git_dir, RecursiveMode::NonRecursive);
+            let _ = w.watch(&gd_canon, RecursiveMode::NonRecursive);
         }
 
         // 2. Spawn background registration + 1.5-second mtime heartbeat fallback thread
         let tx_heartbeat = tx;
         let mask_heartbeat = Arc::clone(&pending_mask);
-        let gd = git_dir.to_path_buf();
-        let cd = common_dir.to_path_buf();
+        let gd = gd_canon;
+        let cd = cd_canon;
 
         let heartbeat_handle = thread::Builder::new()
             .name("tigrs-watch-hb".to_string())
@@ -284,14 +334,14 @@ impl RepoWatcher {
                 if let Some(ref mut w) = watcher {
                     if cd != gd && cd.exists() {
                         let _ = w.watch(&cd, RecursiveMode::NonRecursive);
-                        watch_refs_bounded(w, &gd.join("refs"), &mut watched_ref_dirs);
+                        watch_refs_bounded(w, &gd.join("refs"), &mut watched_ref_dirs, false);
                         let wt_reftable = gd.join("reftable");
                         if wt_reftable.is_dir() {
                             let _ = w.watch(&wt_reftable, RecursiveMode::NonRecursive);
                         }
                     }
 
-                    watch_refs_bounded(w, &cd.join("refs"), &mut watched_ref_dirs);
+                    watch_refs_bounded(w, &cd.join("refs"), &mut watched_ref_dirs, false);
                     let reftable_dir = cd.join("reftable");
                     if reftable_dir.is_dir() {
                         let _ = w.watch(&reftable_dir, RecursiveMode::NonRecursive);
@@ -310,16 +360,25 @@ impl RepoWatcher {
                 let mut next_tick = Instant::now() + HEARTBEAT_INTERVAL;
 
                 // Wakes immediately on shutdown (`shutdown_tx` dropped in `Drop::drop`),
-                // on newly created `refs/` subdirectories, or every `HEARTBEAT_INTERVAL` (1.5s).
+                // on newly created/removed `refs/` subdirectories, or every `HEARTBEAT_INTERVAL` (1.5s).
                 loop {
                     let wait = next_tick.saturating_duration_since(Instant::now());
                     select! {
                         recv(shutdown_rx) -> _ => break,
-                        recv(new_ref_dir_rx) -> msg => {
-                            if let Ok(new_dir) = msg
+                        recv(ref_dir_rx) -> msg => {
+                            if let Ok(op) = msg
                                 && let Some(ref mut w) = watcher
                             {
-                                watch_refs_bounded(w, &new_dir, &mut watched_ref_dirs);
+                                match op {
+                                    RefDirOp::Prune(removed) => {
+                                        watched_ref_dirs
+                                            .retain(|d| !d.starts_with(&removed) && d.exists());
+                                    }
+                                    RefDirOp::Watch(new_dir) => {
+                                        watched_ref_dirs.retain(|d| d.exists());
+                                        watch_refs_bounded(w, &new_dir, &mut watched_ref_dirs, true);
+                                    }
+                                }
                             }
                         }
                         recv(after(wait)) -> _ => {
@@ -440,6 +499,7 @@ fn poll_heartbeat_targets(
         }
     }
 
+    state.stamps.retain(|k, _| targets.contains(k));
     state.seeded = true;
     changes
 }
@@ -501,6 +561,19 @@ mod tests {
         assert_eq!(
             RepoChangeEvent::from_path(Path::new(".git/config")),
             RepoChangeEvent::Generic
+        );
+        // Remote HEAD and branches named `index` / `MERGE_HEAD` under `refs/` must classify as Refs.
+        assert_eq!(
+            RepoChangeEvent::from_path(Path::new(".git/refs/remotes/origin/HEAD")),
+            RepoChangeEvent::Refs
+        );
+        assert_eq!(
+            RepoChangeEvent::from_path(Path::new(".git/refs/heads/index")),
+            RepoChangeEvent::Refs
+        );
+        assert_eq!(
+            RepoChangeEvent::from_path(Path::new(".git/refs/heads/MERGE_HEAD")),
+            RepoChangeEvent::Refs
         );
     }
 
@@ -606,89 +679,163 @@ mod tests {
             on_branch_commit.contains(&RepoChangeEvent::Refs),
             "heartbeat must poll active branch loose ref from HEAD, got: {on_branch_commit:?}"
         );
+
+        // 4. Switching branches must prune stale previous branch loose-ref stamps (O(1) map size).
+        let dev_ref = git_dir.join("refs/heads/dev");
+        std::fs::write(&dev_ref, "4444444444444444444444444444444444444444\n").unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/dev\n").unwrap();
+        let _ = poll_heartbeat_targets(&git_dir, &git_dir, &mut heartbeat);
+        assert!(heartbeat.stamps.contains_key(&dev_ref));
+        assert!(
+            !heartbeat.stamps.contains_key(&main_ref),
+            "stale previous branch loose ref must be pruned from heartbeat.stamps"
+        );
     }
 
     #[test]
     fn test_watcher_under_logs_and_refs_ancestor_dirs_and_bounded_channel() {
-        // A repository living under `/tmp/.../logs/refs/my-repo/.git` must NOT ignore HEAD
-        // (because of ancestor `logs`) and must NOT misclassify `config` as `Refs`.
+        // A repository living under `/tmp/.../logs/refs/my-repo/.git` (even reached via
+        // a symlink like macOS `/var` -> `/private/var`) must NOT ignore HEAD or index.
         let temp = tempfile::tempdir().unwrap();
-        let git_dir = temp
+        let real_git_dir = temp
             .path()
             .join("logs")
             .join("refs")
             .join("repo")
             .join(".git");
-        std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
-        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::create_dir_all(real_git_dir.join("refs/heads")).unwrap();
+        std::fs::write(real_git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
-        let watcher = RepoWatcher::start(&git_dir, &git_dir).expect("start watcher");
-        std::thread::sleep(Duration::from_millis(80));
+        #[cfg(unix)]
+        let watched_git_dir = {
+            let link_root = temp.path().join("alias_link");
+            std::os::unix::fs::symlink(temp.path().join("logs"), &link_root).unwrap();
+            link_root.join("refs").join("repo").join(".git")
+        };
+        #[cfg(not(unix))]
+        let watched_git_dir = real_git_dir.clone();
+
+        let watcher =
+            RepoWatcher::start(&watched_git_dir, &watched_git_dir).expect("start watcher");
+        std::thread::sleep(Duration::from_millis(50));
         let _ = watcher.drain_events();
 
         // Trigger a burst of 60 rapid mutations on HEAD and index without draining
         for i in 0..30u32 {
-            std::fs::write(git_dir.join("HEAD"), format!("ref: refs/heads/b{i}\n")).unwrap();
-            std::fs::write(git_dir.join("index"), format!("idx-{i}")).unwrap();
+            std::fs::write(real_git_dir.join("HEAD"), format!("ref: refs/heads/b{i}\n")).unwrap();
+            std::fs::write(real_git_dir.join("index"), format!("idx-{i}")).unwrap();
         }
-        std::thread::sleep(Duration::from_millis(120));
 
         // Channel depth must stay bounded to <= 1 wakeup token (no unbounded queue growth),
-        // while `drain_events()` must still report BOTH `Head` and `Index` despite the `logs/` ancestor!
+        // while `drain_events()` must report BOTH `Head` and `Index` within a generous deadline.
         assert!(
             watcher.receiver().len() <= 1,
             "watcher channel must remain O(1) bounded, len={}",
             watcher.receiver().len()
         );
-        let events = watcher.drain_events();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_head = false;
+        let mut saw_index = false;
+        while std::time::Instant::now() < deadline && !(saw_head && saw_index) {
+            let _ = watcher.receiver().recv_timeout(Duration::from_millis(40));
+            for ev in watcher.drain_events() {
+                if ev == RepoChangeEvent::Head {
+                    saw_head = true;
+                }
+                if ev == RepoChangeEvent::Index {
+                    saw_index = true;
+                }
+            }
+        }
         assert!(
-            events.contains(&RepoChangeEvent::Head),
-            "HEAD changes under a `logs/` ancestor directory must not be ignored, got: {events:?}"
+            saw_head,
+            "HEAD changes under a `logs/` ancestor directory must not be ignored"
         );
         assert!(
-            events.contains(&RepoChangeEvent::Index),
-            "Index changes under a `logs/` ancestor directory must not be ignored, got: {events:?}"
+            saw_index,
+            "Index changes under a `logs/` ancestor directory must not be ignored"
         );
     }
 
     #[test]
-    fn test_watcher_dynamically_watches_new_refs_subdirectories() {
+    fn test_watcher_dynamically_watches_new_and_recreated_refs_subdirectories() {
         let temp = tempfile::tempdir().unwrap();
         let git_dir = temp.path().join(".git");
         std::fs::create_dir_all(git_dir.join("refs/heads")).unwrap();
         std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
 
         let watcher = RepoWatcher::start(&git_dir, &git_dir).expect("start watcher");
-        std::thread::sleep(Duration::from_millis(100));
+        // Wait for background initial `refs/heads` registration by touching a probe ref until seen.
+        let probe_ref = git_dir.join("refs/heads/probe_init");
+        let init_deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut ready = false;
+        let mut seq = 0u32;
+        while std::time::Instant::now() < init_deadline {
+            seq += 1;
+            std::fs::write(&probe_ref, format!("{seq:040x}\n")).unwrap();
+            let _ = watcher.receiver().recv_timeout(Duration::from_millis(40));
+            if watcher.drain_events().contains(&RepoChangeEvent::Refs) {
+                ready = true;
+                break;
+            }
+        }
+        assert!(ready, "initial refs/heads watch did not become active");
+        let _ = std::fs::remove_file(&probe_ref);
         let _ = watcher.drain_events();
 
-        // Create a brand-new branch namespace directory after startup
+        // 1. Create a brand-new branch namespace directory after startup and wait until observed.
         let new_dir = git_dir.join("refs/heads/feature_ns");
         std::fs::create_dir(&new_dir).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
+        let _ = watcher.receiver().recv_timeout(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(40));
         let _ = watcher.drain_events();
 
-        // Now write a ref file inside the newly created namespace directory.
-        // Without dynamic watch registration, inotify misses this completely and
-        // heartbeat doesn't watch non-active branches either.
-        std::fs::write(
-            new_dir.join("topic"),
-            "4444444444444444444444444444444444444444\n",
-        )
-        .unwrap();
-
-        let deadline = std::time::Instant::now() + Duration::from_millis(800);
+        let topic = new_dir.join("topic");
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut saw_refs = false;
         while std::time::Instant::now() < deadline {
+            seq += 1;
+            std::fs::write(&topic, format!("{seq:040x}\n")).unwrap();
+            let _ = watcher.receiver().recv_timeout(Duration::from_millis(40));
             if watcher.drain_events().contains(&RepoChangeEvent::Refs) {
                 saw_refs = true;
                 break;
             }
-            std::thread::sleep(Duration::from_millis(25));
         }
         assert!(
             saw_refs,
             "watcher must dynamically register non-recursive watches on newly created refs/ subdirs"
+        );
+
+        // 2. Delete the namespace directory (`git branch -D feature_ns/topic`) and recreate it;
+        //    Linux inotify invalidates the deleted inode, so the recreated directory must be re-watched.
+        std::fs::remove_file(&topic).unwrap();
+        std::fs::remove_dir(&new_dir).unwrap();
+        let _ = watcher.receiver().recv_timeout(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = watcher.drain_events();
+
+        std::fs::create_dir(&new_dir).unwrap();
+        let _ = watcher.receiver().recv_timeout(Duration::from_secs(2));
+        std::thread::sleep(Duration::from_millis(40));
+        let _ = watcher.drain_events();
+
+        let topic2 = new_dir.join("topic2");
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(2);
+        let mut saw_recreated_refs = false;
+        while std::time::Instant::now() < deadline2 {
+            seq += 1;
+            std::fs::write(&topic2, format!("{seq:040x}\n")).unwrap();
+            let _ = watcher.receiver().recv_timeout(Duration::from_millis(40));
+            if watcher.drain_events().contains(&RepoChangeEvent::Refs) {
+                saw_recreated_refs = true;
+                break;
+            }
+        }
+        assert!(
+            saw_recreated_refs,
+            "watcher must re-watch a recreated refs/ subdirectory after delete + recreate"
         );
     }
 }
