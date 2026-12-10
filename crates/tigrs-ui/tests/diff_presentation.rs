@@ -73,6 +73,7 @@ fn sample_diff() -> CommitDiff {
                 no_newline_at_eof: false,
             },
         ],
+        ..Default::default()
     };
 
     let hunk2 = DiffHunk {
@@ -118,6 +119,7 @@ fn sample_diff() -> CommitDiff {
                 no_newline_at_eof: false,
             },
         ],
+        ..Default::default()
     };
 
     CommitDiff {
@@ -143,6 +145,7 @@ fn sample_diff() -> CommitDiff {
             new_id: Some(make_oid(0x22)),
             additions: 4,
             deletions: 3,
+            ..Default::default()
         }],
         stats: DiffSummaryStats {
             files_changed: 1,
@@ -1018,7 +1021,7 @@ fn test_side_by_side_paired_row_staging() {
     );
 
     // Synthesize patch from both line indices and verify both - and + lines are included
-    let patch = tigrs_git::stage::synthesize_lines_patch(&file.path, hunk, &line_indices)
+    let patch = tigrs_git::stage::synthesize_lines_patch(file, hunk, &line_indices)
         .expect("Should synthesize atomic multi-line patch");
     assert!(
         patch.contains("-    let message = \"Hello old\";"),
@@ -1962,7 +1965,9 @@ fn test_diff_view_syntax_highlighting_preserved_at_max_context() {
                         no_newline_at_eof: false,
                     },
                 ],
+                ..Default::default()
             }],
+            ..Default::default()
         }],
     };
 
@@ -2144,7 +2149,9 @@ fn test_side_by_side_large_line_numbers_column_alignment() {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             FileDiff {
                 status: FileChangeStatus::Modified,
@@ -2179,7 +2186,9 @@ fn test_side_by_side_large_line_numbers_column_alignment() {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
     };
@@ -2396,11 +2405,13 @@ fn test_tier1_soft_line_wrapping_and_horizontal_overflow_markers() {
                     content: long_line.to_string(),
                     no_newline_at_eof: false,
                 }],
+                ..Default::default()
             }],
             old_id: Some(oid),
             new_id: Some(oid),
             additions: 1,
             deletions: 0,
+            ..Default::default()
         }],
         stats: DiffSummaryStats {
             files_changed: 1,
@@ -2515,11 +2526,13 @@ fn test_tier1_moved_block_detection_and_highlighting() {
                             no_newline_at_eof: false,
                         })
                         .collect(),
+                    ..Default::default()
                 }],
                 old_id: Some(oid),
                 new_id: Some(oid),
                 additions: 0,
                 deletions: 4,
+                ..Default::default()
             },
             FileDiff {
                 status: FileChangeStatus::Modified,
@@ -2541,11 +2554,13 @@ fn test_tier1_moved_block_detection_and_highlighting() {
                             no_newline_at_eof: false,
                         })
                         .collect(),
+                    ..Default::default()
                 }],
                 old_id: Some(oid),
                 new_id: Some(oid),
                 additions: 4,
                 deletions: 0,
+                ..Default::default()
             },
         ],
         stats: DiffSummaryStats {
@@ -2768,7 +2783,9 @@ fn test_continuous_diff_context_toggle_never_freezes_on_huge_files() {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             FileDiff {
                 path: "src/small_helper.rs".to_string(),
@@ -2809,7 +2826,9 @@ fn test_continuous_diff_context_toggle_never_freezes_on_huge_files() {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
     };
@@ -2930,7 +2949,6 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
     assert_eq!(format_magnitude_sparkline(250, 50, true), "[###]");
 
     // 4. Build a multi-file CommitDiff exercising P1, P3, P4, P6, P7, P9, P10, P11
-    tigrs_git::mark_path_linguist_generated("api/schema.pb.go", true);
     let diff = CommitDiff {
         is_shallow: false,
         commit_id: make_oid(0x42),
@@ -2989,7 +3007,9 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
                         }
                         hlines
                     },
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             // File 1: Mode-only invisible change (P10)
             FileDiff {
@@ -3003,6 +3023,7 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
                 additions: 0,
                 deletions: 0,
                 hunks: vec![],
+                ..Default::default()
             },
             // File 2: Whitespace-only invisible change (P10)
             FileDiff {
@@ -3033,7 +3054,9 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             // File 3: linguist-generated file (P9)
             FileDiff {
@@ -3042,6 +3065,7 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
                 old_mode: Some(0o100_644),
                 new_mode: Some(0o100_644),
                 is_binary: false,
+                is_generated: true,
                 old_id: Some(make_oid(0x66)),
                 new_id: Some(make_oid(0x77)),
                 additions: 2,
@@ -3064,7 +3088,9 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         stats: DiffSummaryStats {
@@ -3350,19 +3376,19 @@ fn test_e2e_gitattributes_linguist_generated_and_sticky_popover_yank_boundaries(
     let head_id = engine.head_commit_id().expect("resolve HEAD");
     let diff = engine.compute_commit_diff(head_id).expect("compute diff");
 
-    assert!(tigrs_git::is_path_marked_linguist_generated(
-        "api/service.pb.go"
-    ));
-    assert!(tigrs_git::is_path_marked_linguist_generated(
-        "dist/bundle.js"
-    ));
+    let is_gen = |p: &str| {
+        diff.files
+            .iter()
+            .find(|f| f.path == p)
+            .is_some_and(|f| f.is_generated)
+    };
+    assert!(is_gen("api/service.pb.go"));
+    assert!(is_gen("dist/bundle.js"));
     assert!(
-        !tigrs_git::is_path_marked_linguist_generated("api/handwritten.pb.go"),
+        !is_gen("api/handwritten.pb.go"),
         "Negated '-linguist-generated' in .gitattributes must unset generated status"
     );
-    assert!(!tigrs_git::is_path_marked_linguist_generated(
-        "src/driver.c"
-    ));
+    assert!(!is_gen("src/driver.c"));
 
     let mut opts = ViewOptions::default();
     let view = DiffView::new_with_options(diff.clone(), &opts, None);
@@ -3606,7 +3632,9 @@ fn test_multi_file_cpp_macro_syntax_highlighting_and_blank_line_bg() {
                     new_len: 120,
                     func_context: None,
                     lines: header_lines,
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             FileDiff {
                 path: "src/main.cc".into(),
@@ -3625,7 +3653,9 @@ fn test_multi_file_cpp_macro_syntax_highlighting_and_blank_line_bg() {
                     new_len: cpp_line_count,
                     func_context: None,
                     lines: cpp_lines,
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
     };
@@ -3777,11 +3807,13 @@ fn test_diff_view_side_by_side_narrow_fallback_preserves_fold_and_hunk_context()
                     no_newline_at_eof: false,
                 },
             ],
+            ..Default::default()
         }],
         old_id: None,
         new_id: None,
         additions: 1,
         deletions: 1,
+        ..Default::default()
     });
     diff.stats.files_changed = 2;
 

@@ -62,6 +62,5 @@ pub use types::{
     CommitSummary, ParentIds, RefEntry, RefKind, ReflogEntry, RepoInfo, StashEntry,
     format_epoch_date_buf, format_relative_date, format_timestamp,
 };
-pub use userdiff::{is_path_marked_linguist_generated, mark_path_linguist_generated};
 pub use watcher::{HEARTBEAT_INTERVAL, RepoChangeEvent, RepoWatcher};
 pub use worddiff::{CharSpan, MAX_WORD_DIFF_LINE_CHARS, WordDiff, word_diff};

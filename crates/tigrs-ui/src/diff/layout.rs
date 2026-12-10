@@ -127,7 +127,7 @@ pub fn default_folded_files(diff: &CommitDiff, opts: &ViewOptions) -> BTreeSet<u
     let mut folds = BTreeSet::new();
     if opts.diff_collapse_generated {
         for (idx, file) in diff.files.iter().enumerate() {
-            if is_file_linguist_generated(&file.path, diff) {
+            if is_file_linguist_generated(file, diff) {
                 folds.insert(idx);
             }
         }
@@ -135,11 +135,12 @@ pub fn default_folded_files(diff: &CommitDiff, opts: &ViewOptions) -> BTreeSet<u
     folds
 }
 
-/// Returns `true` if `file_path` is marked `linguist-generated` via `.gitattributes`
-/// (either recorded by the `gix` attribute stack or present in a `.gitattributes` diff in `diff`).
+/// Returns `true` if `file` is marked `linguist-generated` via `.gitattributes`
+/// (either via [`FileDiff::is_generated`] from the `gix` attribute stack or via a
+/// `.gitattributes` diff present in `diff`).
 #[must_use]
-pub fn is_file_linguist_generated(file_path: &str, diff: &CommitDiff) -> bool {
-    if tigrs_git::is_path_marked_linguist_generated(file_path) {
+pub fn is_file_linguist_generated(file: &FileDiff, diff: &CommitDiff) -> bool {
+    if file.is_generated {
         return true;
     }
     for attr_file in &diff.files {
@@ -149,7 +150,7 @@ pub fn is_file_linguist_generated(file_path: &str, diff: &CommitDiff) -> bool {
                     if matches!(
                         line.kind,
                         tigrs_git::DiffLineKind::Add | tigrs_git::DiffLineKind::Context
-                    ) && gitattributes_line_marks_generated(&line.content, file_path)
+                    ) && gitattributes_line_marks_generated(&line.content, &file.path)
                     {
                         return true;
                     }
@@ -920,7 +921,7 @@ fn append_file_header_rows(
             format!("+{} -{} {spark}", file.additions, file.deletions)
         };
         let mut badges = detect_invisible_change_badges(file, ascii);
-        let is_generated = is_file_linguist_generated(&file.path, diff);
+        let is_generated = is_file_linguist_generated(file, diff);
         if is_generated {
             badges.push("generated (.gitattributes)".to_string());
         }
@@ -2689,6 +2690,7 @@ mod tests {
             new_id: None,
             additions: 0,
             deletions: 0,
+            ..Default::default()
         };
         assert_eq!(
             detect_invisible_change_badges(&mode_only, false),
@@ -2728,7 +2730,9 @@ mod tests {
                         no_newline_at_eof: false,
                     },
                 ],
+                ..Default::default()
             }],
+            ..Default::default()
         };
         assert_eq!(
             detect_invisible_change_badges(&crlf_to_lf, false),
@@ -2755,6 +2759,7 @@ mod tests {
                         no_newline_at_eof: false,
                     },
                 ],
+                ..Default::default()
             }],
             ..crlf_to_lf.clone()
         };
@@ -2783,6 +2788,7 @@ mod tests {
                         no_newline_at_eof: false,
                     },
                 ],
+                ..Default::default()
             }],
             ..crlf_to_lf
         };
@@ -2831,6 +2837,7 @@ mod tests {
             new_id: Some(oid2),
             additions: 5,
             deletions: 0,
+            ..Default::default()
         };
         let added_hdr = format_real_file_header(&added);
         assert!(added_hdr.contains("diff --git /dev/null b/src/new.rs"));
@@ -2850,6 +2857,7 @@ mod tests {
             new_id: Some(oid2),
             additions: 2,
             deletions: 0,
+            ..Default::default()
         };
         let copied_hdr = format_real_file_header(&copied);
         assert!(copied_hdr.contains("similarity index 92%"));
@@ -2863,6 +2871,7 @@ mod tests {
             new_len: 6,
             func_context: None,
             lines: vec![],
+            ..Default::default()
         };
         assert_eq!(format_real_hunk_header(&hunk_no_ctx), "@@ -10,4 +12,6 @@");
     }
@@ -2932,7 +2941,9 @@ mod tests {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             stats: DiffSummaryStats {
                 files_changed: 1,

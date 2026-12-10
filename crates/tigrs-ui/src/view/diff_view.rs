@@ -1541,7 +1541,9 @@ mod tests {
                                 no_newline_at_eof: false,
                             },
                         ],
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 },
                 FileDiff {
                     path: "README.md".to_string(),
@@ -1565,7 +1567,9 @@ mod tests {
                             content: "# Readme".to_string(),
                             no_newline_at_eof: false,
                         }],
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 },
             ],
             stats: DiffSummaryStats {
@@ -1754,7 +1758,9 @@ mod tests {
                     new_len: 1,
                     func_context: None,
                     lines: hunk_lines,
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             stats: DiffSummaryStats::default(),
         }
@@ -2078,7 +2084,9 @@ mod tests {
                                 no_newline_at_eof: false,
                             },
                         ],
+                        ..Default::default()
                     }],
+                    ..Default::default()
                 },
                 FileDiff {
                     path: "copied_dest.rs".to_string(),
@@ -2094,6 +2102,7 @@ mod tests {
                     additions: 0,
                     deletions: 0,
                     hunks: vec![],
+                    ..Default::default()
                 },
                 FileDiff {
                     path: "deleted.rs".to_string(),
@@ -2106,6 +2115,7 @@ mod tests {
                     additions: 0,
                     deletions: 1,
                     hunks: vec![],
+                    ..Default::default()
                 },
                 FileDiff {
                     path: "image.png".to_string(),
@@ -2118,6 +2128,7 @@ mod tests {
                     additions: 0,
                     deletions: 0,
                     hunks: vec![],
+                    ..Default::default()
                 },
             ],
             stats: DiffSummaryStats {
@@ -2286,7 +2297,9 @@ mod tests {
                             no_newline_at_eof: false,
                         },
                     ],
+                    ..Default::default()
                 }],
+                ..Default::default()
             }],
             stats: DiffSummaryStats {
                 files_changed: 1,

@@ -359,127 +359,6 @@ pub(crate) fn unquote_c_path_bytes(input: &[u8], strip_ab_prefix: bool) -> Vec<u
     out
 }
 
-type RawHunkLineKey = (u32, u32, u32, u32, usize, String);
-type RawHunkLineQueue = std::collections::VecDeque<(RawHunkLineKey, Vec<u8>)>;
-
-fn raw_hunk_line_store() -> &'static std::sync::Mutex<RawHunkLineQueue> {
-    static STORE: std::sync::OnceLock<std::sync::Mutex<RawHunkLineQueue>> =
-        std::sync::OnceLock::new();
-    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)))
-}
-
-/// Records the raw byte slice of a parsed worktree diff line when it differs from its
-/// sanitized UI display string (e.g., lines containing form-feed `0x0c` or non-UTF-8 bytes).
-pub(crate) fn record_raw_hunk_line(
-    old_start: u32,
-    old_len: u32,
-    new_start: u32,
-    new_len: u32,
-    line_idx: usize,
-    sanitized_content: &str,
-    raw_bytes: &[u8],
-) {
-    if sanitized_content.as_bytes() == raw_bytes {
-        return;
-    }
-    let key = (
-        old_start,
-        old_len,
-        new_start,
-        new_len,
-        line_idx,
-        sanitized_content.to_string(),
-    );
-    if let Ok(mut guard) = raw_hunk_line_store().lock() {
-        guard.retain(|(k, _)| k != &key);
-        if guard.len() >= 4096 {
-            guard.pop_front();
-        }
-        guard.push_back((key, raw_bytes.to_vec()));
-    }
-}
-
-/// Resolves the original raw bytes for a hunk line if recorded, or falls back to `sanitized_content.as_bytes()`.
-pub(crate) fn resolve_raw_hunk_line(
-    old_start: u32,
-    old_len: u32,
-    new_start: u32,
-    new_len: u32,
-    line_idx: usize,
-    sanitized_content: &str,
-) -> std::borrow::Cow<'_, [u8]> {
-    if let Ok(guard) = raw_hunk_line_store().lock() {
-        for (k, v) in guard.iter().rev() {
-            if k.0 == old_start
-                && k.1 == old_len
-                && k.2 == new_start
-                && k.3 == new_len
-                && k.4 == line_idx
-                && k.5 == sanitized_content
-            {
-                return std::borrow::Cow::Owned(v.clone());
-            }
-        }
-    }
-    std::borrow::Cow::Borrowed(sanitized_content.as_bytes())
-}
-
-type HunkFileModeKey = (Vec<u8>, u32, u32, u32, u32);
-type HunkFileModeVal = (Option<u32>, Option<u32>);
-type HunkFileModeQueue = std::collections::VecDeque<(HunkFileModeKey, HunkFileModeVal)>;
-
-fn hunk_file_mode_store() -> &'static std::sync::Mutex<HunkFileModeQueue> {
-    static STORE: std::sync::OnceLock<std::sync::Mutex<HunkFileModeQueue>> =
-        std::sync::OnceLock::new();
-    STORE.get_or_init(|| std::sync::Mutex::new(std::collections::VecDeque::with_capacity(256)))
-}
-
-/// Records the `(old_mode, new_mode)` associated with a parsed diff hunk for a given raw path.
-pub(crate) fn record_hunk_file_mode(
-    raw_path: &[u8],
-    old_start: u32,
-    old_len: u32,
-    new_start: u32,
-    new_len: u32,
-    old_mode: Option<u32>,
-    new_mode: Option<u32>,
-) {
-    if old_mode.is_none() && new_mode.is_none() {
-        return;
-    }
-    let key = (raw_path.to_vec(), old_start, old_len, new_start, new_len);
-    if let Ok(mut guard) = hunk_file_mode_store().lock() {
-        guard.retain(|(k, _)| k != &key);
-        if guard.len() >= 4096 {
-            guard.pop_front();
-        }
-        guard.push_back((key, (old_mode, new_mode)));
-    }
-}
-
-/// Resolves the `(old_mode, new_mode)` recorded for a diff hunk at `raw_path`.
-pub(crate) fn resolve_hunk_file_mode(
-    raw_path: &[u8],
-    old_start: u32,
-    old_len: u32,
-    new_start: u32,
-    new_len: u32,
-) -> (Option<u32>, Option<u32>) {
-    if let Ok(guard) = hunk_file_mode_store().lock() {
-        for (k, v) in guard.iter().rev() {
-            if k.0.as_slice() == raw_path
-                && k.1 == old_start
-                && k.2 == old_len
-                && k.3 == new_start
-                && k.4 == new_len
-            {
-                return *v;
-            }
-        }
-    }
-    (None, None)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -529,6 +408,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             hunks: vec![],
+            ..Default::default()
         };
         let out = format_patch(&base_diff(vec![modified]), IndexAbbrev::Chars(7));
         assert!(out.contains("index 0101010..0202020 100644"), "{out}");
@@ -544,6 +424,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             hunks: vec![],
+            ..Default::default()
         };
         let out = format_patch(&base_diff(vec![mode_change]), IndexAbbrev::Chars(7));
         assert!(out.contains("old mode 100644"), "{out}");
@@ -567,6 +448,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             hunks: vec![],
+            ..Default::default()
         };
         let out = format_patch(&base_diff(vec![added]), IndexAbbrev::Chars(7));
         assert!(out.contains("new file mode 100644"), "{out}");
@@ -586,6 +468,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             hunks: vec![],
+            ..Default::default()
         };
         let out = format_patch(&base_diff(vec![chmod]), IndexAbbrev::Full);
         assert!(out.contains("old mode 100644"), "{out}");
@@ -622,7 +505,9 @@ mod tests {
                         no_newline_at_eof: false,
                     },
                 ],
+                raw_lines: Vec::new(),
             }],
+            ..Default::default()
         };
         let out = format_patch(&base_diff(vec![f]), IndexAbbrev::Full);
         assert!(
@@ -645,6 +530,7 @@ mod tests {
             additions: 0,
             deletions: 0,
             hunks: vec![],
+            ..Default::default()
         };
         let out = format_patch(&base_diff(vec![f]), IndexAbbrev::Full);
         assert!(

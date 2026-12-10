@@ -10,7 +10,7 @@
 //! of index extensions (tree cache, untracked cache, split index), v4 prefix
 //! compression, conflict stages, and the trailing SHA checksum.
 
-use crate::diff::{DiffHunk, DiffLineKind};
+use crate::diff::{DiffHunk, DiffLineKind, FileDiff};
 use crate::patch::range;
 use std::io::Write as _;
 use std::path::Path;
@@ -296,15 +296,7 @@ pub fn synthesize_hunk_patch_bytes_with_mode(
             DiffLineKind::Remove => b'-',
         };
         out.push(prefix);
-        let raw_line = crate::patch::resolve_raw_hunk_line(
-            hunk.old_start,
-            hunk.old_len,
-            hunk.new_start,
-            hunk.new_len,
-            line_idx,
-            &line.content,
-        );
-        out.extend_from_slice(&raw_line);
+        out.extend_from_slice(hunk.raw_line_bytes(line_idx));
         out.push(b'\n');
         if line.no_newline_at_eof {
             out.extend_from_slice(b"\\ No newline at end of file\n");
@@ -316,21 +308,14 @@ pub fn synthesize_hunk_patch_bytes_with_mode(
 
 /// Synthesizes a raw-byte unified diff patch covering a single diff hunk.
 #[must_use]
-pub fn synthesize_hunk_patch_bytes(raw_path: &[u8], hunk: &DiffHunk) -> Vec<u8> {
-    let (old_mode, new_mode) = crate::patch::resolve_hunk_file_mode(
-        raw_path,
-        hunk.old_start,
-        hunk.old_len,
-        hunk.new_start,
-        hunk.new_len,
-    );
-    synthesize_hunk_patch_bytes_with_mode(raw_path, hunk, old_mode, new_mode)
+pub fn synthesize_hunk_patch_bytes(file: &FileDiff, hunk: &DiffHunk) -> Vec<u8> {
+    synthesize_hunk_patch_bytes_with_mode(file.raw_path_bytes(), hunk, file.old_mode, file.new_mode)
 }
 
 /// Synthesizes a unified diff patch covering a single diff hunk.
 #[must_use]
-pub fn synthesize_hunk_patch(path: &str, hunk: &DiffHunk) -> String {
-    String::from_utf8_lossy(&synthesize_hunk_patch_bytes(path.as_bytes(), hunk)).into_owned()
+pub fn synthesize_hunk_patch(file: &FileDiff, hunk: &DiffHunk) -> String {
+    String::from_utf8_lossy(&synthesize_hunk_patch_bytes(file, hunk)).into_owned()
 }
 
 /// Synthesizes a raw-byte unified diff patch covering one or more specific lines within a diff hunk,
@@ -364,16 +349,11 @@ pub fn synthesize_lines_patch_directed_bytes_with_mode(
     while idx < hunk.lines.len() {
         let line = &hunk.lines[idx];
         if line.kind == DiffLineKind::Context {
-            let bytes = crate::patch::resolve_raw_hunk_line(
-                hunk.old_start,
-                hunk.old_len,
-                hunk.new_start,
-                hunk.new_len,
-                idx,
-                &line.content,
-            )
-            .into_owned();
-            raw_patch_lines.push((b' ', bytes, line.no_newline_at_eof));
+            raw_patch_lines.push((
+                b' ',
+                hunk.raw_line_bytes(idx).to_vec(),
+                line.no_newline_at_eof,
+            ));
             old_len += 1;
             new_len += 1;
             idx += 1;
@@ -399,44 +379,38 @@ pub fn synthesize_lines_patch_directed_bytes_with_mode(
         for k in 0..max_len {
             if let Some(&rm_idx) = removes.get(k) {
                 let rm_line = &hunk.lines[rm_idx];
-                let rm_bytes = || {
-                    crate::patch::resolve_raw_hunk_line(
-                        hunk.old_start,
-                        hunk.old_len,
-                        hunk.new_start,
-                        hunk.new_len,
-                        rm_idx,
-                        &rm_line.content,
-                    )
-                    .into_owned()
-                };
                 if valid_targets.contains(&rm_idx) {
-                    raw_patch_lines.push((b'-', rm_bytes(), rm_line.no_newline_at_eof));
+                    raw_patch_lines.push((
+                        b'-',
+                        hunk.raw_line_bytes(rm_idx).to_vec(),
+                        rm_line.no_newline_at_eof,
+                    ));
                     old_len += 1;
                 } else if !reverse {
-                    raw_patch_lines.push((b' ', rm_bytes(), rm_line.no_newline_at_eof));
+                    raw_patch_lines.push((
+                        b' ',
+                        hunk.raw_line_bytes(rm_idx).to_vec(),
+                        rm_line.no_newline_at_eof,
+                    ));
                     old_len += 1;
                     new_len += 1;
                 }
             }
             if let Some(&add_idx) = adds.get(k) {
                 let add_line = &hunk.lines[add_idx];
-                let add_bytes = || {
-                    crate::patch::resolve_raw_hunk_line(
-                        hunk.old_start,
-                        hunk.old_len,
-                        hunk.new_start,
-                        hunk.new_len,
-                        add_idx,
-                        &add_line.content,
-                    )
-                    .into_owned()
-                };
                 if valid_targets.contains(&add_idx) {
-                    raw_patch_lines.push((b'+', add_bytes(), add_line.no_newline_at_eof));
+                    raw_patch_lines.push((
+                        b'+',
+                        hunk.raw_line_bytes(add_idx).to_vec(),
+                        add_line.no_newline_at_eof,
+                    ));
                     new_len += 1;
                 } else if reverse {
-                    raw_patch_lines.push((b' ', add_bytes(), add_line.no_newline_at_eof));
+                    raw_patch_lines.push((
+                        b' ',
+                        hunk.raw_line_bytes(add_idx).to_vec(),
+                        add_line.no_newline_at_eof,
+                    ));
                     old_len += 1;
                     new_len += 1;
                 }
@@ -535,25 +509,18 @@ pub fn synthesize_lines_patch_directed_bytes_with_mode(
 /// Returns `None` if no valid non-context lines are selected.
 #[must_use]
 pub fn synthesize_lines_patch_directed_bytes(
-    raw_path: &[u8],
+    file: &FileDiff,
     hunk: &DiffHunk,
     line_indices: &[usize],
     reverse: bool,
 ) -> Option<Vec<u8>> {
-    let (old_mode, new_mode) = crate::patch::resolve_hunk_file_mode(
-        raw_path,
-        hunk.old_start,
-        hunk.old_len,
-        hunk.new_start,
-        hunk.new_len,
-    );
     synthesize_lines_patch_directed_bytes_with_mode(
-        raw_path,
+        file.raw_path_bytes(),
         hunk,
         line_indices,
         reverse,
-        old_mode,
-        new_mode,
+        file.old_mode,
+        file.new_mode,
     )
 }
 
@@ -563,28 +530,27 @@ pub fn synthesize_lines_patch_directed_bytes(
 /// Returns `None` if no valid non-context lines are selected.
 #[must_use]
 pub fn synthesize_lines_patch_directed(
-    path: &str,
+    file: &FileDiff,
     hunk: &DiffHunk,
     line_indices: &[usize],
     reverse: bool,
 ) -> Option<String> {
-    let bytes =
-        synthesize_lines_patch_directed_bytes(path.as_bytes(), hunk, line_indices, reverse)?;
+    let bytes = synthesize_lines_patch_directed_bytes(file, hunk, line_indices, reverse)?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 /// Synthesizes a unified diff patch covering one or more specific lines within a diff hunk for forward staging.
 pub fn synthesize_lines_patch(
-    path: &str,
+    file: &FileDiff,
     hunk: &DiffHunk,
     line_indices: &[usize],
 ) -> Option<String> {
-    synthesize_lines_patch_directed(path, hunk, line_indices, false)
+    synthesize_lines_patch_directed(file, hunk, line_indices, false)
 }
 
 /// Synthesizes a unified diff patch covering a single line within a diff hunk.
-pub fn synthesize_line_patch(path: &str, hunk: &DiffHunk, line_idx: usize) -> Option<String> {
-    synthesize_lines_patch_directed(path, hunk, &[line_idx], false)
+pub fn synthesize_line_patch(file: &FileDiff, hunk: &DiffHunk, line_idx: usize) -> Option<String> {
+    synthesize_lines_patch_directed(file, hunk, &[line_idx], false)
 }
 
 fn verify_hunk_target_path(work_dir: &Path, raw_path: &[u8]) -> Result<Vec<u8>> {
@@ -622,93 +588,6 @@ fn verify_hunk_target_path(work_dir: &Path, raw_path: &[u8]) -> Result<Vec<u8>> 
     {
         Ok(clean_path.to_string_lossy().into_owned().into_bytes())
     }
-}
-
-fn resolve_or_probe_hunk_modes(
-    work_dir: &Path,
-    raw_path: &[u8],
-    hunk: &DiffHunk,
-) -> (Option<u32>, Option<u32>) {
-    let (rec_old, rec_new) = crate::patch::resolve_hunk_file_mode(
-        raw_path,
-        hunk.old_start,
-        hunk.old_len,
-        hunk.new_start,
-        hunk.new_len,
-    );
-    if rec_old.is_some() || rec_new.is_some() {
-        return (rec_old, rec_new);
-    }
-
-    let is_add = hunk.old_start == 0;
-    let is_del = hunk.new_start == 0;
-    if !is_add && !is_del {
-        return (None, None);
-    }
-
-    #[cfg(unix)]
-    let os_path = {
-        use std::os::unix::ffi::OsStrExt;
-        std::ffi::OsStr::from_bytes(raw_path)
-    };
-    #[cfg(not(unix))]
-    let os_path_buf = String::from_utf8_lossy(raw_path).into_owned();
-    #[cfg(not(unix))]
-    let os_path = std::ffi::OsStr::new(&os_path_buf);
-
-    let wt_mode = std::fs::symlink_metadata(work_dir.join(os_path))
-        .ok()
-        .map(|meta| {
-            if meta.file_type().is_symlink() {
-                0o120_000
-            } else {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 != 0 {
-                        0o100_755
-                    } else {
-                        0o100_644
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    0o100_644
-                }
-            }
-        });
-
-    let mut ls_cmd = crate::path_security::safe_git_command(work_dir);
-    ls_cmd.args(["ls-files", "-s", "--"]).arg(os_path);
-    let idx_mode = ls_cmd
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .and_then(|o| {
-            let s = String::from_utf8_lossy(&o.stdout);
-            let mode_str = s.split_whitespace().next()?;
-            u32::from_str_radix(mode_str, 8).ok()
-        });
-
-    let head_mode = if idx_mode.is_none() {
-        let mut tree_cmd = crate::path_security::safe_git_command(work_dir);
-        tree_cmd.args(["ls-tree", "HEAD", "--"]).arg(os_path);
-        tree_cmd
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| {
-                let s = String::from_utf8_lossy(&o.stdout);
-                let mode_str = s.split_whitespace().next()?;
-                u32::from_str_radix(mode_str, 8).ok()
-            })
-    } else {
-        None
-    };
-
-    let old_mode = idx_mode.or(head_mode).or(wt_mode);
-    let new_mode = wt_mode.or(idx_mode).or(head_mode);
-    (old_mode, new_mode)
 }
 
 /// Applies a raw-byte patch directly to the index or working tree using `git apply`.
@@ -790,100 +669,47 @@ pub fn apply_patch(work_dir: &Path, patch: &str, reverse: bool, cached: bool) ->
     apply_patch_bytes(work_dir, patch.as_bytes(), reverse, cached)
 }
 
-/// Stages a single hunk into the index using raw path bytes.
-pub fn stage_hunk_bytes(work_dir: &Path, raw_path: &[u8], hunk: &DiffHunk) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, raw_path)?;
-    let (old_mode, new_mode) = resolve_or_probe_hunk_modes(work_dir, &clean_raw, hunk);
-    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, old_mode, new_mode);
+/// Stages a single hunk into the index.
+pub fn stage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
+    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let hunk_patch =
+        synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, file.old_mode, file.new_mode);
     apply_patch_bytes(work_dir, &hunk_patch, false, true)
 }
 
-/// Stages a single hunk into the index.
-pub fn stage_hunk(work_dir: &Path, path: &str, hunk: &DiffHunk) -> Result<()> {
-    let clean = crate::path_security::verify_strict_repo_relative_path(path)?;
-    stage_hunk_bytes(work_dir, clean.as_bytes(), hunk)
-}
-
-/// Unstages a single hunk from the index using raw path bytes.
-pub fn unstage_hunk_bytes(work_dir: &Path, raw_path: &[u8], hunk: &DiffHunk) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, raw_path)?;
-    let (old_mode, new_mode) = resolve_or_probe_hunk_modes(work_dir, &clean_raw, hunk);
-    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, old_mode, new_mode);
+/// Unstages a single hunk from the index.
+pub fn unstage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
+    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let hunk_patch =
+        synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, file.old_mode, file.new_mode);
     apply_patch_bytes(work_dir, &hunk_patch, true, true)
 }
 
-/// Unstages a single hunk from the index.
-pub fn unstage_hunk(work_dir: &Path, path: &str, hunk: &DiffHunk) -> Result<()> {
-    let clean = crate::path_security::verify_strict_repo_relative_path(path)?;
-    unstage_hunk_bytes(work_dir, clean.as_bytes(), hunk)
-}
-
-/// Discards a single unstaged hunk in the working tree using raw path bytes.
-pub fn discard_hunk_bytes(work_dir: &Path, raw_path: &[u8], hunk: &DiffHunk) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, raw_path)?;
-    let (old_mode, new_mode) = resolve_or_probe_hunk_modes(work_dir, &clean_raw, hunk);
-    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, old_mode, new_mode);
-    apply_patch_bytes(work_dir, &hunk_patch, true, false)
-}
-
 /// Discards a single unstaged hunk in the working tree.
-pub fn discard_hunk(work_dir: &Path, path: &str, hunk: &DiffHunk) -> Result<()> {
-    let clean = crate::path_security::verify_strict_repo_relative_path(path)?;
-    discard_hunk_bytes(work_dir, clean.as_bytes(), hunk)
-}
-
-/// Stages one or more lines within a hunk into the index using raw path bytes.
-pub fn stage_lines_bytes(
-    work_dir: &Path,
-    raw_path: &[u8],
-    hunk: &DiffHunk,
-    line_indices: &[usize],
-) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, raw_path)?;
-    let (old_mode, new_mode) = resolve_or_probe_hunk_modes(work_dir, &clean_raw, hunk);
-    if let Some(line_patch) = synthesize_lines_patch_directed_bytes_with_mode(
-        &clean_raw,
-        hunk,
-        line_indices,
-        false,
-        old_mode,
-        new_mode,
-    ) {
-        apply_patch_bytes(work_dir, &line_patch, false, true)
-    } else {
-        Ok(())
-    }
+pub fn discard_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
+    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    let hunk_patch =
+        synthesize_hunk_patch_bytes_with_mode(&clean_raw, hunk, file.old_mode, file.new_mode);
+    apply_patch_bytes(work_dir, &hunk_patch, true, false)
 }
 
 /// Stages one or more lines within a hunk into the index.
 pub fn stage_lines(
     work_dir: &Path,
-    path: &str,
+    file: &FileDiff,
     hunk: &DiffHunk,
     line_indices: &[usize],
 ) -> Result<()> {
-    let clean = crate::path_security::verify_strict_repo_relative_path(path)?;
-    stage_lines_bytes(work_dir, clean.as_bytes(), hunk, line_indices)
-}
-
-/// Unstages one or more lines within a hunk from the index using raw path bytes.
-pub fn unstage_lines_bytes(
-    work_dir: &Path,
-    raw_path: &[u8],
-    hunk: &DiffHunk,
-    line_indices: &[usize],
-) -> Result<()> {
-    let clean_raw = verify_hunk_target_path(work_dir, raw_path)?;
-    let (old_mode, new_mode) = resolve_or_probe_hunk_modes(work_dir, &clean_raw, hunk);
+    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
     if let Some(line_patch) = synthesize_lines_patch_directed_bytes_with_mode(
         &clean_raw,
         hunk,
         line_indices,
-        true,
-        old_mode,
-        new_mode,
+        false,
+        file.old_mode,
+        file.new_mode,
     ) {
-        apply_patch_bytes(work_dir, &line_patch, true, true)
+        apply_patch_bytes(work_dir, &line_patch, false, true)
     } else {
         Ok(())
     }
@@ -892,22 +718,43 @@ pub fn unstage_lines_bytes(
 /// Unstages one or more lines within a hunk from the index.
 pub fn unstage_lines(
     work_dir: &Path,
-    path: &str,
+    file: &FileDiff,
     hunk: &DiffHunk,
     line_indices: &[usize],
 ) -> Result<()> {
-    let clean = crate::path_security::verify_strict_repo_relative_path(path)?;
-    unstage_lines_bytes(work_dir, clean.as_bytes(), hunk, line_indices)
+    let clean_raw = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    if let Some(line_patch) = synthesize_lines_patch_directed_bytes_with_mode(
+        &clean_raw,
+        hunk,
+        line_indices,
+        true,
+        file.old_mode,
+        file.new_mode,
+    ) {
+        apply_patch_bytes(work_dir, &line_patch, true, true)
+    } else {
+        Ok(())
+    }
 }
 
 /// Stages a single line within a hunk into the index.
-pub fn stage_line(work_dir: &Path, path: &str, hunk: &DiffHunk, line_idx: usize) -> Result<()> {
-    stage_lines(work_dir, path, hunk, &[line_idx])
+pub fn stage_line(
+    work_dir: &Path,
+    file: &FileDiff,
+    hunk: &DiffHunk,
+    line_idx: usize,
+) -> Result<()> {
+    stage_lines(work_dir, file, hunk, &[line_idx])
 }
 
 /// Unstages a single line within a hunk from the index.
-pub fn unstage_line(work_dir: &Path, path: &str, hunk: &DiffHunk, line_idx: usize) -> Result<()> {
-    unstage_lines(work_dir, path, hunk, &[line_idx])
+pub fn unstage_line(
+    work_dir: &Path,
+    file: &FileDiff,
+    hunk: &DiffHunk,
+    line_idx: usize,
+) -> Result<()> {
+    unstage_lines(work_dir, file, hunk, &[line_idx])
 }
 
 #[cfg(test)]
@@ -1049,9 +896,14 @@ mod tests {
                     no_newline_at_eof: false,
                 },
             ],
+            raw_lines: Vec::new(),
+        };
+        let file = FileDiff {
+            path: "multihunk.txt".to_string(),
+            ..Default::default()
         };
 
-        stage_hunk(&path, "multihunk.txt", &hunk1).expect("stage_hunk");
+        stage_hunk(&path, &file, &hunk1).expect("stage_hunk");
 
         let diff = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1066,7 +918,7 @@ mod tests {
         assert!(!diff_str.contains("+line5_mod"));
 
         // Unstage hunk1
-        unstage_hunk(&path, "multihunk.txt", &hunk1).expect("unstage_hunk");
+        unstage_hunk(&path, &file, &hunk1).expect("unstage_hunk");
         let diff_after = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -1131,10 +983,15 @@ mod tests {
                     no_newline_at_eof: false,
                 },
             ],
+            raw_lines: Vec::new(),
+        };
+        let file = FileDiff {
+            path: "singleline.txt".to_string(),
+            ..Default::default()
         };
 
         // Stage line_idx 4 ("delta")
-        stage_line(&path, "singleline.txt", &hunk, 4).expect("stage_line");
+        stage_line(&path, &file, &hunk, 4).expect("stage_line");
 
         let diff = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -1163,7 +1020,7 @@ mod tests {
             .iter()
             .position(|l| l.kind == DiffLineKind::Add && l.content == "delta")
             .expect("delta in staged hunk");
-        unstage_line(&path, "singleline.txt", staged_hunk, delta_idx).expect("unstage_line");
+        unstage_line(&path, &staged_diff.files[0], staged_hunk, delta_idx).expect("unstage_line");
         let diff_after = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -1225,9 +1082,14 @@ mod tests {
                     no_newline_at_eof: false,
                 },
             ],
+            raw_lines: Vec::new(),
+        };
+        let file = FileDiff {
+            path: "crlf.txt".to_string(),
+            ..Default::default()
         };
 
-        stage_hunk(&path, "crlf.txt", &hunk).expect("stage_hunk with crlf");
+        stage_hunk(&path, &file, &hunk).expect("stage_hunk with crlf");
 
         // Verify staged index blob maintains CRLF
         let show = Command::new("git")
@@ -1429,17 +1291,22 @@ mod tests {
                     no_newline_at_eof: false,
                 },
             ],
+            raw_lines: Vec::new(),
+        };
+        let file = FileDiff {
+            path: "func_ctx.rs".to_string(),
+            ..Default::default()
         };
 
         // Stage removal of line2
-        stage_hunk(&path, "func_ctx.rs", &hunk).expect("stage hunk");
+        stage_hunk(&path, &file, &hunk).expect("stage hunk");
 
         // Unstage line 2 (which is DiffLineKind::Remove)
-        unstage_line(&path, "func_ctx.rs", &hunk, 2).expect("unstage remove line");
+        unstage_line(&path, &file, &hunk, 2).expect("unstage remove line");
 
         // Re-stage and unstage hunk with func_context
-        stage_hunk(&path, "func_ctx.rs", &hunk).expect("stage hunk again");
-        unstage_hunk(&path, "func_ctx.rs", &hunk).expect("unstage hunk with func_context");
+        stage_hunk(&path, &file, &hunk).expect("stage hunk again");
+        unstage_hunk(&path, &file, &hunk).expect("unstage hunk with func_context");
     }
 
     #[test]
@@ -1502,10 +1369,10 @@ mod tests {
         let hunk = &diff.files[0].hunks[0];
 
         // Stage hunk into index: must succeed because parse_unified_diff preserved \r on CRLF hunk lines
-        stage_hunk(&path, "crlf.txt", hunk).expect("stage CRLF hunk");
+        stage_hunk(&path, &diff.files[0], hunk).expect("stage CRLF hunk");
 
         // Unstage hunk from index
-        unstage_hunk(&path, "crlf.txt", hunk).expect("unstage CRLF hunk");
+        unstage_hunk(&path, &diff.files[0], hunk).expect("unstage CRLF hunk");
     }
 
     #[test]
@@ -1554,7 +1421,7 @@ mod tests {
         let hunk = &staged_diff.files[0].hunks[0];
 
         // Unstage only the second added line (`add_two` at index 2); `add_one` (index 1) must remain staged
-        unstage_line(&path, "multi.txt", hunk, 2).expect("unstage single line");
+        unstage_line(&path, &staged_diff.files[0], hunk, 2).expect("unstage single line");
 
         let after_diff =
             crate::status::compute_status_item_diff(&path, &item).expect("staged diff after");
@@ -1616,7 +1483,7 @@ mod tests {
             crate::status::compute_status_item_diff(&path, &unstaged_item).expect("unstaged diff");
         let hunk = &unstaged_diff.files[0].hunks[0];
 
-        stage_hunk(&path, "crlf_input.txt", hunk).expect("stage_hunk under autocrlf=input");
+        stage_hunk(&path, &unstaged_diff.files[0], hunk).expect("stage_hunk under autocrlf=input");
 
         let staged_item = crate::status::StatusItem::new(
             'M',
@@ -1627,7 +1494,7 @@ mod tests {
         let staged_diff =
             crate::status::compute_status_item_diff(&path, &staged_item).expect("staged diff");
         let staged_hunk = &staged_diff.files[0].hunks[0];
-        unstage_hunk(&path, "crlf_input.txt", staged_hunk)
+        unstage_hunk(&path, &staged_diff.files[0], staged_hunk)
             .expect("unstage_hunk under autocrlf=input");
     }
 
@@ -1669,7 +1536,7 @@ mod tests {
             .iter()
             .position(|l| l.kind == DiffLineKind::Add && l.content == "added_1")
             .expect("find added_1");
-        stage_lines(&path, "no_eof_nl.txt", hunk, &[first_add_idx])
+        stage_lines(&path, &diff.files[0], hunk, &[first_add_idx])
             .expect("stage single added line after no-newline-at-eof deletion");
 
         // Also test unstaging when an unselected Add line has no_newline_at_eof (`is_last_new && !is_last_old`):
@@ -1689,7 +1556,7 @@ mod tests {
             .iter()
             .position(|l| l.kind == DiffLineKind::Remove)
             .expect("find remove line");
-        unstage_lines(&path, "no_eof_nl.txt", shunk, &[del_idx])
+        unstage_lines(&path, &staged_diff.files[0], shunk, &[del_idx])
             .expect("unstage remove line when unselected add has no-newline-at-eof");
     }
 
@@ -1737,13 +1604,13 @@ mod tests {
             .iter()
             .position(|l| l.kind == DiffLineKind::Add)
             .expect("add line");
-        stage_line(&path, "formfeed.txt", hunk, add_idx)
+        stage_line(&path, &diff.files[0], hunk, add_idx)
             .expect("stage_line on file with form-feed control bytes");
 
         // Now stage the remaining hunk and unstage it
         let diff2 =
             crate::status::compute_status_item_diff(&path, &unstaged_item).expect("unstaged diff2");
-        stage_hunk(&path, "formfeed.txt", &diff2.files[0].hunks[0])
+        stage_hunk(&path, &diff2.files[0], &diff2.files[0].hunks[0])
             .expect("stage_hunk on file with form-feed control bytes");
 
         let staged_item = crate::status::StatusItem::new(
@@ -1754,7 +1621,7 @@ mod tests {
         );
         let staged_diff =
             crate::status::compute_status_item_diff(&path, &staged_item).expect("staged diff");
-        unstage_hunk(&path, "formfeed.txt", &staged_diff.files[0].hunks[0])
+        unstage_hunk(&path, &staged_diff.files[0], &staged_diff.files[0].hunks[0])
             .expect("unstage_hunk on file with form-feed control bytes");
     }
 
@@ -1801,18 +1668,18 @@ mod tests {
         assert_eq!(hunk.lines.len(), 4);
 
         // 1. Stage line 1 replacement (&[0, 2]): index must be "line1_mod\nline2\n".
-        stage_lines(&path, "replace.txt", hunk, &[0, 2]).expect("stage line 1 replacement");
+        stage_lines(&path, &diff.files[0], hunk, &[0, 2]).expect("stage line 1 replacement");
         assert_eq!(show_index(&path), "line1_mod\nline2\n");
 
         // Reset index and stage line 2 replacement (&[1, 3]): index must be "line1\nline2_mod\n".
         unstage_file(&path, "replace.txt", None).expect("reset index");
-        stage_lines(&path, "replace.txt", hunk, &[1, 3]).expect("stage line 2 replacement");
+        stage_lines(&path, &diff.files[0], hunk, &[1, 3]).expect("stage line 2 replacement");
         assert_eq!(show_index(&path), "line1\nline2_mod\n");
 
         // Reset index and stage only the first added line (index 2, `+line1_mod`):
         // it must be inserted at line 1 ("line1\nline1_mod\nline2\n"), NOT at the end of the block!
         unstage_file(&path, "replace.txt", None).expect("reset index");
-        stage_line(&path, "replace.txt", hunk, 2).expect("stage single added line");
+        stage_line(&path, &diff.files[0], hunk, 2).expect("stage single added line");
         assert_eq!(show_index(&path), "line1\nline1_mod\nline2\n");
 
         // 2. Stage full replacement ("line1_mod\nline2_mod\n"), then test partial unstaging!
@@ -1828,7 +1695,7 @@ mod tests {
         let shunk = &sdiff.files[0].hunks[0];
 
         // Unstage line 1 replacement (&[0, 2]): index must become "line1\nline2_mod\n".
-        unstage_lines(&path, "replace.txt", shunk, &[0, 2])
+        unstage_lines(&path, &sdiff.files[0], shunk, &[0, 2])
             .expect("unstage line 1 replacement from multi-line change block");
         assert_eq!(show_index(&path), "line1\nline2_mod\n");
 
@@ -1836,7 +1703,7 @@ mod tests {
         stage_file(&path, "replace.txt", None).expect("re-stage full file");
         let sdiff2 =
             crate::status::compute_status_item_diff(&path, &staged_item).expect("staged diff 2");
-        unstage_lines(&path, "replace.txt", &sdiff2.files[0].hunks[0], &[1, 3])
+        unstage_lines(&path, &sdiff2.files[0], &sdiff2.files[0].hunks[0], &[1, 3])
             .expect("unstage line 2 replacement from multi-line change block");
         assert_eq!(show_index(&path), "line1_mod\nline2\n");
     }
@@ -1902,7 +1769,7 @@ mod tests {
         assert_eq!(hunk.new_start, 1);
 
         // Unstage the modification hunk on new_name.txt while keeping the rename staged!
-        unstage_hunk(&path, "new_name.txt", hunk).expect("unstage hunk on renamed file");
+        unstage_hunk(&path, &diff.files[0], hunk).expect("unstage hunk on renamed file");
         let show_out = Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -1955,7 +1822,7 @@ mod tests {
         let script_diff =
             crate::status::compute_status_item_diff(&path, &script_item).expect("script diff");
         assert_eq!(script_diff.files[0].old_mode, Some(0o100_755));
-        discard_hunk(&path, "run.sh", &script_diff.files[0].hunks[0])
+        discard_hunk(&path, &script_diff.files[0], &script_diff.files[0].hunks[0])
             .expect("discard_hunk on deleted 100755 file");
         let restored_mode = fs::symlink_metadata(&script_path)
             .expect("restored script meta")
@@ -1976,7 +1843,7 @@ mod tests {
         let link_diff =
             crate::status::compute_status_item_diff(&path, &link_item).expect("link diff");
         assert_eq!(link_diff.files[0].old_mode, Some(0o120_000));
-        discard_hunk(&path, "link.txt", &link_diff.files[0].hunks[0])
+        discard_hunk(&path, &link_diff.files[0], &link_diff.files[0].hunks[0])
             .expect("discard_hunk on deleted 120000 symlink");
         assert!(
             fs::symlink_metadata(&link_path)
@@ -1990,12 +1857,16 @@ mod tests {
         let outside_dir = tempfile::tempdir().expect("outside tempdir");
         let escape_link = path.join("escape_dir");
         std::os::unix::fs::symlink(outside_dir.path(), &escape_link).expect("escape symlink");
+        let evil_file = FileDiff {
+            path: "escape_dir/evil.txt".to_string(),
+            ..Default::default()
+        };
         assert!(
-            stage_hunk(&path, "escape_dir/evil.txt", &script_diff.files[0].hunks[0]).is_err(),
+            stage_hunk(&path, &evil_file, &script_diff.files[0].hunks[0]).is_err(),
             "stage_hunk must reject intermediate symlink escaping worktree"
         );
         assert!(
-            discard_hunk(&path, "escape_dir/evil.txt", &script_diff.files[0].hunks[0]).is_err(),
+            discard_hunk(&path, &evil_file, &script_diff.files[0].hunks[0]).is_err(),
             "discard_hunk must reject intermediate symlink escaping worktree"
         );
     }

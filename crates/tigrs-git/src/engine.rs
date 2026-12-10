@@ -1061,63 +1061,38 @@ impl GitEngine {
         Ok(())
     }
 
-    /// Stages a single diff hunk into the index using raw path bytes.
-    pub fn stage_hunk_bytes(&self, raw_path: &[u8], hunk: &crate::diff::DiffHunk) -> Result<()> {
-        self.ensure_writable("stage_hunk")?;
-        crate::stage::stage_hunk_bytes(self.work_dir(), raw_path, hunk)?;
-        self.invalidator.bump_generation();
-        Ok(())
-    }
-
     /// Stages a single diff hunk into the index.
-    pub fn stage_hunk(&self, path: &str, hunk: &crate::diff::DiffHunk) -> Result<()> {
+    pub fn stage_hunk(
+        &self,
+        file: &crate::diff::FileDiff,
+        hunk: &crate::diff::DiffHunk,
+    ) -> Result<()> {
         self.ensure_writable("stage_hunk")?;
-        crate::stage::stage_hunk(self.work_dir(), path, hunk)?;
-        self.invalidator.bump_generation();
-        Ok(())
-    }
-
-    /// Unstages a single diff hunk from the index using raw path bytes.
-    pub fn unstage_hunk_bytes(&self, raw_path: &[u8], hunk: &crate::diff::DiffHunk) -> Result<()> {
-        self.ensure_writable("unstage_hunk")?;
-        crate::stage::unstage_hunk_bytes(self.work_dir(), raw_path, hunk)?;
+        crate::stage::stage_hunk(self.work_dir(), file, hunk)?;
         self.invalidator.bump_generation();
         Ok(())
     }
 
     /// Unstages a single diff hunk from the index.
-    pub fn unstage_hunk(&self, path: &str, hunk: &crate::diff::DiffHunk) -> Result<()> {
+    pub fn unstage_hunk(
+        &self,
+        file: &crate::diff::FileDiff,
+        hunk: &crate::diff::DiffHunk,
+    ) -> Result<()> {
         self.ensure_writable("unstage_hunk")?;
-        crate::stage::unstage_hunk(self.work_dir(), path, hunk)?;
-        self.invalidator.bump_generation();
-        Ok(())
-    }
-
-    /// Discards a single unstaged diff hunk in the working tree using raw path bytes.
-    pub fn discard_hunk_bytes(&self, raw_path: &[u8], hunk: &crate::diff::DiffHunk) -> Result<()> {
-        self.ensure_writable("discard_hunk")?;
-        crate::stage::discard_hunk_bytes(self.work_dir(), raw_path, hunk)?;
+        crate::stage::unstage_hunk(self.work_dir(), file, hunk)?;
         self.invalidator.bump_generation();
         Ok(())
     }
 
     /// Discards a single unstaged diff hunk in the working tree.
-    pub fn discard_hunk(&self, path: &str, hunk: &crate::diff::DiffHunk) -> Result<()> {
-        self.ensure_writable("discard_hunk")?;
-        crate::stage::discard_hunk(self.work_dir(), path, hunk)?;
-        self.invalidator.bump_generation();
-        Ok(())
-    }
-
-    /// Stages one or more lines within a hunk into the index using raw path bytes.
-    pub fn stage_lines_bytes(
+    pub fn discard_hunk(
         &self,
-        raw_path: &[u8],
+        file: &crate::diff::FileDiff,
         hunk: &crate::diff::DiffHunk,
-        line_indices: &[usize],
     ) -> Result<()> {
-        self.ensure_writable("stage_lines")?;
-        crate::stage::stage_lines_bytes(self.work_dir(), raw_path, hunk, line_indices)?;
+        self.ensure_writable("discard_hunk")?;
+        crate::stage::discard_hunk(self.work_dir(), file, hunk)?;
         self.invalidator.bump_generation();
         Ok(())
     }
@@ -1125,25 +1100,12 @@ impl GitEngine {
     /// Stages one or more lines within a hunk into the index.
     pub fn stage_lines(
         &self,
-        path: &str,
+        file: &crate::diff::FileDiff,
         hunk: &crate::diff::DiffHunk,
         line_indices: &[usize],
     ) -> Result<()> {
         self.ensure_writable("stage_lines")?;
-        crate::stage::stage_lines(self.work_dir(), path, hunk, line_indices)?;
-        self.invalidator.bump_generation();
-        Ok(())
-    }
-
-    /// Unstages one or more lines within a hunk from the index using raw path bytes.
-    pub fn unstage_lines_bytes(
-        &self,
-        raw_path: &[u8],
-        hunk: &crate::diff::DiffHunk,
-        line_indices: &[usize],
-    ) -> Result<()> {
-        self.ensure_writable("unstage_lines")?;
-        crate::stage::unstage_lines_bytes(self.work_dir(), raw_path, hunk, line_indices)?;
+        crate::stage::stage_lines(self.work_dir(), file, hunk, line_indices)?;
         self.invalidator.bump_generation();
         Ok(())
     }
@@ -1151,12 +1113,12 @@ impl GitEngine {
     /// Unstages one or more lines within a hunk from the index.
     pub fn unstage_lines(
         &self,
-        path: &str,
+        file: &crate::diff::FileDiff,
         hunk: &crate::diff::DiffHunk,
         line_indices: &[usize],
     ) -> Result<()> {
         self.ensure_writable("unstage_lines")?;
-        crate::stage::unstage_lines(self.work_dir(), path, hunk, line_indices)?;
+        crate::stage::unstage_lines(self.work_dir(), file, hunk, line_indices)?;
         self.invalidator.bump_generation();
         Ok(())
     }
@@ -1164,21 +1126,21 @@ impl GitEngine {
     /// Stages a single line within a hunk into the index.
     pub fn stage_line(
         &self,
-        path: &str,
+        file: &crate::diff::FileDiff,
         hunk: &crate::diff::DiffHunk,
         line_idx: usize,
     ) -> Result<()> {
-        self.stage_lines(path, hunk, &[line_idx])
+        self.stage_lines(file, hunk, &[line_idx])
     }
 
     /// Unstages a single line within a hunk from the index.
     pub fn unstage_line(
         &self,
-        path: &str,
+        file: &crate::diff::FileDiff,
         hunk: &crate::diff::DiffHunk,
         line_idx: usize,
     ) -> Result<()> {
-        self.unstage_lines(path, hunk, &[line_idx])
+        self.unstage_lines(file, hunk, &[line_idx])
     }
 
     /// Reads a directory tree at the specified subpath for a given commit.
@@ -2488,7 +2450,8 @@ mod tests {
             None,
         );
         let diff = engine.compute_status_item_diff(&item).unwrap();
-        let hunk = &diff.files[0].hunks[0];
+        let file = &diff.files[0];
+        let hunk = &file.hunks[0];
 
         engine.set_read_only(true);
         let cloned = engine.clone();
@@ -2529,43 +2492,31 @@ mod tests {
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
-            engine.stage_hunk("tracked.txt", hunk),
+            engine.stage_hunk(file, hunk),
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
-            engine.stage_hunk_bytes(b"tracked.txt", hunk),
+            engine.unstage_hunk(file, hunk),
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
-            engine.unstage_hunk("tracked.txt", hunk),
+            engine.discard_hunk(file, hunk),
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
-            engine.unstage_hunk_bytes(b"tracked.txt", hunk),
+            engine.stage_lines(file, hunk, &[1]),
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
-            engine.stage_lines("tracked.txt", hunk, &[1]),
+            engine.unstage_lines(file, hunk, &[1]),
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
-            engine.stage_lines_bytes(b"tracked.txt", hunk, &[1]),
+            engine.stage_line(file, hunk, 1),
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
-            engine.unstage_lines("tracked.txt", hunk, &[1]),
-            Err(TigError::ReadOnly(_))
-        ));
-        assert!(matches!(
-            engine.unstage_lines_bytes(b"tracked.txt", hunk, &[1]),
-            Err(TigError::ReadOnly(_))
-        ));
-        assert!(matches!(
-            engine.stage_line("tracked.txt", hunk, 1),
-            Err(TigError::ReadOnly(_))
-        ));
-        assert!(matches!(
-            engine.unstage_line("tracked.txt", hunk, 1),
+            engine.unstage_line(file, hunk, 1),
             Err(TigError::ReadOnly(_))
         ));
         assert!(matches!(
@@ -2663,7 +2614,7 @@ mod tests {
 
         let g1 = engine.generation();
         engine
-            .stage_line("work.txt", hunk1, add_idx)
+            .stage_line(&diff1.files[0], hunk1, add_idx)
             .expect("stage_line");
         assert!(engine.generation() > g1);
 
@@ -2677,7 +2628,7 @@ mod tests {
 
         let g2 = engine.generation();
         engine
-            .unstage_line("work.txt", staged_hunk1, staged_add_idx)
+            .unstage_line(&staged_diff1.files[0], staged_hunk1, staged_add_idx)
             .expect("unstage_line");
         assert!(engine.generation() > g2);
 
@@ -2685,22 +2636,22 @@ mod tests {
         let diff2 = engine.compute_status_item_diff(&unstaged_item).unwrap();
         let g3 = engine.generation();
         engine
-            .stage_hunk("work.txt", &diff2.files[0].hunks[0])
+            .stage_hunk(&diff2.files[0], &diff2.files[0].hunks[0])
             .expect("stage_hunk");
         assert!(engine.generation() > g3);
 
         let staged_diff2 = engine.compute_status_item_diff(&staged_item).unwrap();
         let g4 = engine.generation();
         engine
-            .unstage_hunk("work.txt", &staged_diff2.files[0].hunks[0])
+            .unstage_hunk(&staged_diff2.files[0], &staged_diff2.files[0].hunks[0])
             .expect("unstage_hunk");
         assert!(engine.generation() > g4);
 
-        // Also test stage_hunk_bytes, unstage_lines_bytes, unstage_hunk_bytes, discard_file_changes_os, discard_untracked_file_os
+        // Also test stage_hunk, unstage_lines, unstage_hunk with raw_path, plus discard_file_changes_os / discard_untracked_file_os
         let diff3 = engine.compute_status_item_diff(&unstaged_item).unwrap();
         engine
-            .stage_hunk_bytes(b"work.txt", &diff3.files[0].hunks[0])
-            .expect("stage_hunk_bytes");
+            .stage_hunk(&diff3.files[0], &diff3.files[0].hunks[0])
+            .expect("stage_hunk");
         let staged_diff3 = engine.compute_status_item_diff(&staged_item).unwrap();
         let sh3 = &staged_diff3.files[0].hunks[0];
         let first_add = sh3
@@ -2709,12 +2660,12 @@ mod tests {
             .position(|l| l.kind == crate::diff::DiffLineKind::Add)
             .unwrap();
         engine
-            .unstage_lines_bytes(b"work.txt", sh3, &[first_add])
-            .expect("unstage_lines_bytes");
+            .unstage_lines(&staged_diff3.files[0], sh3, &[first_add])
+            .expect("unstage_lines");
         let staged_diff4 = engine.compute_status_item_diff(&staged_item).unwrap();
         engine
-            .unstage_hunk_bytes(b"work.txt", &staged_diff4.files[0].hunks[0])
-            .expect("unstage_hunk_bytes");
+            .unstage_hunk(&staged_diff4.files[0], &staged_diff4.files[0].hunks[0])
+            .expect("unstage_hunk");
 
         engine
             .discard_file_changes_os(OsStr::new("work.txt"), None)

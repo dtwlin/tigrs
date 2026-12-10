@@ -405,11 +405,16 @@ fn test_git_metadata_boundary_and_symlink_escapes_rejected() {
         new_len: 1,
         lines: vec![],
         func_context: None,
+        raw_lines: Vec::new(),
     };
-    assert!(tigrs_git::stage::stage_hunk(repo_root, ".git/config", &dummy_hunk).is_err());
-    assert!(tigrs_git::stage::unstage_hunk(repo_root, ".git/config", &dummy_hunk).is_err());
-    assert!(tigrs_git::stage::stage_lines(repo_root, ".git/config", &dummy_hunk, &[0]).is_err());
-    assert!(tigrs_git::stage::unstage_lines(repo_root, ".git/config", &dummy_hunk, &[0]).is_err());
+    let evil_git_file = tigrs_git::FileDiff {
+        path: ".git/config".to_string(),
+        ..Default::default()
+    };
+    assert!(tigrs_git::stage::stage_hunk(repo_root, &evil_git_file, &dummy_hunk).is_err());
+    assert!(tigrs_git::stage::unstage_hunk(repo_root, &evil_git_file, &dummy_hunk).is_err());
+    assert!(tigrs_git::stage::stage_lines(repo_root, &evil_git_file, &dummy_hunk, &[0]).is_err());
+    assert!(tigrs_git::stage::unstage_lines(repo_root, &evil_git_file, &dummy_hunk, &[0]).is_err());
 
     // 4. Editor target resolution refuses symlinks to .git metadata
     let engine = GitEngine::open(Some(repo_root)).expect("open engine");

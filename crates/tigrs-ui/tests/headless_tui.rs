@@ -108,7 +108,9 @@ fn sample_commit_diff() -> CommitDiff {
                         no_newline_at_eof: false,
                     },
                 ],
+                ..Default::default()
             }],
+            ..Default::default()
         }],
         stats: DiffSummaryStats {
             files_changed: 1,
@@ -2099,6 +2101,7 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
                                 no_newline_at_eof: false,
                             },
                         ],
+                        ..Default::default()
                     },
                     DiffHunk {
                         old_start: 10,
@@ -2118,8 +2121,10 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
                                 no_newline_at_eof: false,
                             },
                         ],
+                        ..Default::default()
                     },
                 ],
+                ..Default::default()
             },
             FileDiff {
                 path: "file2.rs".to_string(),
@@ -2142,7 +2147,9 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
                         content: "new file content".to_string(),
                         no_newline_at_eof: false,
                     }],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         stats: DiffSummaryStats {
@@ -2555,6 +2562,7 @@ fn test_headless_edit_refusals() {
             additions: 0,
             deletions: 5,
             hunks: vec![],
+            ..Default::default()
         }],
         stats: tigrs_git::DiffSummaryStats::default(),
     };

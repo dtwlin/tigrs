@@ -864,14 +864,19 @@ fn sanitize_diff_line_preserving_cr(line: &str) -> String {
 fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
     let display_path =
         tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(raw_path)).into_owned();
+    let raw_path_opt =
+        (raw_path != display_path.as_bytes()).then(|| raw_path.to_vec().into_boxed_slice());
     let empty_diff = || FileDiff {
         path: display_path.clone(),
+        raw_path: raw_path_opt.clone(),
+        raw_old_path: None,
         status: FileChangeStatus::Added,
         old_id: None,
         new_id: None,
         old_mode: None,
         new_mode: Some(0o100_644),
         is_binary: false,
+        is_generated: false,
         additions: 0,
         deletions: 0,
         hunks: Vec::new(),
@@ -941,53 +946,55 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
             .take(MAX_STATUS_DIFF_LINES)
             .collect();
         let count_u32 = u32::try_from(raw_slices.len()).unwrap_or(u32::MAX);
-        let mut hunk_lines: Vec<HunkLine> = raw_slices
-            .into_iter()
-            .enumerate()
-            .map(|(line_idx, raw)| {
-                let text = String::from_utf8_lossy(raw);
-                let clean = sanitize_diff_line_preserving_cr(&text);
-                crate::patch::record_raw_hunk_line(0, 0, 1, count_u32, line_idx, &clean, raw);
-                HunkLine {
-                    kind: DiffLineKind::Add,
-                    content: clean,
-                    no_newline_at_eof: false,
-                }
-            })
-            .collect();
-        if lacks_nl && let Some(last) = hunk_lines.last_mut() {
-            last.no_newline_at_eof = true;
-        }
-        #[cfg(unix)]
-        let clean_raw_path = {
-            use std::os::unix::ffi::OsStrExt;
-            clean_path.as_os_str().as_bytes()
-        };
-        #[cfg(not(unix))]
-        let clean_raw_path_owned = clean_path.to_string_lossy().into_owned();
-        #[cfg(not(unix))]
-        let clean_raw_path = clean_raw_path_owned.as_bytes();
-        crate::patch::record_hunk_file_mode(clean_raw_path, 0, 0, 1, count_u32, None, Some(mode));
-
-        vec![DiffHunk {
+        let mut hunk = DiffHunk {
             old_start: 0,
             old_len: 0,
             new_start: 1,
             new_len: count_u32,
             func_context: None,
-            lines: hunk_lines,
-        }]
+            lines: Vec::with_capacity(raw_slices.len()),
+            raw_lines: Vec::new(),
+        };
+        for (line_idx, raw) in raw_slices.into_iter().enumerate() {
+            let text = String::from_utf8_lossy(raw);
+            let clean = sanitize_diff_line_preserving_cr(&text);
+            hunk.record_raw_line(line_idx, &clean, raw);
+            hunk.lines.push(HunkLine {
+                kind: DiffLineKind::Add,
+                content: clean,
+                no_newline_at_eof: false,
+            });
+        }
+        if lacks_nl && let Some(last) = hunk.lines.last_mut() {
+            last.no_newline_at_eof = true;
+        }
+        vec![hunk]
     };
+
+    #[cfg(unix)]
+    let clean_raw_path = {
+        use std::os::unix::ffi::OsStrExt;
+        clean_path.as_os_str().as_bytes()
+    };
+    #[cfg(not(unix))]
+    let clean_raw_path_owned = clean_path.to_string_lossy().into_owned();
+    #[cfg(not(unix))]
+    let clean_raw_path = clean_raw_path_owned.as_bytes();
+    let final_raw_path = (clean_raw_path != display_path.as_bytes())
+        .then(|| clean_raw_path.to_vec().into_boxed_slice());
 
     let additions = hunks.iter().map(|h| h.lines.len()).sum();
     FileDiff {
         path: display_path,
+        raw_path: final_raw_path,
+        raw_old_path: None,
         status: FileChangeStatus::Added,
         old_id: None,
         new_id: None,
         old_mode: None,
         new_mode: Some(mode),
         is_binary,
+        is_generated: false,
         additions,
         deletions: 0,
         hunks,
@@ -1135,6 +1142,7 @@ pub(crate) fn parse_unified_diff_bytes(
         tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(default_path_bytes))
             .into_owned();
     let mut current_raw_path = default_path_bytes.to_vec();
+    let mut current_raw_old_path: Option<Box<[u8]>> = None;
     let mut current_path = default_path;
     let mut current_status = default_status.clone();
     let mut current_old_id: Option<ObjectId> = None;
@@ -1146,35 +1154,6 @@ pub(crate) fn parse_unified_diff_bytes(
     let mut in_hunk = false;
     let mut has_file = false;
     let mut current_hunk: Option<DiffHunk> = None;
-
-    let record_modes_for_hunks = |raw_path: &[u8],
-                                  display_path: &str,
-                                  hunks: &[DiffHunk],
-                                  old_mode: Option<u32>,
-                                  new_mode: Option<u32>| {
-        for h in hunks {
-            crate::patch::record_hunk_file_mode(
-                raw_path,
-                h.old_start,
-                h.old_len,
-                h.new_start,
-                h.new_len,
-                old_mode,
-                new_mode,
-            );
-            if display_path.as_bytes() != raw_path {
-                crate::patch::record_hunk_file_mode(
-                    display_path.as_bytes(),
-                    h.old_start,
-                    h.old_len,
-                    h.new_start,
-                    h.new_len,
-                    old_mode,
-                    new_mode,
-                );
-            }
-        }
-    };
 
     // Split strictly on b'\n' so trailing b'\r' on CRLF hunk lines is preserved verbatim,
     // streaming up to MAX_STATUS_DIFF_LINES without allocating an unbounded Vec.
@@ -1208,28 +1187,27 @@ pub(crate) fn parse_unified_diff_bytes(
                     })
                     .sum();
 
-                record_modes_for_hunks(
-                    &current_raw_path,
-                    &current_path,
-                    &current_hunks,
-                    current_old_mode,
-                    current_new_mode,
-                );
+                let raw_path = (current_raw_path.as_slice() != current_path.as_bytes())
+                    .then(|| current_raw_path.clone().into_boxed_slice());
 
                 files.push(FileDiff {
                     path: current_path.clone(),
+                    raw_path,
+                    raw_old_path: current_raw_old_path.take(),
                     status: current_status.clone(),
                     old_id: current_old_id.take(),
                     new_id: current_new_id.take(),
                     old_mode: current_old_mode.take(),
                     new_mode: current_new_mode.take(),
                     is_binary,
+                    is_generated: false,
                     additions,
                     deletions,
                     hunks: std::mem::take(&mut current_hunks),
                 });
             }
             has_file = true;
+            current_raw_old_path = None;
             if let Some(pos) = rest.windows(3).rposition(|w| w == b" b/") {
                 current_raw_path = crate::patch::unquote_c_path_bytes(&rest[pos + 3..], false);
                 current_path = sanitize_header_path_bytes(&rest[pos + 3..]);
@@ -1278,7 +1256,10 @@ pub(crate) fn parse_unified_diff_bytes(
                 current_similarity = pct;
             }
         } else if !in_hunk && let Some(src) = header_bytes.strip_prefix(b"rename from ") {
+            let raw_src = crate::patch::unquote_c_path_bytes(src, false);
             let safe_src = sanitize_header_path_bytes(src);
+            current_raw_old_path =
+                (raw_src.as_slice() != safe_src.as_bytes()).then(|| raw_src.into_boxed_slice());
             current_status = FileChangeStatus::Renamed {
                 source_path: safe_src,
                 similarity_pct: current_similarity,
@@ -1295,7 +1276,10 @@ pub(crate) fn parse_unified_diff_bytes(
                 };
             }
         } else if !in_hunk && let Some(src) = header_bytes.strip_prefix(b"copy from ") {
+            let raw_src = crate::patch::unquote_c_path_bytes(src, false);
             let safe_src = sanitize_header_path_bytes(src);
+            current_raw_old_path =
+                (raw_src.as_slice() != safe_src.as_bytes()).then(|| raw_src.into_boxed_slice());
             current_status = FileChangeStatus::Copied {
                 source_path: safe_src,
                 similarity_pct: current_similarity,
@@ -1361,15 +1345,7 @@ pub(crate) fn parse_unified_diff_bytes(
                 let text = String::from_utf8_lossy(raw_rest);
                 let content = sanitize_diff_line_preserving_cr(&text);
                 let line_idx = hunk.lines.len();
-                crate::patch::record_raw_hunk_line(
-                    hunk.old_start,
-                    hunk.old_len,
-                    hunk.new_start,
-                    hunk.new_len,
-                    line_idx,
-                    &content,
-                    raw_rest,
-                );
+                hunk.record_raw_line(line_idx, &content, raw_rest);
                 hunk.lines.push(HunkLine {
                     kind: DiffLineKind::Add,
                     content,
@@ -1379,15 +1355,7 @@ pub(crate) fn parse_unified_diff_bytes(
                 let text = String::from_utf8_lossy(raw_rest);
                 let content = sanitize_diff_line_preserving_cr(&text);
                 let line_idx = hunk.lines.len();
-                crate::patch::record_raw_hunk_line(
-                    hunk.old_start,
-                    hunk.old_len,
-                    hunk.new_start,
-                    hunk.new_len,
-                    line_idx,
-                    &content,
-                    raw_rest,
-                );
+                hunk.record_raw_line(line_idx, &content, raw_rest);
                 hunk.lines.push(HunkLine {
                     kind: DiffLineKind::Remove,
                     content,
@@ -1397,15 +1365,7 @@ pub(crate) fn parse_unified_diff_bytes(
                 let text = String::from_utf8_lossy(raw_rest);
                 let content = sanitize_diff_line_preserving_cr(&text);
                 let line_idx = hunk.lines.len();
-                crate::patch::record_raw_hunk_line(
-                    hunk.old_start,
-                    hunk.old_len,
-                    hunk.new_start,
-                    hunk.new_len,
-                    line_idx,
-                    &content,
-                    raw_rest,
-                );
+                hunk.record_raw_line(line_idx, &content, raw_rest);
                 hunk.lines.push(HunkLine {
                     kind: DiffLineKind::Context,
                     content,
@@ -1415,15 +1375,7 @@ pub(crate) fn parse_unified_diff_bytes(
                 let text = String::from_utf8_lossy(raw_line);
                 let content = sanitize_diff_line_preserving_cr(&text);
                 let line_idx = hunk.lines.len();
-                crate::patch::record_raw_hunk_line(
-                    hunk.old_start,
-                    hunk.old_len,
-                    hunk.new_start,
-                    hunk.new_len,
-                    line_idx,
-                    &content,
-                    raw_line,
-                );
+                hunk.record_raw_line(line_idx, &content, raw_line);
                 hunk.lines.push(HunkLine {
                     kind: DiffLineKind::Context,
                     content,
@@ -1460,22 +1412,20 @@ pub(crate) fn parse_unified_diff_bytes(
             })
             .sum();
 
-        record_modes_for_hunks(
-            &current_raw_path,
-            &current_path,
-            &current_hunks,
-            current_old_mode,
-            current_new_mode,
-        );
+        let raw_path = (current_raw_path.as_slice() != current_path.as_bytes())
+            .then(|| current_raw_path.into_boxed_slice());
 
         files.push(FileDiff {
             path: current_path,
+            raw_path,
+            raw_old_path: current_raw_old_path,
             status: current_status,
             old_id: current_old_id,
             new_id: current_new_id,
             old_mode: current_old_mode,
             new_mode: current_new_mode,
             is_binary,
+            is_generated: false,
             additions,
             deletions,
             hunks: current_hunks,
@@ -1526,6 +1476,7 @@ fn parse_hunk_header(line: &str) -> Option<DiffHunk> {
         new_len,
         func_context,
         lines: Vec::new(),
+        raw_lines: Vec::new(),
     })
 }
 
@@ -2082,7 +2033,7 @@ index 1111111..2222222 100644
         let files = parse_unified_diff(ins_diff, "lines.txt", &FileChangeStatus::Modified);
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].hunks.len(), 1);
-        let ins_patch = crate::stage::synthesize_hunk_patch("lines.txt", &files[0].hunks[0]);
+        let ins_patch = crate::stage::synthesize_hunk_patch(&files[0], &files[0].hunks[0]);
         assert!(
             ins_patch.contains("@@ -5,0 +6 @@"),
             "parsed empty-range insertion hunk must not double-decrement `-5,0` to `-4,0`, got:\n{ins_patch}"
@@ -2097,7 +2048,7 @@ index 2222222..1111111 100644
 -deleted_line_6
 ";
         let del_files = parse_unified_diff(del_diff, "lines.txt", &FileChangeStatus::Modified);
-        let del_patch = crate::stage::synthesize_hunk_patch("lines.txt", &del_files[0].hunks[0]);
+        let del_patch = crate::stage::synthesize_hunk_patch(&del_files[0], &del_files[0].hunks[0]);
         assert!(
             del_patch.contains("@@ -6 +5,0 @@"),
             "parsed empty-range deletion hunk must not double-decrement `+5,0` to `+4,0`, got:\n{del_patch}"
@@ -2114,7 +2065,7 @@ new file mode 100644
 +two
 ";
         let add_files = parse_unified_diff(add_diff, "new.txt", &FileChangeStatus::Added);
-        let add_patch = crate::stage::synthesize_hunk_patch("new.txt", &add_files[0].hunks[0]);
+        let add_patch = crate::stage::synthesize_hunk_patch(&add_files[0], &add_files[0].hunks[0]);
         assert!(
             add_patch.contains("@@ -0,0 +1,2 @@") && add_patch.contains("--- /dev/null"),
             "new file hunk must preserve -0,0 and /dev/null, got:\n{add_patch}"

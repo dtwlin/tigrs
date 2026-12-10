@@ -102,15 +102,13 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
         Some(ViewKind::Diff) => {
             let action = app.views.diff_view.as_ref().and_then(|diff| {
                 let status_item = diff.status_item()?.clone();
-                let (_file, hunk) = diff.selected_hunk()?;
-                Some((status_item, hunk.clone()))
+                let (file, hunk) = diff.selected_hunk()?;
+                Some((status_item, file.clone(), hunk.clone()))
             });
-            if let Some((mut status_item, hunk)) = action {
+            if let Some((mut status_item, file, hunk)) = action {
                 let outcome = app.engine.as_ref().map(|engine| {
                     let res = match status_item.section {
-                        StatusSection::Staged => {
-                            engine.unstage_hunk_bytes(status_item.raw_path_bytes(), &hunk)
-                        }
+                        StatusSection::Staged => engine.unstage_hunk(&file, &hunk),
                         StatusSection::Untracked => {
                             let r = engine
                                 .stage_file_os(status_item.os_path(), status_item.os_old_path());
@@ -121,7 +119,7 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
                             r
                         }
                         StatusSection::Unstaged | StatusSection::Unmerged => {
-                            engine.stage_hunk_bytes(status_item.raw_path_bytes(), &hunk)
+                            engine.stage_hunk(&file, &hunk)
                         }
                     };
                     res.map(|()| engine.compute_status_item_diff(&status_item))
@@ -149,17 +147,16 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
 pub fn handle_stage_update_line(app: &mut AppState, visible_height: usize) -> Flow {
     let action = app.views.diff_view.as_ref().and_then(|diff| {
         let status_item = diff.status_item()?.clone();
-        let (_file, hunk, line_indices) = diff.selected_lines()?;
-        Some((status_item, hunk.clone(), line_indices))
+        let (file, hunk, line_indices) = diff.selected_lines()?;
+        Some((status_item, file.clone(), hunk.clone(), line_indices))
     });
-    if let Some((mut status_item, hunk, line_indices)) = action {
+    if let Some((mut status_item, file, hunk, line_indices)) = action {
         let outcome = app.engine.as_ref().map(|engine| {
             let is_staged = status_item.section == StatusSection::Staged;
-            let raw_path = status_item.raw_path_bytes();
             let res = if is_staged {
-                engine.unstage_lines_bytes(raw_path, &hunk, &line_indices)
+                engine.unstage_lines(&file, &hunk, &line_indices)
             } else {
-                let r = engine.stage_lines_bytes(raw_path, &hunk, &line_indices);
+                let r = engine.stage_lines(&file, &hunk, &line_indices);
                 if r.is_ok() && status_item.section == StatusSection::Untracked {
                     status_item.section = StatusSection::Unstaged;
                     status_item.status_code = 'M';
@@ -220,21 +217,21 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
                     Some("Cannot revert in commit diff (open from Status view)".to_string());
                 return Flow::Continue;
             };
-            let selected_hunk = diff.selected_hunk().map(|(_, h)| h.clone());
+            let selected = diff.selected_hunk().map(|(f, h)| (f.clone(), h.clone()));
             let Some(ref engine) = app.engine else {
                 return Flow::Continue;
             };
             let res = match status_item.section {
                 StatusSection::Unstaged | StatusSection::Unmerged => {
-                    if let Some(ref hunk) = selected_hunk {
-                        engine.discard_hunk_bytes(status_item.raw_path_bytes(), hunk)
+                    if let Some((ref file, ref hunk)) = selected {
+                        engine.discard_hunk(file, hunk)
                     } else {
                         app.status_message = Some("No diff hunk selected".to_string());
                         return Flow::Continue;
                     }
                 }
                 StatusSection::Untracked => {
-                    if selected_hunk.is_some() {
+                    if selected.is_some() {
                         engine.discard_untracked_file_os(status_item.os_path())
                     } else {
                         app.status_message = Some("No diff hunk selected".to_string());

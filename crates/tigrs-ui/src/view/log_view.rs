@@ -1000,6 +1000,7 @@ mod tests {
                     additions: 25,
                     deletions: 5,
                     hunks: Vec::new(),
+                    ..Default::default()
                 },
                 FileDiff {
                     path: "images/logo.png".to_string(),
@@ -1012,6 +1013,7 @@ mod tests {
                     additions: 0,
                     deletions: 0,
                     hunks: Vec::new(),
+                    ..Default::default()
                 },
             ],
             stats: DiffSummaryStats {

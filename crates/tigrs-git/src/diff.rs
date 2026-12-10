@@ -69,8 +69,11 @@ pub struct HunkLine {
     pub no_newline_at_eof: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<HunkLine>() == 32);
+
 /// A unified diff hunk.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DiffHunk {
     /// 1-based start line in the old file.
     pub old_start: u32,
@@ -84,6 +87,36 @@ pub struct DiffHunk {
     pub func_context: Option<String>,
     /// Lines comprising the hunk.
     pub lines: Vec<HunkLine>,
+    /// Sparse original raw bytes for lines whose sanitized display `content` differs
+    /// from the exact on-disk bytes (e.g., form-feed `0x0c` or non-UTF-8 bytes), stored
+    /// in ascending `line_idx` order so clean lines pay zero per-line memory overhead.
+    pub raw_lines: Vec<(usize, Box<[u8]>)>,
+}
+
+impl DiffHunk {
+    /// Records the exact raw byte payload for `line_idx` only when it differs from `sanitized`.
+    pub(crate) fn record_raw_line(&mut self, line_idx: usize, sanitized: &str, raw: &[u8]) {
+        if sanitized.as_bytes() != raw {
+            self.raw_lines
+                .push((line_idx, raw.to_vec().into_boxed_slice()));
+        }
+    }
+
+    /// Returns the original raw bytes for `line_idx` if recorded, or falls back to
+    /// `self.lines[line_idx].content.as_bytes()`.
+    #[must_use]
+    pub fn raw_line_bytes(&self, line_idx: usize) -> &[u8] {
+        if let Ok(pos) = self
+            .raw_lines
+            .binary_search_by_key(&line_idx, |(idx, _)| *idx)
+        {
+            &self.raw_lines[pos].1
+        } else {
+            self.lines
+                .get(line_idx)
+                .map_or(&[], |l| l.content.as_bytes())
+        }
+    }
 }
 
 /// Diff for a single file in a commit.
@@ -91,6 +124,10 @@ pub struct DiffHunk {
 pub struct FileDiff {
     /// Relative path of the file in the repository.
     pub path: String,
+    /// Original unsanitized raw path bytes when they differ from `path.as_bytes()`.
+    pub raw_path: Option<Box<[u8]>>,
+    /// Original unsanitized raw source path bytes for renames/copies when different from `source_path`.
+    pub raw_old_path: Option<Box<[u8]>>,
     /// Kind of change (addition, deletion, modification, rename).
     pub status: FileChangeStatus,
     /// Old object ID, if available.
@@ -103,12 +140,42 @@ pub struct FileDiff {
     pub new_mode: Option<u32>,
     /// True if either side is detected as binary.
     pub is_binary: bool,
+    /// True when `.gitattributes` marks this path `linguist-generated`.
+    pub is_generated: bool,
     /// Number of added lines.
     pub additions: usize,
     /// Number of deleted lines.
     pub deletions: usize,
     /// Diff hunks for text files.
     pub hunks: Vec<DiffHunk>,
+}
+
+impl Default for FileDiff {
+    fn default() -> Self {
+        Self {
+            path: String::new(),
+            raw_path: None,
+            raw_old_path: None,
+            status: FileChangeStatus::Modified,
+            old_id: None,
+            new_id: None,
+            old_mode: None,
+            new_mode: None,
+            is_binary: false,
+            is_generated: false,
+            additions: 0,
+            deletions: 0,
+            hunks: Vec::new(),
+        }
+    }
+}
+
+impl FileDiff {
+    /// Returns the exact raw repository-relative path bytes for patch synthesis and staging.
+    #[must_use]
+    pub fn raw_path_bytes(&self) -> &[u8] {
+        self.raw_path.as_deref().unwrap_or(self.path.as_bytes())
+    }
 }
 
 /// Aggregated diff statistics for a commit.
@@ -292,6 +359,7 @@ fn submodule_single_side_hunk(oid: ObjectId, is_add: bool) -> DiffHunk {
             content: format!("Subproject commit {oid}"),
             no_newline_at_eof: false,
         }],
+        raw_lines: Vec::new(),
     }
 }
 
@@ -309,17 +377,24 @@ fn whole_file_hunk(buf: &[u8], is_add: bool) -> (Vec<DiffHunk>, usize) {
     let count = lines.len();
     let last = count - 1;
 
+    let mut raw_lines = Vec::new();
     let hunk_lines: Vec<HunkLine> = lines
         .iter()
         .enumerate()
-        .map(|(i, line)| HunkLine {
-            kind: if is_add {
-                DiffLineKind::Add
-            } else {
-                DiffLineKind::Remove
-            },
-            content: String::from_utf8_lossy(line).to_string(),
-            no_newline_at_eof: i == last && no_newline,
+        .map(|(i, line)| {
+            let content = String::from_utf8_lossy(line).to_string();
+            if content.as_bytes() != *line {
+                raw_lines.push((i, line.to_vec().into_boxed_slice()));
+            }
+            HunkLine {
+                kind: if is_add {
+                    DiffLineKind::Add
+                } else {
+                    DiffLineKind::Remove
+                },
+                content,
+                no_newline_at_eof: i == last && no_newline,
+            }
         })
         .collect();
 
@@ -332,6 +407,7 @@ fn whole_file_hunk(buf: &[u8], is_add: bool) -> (Vec<DiffHunk>, usize) {
             new_len: len,
             func_context: None,
             lines: hunk_lines,
+            raw_lines,
         }
     } else {
         DiffHunk {
@@ -341,6 +417,7 @@ fn whole_file_hunk(buf: &[u8], is_add: bool) -> (Vec<DiffHunk>, usize) {
             new_len: 0,
             func_context: None,
             lines: hunk_lines,
+            raw_lines,
         }
     };
     (vec![hunk], count)
@@ -371,6 +448,15 @@ struct HunkCollector<'a> {
     cancel: &'a tigrs_core::cancel::CancellationToken,
 }
 
+/// Reads the original raw bytes for a 1-based line number from a split source blob.
+///
+/// `gix`'s tokenizer strips a trailing `\r` along with `\n`, whereas Git treats
+/// a lone `\r` as ordinary line content and echoes it into patches.
+fn source_raw<'b>(lines: &[&'b [u8]], line_no: u32) -> Option<&'b [u8]> {
+    let idx = usize::try_from(line_no).ok()?.checked_sub(1)?;
+    lines.get(idx).copied()
+}
+
 impl ConsumeHunk for HunkCollector<'_> {
     type Out = (Vec<DiffHunk>, usize, usize);
 
@@ -386,6 +472,7 @@ impl ConsumeHunk for HunkCollector<'_> {
             ));
         }
         let mut hunk_lines = Vec::with_capacity(lines.len());
+        let mut raw_lines = Vec::new();
 
         // Track absolute line numbers for two reasons: to locate the final line
         // of each side (the only place Git prints the no-newline marker), and to
@@ -400,53 +487,47 @@ impl ConsumeHunk for HunkCollector<'_> {
                 GixDiffLineKind::Remove => DiffLineKind::Remove,
             };
 
-            // `gix`'s tokenizer strips a trailing `\r` along with the `\n`, but
-            // Git treats a lone `\r` as ordinary line content and echoes it into
-            // the patch. Reading the line back from the source blob preserves it.
-            let source_line = |lines: &[&[u8]], line_no: u32| -> Option<String> {
-                let idx = usize::try_from(line_no).ok()?.checked_sub(1)?;
-                lines
-                    .get(idx)
-                    .map(|l| String::from_utf8_lossy(l).into_owned())
-            };
-
-            let (content, no_newline_at_eof) = match hunk_kind {
+            let (raw_opt, no_newline_at_eof) = match hunk_kind {
                 DiffLineKind::Add => {
                     let is_last = new_line == self.new_total_lines;
-                    let content = source_line(&self.new_lines, new_line);
+                    let raw = source_raw(&self.new_lines, new_line);
                     new_line = new_line.saturating_add(1);
                     self.additions += 1;
-                    (content, is_last && self.new_no_newline)
+                    (raw, is_last && self.new_no_newline)
                 }
                 DiffLineKind::Remove => {
                     let is_last = old_line == self.old_total_lines;
-                    let content = source_line(&self.old_lines, old_line);
+                    let raw = source_raw(&self.old_lines, old_line);
                     old_line = old_line.saturating_add(1);
                     self.deletions += 1;
-                    (content, is_last && self.old_no_newline)
+                    (raw, is_last && self.old_no_newline)
                 }
                 DiffLineKind::Context => {
                     // A context line is the last line of both sides at once; the
                     // marker is emitted when either side lacks the newline.
                     let is_last_old = old_line == self.old_total_lines;
                     let is_last_new = new_line == self.new_total_lines;
-                    let content = source_line(&self.old_lines, old_line);
+                    let raw = source_raw(&self.old_lines, old_line);
                     old_line = old_line.saturating_add(1);
                     new_line = new_line.saturating_add(1);
                     (
-                        content,
+                        raw,
                         (is_last_old && self.old_no_newline)
                             || (is_last_new && self.new_no_newline),
                     )
                 }
             };
 
+            let raw_bytes =
+                raw_opt.unwrap_or_else(|| token_bytes.strip_suffix(b"\n").unwrap_or(token_bytes));
+            let content = String::from_utf8_lossy(raw_bytes).into_owned();
+            if content.as_bytes() != raw_bytes {
+                raw_lines.push((hunk_lines.len(), raw_bytes.to_vec().into_boxed_slice()));
+            }
+
             hunk_lines.push(HunkLine {
                 kind: hunk_kind,
-                content: content.unwrap_or_else(|| {
-                    let stripped = token_bytes.strip_suffix(b"\n").unwrap_or(token_bytes);
-                    String::from_utf8_lossy(stripped).into_owned()
-                }),
+                content,
                 no_newline_at_eof,
             });
         }
@@ -466,6 +547,7 @@ impl ConsumeHunk for HunkCollector<'_> {
             new_len: header.after_hunk_len,
             func_context,
             lines: hunk_lines,
+            raw_lines,
         });
         Ok(())
     }
@@ -662,10 +744,14 @@ pub fn compute_commit_diff_cancellable(
             return Ok(std::ops::ControlFlow::Continue(()));
         }
 
+        let loc_bytes: &[u8] = change.location().as_ref();
         let path = strip_control_chars(&change.location().to_str_lossy()).into_owned();
-        let (status, old_id, new_id, old_mode, new_mode) = match change {
+        let raw_path =
+            (loc_bytes != path.as_bytes()).then(|| loc_bytes.to_vec().into_boxed_slice());
+        let (status, raw_old_path, old_id, new_id, old_mode, new_mode) = match change {
             gix::object::tree::diff::Change::Addition { entry_mode, id, .. } => (
                 FileChangeStatus::Added,
+                None,
                 None,
                 Some(id.detach()),
                 None,
@@ -673,6 +759,7 @@ pub fn compute_commit_diff_cancellable(
             ),
             gix::object::tree::diff::Change::Deletion { entry_mode, id, .. } => (
                 FileChangeStatus::Deleted,
+                None,
                 Some(id.detach()),
                 None,
                 Some(u32::from(entry_mode.value())),
@@ -694,6 +781,7 @@ pub fn compute_commit_diff_cancellable(
                 };
                 (
                     st,
+                    None,
                     Some(previous_id.detach()),
                     Some(id.detach()),
                     Some(u32::from(previous_entry_mode.value())),
@@ -711,8 +799,11 @@ pub fn compute_commit_diff_cancellable(
                 ..
             } => {
                 let pct = similarity.map_or(100, |s| u32::from(s.percentage()));
+                let src_bytes: &[u8] = source_location.as_ref();
                 let clean_source_path =
                     strip_control_chars(&source_location.to_str_lossy()).into_owned();
+                let raw_src = (src_bytes != clean_source_path.as_bytes())
+                    .then(|| src_bytes.to_vec().into_boxed_slice());
                 let st = if copy {
                     FileChangeStatus::Copied {
                         source_path: clean_source_path,
@@ -726,6 +817,7 @@ pub fn compute_commit_diff_cancellable(
                 };
                 (
                     st,
+                    raw_src,
                     Some(source_id.detach()),
                     Some(id.detach()),
                     Some(u32::from(source_entry_mode.value())),
@@ -734,6 +826,7 @@ pub fn compute_commit_diff_cancellable(
             }
         };
 
+        let is_generated = drivers.is_linguist_generated(&path);
         let mut hunks = Vec::new();
         let mut additions = 0;
         let mut deletions = 0;
@@ -750,9 +843,6 @@ pub fn compute_commit_diff_cancellable(
         let new_is_sub = new_mode == Some(0o160_000);
 
         if is_type_change && (old_is_sub || new_is_sub) {
-            let is_gen = drivers.is_linguist_generated(&path);
-            crate::userdiff::mark_path_linguist_generated(&path, is_gen);
-
             let (del_is_binary, del_hunks, del_count) = if old_is_sub {
                 if let Some(oid) = old_id {
                     (false, vec![submodule_single_side_hunk(oid, false)], 1)
@@ -776,49 +866,32 @@ pub fn compute_commit_diff_cancellable(
             total_deletions += del_count;
             total_insertions += add_count;
 
-            for h in &del_hunks {
-                crate::patch::record_hunk_file_mode(
-                    path.as_bytes(),
-                    h.old_start,
-                    h.old_len,
-                    h.new_start,
-                    h.new_len,
-                    old_mode,
-                    None,
-                );
-            }
-            for h in &add_hunks {
-                crate::patch::record_hunk_file_mode(
-                    path.as_bytes(),
-                    h.old_start,
-                    h.old_len,
-                    h.new_start,
-                    h.new_len,
-                    None,
-                    new_mode,
-                );
-            }
-
             files.push(FileDiff {
                 path: path.clone(),
+                raw_path: raw_path.clone(),
+                raw_old_path: None,
                 status: FileChangeStatus::Deleted,
                 old_id,
                 new_id: None,
                 old_mode,
                 new_mode: None,
                 is_binary: del_is_binary,
+                is_generated,
                 additions: 0,
                 deletions: del_count,
                 hunks: del_hunks,
             });
             files.push(FileDiff {
                 path,
+                raw_path,
+                raw_old_path: None,
                 status: FileChangeStatus::Added,
                 old_id: None,
                 new_id,
                 old_mode: None,
                 new_mode,
                 is_binary: add_is_binary,
+                is_generated,
                 additions: add_count,
                 deletions: 0,
                 hunks: add_hunks,
@@ -853,6 +926,7 @@ pub fn compute_commit_diff_cancellable(
                 new_len: u32::from(new_is_sub),
                 func_context: None,
                 lines: sub_lines,
+                raw_lines: Vec::new(),
             });
         } else if old_id.is_some() && old_id == new_id && !is_type_change {
             // Pure mode change (e.g. chmod +x) or 100% rename/copy: blob contents are identical,
@@ -888,9 +962,6 @@ pub fn compute_commit_diff_cancellable(
                             {
                                 type_change_buffers = Some((old_buf.to_vec(), new_buf.to_vec()));
                             }
-
-                            let is_gen = drivers.is_linguist_generated(&path);
-                            crate::userdiff::mark_path_linguist_generated(&path, is_gen);
 
                             if old_buf.is_empty() {
                                 let (h, a) = whole_file_hunk(new_buf, true);
@@ -985,49 +1056,32 @@ pub fn compute_commit_diff_cancellable(
             total_insertions = total_insertions - additions + add_count;
             total_deletions = total_deletions - deletions + del_count;
 
-            for h in &del_hunks {
-                crate::patch::record_hunk_file_mode(
-                    path.as_bytes(),
-                    h.old_start,
-                    h.old_len,
-                    h.new_start,
-                    h.new_len,
-                    old_mode,
-                    None,
-                );
-            }
-            for h in &add_hunks {
-                crate::patch::record_hunk_file_mode(
-                    path.as_bytes(),
-                    h.old_start,
-                    h.old_len,
-                    h.new_start,
-                    h.new_len,
-                    None,
-                    new_mode,
-                );
-            }
-
             files.push(FileDiff {
                 path: path.clone(),
+                raw_path: raw_path.clone(),
+                raw_old_path: None,
                 status: FileChangeStatus::Deleted,
                 old_id,
                 new_id: None,
                 old_mode,
                 new_mode: None,
                 is_binary,
+                is_generated,
                 additions: 0,
                 deletions: del_count,
                 hunks: del_hunks,
             });
             files.push(FileDiff {
                 path,
+                raw_path,
+                raw_old_path: None,
                 status: FileChangeStatus::Added,
                 old_id: None,
                 new_id,
                 old_mode: None,
                 new_mode,
                 is_binary,
+                is_generated,
                 additions: add_count,
                 deletions: 0,
                 hunks: add_hunks,
@@ -1037,26 +1091,17 @@ pub fn compute_commit_diff_cancellable(
             return Ok(std::ops::ControlFlow::Continue(()));
         }
 
-        for h in &hunks {
-            crate::patch::record_hunk_file_mode(
-                path.as_bytes(),
-                h.old_start,
-                h.old_len,
-                h.new_start,
-                h.new_len,
-                old_mode,
-                new_mode,
-            );
-        }
-
         files.push(FileDiff {
             path,
+            raw_path,
+            raw_old_path,
             status,
             old_id,
             new_id,
             old_mode,
             new_mode,
             is_binary,
+            is_generated,
             additions,
             deletions,
             hunks,

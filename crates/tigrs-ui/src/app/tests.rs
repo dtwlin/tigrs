@@ -105,7 +105,9 @@ fn test_diff() -> CommitDiff {
                         no_newline_at_eof: false,
                     },
                 ],
+                ..Default::default()
             }],
+            ..Default::default()
         }],
         stats: DiffSummaryStats {
             files_changed: 1,
@@ -2900,7 +2902,9 @@ fn test_changes_diff_cache_and_cumulative_highlight_budget() {
                 new_len: 300,
                 func_context: None,
                 lines,
+                ..Default::default()
             }],
+            ..Default::default()
         });
     }
 
@@ -5818,7 +5822,9 @@ fn test_create_diff_view_honors_diff_collapse_generated_false() {
                         content: "gen.pb.rs linguist-generated=true".to_string(),
                         no_newline_at_eof: false,
                     }],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             tigrs_git::FileDiff {
                 path: "gen.pb.rs".to_string(),
@@ -5841,7 +5847,9 @@ fn test_create_diff_view_honors_diff_collapse_generated_false() {
                         content: "pub const GENERATED: u32 = 1;".to_string(),
                         no_newline_at_eof: false,
                     }],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         stats: tigrs_git::DiffSummaryStats {
@@ -6022,7 +6030,9 @@ fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and
                         content: "gen.pb.rs linguist-generated=true".to_string(),
                         no_newline_at_eof: false,
                     }],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
             tigrs_git::FileDiff {
                 path: "gen.pb.rs".to_string(),
@@ -6045,7 +6055,9 @@ fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and
                         content: "pub const GEN: u32 = 1;".to_string(),
                         no_newline_at_eof: false,
                     }],
+                    ..Default::default()
                 }],
+                ..Default::default()
             },
         ],
         stats: tigrs_git::DiffSummaryStats {

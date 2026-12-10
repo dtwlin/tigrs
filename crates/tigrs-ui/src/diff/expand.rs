@@ -405,7 +405,9 @@ mod tests {
                         no_newline_at_eof: false,
                     },
                 ],
+                raw_lines: Vec::new(),
             }],
+            ..Default::default()
         }
     }
 

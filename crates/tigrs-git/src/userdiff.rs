@@ -14,35 +14,6 @@
 
 use crate::userdiff_table::BUILTIN_DRIVERS;
 use regex::bytes::{Regex, RegexBuilder};
-use std::collections::HashSet;
-use std::sync::{LazyLock, Mutex};
-
-const MAX_GENERATED_PATH_ENTRIES: usize = 4096;
-
-static GENERATED_PATHS: LazyLock<Mutex<HashSet<String>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
-
-/// Records whether `rela_path` was marked `linguist-generated` by `.gitattributes`.
-pub fn mark_path_linguist_generated(rela_path: &str, generated: bool) {
-    if let Ok(mut guard) = GENERATED_PATHS.lock() {
-        if generated {
-            if guard.len() >= MAX_GENERATED_PATH_ENTRIES && !guard.contains(rela_path) {
-                guard.clear();
-            }
-            guard.insert(rela_path.to_string());
-        } else {
-            guard.remove(rela_path);
-        }
-    }
-}
-
-/// Returns `true` if `rela_path` was marked `linguist-generated` by `.gitattributes`.
-#[must_use]
-pub fn is_path_marked_linguist_generated(rela_path: &str) -> bool {
-    GENERATED_PATHS
-        .lock()
-        .is_ok_and(|guard| guard.contains(rela_path))
-}
 
 /// Maximum bytes of function context Git copies into a hunk header.
 ///
@@ -297,10 +268,8 @@ impl<'repo> DriverResolver<'repo> {
         }
     }
 
-    /// Returns the matcher for `rela_path` and records its `linguist-generated` `.gitattributes` state.
+    /// Returns the matcher for `rela_path` based on `.gitattributes`.
     pub fn matcher_for(&mut self, rela_path: &str) -> std::rc::Rc<FuncMatcher> {
-        let is_gen = self.is_linguist_generated(rela_path);
-        mark_path_linguist_generated(rela_path, is_gen);
         let Some(name) = self.driver_name(rela_path) else {
             return self.default.clone();
         };

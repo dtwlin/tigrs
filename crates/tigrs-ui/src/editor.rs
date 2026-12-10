@@ -346,6 +346,7 @@ mod tests {
                     no_newline_at_eof: false,
                 },
             ],
+            raw_lines: Vec::new(),
         };
 
         // idx = 0: first line (context 1) -> new_start (20)
@@ -540,6 +541,7 @@ mod tests {
                 additions: 0,
                 deletions: 10,
                 hunks: vec![],
+                ..Default::default()
             }],
             stats: DiffSummaryStats::default(),
         };
