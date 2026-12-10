@@ -518,7 +518,13 @@ impl AppState {
                 .borrow_mut()
                 .get(commit_id, &render_key)
         {
-            return DiffView::from_arc_and_document(diff_arc, cached_doc, None, is_ext);
+            return DiffView::from_arc_and_document(
+                diff_arc,
+                cached_doc,
+                None,
+                is_ext,
+                &self.options,
+            );
         }
 
         let (doc, is_ext) = self.with_blob_provider(|provider| {
@@ -535,7 +541,7 @@ impl AppState {
             );
         }
 
-        DiffView::from_arc_and_document(diff_arc, doc_arc, None, is_ext)
+        DiffView::from_arc_and_document(diff_arc, doc_arc, None, is_ext, &self.options)
     }
 
     /// Creates a new status `DiffView` using current options and repository blob provider.
@@ -548,7 +554,7 @@ impl AppState {
         let (doc, is_ext) = self.with_status_blob_provider(Some(&item), |provider| {
             DiffView::build_documents(&diff_arc, &self.options, &self.caps, provider)
         });
-        DiffView::from_arc_and_document(diff_arc, Arc::new(doc), Some(item), is_ext)
+        DiffView::from_arc_and_document(diff_arc, Arc::new(doc), Some(item), is_ext, &self.options)
     }
 
     /// Rebuilds the structured diff document in the current diff view (if any)
@@ -582,6 +588,7 @@ impl AppState {
                     .borrow_mut()
                     .get(commit_id, &render_key)
             {
+                diff_view.sync_default_folds(&self.options);
                 diff_view.refresh_with_document(cached_doc, is_ext);
                 self.views.diff_view = Some(diff_view);
                 return;
@@ -601,6 +608,7 @@ impl AppState {
                     is_ext,
                 );
             }
+            diff_view.sync_default_folds(&self.options);
             diff_view.refresh_with_document(doc_arc, is_ext);
             self.views.diff_view = Some(diff_view);
         }

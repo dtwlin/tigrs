@@ -5780,3 +5780,82 @@ fn test_external_shell_uses_bin_sh_and_worktree_fallback_provider_resolves_null_
     assert_eq!(&*lines[0], "worktree line 1");
     assert_eq!(&*lines[1], "worktree line 2");
 }
+
+#[test]
+fn test_create_diff_view_honors_diff_collapse_generated_false() {
+    let sha1 = ObjectId::from_bytes_or_panic(&[0x42; 20]);
+    let diff = tigrs_git::CommitDiff {
+        is_shallow: false,
+        commit_id: sha1,
+        parent_ids: vec![],
+        author_name: Arc::from("Alice Developer"),
+        author_email: Arc::from("alice@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Alice Developer"),
+        committer_email: Arc::from("alice@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("Update generated file"),
+        body: None,
+        files: vec![
+            tigrs_git::FileDiff {
+                path: ".gitattributes".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                old_id: None,
+                new_id: Some(sha1),
+                old_mode: None,
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 1,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    func_context: None,
+                    lines: vec![tigrs_git::HunkLine {
+                        kind: tigrs_git::DiffLineKind::Add,
+                        content: "gen.pb.rs linguist-generated=true".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                }],
+            },
+            tigrs_git::FileDiff {
+                path: "gen.pb.rs".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                old_id: None,
+                new_id: Some(sha1),
+                old_mode: None,
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 1,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    func_context: None,
+                    lines: vec![tigrs_git::HunkLine {
+                        kind: tigrs_git::DiffLineKind::Add,
+                        content: "pub const GENERATED: u32 = 1;".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                }],
+            },
+        ],
+        stats: tigrs_git::DiffSummaryStats {
+            files_changed: 2,
+            insertions: 2,
+            deletions: 0,
+        },
+    };
+
+    let mut app = AppState::with_engine_and_config(None, None);
+    app.options.diff_collapse_generated = false;
+    let view = app.create_diff_view(diff);
+    assert!(
+        !view.has_custom_fold_or_hunk_state(),
+        "from_arc_and_document must honor diff_collapse_generated=false instead of hardcoding ViewOptions::default()"
+    );
+}

@@ -84,11 +84,16 @@ impl DiffView {
     /// built and syntax-highlighted only once using the user's loaded [`ViewOptions`].
     #[must_use]
     pub fn new_deferred(diff: impl Into<std::sync::Arc<CommitDiff>>) -> Self {
+        let no_default_folds = ViewOptions {
+            diff_collapse_generated: false,
+            ..ViewOptions::default()
+        };
         Self::from_arc_and_document(
             diff.into(),
             std::sync::Arc::new(DiffDocument::default()),
             None,
             false,
+            &no_default_folds,
         )
     }
 
@@ -123,9 +128,9 @@ impl DiffView {
         document: std::sync::Arc<DiffDocument>,
         status_item: Option<StatusItem>,
         is_external_formatter: bool,
+        options: &ViewOptions,
     ) -> Self {
-        let folded_files =
-            crate::diff::layout::default_folded_files(&diff, &ViewOptions::default());
+        let folded_files = crate::diff::layout::default_folded_files(&diff, options);
         Self {
             diff,
             document,
@@ -187,7 +192,8 @@ impl DiffView {
         let cached_blobs =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let skip_external_formatter = diff.is_shallow && diff.files.is_empty();
-        if !skip_external_formatter
+        if !options.read_only
+            && !skip_external_formatter
             && !options.diff_formatter.trim().is_empty()
             && let Ok(document) = crate::diff::formatter::run_external_formatter(
                 &diff,
@@ -334,6 +340,11 @@ impl DiffView {
             cached_blobs,
             show_file_details: false,
         }
+    }
+
+    /// Synchronizes `folded_files` with default generated-file folds for `options`.
+    pub fn sync_default_folds(&mut self, options: &ViewOptions) {
+        self.folded_files = crate::diff::layout::default_folded_files(&self.diff, options);
     }
 
     /// Replaces the current `DiffDocument` with a prebuilt `new_document`, preserving
@@ -1386,11 +1397,11 @@ impl super::View for DiffView {
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
-        if let Some(path) = self.current_file() {
+        if let Some((file, lineno)) = self.selected_file_and_lineno() {
+            ctx.file = Some(file.path.clone());
+            ctx.lineno = Some(lineno as usize);
+        } else if let Some(path) = self.current_file() {
             ctx.file = Some(path.to_string());
-        }
-        if let Some((_, _, line_idx)) = self.selected_line() {
-            ctx.lineno = Some(line_idx + 1);
         }
     }
 }
@@ -2144,5 +2155,93 @@ mod tests {
                 .expect("cancellable shallow diff view");
         assert!(!async_view.is_external_formatter());
         assert!(async_view.line_count() > 0);
+    }
+
+    #[test]
+    fn test_new_cancellable_with_caps_blocks_external_formatter_in_read_only_mode() {
+        let diff = make_test_diff();
+        let opts = crate::options::ViewOptions {
+            read_only: true,
+            diff_formatter: "cat".to_string(),
+            ..Default::default()
+        };
+        let cancel = tigrs_core::cancel::CancellationToken::none();
+        let view = DiffView::new_cancellable_with_caps(diff, None, &opts, None, None, &cancel)
+            .expect("read-only diff view");
+        assert!(
+            !view.is_external_formatter(),
+            "new_cancellable_with_caps must not run external diff_formatter when read_only=true"
+        );
+    }
+
+    #[test]
+    fn test_populate_macro_context_uses_actual_file_lineno_not_hunk_offset() {
+        let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
+        let diff = CommitDiff {
+            is_shallow: false,
+            commit_id: sha1,
+            parent_ids: vec![],
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("Edit deep in file"),
+            body: None,
+            files: vec![FileDiff {
+                path: "src/deep.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                old_id: Some(sha1),
+                new_id: Some(sha1),
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 1,
+                deletions: 0,
+                hunks: vec![DiffHunk {
+                    old_start: 100,
+                    old_len: 1,
+                    new_start: 100,
+                    new_len: 2,
+                    func_context: None,
+                    lines: vec![
+                        HunkLine {
+                            kind: DiffLineKind::Context,
+                            content: "fn deep() {".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "    added_at_101();".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                    ],
+                }],
+            }],
+            stats: DiffSummaryStats {
+                files_changed: 1,
+                insertions: 1,
+                deletions: 0,
+            },
+        };
+        let mut view = DiffView::new(diff);
+        let add_row_idx = (0..view.line_count())
+            .find(|&i| {
+                view.line_text(i)
+                    .is_some_and(|t| t.contains("added_at_101"))
+            })
+            .expect("find added line row");
+        view.set_cursor(add_row_idx, 20);
+        assert_eq!(view.selected_file_and_lineno().map(|(_, ln)| ln), Some(101));
+
+        let mut ctx = tigrs_core::macro_ctx::MacroContext::default();
+        crate::view::View::populate_macro_context(&view, &mut ctx);
+        assert_eq!(ctx.file.as_deref(), Some("src/deep.rs"));
+        assert_eq!(
+            ctx.lineno,
+            Some(101),
+            "populate_macro_context must populate 1-based file line number, not hunk offset"
+        );
     }
 }
