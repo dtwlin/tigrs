@@ -89,7 +89,18 @@ pub fn compute_blame_cancellable(
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<BlameResult> {
     cancel.check_cancelled()?;
-    match compute_blame_gix_cancellable(repo, commit_oid, path, cancel) {
+    // Peel annotated tag OIDs boundedly up front so cyclic tags fail closed and valid tags run
+    // directly in hardened Tier-1 `gix` without falling back to CLI `git blame`.
+    let target_commit_oid = match crate::path_security::peel_object_to_kind_bounded(
+        repo,
+        commit_oid,
+        gix::objs::Kind::Commit,
+    ) {
+        Ok(obj) => obj.id,
+        Err(err @ TigError::Security(_)) => return Err(err),
+        Err(_) => commit_oid,
+    };
+    match compute_blame_gix_cancellable(repo, target_commit_oid, path, cancel) {
         Ok(result) => Ok(result),
         Err(TigError::Cancelled) => Err(TigError::Cancelled),
         Err(TigError::Security(msg)) => Err(TigError::Security(msg)),
@@ -97,7 +108,7 @@ pub fn compute_blame_cancellable(
             let fallback_dir = work_dir
                 .or_else(|| repo.workdir())
                 .or_else(|| Some(repo.git_dir()));
-            compute_blame_via_cli_cancellable(fallback_dir, Some(commit_oid), path, cancel)
+            compute_blame_via_cli_cancellable(fallback_dir, Some(target_commit_oid), path, cancel)
         }
     }
 }
@@ -259,11 +270,18 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
         }
 
         let found = self.inner.try_find(id, buffer)?;
-        let tree_len = found
-            .as_ref()
-            .and_then(|d| (d.kind == gix::objs::Kind::Tree).then_some(d.data.len() as u64));
+        let tree_check = found.as_ref().and_then(|d| {
+            (d.kind == gix::objs::Kind::Tree).then(|| {
+                let sort_res = crate::path_security::verify_tree_entries_sorted(d.data, oid.kind());
+                (d.data.len() as u64, sort_res)
+            })
+        });
 
-        if let Some(len) = tree_len {
+        if let Some((len, sort_res)) = tree_check {
+            if let Err(msg) = sort_res {
+                self.state.lock().security_error = Some(msg);
+                return Err(gix::error::message("blame security violation").into());
+            }
             let mut guard = self.state.lock();
             guard.tree_fetches += 1;
             guard.total_tree_bytes = guard.total_tree_bytes.saturating_add(len);
@@ -441,47 +459,50 @@ where
         let hex = cid.to_hex().to_string();
         let short_id: Arc<str> = Arc::from(&hex[..SHORT_COMMIT_ID_LEN.min(hex.len())]);
 
-        let (author, date, summary, parent_id) = match repo
-            .find_object(cid)
+        let (author, date, summary, parent_id) =
+            match crate::path_security::peel_object_to_kind_bounded(
+                repo,
+                cid,
+                gix::objs::Kind::Commit,
+            )
             .ok()
-            .and_then(|obj| obj.peel_to_kind(gix::object::Kind::Commit).ok())
             .and_then(|obj| obj.try_into_commit().ok())
-        {
-            Some(commit) => {
-                let author_name: Arc<str> = commit.author().map_or_else(
-                    |_| Arc::from("<unknown>"),
-                    |a| Arc::from(&*strip_control_chars(&a.name.to_str_lossy())),
-                );
-                let time_secs = commit
-                    .author()
-                    .ok()
-                    .and_then(|a| a.time().ok())
-                    .map_or(0, |t| t.seconds);
-                let date_str: Arc<str> = Arc::from(format_epoch_date(time_secs).as_str());
-                let title: Arc<str> = commit.message().map_or_else(
-                    |_| Arc::from(""),
-                    |m| Arc::from(&*strip_control_chars(&m.summary().to_str_lossy())),
-                );
-                // Defensive future-proofing: upstream `gix-blame` currently errors out on
-                // shallow boundaries (causing `compute_blame` to fall back to `git blame`),
-                // so strip parents here too in case `gix-blame` gains shallow support.
-                let is_shallow = shallow_commits
-                    .as_ref()
-                    .is_some_and(|commits| commits.binary_search(&cid).is_ok());
-                let parent = if is_shallow {
-                    None
-                } else {
-                    commit.parent_ids().next().map(gix::Id::detach)
-                };
-                (author_name, date_str, title, parent)
-            }
-            None => (
-                Arc::from("<unknown>"),
-                Arc::from("1970-01-01"),
-                Arc::from(""),
-                None,
-            ),
-        };
+            {
+                Some(commit) => {
+                    let author_name: Arc<str> = commit.author().map_or_else(
+                        |_| Arc::from("<unknown>"),
+                        |a| Arc::from(&*strip_control_chars(&a.name.to_str_lossy())),
+                    );
+                    let time_secs = commit
+                        .author()
+                        .ok()
+                        .and_then(|a| a.time().ok())
+                        .map_or(0, |t| t.seconds);
+                    let date_str: Arc<str> = Arc::from(format_epoch_date(time_secs).as_str());
+                    let title: Arc<str> = commit.message().map_or_else(
+                        |_| Arc::from(""),
+                        |m| Arc::from(&*strip_control_chars(&m.summary().to_str_lossy())),
+                    );
+                    // Defensive future-proofing: upstream `gix-blame` currently errors out on
+                    // shallow boundaries (causing `compute_blame` to fall back to `git blame`),
+                    // so strip parents here too in case `gix-blame` gains shallow support.
+                    let is_shallow = shallow_commits
+                        .as_ref()
+                        .is_some_and(|commits| commits.binary_search(&cid).is_ok());
+                    let parent = if is_shallow {
+                        None
+                    } else {
+                        commit.parent_ids().next().map(gix::Id::detach)
+                    };
+                    (author_name, date_str, title, parent)
+                }
+                None => (
+                    Arc::from("<unknown>"),
+                    Arc::from("1970-01-01"),
+                    Arc::from(""),
+                    None,
+                ),
+            };
 
         let meta = CommitMeta {
             short_id,

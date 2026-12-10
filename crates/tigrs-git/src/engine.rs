@@ -403,6 +403,9 @@ impl GitEngine {
     /// commit-graph it costs a full history traversal. Run it on a background
     /// thread and let the result arrive whenever it is ready.
     pub fn count_commits_for_spec(&self, spec: &crate::RevwalkSpec) -> Result<usize> {
+        if !spec.pathspecs.is_empty() {
+            return crate::revwalk::count_commits_with_pathspecs_in_repo(&self.repo, spec);
+        }
         crate::revwalk::count_commits_for_spec(self.work_dir(), spec)
     }
 
@@ -445,14 +448,19 @@ impl GitEngine {
         crate::pack_stats::estimate_pack_commit_count(&self.info.common_dir, hash_len)
     }
 
-    /// Peels an annotated tag (or chain of tags) to its target commit `ObjectId`,
-    /// returning `id` unchanged if it is already a commit or cannot be peeled to one.
-    fn peel_to_commit_id(&self, id: ObjectId) -> ObjectId {
-        self.repo
-            .find_object(id)
-            .ok()
-            .and_then(|obj| obj.peel_to_kind(gix::object::Kind::Commit).ok())
-            .map_or(id, |obj| obj.id)
+    /// Peels an annotated tag (or chain of tags) boundedly to its target commit `ObjectId`,
+    /// failing closed on tag cycles and returning `Ok(id)` unchanged if it is already a commit
+    /// or non-commit object that cannot be peeled to one.
+    fn peel_to_commit_id(&self, id: ObjectId) -> Result<ObjectId> {
+        match crate::path_security::peel_object_to_kind_bounded(
+            &self.repo,
+            id,
+            gix::objs::Kind::Commit,
+        ) {
+            Ok(obj) => Ok(obj.id),
+            Err(err @ TigError::Security(_)) => Err(err),
+            Err(_) => Ok(id),
+        }
     }
 
     /// Parses revision, range, exclusion and path arguments into a [`crate::RevwalkSpec`].
@@ -486,8 +494,8 @@ impl GitEngine {
             if let Some((left, right)) = arg.split_once("...") {
                 let left_rev = if left.is_empty() { "HEAD" } else { left };
                 let right_rev = if right.is_empty() { "HEAD" } else { right };
-                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?);
-                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?);
+                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?)?;
+                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?)?;
                 included.push(left_id);
                 included.push(right_id);
                 if left_id == right_id {
@@ -504,8 +512,8 @@ impl GitEngine {
             if let Some((left, right)) = arg.split_once("..") {
                 let left_rev = if left.is_empty() { "HEAD" } else { left };
                 let right_rev = if right.is_empty() { "HEAD" } else { right };
-                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?);
-                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?);
+                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?)?;
+                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?)?;
                 push_unique(&mut excluded, left_id);
                 included.push(right_id);
                 continue;
@@ -513,7 +521,7 @@ impl GitEngine {
 
             // Exclusion ^ref
             if let Some(rev) = arg.strip_prefix('^') {
-                let id = self.peel_to_commit_id(self.resolve_revision(rev)?);
+                let id = self.peel_to_commit_id(self.resolve_revision(rev)?)?;
                 push_unique(&mut excluded, id);
                 continue;
             }
@@ -521,8 +529,9 @@ impl GitEngine {
             // Revision resolution or bare path check
             match self.resolve_revision(arg) {
                 Ok(id) => {
-                    included.push(self.peel_to_commit_id(id));
+                    included.push(self.peel_to_commit_id(id)?);
                 }
+                Err(err @ TigError::Security(_)) => return Err(err),
                 Err(rev_err) => {
                     if dashdash_idx.is_none() && self.work_dir().join(arg).exists() {
                         pathspecs.push(arg.clone());
@@ -618,7 +627,10 @@ impl GitEngine {
                 &self.info.git_dir,
             )?;
         }
-        if self.info.is_reftable {
+        if self.info.is_reftable || rev.contains(['^', '~', ':', '@', '{']) {
+            // Route reftable repos and revspecs containing peel/path/ancestry operators
+            // through hardened `git rev-parse --verify` so untrusted cyclic tags or malformed
+            // commits cannot trigger `gix::Object::peel_to_kind`'s unbounded loop or `.expect()`.
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
             crate::reftable::resolve_rev_via_cli(dir, rev)
         } else {
@@ -987,18 +999,13 @@ impl GitEngine {
             return self.read_blob(blob_oid, &clean_path);
         }
 
-        let commit = self
-            .repo
-            .find_object(commit_oid)
-            .map_err(|e| TigError::Git(format!("Failed to find object {commit_oid}: {e}")))?
-            .peel_to_kind(gix::object::Kind::Commit)
-            .map_err(|e| {
-                TigError::Git(format!(
-                    "Object {commit_oid} does not peel to a commit: {e}"
-                ))
-            })?
-            .try_into_commit()
-            .map_err(|_| TigError::Git(format!("Object {commit_oid} is not a commit")))?;
+        let commit = crate::path_security::peel_object_to_kind_bounded(
+            &self.repo,
+            commit_oid,
+            gix::objs::Kind::Commit,
+        )?
+        .try_into_commit()
+        .map_err(|_| TigError::Git(format!("Object {commit_oid} is not a commit")))?;
 
         let tree = commit
             .tree()

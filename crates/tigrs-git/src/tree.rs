@@ -171,17 +171,13 @@ pub fn read_tree_at_path_cancellable(
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<TreeListing> {
     cancel.check_cancelled()?;
-    let commit = repo
-        .find_object(commit_oid)
-        .map_err(|e| TigError::Git(format!("Failed to find object {commit_oid}: {e}")))?
-        .peel_to_kind(gix::object::Kind::Commit)
-        .map_err(|e| {
-            TigError::Git(format!(
-                "Object {commit_oid} does not peel to a commit: {e}"
-            ))
-        })?
-        .try_into_commit()
-        .map_err(|_| TigError::Git(format!("Object {commit_oid} is not a commit")))?;
+    let commit = crate::path_security::peel_object_to_kind_bounded(
+        repo,
+        commit_oid,
+        gix::objs::Kind::Commit,
+    )?
+    .try_into_commit()
+    .map_err(|_| TigError::Git(format!("Object {commit_oid} is not a commit")))?;
 
     let root_tree = commit
         .tree()
@@ -503,17 +499,13 @@ pub fn read_blob_at_commit_path(
     commit_oid: ObjectId,
     path: &str,
 ) -> Result<BlobContent> {
-    let commit = repo
-        .find_object(commit_oid)
-        .map_err(|e| TigError::Git(format!("Failed to find object {commit_oid}: {e}")))?
-        .peel_to_kind(gix::object::Kind::Commit)
-        .map_err(|e| {
-            TigError::Git(format!(
-                "Object {commit_oid} does not peel to a commit: {e}"
-            ))
-        })?
-        .try_into_commit()
-        .map_err(|_| TigError::Git(format!("Object {commit_oid} is not a commit")))?;
+    let commit = crate::path_security::peel_object_to_kind_bounded(
+        repo,
+        commit_oid,
+        gix::objs::Kind::Commit,
+    )?
+    .try_into_commit()
+    .map_err(|_| TigError::Git(format!("Object {commit_oid} is not a commit")))?;
 
     let tree = commit
         .tree()

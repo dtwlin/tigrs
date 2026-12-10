@@ -104,6 +104,7 @@ pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
         .filter_config_section(allow_only_api_config_source)
         .config_overrides([
             "core.useReplaceRefs=false",
+            "core.multiPackIndex=false",
             "gitoxide.objects.allocLimit=134217728",
             "index.threads=1",
             "diff.renameLimit=1000",

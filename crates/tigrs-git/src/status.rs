@@ -247,10 +247,31 @@ pub fn scan_status(
                     )?;
                 }
                 let fallback_head_tree = head_commit
-                    .and_then(|cid| repo.find_commit(cid).ok())
+                    .and_then(|cid| {
+                        crate::path_security::peel_object_to_kind_bounded(
+                            repo,
+                            cid,
+                            gix::objs::Kind::Commit,
+                        )
+                        .ok()
+                    })
+                    .and_then(|o| o.try_into_commit().ok())
                     .and_then(|c| c.tree_id().ok())
                     .map(gix::Id::detach)
-                    .or_else(|| repo.head_tree_id_or_empty().ok().map(Into::into));
+                    .or_else(|| {
+                        let dirs = crate::path_security::verify_objects_and_alternates_nonblocking(
+                            repo.git_dir(),
+                            repo.common_dir(),
+                        )
+                        .ok()?;
+                        let cid =
+                            crate::path_security::resolve_head_commit_oid_nonblocking(repo, &dirs)
+                                .ok()??;
+                        repo.find_commit(cid)
+                            .ok()
+                            .and_then(|c| c.tree_id().ok())
+                            .map(gix::Id::detach)
+                    });
                 if let Some(tid) = fallback_head_tree {
                     crate::path_security::verify_tree_dag_bounded_in_repo(repo, tid, None, cancel)?;
                 }
@@ -415,7 +436,15 @@ pub(crate) fn scan_status_gix(
         Some(&obj_dirs),
         cancel,
     )?;
-    let head_tree_id: Option<ObjectId> = repo.head_tree_id_or_empty().ok().map(Into::into);
+    let head_tree_id: Option<ObjectId> =
+        match crate::path_security::resolve_head_commit_oid_nonblocking(repo, &obj_dirs)? {
+            Some(cid) => repo
+                .find_commit(cid)
+                .ok()
+                .and_then(|c| c.tree_id().ok())
+                .map(gix::Id::detach),
+            None => Some(ObjectId::empty_tree(repo.object_hash())),
+        };
 
     // Fast path: when `.git/index` carries a valid root `TREE` (`cache-tree`) extension whose
     // cryptographic hash equals `HEAD^{tree}` and covers all index entries with no unmerged or

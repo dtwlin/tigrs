@@ -49,6 +49,26 @@ pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usi
         return Ok(0);
     }
 
+    // When pathspecs are present, never shell out to `git rev-list --count -- <pathspecs>`,
+    // which invokes C Git's recursive `diff_tree_oid` on unvalidated ancestor tree-DAG bombs.
+    // Instead count in-process with our $O(\text{depth})$ Merkle pathspec matcher (which never
+    // expands subtrees and agrees 1:1 with `stream_commit_chunks_with_spec`).
+    if !spec.pathspecs.is_empty() {
+        crate::path_security::verify_discovery_metadata_nonblocking(work_dir)?;
+        let repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
+            work_dir,
+            gix::discover::upwards::Options::default(),
+            |_, _| crate::discovery::isolated_hardened_open_options(),
+        )
+        .map_err(|e| {
+            TigError::Security(format!(
+                "Failed to open repository for safe pathspec commit counting: {e}"
+            ))
+        })?
+        .into();
+        return count_commits_with_pathspecs_in_repo(&repo, spec);
+    }
+
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args(["rev-list", "--count"]);
     for id in &spec.included {
@@ -56,12 +76,6 @@ pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usi
     }
     for id in &spec.excluded {
         cmd.arg(format!("^{id}"));
-    }
-    if !spec.pathspecs.is_empty() {
-        cmd.arg("--");
-        for path in &spec.pathspecs {
-            cmd.arg(path);
-        }
     }
 
     let output = cmd
@@ -79,6 +93,24 @@ pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usi
         .trim()
         .parse::<usize>()
         .map_err(|e| TigError::Git(format!("Unparseable 'git rev-list --count' output: {e}")))
+}
+
+/// Counts commits matching a pathspec-filtered [`RevwalkSpec`] in-process using the
+/// $O(\text{depth})$ Merkle pathspec matcher without expanding subtrees.
+pub(crate) fn count_commits_with_pathspecs_in_repo(
+    repo: &gix::Repository,
+    spec: &RevwalkSpec,
+) -> Result<usize> {
+    if spec.included.is_empty() {
+        return Ok(0);
+    }
+    let mut total = 0usize;
+    for batch in
+        stream_commit_chunks_with_spec(repo, spec.clone(), 4096, CancellationToken::none())?
+    {
+        total = total.saturating_add(batch?.len());
+    }
+    Ok(total)
 }
 
 impl RevwalkSpec {
@@ -124,7 +156,19 @@ fn find_entry_in_tree(
     tree_id: ObjectId,
     name: &[u8],
 ) -> Option<(bool, ObjectId)> {
+    if crate::path_security::verify_loose_object_in_repo_nonblocking(repo, tree_id).is_err() {
+        return None;
+    }
+    if repo.find_header(tree_id).is_ok_and(|h| {
+        h.kind() != gix::objs::Kind::Tree
+            || h.size() > crate::path_security::MAX_SINGLE_TREE_OBJECT_BYTES
+    }) {
+        return None;
+    }
     let obj = repo.find_object(tree_id).ok()?;
+    if obj.kind != gix::objs::Kind::Tree {
+        return None;
+    }
     let tree_iter = gix::objs::TreeRefIter::from_bytes(&obj.data, tree_id.kind());
     for entry_res in tree_iter {
         let entry = entry_res.ok()?;
@@ -204,11 +248,15 @@ fn commit_treesame_modifies_pathspecs(
     let mut parent_trees =
         smallvec::SmallVec::<[Option<ObjectId>; 2]>::with_capacity(parents.len());
     for parent_id in parents {
-        let old_tree_oid = repo.find_object(*parent_id).ok().and_then(|p| {
-            gix::objs::CommitRef::from_bytes(&p.data, parent_id.kind())
+        let old_tree_oid =
+            crate::path_security::verify_loose_object_in_repo_nonblocking(repo, *parent_id)
                 .ok()
-                .map(|c| c.tree())
-        });
+                .and_then(|()| repo.find_object(*parent_id).ok())
+                .and_then(|p| {
+                    gix::objs::CommitRef::from_bytes(&p.data, parent_id.kind())
+                        .ok()
+                        .map(|c| c.tree())
+                });
         parent_trees.push(old_tree_oid);
     }
 
@@ -248,13 +296,10 @@ pub fn commit_modifies_pathspecs(
         return true;
     }
 
-    let Ok(commit_obj) = repo.find_object(commit_id) else {
-        return false;
-    };
-    let Some(commit) = commit_obj
-        .peel_to_kind(gix::object::Kind::Commit)
-        .ok()
-        .and_then(|o| o.try_into_commit().ok())
+    let Some(commit) =
+        crate::path_security::peel_object_to_kind_bounded(repo, commit_id, gix::objs::Kind::Commit)
+            .ok()
+            .and_then(|o| o.try_into_commit().ok())
     else {
         return false;
     };
