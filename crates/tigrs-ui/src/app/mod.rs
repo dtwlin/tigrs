@@ -486,15 +486,7 @@ impl AppState {
     ) -> R {
         if let Some(ref engine) = self.engine {
             let provider = |oid: tigrs_git::ObjectId| -> Option<Arc<[Arc<str>]>> {
-                if oid.is_null() {
-                    return worktree_fallback_path
-                        .and_then(|path| engine.read_worktree_raw_lines(path).ok())
-                        .filter(|lines| !lines.is_empty());
-                }
-                engine
-                    .read_blob_raw_lines(oid)
-                    .ok()
-                    .filter(|lines| !lines.is_empty())
+                resolve_blob_lines_with_worktree_fallback(engine, worktree_fallback_path, oid)
             };
             f(Some(&provider))
         } else {
@@ -564,6 +556,8 @@ impl AppState {
     /// reusing `diff_document_cache` in `< 20 µs` when toggling back to a previously rendered key.
     pub fn refresh_diff_view(&mut self) {
         self.changes_diff_cache.clear();
+        self.diff_task.cancel_in_flight();
+        self.cancels.cancel_prefetch();
         if let Some(mut diff_view) = self.views.diff_view.take() {
             let fallback_path = diff_view.worktree_fallback_path();
             if diff_view.has_custom_fold_or_hunk_state() {
@@ -1225,9 +1219,7 @@ fn process_ui_event(
     }
 
     if let Some((cmd_line, run_cmd)) = app.pending_handover.take() {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let mut shell_cmd = std::process::Command::new(&shell);
-        shell_cmd.arg("-c").arg(&cmd_line);
+        let mut shell_cmd = commands::build_shell_command(&cmd_line);
         if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
             shell_cmd.current_dir(&work_dir);
             if !app.is_current_repo_trusted(&work_dir) {
@@ -1802,9 +1794,23 @@ pub fn run_app_with_state(
                             DiffRequestTarget::StatusItem(item) => Some(item.clone()),
                             _ => None,
                         };
+                        let worktree_fallback_path = match &target {
+                            DiffRequestTarget::StatusItem(item) => match item.section {
+                                tigrs_git::StatusSection::Unstaged
+                                | tigrs_git::StatusSection::Untracked
+                                | tigrs_git::StatusSection::Unmerged => Some(item.path.as_str()),
+                                tigrs_git::StatusSection::Staged => None,
+                            },
+                            _ => None,
+                        };
                         let precomputed_view = if let Ok(ref diff_data) = res {
-                            let blob_provider =
-                                |oid: tigrs_git::ObjectId| eng.read_blob_raw_lines(oid).ok();
+                            let blob_provider = |oid: tigrs_git::ObjectId| {
+                                resolve_blob_lines_with_worktree_fallback(
+                                    &eng,
+                                    worktree_fallback_path,
+                                    oid,
+                                )
+                            };
                             DiffView::new_cancellable_with_caps(
                                 Arc::clone(diff_data),
                                 status_item_opt,
@@ -2114,7 +2120,38 @@ impl<T> Debounce<T> {
     }
 }
 
+/// Resolves blob lines by OID, falling back to the worktree file when `oid` is
+/// all-zeros (representing an unstaged, untracked, or unmerged working-tree file).
+fn resolve_blob_lines_with_worktree_fallback(
+    engine: &GitEngine,
+    worktree_fallback_path: Option<&str>,
+    oid: tigrs_git::ObjectId,
+) -> Option<Arc<[Arc<str>]>> {
+    if oid.is_null() {
+        return worktree_fallback_path
+            .and_then(|path| engine.read_worktree_raw_lines(path).ok())
+            .filter(|lines| !lines.is_empty());
+    }
+    engine
+        .read_blob_raw_lines(oid)
+        .ok()
+        .filter(|lines| !lines.is_empty())
+}
+
 fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
+    let is_worktree_target = matches!(
+        resp.target,
+        DiffRequestTarget::Changes(_) | DiffRequestTarget::StatusItem(_)
+    );
+    if is_worktree_target
+        && app
+            .engine
+            .as_ref()
+            .is_some_and(|eng| eng.generation() != resp.generation)
+    {
+        return false;
+    }
+
     match &resp.target {
         DiffRequestTarget::Commit(commit_id) => {
             if let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view)
@@ -2155,7 +2192,10 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
     {
         return false;
     }
-    if let Some(view) = resp.precomputed_view {
+    let current_key = app.current_diff_render_key();
+    if let Some(view) = resp.precomputed_view
+        && resp.render_key.as_ref() == Some(&current_key)
+    {
         app.views.diff_view = Some(view);
         return true;
     }

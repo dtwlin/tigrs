@@ -5596,3 +5596,187 @@ fn test_diff_view_revert_on_header_does_not_discard_file_and_untracked_line_stag
         "new_untracked.rs"
     );
 }
+
+#[test]
+fn test_run_flags_exit_defers_quit_until_pending_handover_runs() {
+    let mut app = AppState::default();
+    let cmd = crate::keymap::RunCommand {
+        command: "echo done".to_string(),
+        flags: crate::keymap::RunFlags::EXIT,
+    };
+    let flow = crate::app::commands::execute_run_command(&mut app, "echo done", &cmd);
+    assert!(
+        app.pending_handover.is_some(),
+        "foreground command must queue pending_handover"
+    );
+    assert_eq!(
+        flow,
+        Flow::Continue,
+        "RunFlags::EXIT on a foreground handover must return Flow::Continue so the handover executes before quitting"
+    );
+}
+
+#[test]
+fn test_on_diff_result_rejects_stale_render_key_and_stale_worktree_generation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let st = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git init");
+    assert!(st.success());
+    let engine = GitEngine::open(Some(dir.path())).expect("open engine");
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    app.views.main_view = Some(MainView::new("main".to_string()));
+    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.push_view(ViewKind::Main);
+    app.push_view(ViewKind::Diff);
+    app.diff_task.active_request_id = 11;
+
+    // 1. Stale render_key: precomputed_view built for Unified must NOT overwrite SideBySide options
+    app.options.diff_layout = tigrs_core::DiffLayout::Unified;
+    let old_key = app.current_diff_render_key();
+    let c_oid = ObjectId::from_bytes_or_panic(&[0x55_u8; 20]);
+    let mut diff_obj = test_diff();
+    diff_obj.commit_id = c_oid;
+    let diff_arc = Arc::new(diff_obj);
+    let unified_view = app.create_diff_view(Arc::clone(&diff_arc));
+    assert!(
+        !unified_view
+            .document_arc()
+            .rows
+            .iter()
+            .any(|r| r.right.is_some()),
+        "Unified diff must have no right-pane rows"
+    );
+
+    // User switches to SideBySide while worker was in-flight
+    app.options.diff_layout = tigrs_core::DiffLayout::SideBySide;
+    let resp = DiffWorkerResponse {
+        target: DiffRequestTarget::Commit(c_oid),
+        render_key: Some(old_key),
+        is_prefetch: false,
+        generation: app.engine.as_ref().unwrap().generation(),
+        request_id: 11,
+        result: Ok(Arc::clone(&diff_arc)),
+        precomputed_view: Some(unified_view),
+    };
+    assert!(on_diff_result(&mut app, resp));
+    assert!(
+        app.views
+            .diff_view
+            .as_ref()
+            .unwrap()
+            .document_arc()
+            .rows
+            .iter()
+            .any(|r| r.right.is_some()),
+        "on_diff_result must rebuild for SideBySide rather than installing a precomputed_view with a stale render_key"
+    );
+
+    // 2. Stale worktree generation: StatusItem response from an earlier generation must be rejected
+    let old_gen = app.engine.as_ref().unwrap().generation();
+    let _ = app.engine.as_mut().unwrap().purge_worktree_caches();
+    let current_gen = app.engine.as_ref().unwrap().generation();
+    assert_ne!(old_gen, current_gen);
+
+    let item = tigrs_git::StatusItem::new('M', tigrs_git::StatusSection::Unstaged, "a.txt", None);
+    let mut stale_diff = test_diff();
+    stale_diff.title = Arc::from("STALE_WORKTREE_DIFF");
+    let stale_arc = Arc::new(stale_diff);
+    let stale_view = app.create_status_diff_view(Arc::clone(&stale_arc), item.clone());
+    let stale_gen_resp = DiffWorkerResponse {
+        target: DiffRequestTarget::StatusItem(item),
+        render_key: Some(app.current_diff_render_key()),
+        is_prefetch: false,
+        generation: old_gen,
+        request_id: 11,
+        result: Ok(stale_arc),
+        precomputed_view: Some(stale_view),
+    };
+    assert!(
+        !on_diff_result(&mut app, stale_gen_resp),
+        "on_diff_result must reject worktree diff responses from a stale engine generation"
+    );
+    assert_ne!(
+        app.views.diff_view.as_ref().unwrap().title(),
+        "STALE_WORKTREE_DIFF"
+    );
+}
+
+#[test]
+fn test_refresh_diff_view_and_debounce_rearm_cancel_in_flight_diff_worker() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let st = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git init");
+    assert!(st.success());
+    let engine = GitEngine::open(Some(dir.path())).expect("open engine");
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    let (tx, _rx) = crossbeam_channel::bounded(4);
+    app.diff_task.tx = Some(tx);
+    app.views.main_view = Some(MainView::new("main".to_string()));
+    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.push_view(ViewKind::Main);
+    app.push_view(ViewKind::Diff);
+
+    // 1. Option change (`refresh_diff_view`) must cancel any in-flight diff & prefetch worker
+    let in_flight_diff = app.diff_task.reset_cancel();
+    let in_flight_prefetch = app.cancels.reset_prefetch();
+    app.refresh_diff_view();
+    assert!(
+        in_flight_diff.is_cancelled(),
+        "refresh_diff_view must cancel in-flight diff workers"
+    );
+    assert!(
+        in_flight_prefetch.is_cancelled(),
+        "refresh_diff_view must cancel in-flight speculative prefetch workers"
+    );
+
+    // 2. Re-arming debounce when selecting a new commit must cancel any in-flight diff worker
+    let c1 = ObjectId::from_bytes_or_panic(&[0x11_u8; 20]);
+    let in_flight_before_rearm = app.diff_task.reset_cancel();
+    dispatch::request_commit_diff(&mut app, c1);
+    assert!(
+        in_flight_before_rearm.is_cancelled(),
+        "debounce re-arming must cancel any previously running diff worker"
+    );
+}
+
+#[test]
+fn test_external_shell_uses_bin_sh_and_worktree_fallback_provider_resolves_null_oid() {
+    let cmd = crate::app::commands::build_shell_command("printf '%s' 'ok'");
+    assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/bin/sh"));
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let st = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "-b", "main"])
+        .current_dir(dir.path())
+        .status()
+        .expect("git init");
+    assert!(st.success());
+    std::fs::write(
+        dir.path().join("wt.txt"),
+        "worktree line 1\nworktree line 2\n",
+    )
+    .unwrap();
+
+    let engine = GitEngine::open(Some(dir.path())).expect("open engine");
+    let null_oid = ObjectId::null(gix::hash::Kind::Sha1);
+    let lines = resolve_blob_lines_with_worktree_fallback(&engine, Some("wt.txt"), null_oid)
+        .expect("null OID must fall back to worktree file lines");
+    assert_eq!(lines.len(), 2);
+    assert_eq!(&*lines[0], "worktree line 1");
+    assert_eq!(&*lines[1], "worktree line 2");
+}

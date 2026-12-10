@@ -193,7 +193,7 @@ pub fn request_changes_diff(app: &mut AppState, kind: ChangesKind) {
     }
 
     if app.diff_task.has_sender() {
-        app.diff_task.active_request_id = app.diff_task.active_request_id.wrapping_add(1);
+        app.diff_task.cancel_in_flight();
         let req_id = app.diff_task.active_request_id;
         let deadline = Instant::now() + DIFF_DEBOUNCE_INTERVAL;
         app.pending_diff_target = Some((DiffRequestTarget::Changes(kind), deadline, req_id));
@@ -232,7 +232,7 @@ pub fn request_commit_diff(app: &mut AppState, commit_id: tigrs_git::ObjectId) {
 
     // Debounced async path when diff_task channel is active
     if app.diff_task.has_sender() {
-        app.diff_task.active_request_id = app.diff_task.active_request_id.wrapping_add(1);
+        app.diff_task.cancel_in_flight();
         let req_id = app.diff_task.active_request_id;
         let deadline = Instant::now() + DIFF_DEBOUNCE_INTERVAL;
         app.pending_diff_target = Some((DiffRequestTarget::Commit(commit_id), deadline, req_id));
@@ -376,7 +376,7 @@ pub fn sync_split_status_diff_if_open(app: &mut AppState) {
         return;
     }
     if app.diff_task.has_sender() {
-        app.diff_task.active_request_id = app.diff_task.active_request_id.wrapping_add(1);
+        app.diff_task.cancel_in_flight();
         let req_id = app.diff_task.active_request_id;
         let deadline = Instant::now() + DIFF_DEBOUNCE_INTERVAL;
         app.pending_diff_target = Some((DiffRequestTarget::StatusItem(item), deadline, req_id));

@@ -262,6 +262,14 @@ pub fn execute_parsed_command(
     }
 }
 
+/// Builds a POSIX `/bin/sh -c` command so shell quoting from `tigrs_core::quote`
+/// is evaluated consistently regardless of the user's login `$SHELL`.
+pub(crate) fn build_shell_command(command_line: &str) -> std::process::Command {
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.arg("-c").arg(command_line);
+    cmd
+}
+
 /// Executes an external shell or internal command.
 pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunCommand) -> Flow {
     if cmd.flags.contains(RunFlags::INTERNAL) {
@@ -279,11 +287,8 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
     }
 
     if cmd.flags.contains(RunFlags::SILENT) {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let mut child_cmd = std::process::Command::new(&shell);
+        let mut child_cmd = build_shell_command(command_line);
         child_cmd
-            .arg("-c")
-            .arg(command_line)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
@@ -305,12 +310,8 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
             }
         }
     } else if cmd.flags.contains(RunFlags::ECHO) {
-        let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
-        let mut child_cmd = std::process::Command::new(&shell);
-        child_cmd
-            .arg("-c")
-            .arg(command_line)
-            .stdin(std::process::Stdio::null());
+        let mut child_cmd = build_shell_command(command_line);
+        child_cmd.stdin(std::process::Stdio::null());
         if let Some(work_dir) = app.engine.as_ref().map(|e| e.work_dir().to_path_buf()) {
             child_cmd.current_dir(&work_dir);
             if !app.is_current_repo_trusted(&work_dir) {
@@ -335,11 +336,12 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
             }
         }
     } else {
-        // Foreground execution requiring TTY handover
+        // Foreground execution requiring TTY handover; defer RunFlags::EXIT until
+        // after `process_ui_event` runs the handover command.
         app.pending_handover = Some((command_line.to_string(), cmd.clone()));
     }
 
-    if cmd.flags.contains(RunFlags::EXIT) {
+    if cmd.flags.contains(RunFlags::EXIT) && app.pending_handover.is_none() {
         Flow::Quit
     } else {
         Flow::Continue
