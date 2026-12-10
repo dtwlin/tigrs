@@ -545,13 +545,13 @@ pub(crate) fn run_command_cancellable(
     })
 }
 
-/// Scans repository status via Git CLI `git status --porcelain=v2 -z`.
+/// Scans repository status via Git CLI `git status --porcelain=v2 -z -uall`.
 pub(crate) fn scan_status_cli(
     work_dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<StatusBuckets> {
     let mut cmd = crate::path_security::safe_git_command(work_dir);
-    cmd.args(["status", "--porcelain=v2", "-z"]);
+    cmd.args(["status", "--porcelain=v2", "-z", "-uall"]);
     let output = run_command_cancellable(&mut cmd, cancel)?;
 
     if !output.status.success() {
@@ -611,19 +611,29 @@ pub(crate) fn parse_porcelain_v2(bytes: &[u8]) -> StatusBuckets {
                     let x = xy[0] as char;
                     let y = xy[1] as char;
                     if x != '.' {
+                        let staged_orig = if matches!(x, 'R' | 'C') {
+                            orig_path.clone()
+                        } else {
+                            None
+                        };
                         staged.push(StatusItem::from_raw_bytes(
                             x,
                             StatusSection::Staged,
                             path_bytes.clone(),
-                            orig_path.clone(),
+                            staged_orig,
                         ));
                     }
                     if y != '.' {
+                        let unstaged_orig = if matches!(y, 'R' | 'C') {
+                            orig_path
+                        } else {
+                            None
+                        };
                         unstaged.push(StatusItem::from_raw_bytes(
                             y,
                             StatusSection::Unstaged,
                             path_bytes,
-                            orig_path,
+                            unstaged_orig,
                         ));
                     }
                 }
@@ -758,8 +768,10 @@ pub fn compute_status_item_diff_cancellable(
             } else {
                 cmd.arg(&clean_path);
             }
-            let output = run_command_cancellable(&mut cmd, cancel)
-                .map_err(|err| TigError::Git(format!("Failed to run git diff --cached: {err}")))?;
+            let output = run_command_cancellable(&mut cmd, cancel).map_err(|err| match err {
+                TigError::Cancelled => TigError::Cancelled,
+                other => TigError::Git(format!("Failed to run git diff --cached: {other}")),
+            })?;
             if !output.status.success() {
                 let stderr =
                     tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&output.stderr))
@@ -798,8 +810,10 @@ pub fn compute_status_item_diff_cancellable(
             } else {
                 cmd.arg(&clean_path);
             }
-            let output = run_command_cancellable(&mut cmd, cancel)
-                .map_err(|err| TigError::Git(format!("Failed to run git diff: {err}")))?;
+            let output = run_command_cancellable(&mut cmd, cancel).map_err(|err| match err {
+                TigError::Cancelled => TigError::Cancelled,
+                other => TigError::Git(format!("Failed to run git diff: {other}")),
+            })?;
             if !output.status.success() {
                 let stderr =
                     tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&output.stderr))
@@ -1737,7 +1751,7 @@ index 1234567..89abcde 100644
 
         assert_eq!(unstaged.len(), 1);
         assert_eq!(unstaged[0].path, "dest.txt");
-        assert_eq!(unstaged[0].old_path.as_deref(), Some("src.txt"));
+        assert_eq!(unstaged[0].old_path, None);
         assert_eq!(unstaged[0].status_code, 'M');
 
         assert!(untracked.is_empty());
@@ -2191,6 +2205,131 @@ new file mode 100644
                 "untracked item diff must never read outside worktree via symlink + .."
             );
             panic!("expected Security error for repo-supplied path containing `..`");
+        }
+    }
+
+    #[test]
+    fn test_scan_status_cli_expands_untracked_subdirectories_with_uall() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("README.md"), "hello\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "initial"]);
+
+        std::fs::create_dir_all(path.join("untracked_dir/nested")).unwrap();
+        std::fs::write(path.join("untracked_dir/a.txt"), "a\n").unwrap();
+        std::fs::write(path.join("untracked_dir/nested/b.txt"), "b\n").unwrap();
+
+        let (_staged, _unstaged, untracked, _unmerged) =
+            scan_status_cli(path, &CancellationToken::none()).expect("scan_status_cli");
+        let paths: Vec<&str> = untracked.iter().map(|i| i.path.as_str()).collect();
+        assert!(
+            paths.contains(&"untracked_dir/a.txt") && paths.contains(&"untracked_dir/nested/b.txt"),
+            "Tier-2 scan_status_cli must pass -uall to expand untracked dirs; got {paths:?}"
+        );
+    }
+
+    #[test]
+    fn test_parse_porcelain_v2_staged_rename_plus_unstaged_edit_omits_orig_path_on_unstaged() {
+        // Record `2 RM`: staged rename (`old.txt` -> `new.txt`) with an unstaged edit on `new.txt`.
+        let input = b"2 RM N... 100644 100644 100644 0000000000000000000000000000000000000001 0000000000000000000000000000000000000002 R100 new.txt\0old.txt\0";
+        let (staged, unstaged, untracked, unmerged) = parse_porcelain_v2(input);
+        assert!(untracked.is_empty());
+        assert!(unmerged.is_empty());
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].status_code, 'R');
+        assert_eq!(staged[0].path, "new.txt");
+        assert_eq!(staged[0].old_path.as_deref(), Some("old.txt"));
+
+        assert_eq!(unstaged.len(), 1);
+        assert_eq!(unstaged[0].status_code, 'M');
+        assert_eq!(unstaged[0].path, "new.txt");
+        assert_eq!(
+            unstaged[0].old_path, None,
+            "unstaged modification in `2 RM` must not inherit staged rename orig_path"
+        );
+    }
+
+    #[test]
+    fn test_compute_status_item_diff_preserves_cancelled_error_variant() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .expect("run git");
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+
+        // Create a sizeable diff so `git diff` runs long enough to cancel mid-execution.
+        let mut v1 = String::with_capacity(1024 * 1024);
+        let mut v2 = String::with_capacity(1024 * 1024);
+        for i in 0..30_000usize {
+            use std::fmt::Write as _;
+            let _ = writeln!(v1, "line_{i:05}_old_content_alpha");
+            let _ = writeln!(v2, "line_{i:05}_new_content_beta");
+        }
+        std::fs::write(path.join("large.txt"), &v1).unwrap();
+        run(&["add", "large.txt"]);
+        run(&["commit", "-m", "v1"]);
+
+        // Stage v2 for Staged test, and modify again for Unstaged test.
+        std::fs::write(path.join("large.txt"), &v2).unwrap();
+        run(&["add", "large.txt"]);
+        std::fs::write(path.join("large.txt"), &v1).unwrap();
+
+        for section in [StatusSection::Staged, StatusSection::Unstaged] {
+            let item = StatusItem::new('M', section, "large.txt", None);
+            let mut saw_cancelled = false;
+            for delay_ms in [1u64, 2, 5, 10, 20, 40, 0] {
+                let (src, token) = tigrs_core::CancellationToken::new();
+                let handle = std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    src.cancel();
+                });
+                let res = compute_status_item_diff_cancellable(path, &item, &token);
+                let _ = handle.join();
+                match res {
+                    Err(TigError::Cancelled) => {
+                        saw_cancelled = true;
+                        break;
+                    }
+                    Err(other) => {
+                        panic!(
+                            "mid-flight cancellation for {section:?} must return TigError::Cancelled, not {other:?}"
+                        );
+                    }
+                    Ok(_) => {}
+                }
+            }
+            assert!(
+                saw_cancelled,
+                "expected to observe cancellation during {section:?} diff"
+            );
         }
     }
 }
