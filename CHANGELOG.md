@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **Configuration & History (`tigrs-core`)**: Switched default prompt history storage to `tigrs`-only paths (`$TIGRS_HISTORY` → `$XDG_DATA_HOME/tigrs/history` → `~/.local/share/tigrs/history`, creating parent directories with mode `0700` on save), stripping embedded newlines on `add` and ANSI/control/BiDi sequences on `load`. Strictly typed `[general]`/`[view]` config fields (`ignore_case`, `horizontal_scroll`, `vertical_split`, `split_view_height`, `split_view_width`, `diff_context`, `date`, `author`, `commit_title_graph`) while removing obsolete no-op keys (`[security]`, `general.wrap_lines`, `refresh_mode`, `refresh_interval`, `focus_child`, `status_show_untracked_files`) — existing `config.toml` files containing those keys continue to load cleanly and preserve custom tables on save.
+- **Background Panic Delivery (`tigrs-core`, `tigrs-ui`)**: Surface panics caught inside `ComputePool::spawn` via the TUI status bar instead of writing raw stderr output over the alternate screen.
+
 ### Fixed
 - **CLI & Piped Mode (`tigrs-cli`)**: Handle `BrokenPipe` cleanly in `tigrs version`, avoid entering piped mode when an explicit subcommand such as `tigrs log` is invoked with redirected stdin, route piped stdin to `PagerView` with lossy UTF-8 decoding and oversized-line draining instead of silent truncation, apply `performance.memory_profile` to `GitEngine` at startup, and return a non-zero exit code when the background revwalk reports an error.
 - **Diff Cancellation (`tigrs-git`)**: Propagate `TigError::Cancelled` instead of swallowing `Interrupted` during unified hunk collection or mapping tree-diff cancellation to `TigError::Git`, preventing partial/0-hunk diffs from being cached.

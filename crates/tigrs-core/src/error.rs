@@ -17,16 +17,6 @@ pub enum TigError {
     #[error("Git error: {0}")]
     Git(String),
 
-    /// A Git engine error with an underlying source error preserved.
-    #[error("Git error: {context}: {source}")]
-    GitWithSource {
-        /// Contextual description of the Git operation that failed.
-        context: String,
-        /// The underlying source error.
-        #[source]
-        source: Box<dyn std::error::Error + Send + Sync + 'static>,
-    },
-
     /// Repository discovery failed or directory is not a valid git repository.
     #[error("Repository not found at '{0}'")]
     RepoNotFound(PathBuf),
@@ -66,19 +56,6 @@ pub enum TigError {
 
 /// A specialized Result type for tigrs operations.
 pub type Result<T> = std::result::Result<T, TigError>;
-
-impl TigError {
-    /// Constructs a structured `TigError::GitWithSource` preserving the underlying error cause.
-    pub fn git<E>(context: impl Into<String>, source: E) -> Self
-    where
-        E: std::error::Error + Send + Sync + 'static,
-    {
-        Self::GitWithSource {
-            context: context.into(),
-            source: Box::new(source),
-        }
-    }
-}
 
 #[cfg(test)]
 mod tests {

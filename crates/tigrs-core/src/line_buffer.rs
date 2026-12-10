@@ -201,19 +201,6 @@ impl LineBuffer {
             back: self.len(),
         }
     }
-
-    /// Materializes all lines into a `Vec<String>` (useful for interoperability with APIs requiring owned strings).
-    #[must_use]
-    pub fn to_vec(&self) -> Vec<String> {
-        self.iter().map(str::to_string).collect()
-    }
-
-    /// Returns the underlying contiguous text slice.
-    #[inline]
-    #[must_use]
-    pub fn as_str(&self) -> &str {
-        &self.text
-    }
 }
 
 impl Index<usize> for LineBuffer {
@@ -401,8 +388,8 @@ mod tests {
         let default_buf = LineBuffer::default();
         assert!(default_buf.is_empty());
         assert_eq!(default_buf.len(), 0);
-        assert_eq!(default_buf.as_str(), "");
-        assert_eq!(default_buf.to_vec(), Vec::<String>::new());
+        assert_eq!(&*default_buf.text, "");
+        assert!(default_buf.iter().next().is_none());
 
         let (is_bin_empty, empty_raw) = LineBuffer::from_raw_bytes(b"");
         assert!(!is_bin_empty);
@@ -421,8 +408,11 @@ mod tests {
         assert_eq!(arr_str, vec!["alpha", "beta", "gamma"]);
         assert_eq!(arr_str, owned_strings.to_vec());
         assert_eq!(arr_str, slice_str);
-        assert_eq!(arr_str.to_vec(), owned_strings.to_vec());
-        assert_eq!(arr_str.as_str(), "alpha\nbeta\ngamma\n");
+        assert_eq!(
+            arr_str.iter().map(str::to_string).collect::<Vec<_>>(),
+            owned_strings.to_vec()
+        );
+        assert_eq!(&*arr_str.text, "alpha\nbeta\ngamma\n");
 
         let mut via_ref = Vec::new();
         for line in &arr_str {

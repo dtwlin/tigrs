@@ -572,7 +572,7 @@ impl Config {
     }
 
     /// Merges the current `[general]`, `[view]`, and `[performance]` configuration into `existing_toml` (if any),
-    /// preserving comments, key ordering, `[security]`, `[keybindings]`, `[colors]`, and any custom user tables.
+    /// preserving comments, key ordering, `[keybindings]`, `[colors]`, and any custom or unknown user tables.
     ///
     /// When `minimal` is `true`, only keys whose values differ from `default_baseline` are
     /// persisted (and keys reverted to `default_baseline` are removed from `[general]` / `[view]` / `[performance]`).
@@ -691,7 +691,7 @@ impl Config {
     /// Atomically writes the merged TOML configuration to `path`, creating parent directories
     /// if necessary. Follows symbolic links so dotfile-managed symlinks are preserved,
     /// preserves existing file permissions (or defaults to `0600`), and preserves
-    /// comments, `[security]`, `[keybindings]`, and `[colors]` sections when `path` already exists.
+    /// comments, `[keybindings]`, `[colors]`, and any custom user tables when `path` already exists.
     /// Returns the number of persisted `[general]` + `[view]` + `[performance]` keys.
     pub fn save_to_path(
         &self,
