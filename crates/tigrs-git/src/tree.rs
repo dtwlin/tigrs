@@ -381,6 +381,7 @@ pub fn read_blob_raw_lines(repo: &gix::Repository, oid: ObjectId) -> Result<Arc<
 
 /// Reads a working-tree file (or symlink target) after verifying path safety and returns a [`BlobContent`].
 pub fn read_worktree_blob(work_dir: &Path, path: &str) -> Result<BlobContent> {
+    use std::io::Read as _;
     let safe_path = crate::path_security::WorktreeSafePath::verify(work_dir, path)?;
     let meta = std::fs::symlink_metadata(safe_path.as_path())
         .map_err(|e| TigError::Git(format!("Failed to stat worktree file '{path}': {e}")))?;
@@ -404,7 +405,17 @@ pub fn read_worktree_blob(work_dir: &Path, path: &str) -> Result<BlobContent> {
             "Worktree path '{path}' is not a regular file"
         )));
     }
-    let size = usize::try_from(meta.len()).unwrap_or(usize::MAX);
+    let file = crate::path_security::open_readonly_nonblocking(safe_path.as_path())
+        .map_err(|e| TigError::Git(format!("Failed to open worktree file '{path}': {e}")))?;
+    let fd_meta = file
+        .metadata()
+        .map_err(|e| TigError::Git(format!("Failed to stat worktree file '{path}': {e}")))?;
+    if !fd_meta.is_file() {
+        return Err(TigError::Git(format!(
+            "Worktree path '{path}' is not a regular file"
+        )));
+    }
+    let size = usize::try_from(fd_meta.len()).unwrap_or(usize::MAX);
     if size > MAX_VIEW_BLOB_BYTES {
         return Ok(BlobContent {
             oid,
@@ -413,12 +424,27 @@ pub fn read_worktree_blob(work_dir: &Path, path: &str) -> Result<BlobContent> {
             is_binary: true,
             lines: tigrs_core::LineBuffer::from(vec![format!(
                 "[File exceeds 50 MB display limit: {} ({size} bytes)]",
-                format_human_size(meta.len())
+                format_human_size(fd_meta.len())
             )]),
         });
     }
-    let data = std::fs::read(&safe_path)
+    let mut data = Vec::with_capacity(size.min(65_536));
+    file.take(MAX_VIEW_BLOB_BYTES as u64 + 1)
+        .read_to_end(&mut data)
         .map_err(|e| TigError::Git(format!("Failed to read worktree file '{path}': {e}")))?;
+    if data.len() > MAX_VIEW_BLOB_BYTES {
+        let len = data.len();
+        return Ok(BlobContent {
+            oid,
+            path: path.to_string(),
+            size: len,
+            is_binary: true,
+            lines: tigrs_core::LineBuffer::from(vec![format!(
+                "[File exceeds 50 MB display limit: {} ({len} bytes)]",
+                format_human_size(len as u64)
+            )]),
+        });
+    }
     let (is_binary, lines) = decode_blob_lines(&data);
     Ok(BlobContent {
         oid,
@@ -431,6 +457,7 @@ pub fn read_worktree_blob(work_dir: &Path, path: &str) -> Result<BlobContent> {
 
 /// Reads a working-tree file after verifying path safety and splits into raw lines matching diff line splitting.
 pub fn read_worktree_raw_lines(work_dir: &Path, path: &str) -> Result<Arc<[Arc<str>]>> {
+    use std::io::Read as _;
     let safe_path = crate::path_security::WorktreeSafePath::verify(work_dir, path)?;
     let Ok(meta) = std::fs::symlink_metadata(safe_path.as_path()) else {
         return Ok(Arc::from([]));
@@ -438,9 +465,23 @@ pub fn read_worktree_raw_lines(work_dir: &Path, path: &str) -> Result<Arc<[Arc<s
     if !meta.is_file() || meta.len() > MAX_DIFF_CONTEXT_BLOB_BYTES as u64 {
         return Ok(Arc::from([]));
     }
-    let Ok(data) = std::fs::read(&safe_path) else {
+    let Ok(file) = crate::path_security::open_readonly_nonblocking(safe_path.as_path()) else {
         return Ok(Arc::from([]));
     };
+    let Ok(fd_meta) = file.metadata() else {
+        return Ok(Arc::from([]));
+    };
+    if !fd_meta.is_file() || fd_meta.len() > MAX_DIFF_CONTEXT_BLOB_BYTES as u64 {
+        return Ok(Arc::from([]));
+    }
+    let mut data = Vec::with_capacity((fd_meta.len() as usize).min(65_536));
+    if file
+        .take(MAX_DIFF_CONTEXT_BLOB_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .is_err()
+    {
+        return Ok(Arc::from([]));
+    }
     if data.len() > MAX_DIFF_CONTEXT_BLOB_BYTES || is_binary_data(&data) {
         return Ok(Arc::from([]));
     }

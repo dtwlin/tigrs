@@ -51,8 +51,9 @@ pub fn handle_run_command_action(app: &mut AppState, cmd: &Arc<RunCommand>) -> F
         match ctx.expand(&cmd.command, |_| None) {
             Ok(expanded) => {
                 if cmd.flags.contains(RunFlags::CONFIRM) {
+                    let safe_preview = tigrs_core::strip_control_chars(&expanded);
                     app.prompt = Some(PromptState::new(PromptKind::Confirm {
-                        message: format!("Run: {expanded}? [y/N]"),
+                        message: format!("Run: {safe_preview}? [y/N]"),
                         expanded_command: expanded,
                         run_command: Arc::clone(cmd),
                     }));

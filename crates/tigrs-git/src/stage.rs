@@ -35,6 +35,52 @@ pub fn stage_file_os(
         None
     };
 
+    // Never pass a submodule / embedded-gitlink directory to `git add`, because Git's
+    // `ce_match_stat_basic` -> `is_submodule_modified()` unconditionally spawns child
+    // `git status` inside the submodule even when `diff.ignoreSubmodules=all` is set.
+    // Stage valid gitlink HEAD updates directly via `git update-index --cacheinfo`.
+    let target_full = work_dir.join(clean_path.as_path());
+    if clean_old.is_none()
+        && target_full
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_dir())
+        && target_full.join(".git").symlink_metadata().is_ok()
+    {
+        let sub_repo = gix::open_opts(
+            &target_full,
+            crate::discovery::isolated_hardened_open_options(),
+        )
+        .map_err(|err| {
+            TigError::Git(format!(
+                "Cannot open nested repository '{}' safely to stage gitlink: {err}",
+                clean_path.as_path().display()
+            ))
+        })?;
+        let head_oid = sub_repo.head_id().map_err(|err| {
+            TigError::Git(format!(
+                "Cannot resolve HEAD commit for nested repository '{}': {err}",
+                clean_path.as_path().display()
+            ))
+        })?;
+        let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+        cmd.args([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            "160000",
+            &head_oid.to_string(),
+        ])
+        .arg(clean_path.as_os_str());
+        let output = cmd
+            .output()
+            .map_err(|err| TigError::Git(format!("Failed to execute git update-index: {err}")))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(TigError::Git(format!("git update-index failed: {stderr}")));
+        }
+        return Ok(());
+    }
+
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args(["add", "-A", "--"]).arg(clean_path.as_os_str());
     if let Some(ref old) = clean_old {

@@ -57,6 +57,12 @@ fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> 
     options.filter_config_section(reject_all_config_sources)
 }
 
+/// Returns isolated, hardened `gix` open options that ignore global/system config and
+/// reject all security-sensitive repository-local configuration sources.
+pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
+    gix::open::Options::isolated().filter_config_section(reject_all_config_sources)
+}
+
 /// Discovers and opens a Git repository starting from `path` (or current working directory).
 ///
 /// Traverses parent directories upwards until a `.git` directory or gitfile is found.
@@ -255,23 +261,15 @@ fn verify_untrusted_core_worktree(
 /// 1. Presence of `.git/reftable/` or `common_dir/reftable/` directory.
 /// 2. Or `.git/HEAD` containing `ref: refs/heads/.invalid`.
 fn detect_reftable(git_dir: &Path, common_dir: &Path) -> bool {
-    use std::io::Read as _;
-
     if git_dir.join("reftable").is_dir() || common_dir.join("reftable").is_dir() {
         return true;
     }
 
     let head_file = git_dir.join("HEAD");
-    if let Ok(meta) = std::fs::metadata(&head_file)
-        && meta.is_file()
-        && let Ok(file) = std::fs::File::open(&head_file)
+    if let Ok(buf) = crate::path_security::read_bounded_regular_file(&head_file, 4096)
+        && buf.trim_ascii() == b"ref: refs/heads/.invalid"
     {
-        let mut buf = Vec::with_capacity(256);
-        if file.take(4096).read_to_end(&mut buf).is_ok()
-            && buf.trim_ascii() == b"ref: refs/heads/.invalid"
-        {
-            return true;
-        }
+        return true;
     }
 
     false

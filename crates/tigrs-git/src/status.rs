@@ -355,6 +355,10 @@ pub(crate) fn scan_status_gix(
         .status(gix::progress::Discard)
         .map_err(|err| TigError::Git(format!("Failed to initialize gix status: {err}")))?
         .index(gix::worktree::IndexPersistedOrInMemory::Persisted(index))
+        .index_worktree_submodules(gix::status::Submodule::Given {
+            ignore: gix::submodule::config::Ignore::Dirty,
+            check_dirty: true,
+        })
         .untracked_files(gix::status::UntrackedFiles::Files)
         .should_interrupt_owned(cancel.clone_flag());
 
@@ -902,20 +906,38 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         // Reject FIFOs, sockets, device nodes, and files > 50 MiB
         (Vec::new(), 0o100_644, true)
     } else if let Ok(safe_path) = clean_path.verify_in_worktree(work_dir) {
-        let bytes = std::fs::read(safe_path.as_path()).unwrap_or_default();
-        let bin = bytes.iter().take(8000).any(|&b| b == 0);
-        #[cfg(unix)]
-        let file_mode = {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o111 != 0 {
-                0o100_755
+        use std::io::Read as _;
+        if let Ok(file) = crate::path_security::open_readonly_nonblocking(safe_path.as_path())
+            && let Ok(fd_meta) = file.metadata()
+            && fd_meta.is_file()
+            && fd_meta.len() <= crate::diff::MAX_DIFF_BLOB_BYTES as u64
+        {
+            let mut bytes = Vec::with_capacity(fd_meta.len().min(65_536) as usize);
+            if file
+                .take(crate::diff::MAX_DIFF_BLOB_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+                .is_ok()
+                && bytes.len() <= crate::diff::MAX_DIFF_BLOB_BYTES
+            {
+                let bin = bytes.iter().take(8000).any(|&b| b == 0);
+                #[cfg(unix)]
+                let file_mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    if fd_meta.permissions().mode() & 0o111 != 0 {
+                        0o100_755
+                    } else {
+                        0o100_644
+                    }
+                };
+                #[cfg(not(unix))]
+                let file_mode = 0o100_644;
+                (bytes, file_mode, bin)
             } else {
-                0o100_644
+                (Vec::new(), 0o100_644, true)
             }
-        };
-        #[cfg(not(unix))]
-        let file_mode = 0o100_644;
-        (bytes, file_mode, bin)
+        } else {
+            (Vec::new(), 0o100_644, true)
+        }
     } else {
         (Vec::new(), 0o100_644, false)
     };

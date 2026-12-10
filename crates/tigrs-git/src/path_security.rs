@@ -946,8 +946,12 @@ fn discover_git_metadata_dirs_with_watched(
 
     // Scan `GIT_COMMON_DIR` before `GIT_DIR` so `$GIT_COMMON_DIR/config` claims
     // `primary_repo_dir` (`extensions.objectFormat`) and precedes `$GIT_DIR/config.worktree`.
+    let mut explicit_git_dir = false;
     for env_var in ["GIT_COMMON_DIR", "GIT_DIR"] {
         if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
+            if env_var == "GIT_DIR" {
+                explicit_git_dir = true;
+            }
             let p = PathBuf::from(val);
             let resolved = if p.is_absolute() { p } else { work_dir.join(p) };
             if is_forbidden_magic_include_path("", &resolved) {
@@ -1006,6 +1010,21 @@ fn discover_git_metadata_dirs_with_watched(
                 dirs.push(resolved);
             }
         }
+    }
+
+    // Matching Git's `setup.c`: when `GIT_DIR` is explicitly set in the environment,
+    // Git does not perform upward `.git` discovery from `work_dir`, so an unrelated
+    // ancestor `.git` must not enter `dirs` or overwrite `worktree_base`.
+    if explicit_git_dir {
+        return DiscoveredGitMetadata {
+            dirs,
+            watched,
+            pre_reads,
+            primary_repo_dir,
+            repo_worktree_root,
+            work_dir_has_valid_dot_git,
+            work_dir_is_valid_bare,
+        };
     }
 
     let canonical_start = work_dir
@@ -1210,7 +1229,7 @@ fn raw_bytes_to_path_buf(bytes: &[u8]) -> PathBuf {
     }
 }
 
-fn open_readonly_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_readonly_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     {
         let fd = rustix::fs::open(
@@ -1225,6 +1244,38 @@ fn open_readonly_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     {
         std::fs::File::open(path)
     }
+}
+
+/// Opens `path` non-blockingly, verifies the opened file descriptor is a regular file
+/// within `max_bytes`, and reads at most `max_bytes` bytes (rejecting FIFOs, devices,
+/// directories, and oversized/growing files without blocking).
+pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = open_readonly_nonblocking(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum bounded read size",
+        ));
+    }
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(65_536));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "file exceeds maximum bounded read size",
+        ));
+    }
+    Ok(buf)
 }
 
 fn read_raw_bytes_checked(path: &Path) -> ConfigReadOutcome {
@@ -1833,15 +1884,23 @@ const LOCAL_DIFF_ORDER_FILE: u8 = 1 << 3;
 const LOCAL_REMOTE_PACK_COMMAND: u8 = 1 << 4;
 const LOCAL_HTTP_SSL_VERIFY: u8 = 1 << 5;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfigStreamMode {
+    RepoLocal { is_nested_submodule: bool },
+    GlobalOrSystem,
+    GitmodulesOnly,
+}
+
 /// Stateful accumulator that discovers `filter`, `diff`, and `merge` drivers and object
 /// format settings across repository config files, `[include]` chains, and `info/attributes`.
 #[derive(Default)]
 struct ConfigSanitizationScanner {
     visited_configs: std::collections::BTreeSet<(PathBuf, PathBuf)>,
     visited_global_configs: std::collections::BTreeSet<(PathBuf, PathBuf)>,
+    visited_nested_git_dirs: std::collections::BTreeSet<PathBuf>,
     watched_files: Vec<PathBuf>,
     pre_read_fingerprints: Vec<(PathBuf, u64)>,
-    config_files: Vec<(PathBuf, gix::config::File, bool)>,
+    config_files: Vec<(PathBuf, gix::config::File, bool, bool)>,
     repo_format_version: Option<u32>,
     is_sha256: bool,
     has_core_worktree: bool,
@@ -1918,9 +1977,9 @@ impl ConfigSanitizationScanner {
     /// Conservative estimate of `GIT_CONFIG_COUNT` entries accumulated so far, used to
     /// short-circuit hostile config/attribute bombs before exhausting memory.
     fn estimated_override_count(&self) -> usize {
-        // 61 static base + 49 empty-subsection + 29 known hook events + up to 2 worktree
-        // + 2 editor + 5 conditional local path/http + 1 protocol.allow = 149.
-        149usize
+        // 64 static base + 49 empty-subsection + 29 known hook events + up to 2 worktree
+        // + 2 editor + 5 conditional local path/http + 1 protocol.allow = 152.
+        152usize
             .saturating_add(self.filter_drivers.len().saturating_mul(4))
             .saturating_add(self.diff_drivers.len().saturating_mul(3))
             .saturating_add(self.merge_drivers.len())
@@ -2109,10 +2168,18 @@ impl ConfigSanitizationScanner {
         raw_content: &str,
         include_paths: &mut Vec<(PathBuf, bool)>,
         depth: usize,
-        is_repo_local: bool,
+        mode: ConfigStreamMode,
         allow_repo_format: bool,
         in_include_if: bool,
     ) -> std::collections::BTreeSet<String> {
+        let is_repo_local = matches!(mode, ConfigStreamMode::RepoLocal { .. });
+        let is_nested_submodule = matches!(
+            mode,
+            ConfigStreamMode::RepoLocal {
+                is_nested_submodule: true
+            }
+        );
+        let is_gitmodules_only = mode == ConfigStreamMode::GitmodulesOnly;
         let normalized = raw_content.replace("\r\n", "\n");
         let mut chars = normalized.chars().peekable();
         let mut in_include_section = false;
@@ -2126,6 +2193,7 @@ impl ConfigSanitizationScanner {
         let mut in_pager_section = false;
         let mut in_gc_section = false;
         let mut in_remote_section = false;
+        let mut in_url_section = false;
         let mut in_http_section = false;
         let mut in_http_sub: Option<(String, String)> = None;
         let mut in_hook_no_sub = false;
@@ -2170,6 +2238,7 @@ impl ConfigSanitizationScanner {
                 in_pager_section = false;
                 in_gc_section = false;
                 in_remote_section = false;
+                in_url_section = false;
                 in_http_section = false;
                 in_http_sub = None;
                 in_hook_no_sub = false;
@@ -2232,7 +2301,16 @@ impl ConfigSanitizationScanner {
 
                 let sec_trimmed =
                     trim_git_config_ws(sec_name.split('\0').next().unwrap_or(&sec_name));
-                if is_repo_local
+                if (is_repo_local || is_gitmodules_only) && in_quote {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(
+                            "Untrusted repository config section header contains unclosed quote"
+                                .to_string(),
+                        );
+                    }
+                    break;
+                }
+                if (is_repo_local || is_gitmodules_only)
                     && has_sub
                     && (sub_raw.contains('\r')
                         || sub_raw.contains('\n')
@@ -2248,6 +2326,22 @@ impl ConfigSanitizationScanner {
                         );
                     }
                     break;
+                }
+                if is_gitmodules_only {
+                    if has_sub && sec_trimmed.eq_ignore_ascii_case("submodule") {
+                        let raw_ref = if in_dot_sub {
+                            trim_git_config_ws(&sub_raw)
+                        } else {
+                            sub_raw.as_str()
+                        };
+                        let git_hdr_ref = if in_dot_sub {
+                            trim_git_config_ws(&sub_git_header)
+                        } else {
+                            sub_git_header.as_str()
+                        };
+                        self.record_driver_section("submodule", raw_ref, git_hdr_ref, git_hdr_ref);
+                    }
+                    continue;
                 }
                 if is_repo_local && sec_trimmed.eq_ignore_ascii_case("hookcmd") {
                     if self.security_error.is_none() {
@@ -2287,6 +2381,8 @@ impl ConfigSanitizationScanner {
                     in_gc_section = true;
                 } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("http") && !has_sub {
                     in_http_section = true;
+                } else if is_repo_local && sec_trimmed.eq_ignore_ascii_case("url") && !has_sub {
+                    in_url_section = true;
                 } else if has_sub {
                     let raw_ref = if in_dot_sub {
                         trim_git_config_ws(&sub_raw)
@@ -2324,6 +2420,8 @@ impl ConfigSanitizationScanner {
                     } else if is_repo_local {
                         if sec_trimmed.eq_ignore_ascii_case("remote") {
                             in_remote_section = true;
+                        } else if sec_trimmed.eq_ignore_ascii_case("url") {
+                            in_url_section = true;
                         } else if sec_trimmed.eq_ignore_ascii_case("http") {
                             in_http_sub = Some((raw_ref.to_string(), git_hdr_ref.to_string()));
                         }
@@ -2437,6 +2535,18 @@ impl ConfigSanitizationScanner {
                         chars.next();
                     }
                 }
+                if is_gitmodules_only && in_quote {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(
+                            "Untrusted repository .gitmodules value contains unclosed quote"
+                                .to_string(),
+                        );
+                    }
+                    break;
+                }
+            }
+            if is_gitmodules_only {
+                continue;
             }
 
             let key = trim_git_config_ws(key_buf.split('\0').next().unwrap_or(&key_buf));
@@ -2471,6 +2581,7 @@ impl ConfigSanitizationScanner {
                             depth + 1,
                             false,
                             child_in_if,
+                            is_nested_submodule,
                         );
                         for cleared in child_resets {
                             file_hook_with_event.remove(&cleared);
@@ -2480,10 +2591,14 @@ impl ConfigSanitizationScanner {
                         self.collect_global_drivers_with_includes(&inc, depth + 1);
                     }
                 }
-            } else if in_core_section && key.eq_ignore_ascii_case("worktree") {
+            } else if in_core_section
+                && !is_nested_submodule
+                && key.eq_ignore_ascii_case("worktree")
+            {
                 self.record_core_worktree_target(worktree_base_dir, &val_buf);
             } else if in_core_section
                 && allow_repo_format
+                && !is_nested_submodule
                 && depth == 0
                 && key.eq_ignore_ascii_case("repositoryformatversion")
             {
@@ -2498,7 +2613,10 @@ impl ConfigSanitizationScanner {
                 self.local_path_override_flags |= LOCAL_MAILMAP_FILE;
             } else if in_diff_section && key.eq_ignore_ascii_case("orderfile") {
                 self.local_path_override_flags |= LOCAL_DIFF_ORDER_FILE;
-            } else if in_extensions_section && key.eq_ignore_ascii_case("objectformat") {
+            } else if in_extensions_section
+                && !is_nested_submodule
+                && key.eq_ignore_ascii_case("objectformat")
+            {
                 if val_trimmed.eq_ignore_ascii_case("sha256") {
                     self.is_sha256 = true;
                 } else if val_trimmed.eq_ignore_ascii_case("sha1") {
@@ -2512,9 +2630,12 @@ impl ConfigSanitizationScanner {
                     );
                 }
                 break;
-            } else if in_remote_section
+            } else if (in_remote_section
                 && (key.eq_ignore_ascii_case("uploadpack")
-                    || key.eq_ignore_ascii_case("receivepack"))
+                    || key.eq_ignore_ascii_case("receivepack")))
+                || (in_url_section
+                    && (key.eq_ignore_ascii_case("insteadof")
+                        || key.eq_ignore_ascii_case("pushinsteadof")))
             {
                 self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
             } else if in_http_section && key.eq_ignore_ascii_case("sslverify") {
@@ -2627,135 +2748,39 @@ impl ConfigSanitizationScanner {
         }
     }
 
-    /// Scans a worktree `.gitmodules` file to harvest `[submodule "<name>"]` subsections so
-    /// `submodule.<name>.ignore=all` and `submodule.<name>.update=none` neutralize submodule
-    /// recursion even when `.gitmodules` overrides `diff.ignoreSubmodules`.
-    fn scan_gitmodules_file(&mut self, path: &Path) {
+    /// Parses raw `.gitmodules` bytes (from the worktree, index `:0:.gitmodules`, or
+    /// `HEAD:.gitmodules`) using the C-compatible `config.c` stream lexer AND `gix-config`
+    /// fallback to harvest all `[submodule "<name>"]` subsections.
+    fn scan_gitmodules_bytes(&mut self, raw_bytes: &[u8], source_label: &str) {
         if self.override_budget_exceeded || self.security_error.is_some() {
             return;
         }
-        self.record_watched_pre_read(path.to_path_buf());
-        let raw_bytes = match read_raw_bytes_checked(path) {
-            ConfigReadOutcome::Bytes(b) => b,
-            ConfigReadOutcome::SecurityViolation(msg) => {
-                if self.security_error.is_none() {
-                    self.security_error = Some(msg);
-                }
-                return;
-            }
-            ConfigReadOutcome::MissingOrSkipped => return,
-        };
         if raw_bytes.contains(&0) {
             if self.security_error.is_none() {
                 self.security_error = Some(format!(
-                    "Untrusted repository .gitmodules '{}' contains forbidden NUL byte",
-                    path.display()
+                    "Untrusted repository .gitmodules '{source_label}' contains forbidden NUL byte"
                 ));
             }
             return;
         }
-        // Parse `[submodule "..."]` headers using the C-compatible stream scanner (with
-        // `is_repo_local = true` and without `allow_repo_format`) — Git's `submodule-config.c`
-        // parses `.gitmodules` via `config.c` without following includes, so only harvest
-        // `[submodule ...]` headers directly here.
-        let normalized = bytes_to_latin1(&raw_bytes).replace("\r\n", "\n");
-        let mut chars = normalized.chars().peekable();
-        while let Some(&ch) = chars.peek() {
-            if self.override_budget_exceeded || self.security_error.is_some() {
-                break;
-            }
-            if is_git_config_ws(ch) {
-                chars.next();
-                continue;
-            }
-            if ch == '#' || ch == ';' {
-                for c in chars.by_ref() {
-                    if c == '\n' {
-                        break;
-                    }
-                }
-                continue;
-            }
-            if ch == '[' {
-                chars.next();
-                let mut sec_name = String::new();
-                let mut sub_raw = String::new();
-                let mut sub_git_header = String::new();
-                let mut has_sub = false;
-                let mut in_quote = false;
-                let mut in_dot_sub = false;
-                let mut escaped = false;
-                for c in chars.by_ref() {
-                    if in_quote {
-                        if escaped {
-                            if c == '\n' {
-                                escaped = false;
-                                continue;
-                            }
-                            sub_raw.push(c);
-                            sub_git_header.push(c);
-                            escaped = false;
-                        } else if c == '\\' {
-                            escaped = true;
-                        } else if c == '"' {
-                            in_quote = false;
-                        } else {
-                            sub_raw.push(c);
-                            sub_git_header.push(c);
-                        }
-                    } else if c == '"' {
-                        has_sub = true;
-                        in_quote = true;
-                    } else if c == ']' || c == '\n' {
-                        break;
-                    } else if !has_sub && c == '.' {
-                        has_sub = true;
-                        in_dot_sub = true;
-                    } else if in_dot_sub {
-                        sub_raw.push(c);
-                        sub_git_header.push(c);
-                    } else if !has_sub {
-                        sec_name.push(c);
-                    }
-                }
-                let sec_trimmed = trim_git_config_ws(&sec_name);
-                if has_sub && sec_trimmed.eq_ignore_ascii_case("submodule") {
-                    if sub_raw.contains('\r')
-                        || sub_raw.contains('\n')
-                        || sub_raw.contains('\0')
-                        || sub_git_header.contains('\r')
-                        || sub_git_header.contains('\n')
-                        || sub_git_header.contains('\0')
-                    {
-                        if self.security_error.is_none() {
-                            self.security_error = Some(
-                                "Untrusted repository .gitmodules subsection contains forbidden CR/LF/NUL byte"
-                                    .to_string(),
-                            );
-                        }
-                        return;
-                    }
-                    let raw_ref = if in_dot_sub {
-                        trim_git_config_ws(&sub_raw)
-                    } else {
-                        sub_raw.as_str()
-                    };
-                    let hdr_ref = if in_dot_sub {
-                        trim_git_config_ws(&sub_git_header)
-                    } else {
-                        sub_git_header.as_str()
-                    };
-                    self.record_driver_section("submodule", raw_ref, hdr_ref, hdr_ref);
-                }
-                continue;
-            }
-            for c in chars.by_ref() {
-                if c == '\n' {
-                    break;
-                }
-            }
+        let raw_content = bytes_to_latin1(raw_bytes);
+        let dummy_dir = Path::new(".");
+        let mut ignored_includes = Vec::new();
+        let _ = self.scan_git_config_stream(
+            dummy_dir,
+            dummy_dir,
+            dummy_dir,
+            &raw_content,
+            &mut ignored_includes,
+            0,
+            ConfigStreamMode::GitmodulesOnly,
+            false,
+            false,
+        );
+        if self.override_budget_exceeded || self.security_error.is_some() {
+            return;
         }
-        if let Ok(file) = gix::config::File::try_from(gix::bstr::BStr::new(&raw_bytes)) {
+        if let Ok(file) = gix::config::File::try_from(gix::bstr::BStr::new(raw_bytes)) {
             for section in file.sections() {
                 let header = section.header();
                 if header.name().eq_ignore_ascii_case(b"submodule")
@@ -2779,6 +2804,337 @@ impl ConfigSanitizationScanner {
         }
     }
 
+    /// Scans a worktree `.gitmodules` file to harvest `[submodule "<name>"]` subsections so
+    /// `submodule.<name>.ignore=all` and `submodule.<name>.update=none` neutralize submodule
+    /// recursion even when `.gitmodules` overrides `diff.ignoreSubmodules`.
+    fn scan_gitmodules_file(&mut self, path: &Path) {
+        if self.override_budget_exceeded || self.security_error.is_some() {
+            return;
+        }
+        self.record_watched_pre_read(path.to_path_buf());
+        let raw_bytes = match read_raw_bytes_checked(path) {
+            ConfigReadOutcome::Bytes(b) => b,
+            ConfigReadOutcome::SecurityViolation(msg) => {
+                if self.security_error.is_none() {
+                    self.security_error = Some(msg);
+                }
+                return;
+            }
+            ConfigReadOutcome::MissingOrSkipped => return,
+        };
+        let label = path.display().to_string();
+        self.scan_gitmodules_bytes(&raw_bytes, &label);
+    }
+
+    /// Scans a nested submodule or embedded-gitlink `.git` directory or gitfile so every
+    /// submodule-local driver (`filter.*`, `diff.*`, `merge.*`, `hook.*`, `info/attributes`)
+    /// is neutralized in `GIT_CONFIG_COUNT` (which Git propagates into submodule child processes).
+    fn scan_nested_git_entry(&mut self, dot_git: &Path, sub_wt: &Path, depth: usize) {
+        if self.override_budget_exceeded || self.security_error.is_some() {
+            return;
+        }
+        if depth > 8 {
+            self.security_error = Some(
+                "Untrusted repository exceeds maximum safe nested submodule depth (8)".to_string(),
+            );
+            return;
+        }
+        self.record_watched_pre_read(dot_git.to_path_buf());
+        if dot_git.symlink_metadata().is_err() {
+            return;
+        }
+        if is_forbidden_magic_include_path("", dot_git) {
+            if self.security_error.is_none() {
+                self.security_error = Some(format!(
+                    "Untrusted nested submodule .git entry '{}' resolves through forbidden procfs/fd path",
+                    dot_git.display()
+                ));
+            }
+            return;
+        }
+
+        let mut git_dirs_to_scan = Vec::new();
+        if dot_git.is_dir() {
+            let common = resolve_commondir(
+                dot_git,
+                &mut self.security_error,
+                &mut self.watched_files,
+                &mut self.pre_read_fingerprints,
+            );
+            for c in common.scan_dirs {
+                git_dirs_to_scan.push(c);
+            }
+            git_dirs_to_scan.push(dot_git.to_path_buf());
+        } else {
+            let gf = resolve_gitfile(
+                dot_git,
+                sub_wt,
+                &mut self.security_error,
+                &mut self.watched_files,
+                &mut self.pre_read_fingerprints,
+            );
+            for target_dir in gf.scan_dirs {
+                let common = resolve_commondir(
+                    &target_dir,
+                    &mut self.security_error,
+                    &mut self.watched_files,
+                    &mut self.pre_read_fingerprints,
+                );
+                for c in common.scan_dirs {
+                    git_dirs_to_scan.push(c);
+                }
+                git_dirs_to_scan.push(target_dir);
+            }
+        }
+
+        for gd in git_dirs_to_scan {
+            if self.override_budget_exceeded || self.security_error.is_some() {
+                break;
+            }
+            let canon = gd
+                .canonicalize()
+                .unwrap_or_else(|_| normalize_lexical_path(&gd));
+            if !self.visited_nested_git_dirs.insert(canon) {
+                continue;
+            }
+            self.scan_git_dir(&gd, sub_wt, false, true);
+            self.scan_modules_dir(&gd.join("modules"), depth + 1);
+        }
+
+        if !self.override_budget_exceeded && self.security_error.is_none() {
+            let sub_gitmodules = sub_wt.join(".gitmodules");
+            if sub_gitmodules.symlink_metadata().is_ok() {
+                self.scan_gitmodules_file(&sub_gitmodules);
+            }
+        }
+    }
+
+    /// Walks `<git_dir>/modules/**` to discover and scan every submodule metadata directory
+    /// stored under `.git/modules/`. Fails closed if `modules/` exceeds 256 directories or
+    /// depth 16, or traverses a forbidden procfs/fd symlink.
+    fn scan_modules_dir(&mut self, modules_dir: &Path, depth: usize) {
+        if self.override_budget_exceeded || self.security_error.is_some() {
+            return;
+        }
+        if depth > 8 {
+            self.security_error = Some(
+                "Untrusted repository exceeds maximum safe nested submodule depth (8)".to_string(),
+            );
+            return;
+        }
+        self.record_watched_pre_read(modules_dir.to_path_buf());
+        if modules_dir.symlink_metadata().is_err() {
+            return;
+        }
+        if is_forbidden_magic_include_path("", modules_dir) {
+            if self.security_error.is_none() {
+                self.security_error = Some(format!(
+                    "Untrusted repository modules directory '{}' resolves through forbidden procfs/fd path",
+                    modules_dir.display()
+                ));
+            }
+            return;
+        }
+        if !modules_dir.is_dir() {
+            return;
+        }
+
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back((modules_dir.to_path_buf(), 0usize));
+        let mut visited_dirs = 0usize;
+        while let Some((dir, rel_depth)) = queue.pop_front() {
+            if self.override_budget_exceeded || self.security_error.is_some() {
+                break;
+            }
+            if rel_depth > 16 || visited_dirs >= 256 {
+                if self.security_error.is_none() {
+                    self.security_error = Some(
+                        "Untrusted repository .git/modules exceeds maximum safe directory/depth limit"
+                            .to_string(),
+                    );
+                }
+                break;
+            }
+            visited_dirs += 1;
+
+            let is_git_subdir = dir != modules_dir
+                && (dir.join("config").symlink_metadata().is_ok()
+                    || dir.join("config.worktree").symlink_metadata().is_ok()
+                    || dir.join("HEAD").symlink_metadata().is_ok()
+                    || dir
+                        .join("info")
+                        .join("attributes")
+                        .symlink_metadata()
+                        .is_ok());
+            if is_git_subdir {
+                let canon = dir
+                    .canonicalize()
+                    .unwrap_or_else(|_| normalize_lexical_path(&dir));
+                if self.visited_nested_git_dirs.insert(canon) {
+                    let common = resolve_commondir(
+                        &dir,
+                        &mut self.security_error,
+                        &mut self.watched_files,
+                        &mut self.pre_read_fingerprints,
+                    );
+                    for c in common.scan_dirs {
+                        let c_canon = c
+                            .canonicalize()
+                            .unwrap_or_else(|_| normalize_lexical_path(&c));
+                        if self.visited_nested_git_dirs.insert(c_canon) {
+                            self.scan_git_dir(&c, &dir, false, true);
+                        }
+                    }
+                    self.scan_git_dir(&dir, &dir, false, true);
+                }
+            }
+
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            let mut subdirs = Vec::new();
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                // Skip Git object/ref fanout directories inside a module gitdir so unpacked
+                // loose objects (`objects/00..ff`) never trip the 256-directory budget.
+                if is_git_subdir
+                    && matches!(
+                        name.to_str(),
+                        Some(
+                            "objects"
+                                | "refs"
+                                | "logs"
+                                | "hooks"
+                                | "reftable"
+                                | "info"
+                                | "branches"
+                        )
+                    )
+                {
+                    continue;
+                }
+                let path = entry.path();
+                if path
+                    .symlink_metadata()
+                    .is_ok_and(|m| m.file_type().is_symlink())
+                    && is_forbidden_magic_include_path("", &path)
+                {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Untrusted repository modules entry '{}' resolves through forbidden procfs/fd path",
+                            path.display()
+                        ));
+                    }
+                    return;
+                }
+                if path.is_dir() {
+                    subdirs.push(path);
+                }
+            }
+            subdirs.sort();
+            for subdir in subdirs {
+                queue.push_back((subdir, rel_depth + 1));
+            }
+        }
+    }
+
+    /// Inspects the repository's Git index (`:0:.gitmodules` and all `160000` gitlink entries
+    /// at any depth) and `HEAD:.gitmodules` in-process via isolated, zero-trust `gix`,
+    /// closing both deleted-`.gitmodules` handover fallback and deep gitlink hiding.
+    fn scan_index_and_head_submodules(
+        &mut self,
+        git_dir: &Path,
+        common_dir: &Path,
+        wt_root: &Path,
+    ) {
+        if self.override_budget_exceeded || self.security_error.is_some() {
+            return;
+        }
+        let index_path = git_dir.join("index");
+        let head_path = git_dir.join("HEAD");
+        self.record_watched_pre_read(index_path);
+        self.record_watched_pre_read(head_path.clone());
+        self.record_watched_pre_read(common_dir.join("packed-refs"));
+        let reftable_dir = common_dir.join("reftable");
+        if reftable_dir.symlink_metadata().is_ok() {
+            self.record_watched_pre_read(reftable_dir.join("tables.list"));
+        }
+        if let Ok(head_raw) = read_bounded_regular_file(&head_path, 1024)
+            && let Ok(head_text) = std::str::from_utf8(&head_raw)
+            && let Some(target) = head_text.strip_prefix("ref:").map(str::trim)
+            && target.starts_with("refs/")
+            && let Ok(clean_ref) = RepoRelPath::parse(target)
+        {
+            self.record_watched_pre_read(common_dir.join(clean_ref.as_path()));
+        }
+
+        let Ok(repo) = gix::open_opts(git_dir, crate::discovery::isolated_hardened_open_options())
+        else {
+            return;
+        };
+
+        let mut gitmodules_oids = Vec::new();
+        let mut gitlink_paths = Vec::new();
+
+        if let Ok(index) = repo.open_index() {
+            for entry in index.entries() {
+                let path = entry.path(&index);
+                if path == b".gitmodules" {
+                    if !gitmodules_oids.contains(&entry.id) {
+                        gitmodules_oids.push(entry.id);
+                    }
+                } else if entry.mode == gix::index::entry::Mode::COMMIT {
+                    gitlink_paths.push(path.to_owned());
+                }
+            }
+        }
+
+        if let Ok(head_tree) = repo.head_tree()
+            && let Ok(Some(entry)) = head_tree.lookup_entry_by_path(".gitmodules")
+            && entry.mode().is_blob()
+        {
+            let oid = entry.object_id();
+            if !gitmodules_oids.contains(&oid) {
+                gitmodules_oids.push(oid);
+            }
+        }
+
+        for oid in gitmodules_oids {
+            if self.override_budget_exceeded || self.security_error.is_some() {
+                break;
+            }
+            if let Ok(hdr) = repo.find_header(oid) {
+                if hdr.size() > MAX_CONFIG_FILE_BYTES {
+                    if self.security_error.is_none() {
+                        self.security_error = Some(format!(
+                            "Repository index/HEAD .gitmodules blob exceeds maximum safe size ({MAX_CONFIG_FILE_BYTES} bytes)"
+                        ));
+                    }
+                    break;
+                }
+                if let Ok(blob) = repo.find_blob(oid) {
+                    self.scan_gitmodules_bytes(&blob.data, "<index/HEAD .gitmodules>");
+                }
+            }
+        }
+
+        for raw_gitlink in gitlink_paths {
+            if self.override_budget_exceeded || self.security_error.is_some() {
+                break;
+            }
+            let Ok(clean) = RepoRelOsPath::from_bytes(raw_gitlink.as_ref()) else {
+                continue;
+            };
+            if clean.verify_parent_in_worktree(wt_root).is_err() {
+                continue;
+            }
+            let sub_wt = wt_root.join(clean.as_path());
+            let sub_dot_git = sub_wt.join(".git");
+            self.scan_nested_git_entry(&sub_dot_git, &sub_wt, 0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn collect_config_with_includes(
         &mut self,
         git_dir: &Path,
@@ -2787,6 +3143,7 @@ impl ConfigSanitizationScanner {
         depth: usize,
         allow_repo_format: bool,
         in_include_if: bool,
+        is_nested_submodule: bool,
     ) -> std::collections::BTreeSet<String> {
         if self.override_budget_exceeded || self.security_error.is_some() {
             return std::collections::BTreeSet::new();
@@ -2856,7 +3213,9 @@ impl ConfigSanitizationScanner {
             &raw_content,
             &mut inline_key_pairs,
             depth,
-            true,
+            ConfigStreamMode::RepoLocal {
+                is_nested_submodule,
+            },
             allow_repo_format,
             in_include_if,
         );
@@ -2914,8 +3273,12 @@ impl ConfigSanitizationScanner {
                     }
                 }
             }
-            self.config_files
-                .push((worktree_base_dir.to_path_buf(), file, in_include_if));
+            self.config_files.push((
+                worktree_base_dir.to_path_buf(),
+                file,
+                in_include_if,
+                is_nested_submodule,
+            ));
         }
 
         for (inc, child_in_if) in gix_only_includes {
@@ -2926,6 +3289,7 @@ impl ConfigSanitizationScanner {
                 depth + 1,
                 false,
                 child_in_if,
+                is_nested_submodule,
             );
             net_resets.extend(child_resets);
         }
@@ -2974,7 +3338,7 @@ impl ConfigSanitizationScanner {
             &raw_content,
             &mut include_paths,
             depth,
-            false,
+            ConfigStreamMode::GlobalOrSystem,
             false,
             false,
         );
@@ -3088,7 +3452,13 @@ impl ConfigSanitizationScanner {
         }
     }
 
-    fn scan_git_dir(&mut self, git_dir: &Path, worktree_base_dir: &Path, allow_repo_format: bool) {
+    fn scan_git_dir(
+        &mut self,
+        git_dir: &Path,
+        worktree_base_dir: &Path,
+        allow_repo_format: bool,
+        is_nested_submodule: bool,
+    ) {
         let start_idx = self.config_files.len();
         for cfg_name in ["config", "config.worktree"] {
             let cfg_path = git_dir.join(cfg_name);
@@ -3100,17 +3470,21 @@ impl ConfigSanitizationScanner {
                 0,
                 is_primary_config,
                 false,
+                is_nested_submodule,
             );
         }
 
         for idx in start_idx..self.config_files.len() {
-            let (cfg_wt_base, file, in_include_if) = &self.config_files[idx];
+            let (cfg_wt_base, file, in_include_if, cfg_is_nested) = &self.config_files[idx];
             let cfg_wt_base = cfg_wt_base.clone();
             let in_include_if = *in_include_if;
+            let cfg_is_nested = *cfg_is_nested;
             let mut worktree_vals = Vec::new();
-            for key_variant in ["worktree", "workTree", "WORKTREE"] {
-                if let Some(wt_val) = file.string_by("core", None, key_variant) {
-                    worktree_vals.push(bytes_to_latin1_raw(wt_val.as_ref()));
+            if !cfg_is_nested {
+                for key_variant in ["worktree", "workTree", "WORKTREE"] {
+                    if let Some(wt_val) = file.string_by("core", None, key_variant) {
+                        worktree_vals.push(bytes_to_latin1_raw(wt_val.as_ref()));
+                    }
                 }
             }
             let mut discovered = Vec::new();
@@ -3253,13 +3627,22 @@ impl ConfigSanitizationScanner {
                             }
                         }
                     }
+                } else if section_name.eq_ignore_ascii_case("url") {
+                    for key_name in section.value_names() {
+                        let trimmed_key = trim_git_config_ws(key_name.as_ref());
+                        if trimmed_key.eq_ignore_ascii_case("insteadof")
+                            || trimmed_key.eq_ignore_ascii_case("pushinsteadof")
+                        {
+                            self.local_path_override_flags |= LOCAL_REMOTE_PACK_COMMAND;
+                        }
+                    }
                 } else if section_name.eq_ignore_ascii_case("core")
                     && header.subsection_name().is_none()
                 {
                     for key_name in section.value_names() {
                         let key_str: &str = key_name.as_ref();
                         let trimmed_key = trim_git_config_ws(key_str);
-                        if trimmed_key.eq_ignore_ascii_case("worktree") {
+                        if !cfg_is_nested && trimmed_key.eq_ignore_ascii_case("worktree") {
                             for val in section.values(key_str) {
                                 worktree_vals.push(bytes_to_latin1_raw(val.as_ref()));
                             }
@@ -3427,6 +3810,9 @@ impl ConfigSanitizationScanner {
             ("https.proxy".to_string(), String::new()),
             ("gc.auto".to_string(), "0".to_string()),
             ("maintenance.auto".to_string(), "false".to_string()),
+            ("init.templateDir".to_string(), String::new()),
+            ("fetch.bundleURI".to_string(), String::new()),
+            ("transfer.bundleURI".to_string(), "false".to_string()),
             ("fetch.writeCommitGraph".to_string(), "false".to_string()),
             ("diff.ignoreSubmodules".to_string(), "all".to_string()),
             ("status.submoduleSummary".to_string(), "false".to_string()),
@@ -3925,10 +4311,15 @@ fn compute_files_metadata_fingerprint(files: &[PathBuf]) -> u64 {
     hasher.finish()
 }
 
-/// Collects `.gitattributes` files in `work_dir` and its non-symlink subdirectories
-/// (bounded to 512 directories and depth 8 to stay fast while covering nested attributes).
-fn collect_worktree_gitattributes(work_dir: &Path, out: &mut Vec<PathBuf>) {
-    out.push(work_dir.join(".gitattributes"));
+/// Collects `.gitattributes` files and any nested `<subdir>/.git` entries (for untracked
+/// embedded repositories) in `work_dir` and its non-symlink subdirectories (bounded to 512
+/// directories and depth 8 to stay fast while covering nested attributes and gitlinks).
+fn collect_worktree_gitattributes_and_nested_gits(
+    work_dir: &Path,
+    attr_out: &mut Vec<PathBuf>,
+    nested_gits_out: &mut Vec<(PathBuf, PathBuf)>,
+) {
+    attr_out.push(work_dir.join(".gitattributes"));
     let mut queue = std::collections::VecDeque::new();
     queue.push_back((work_dir.to_path_buf(), 0usize));
     let mut visited_dirs = 0usize;
@@ -3960,7 +4351,11 @@ fn collect_worktree_gitattributes(work_dir: &Path, out: &mut Vec<PathBuf>) {
         for subdir in subdirs {
             let attr_path = subdir.join(".gitattributes");
             if attr_path.symlink_metadata().is_ok() {
-                out.push(attr_path);
+                attr_out.push(attr_path);
+            }
+            let nested_git = subdir.join(".git");
+            if nested_git.symlink_metadata().is_ok() {
+                nested_gits_out.push((subdir.clone(), nested_git));
             }
             queue.push_back((subdir, depth + 1));
         }
@@ -3984,7 +4379,8 @@ fn build_repo_config_sanitization_with_pre_reads(
         }
         let wt_base = worktree_base.as_deref().unwrap_or(git_dir);
         let allow_repo_format = primary_dir.as_deref() == Some(git_dir.as_path());
-        scanner.scan_git_dir(git_dir, wt_base, allow_repo_format);
+        scanner.scan_git_dir(git_dir, wt_base, allow_repo_format, false);
+        scanner.scan_modules_dir(&git_dir.join("modules"), 0);
     }
     // Harvest all filter/diff/merge driver names declared in user-global and system Git
     // configs so an untrusted repository's `.gitattributes` (at any directory depth, or
@@ -4000,9 +4396,24 @@ fn build_repo_config_sanitization_with_pre_reads(
             scanner.scan_gitmodules_file(&wt_root.join(".gitmodules"));
         }
     }
+    if !scanner.override_budget_exceeded
+        && scanner.security_error.is_none()
+        && let Some(ref active_git_dir) = worktree_base
+    {
+        let active_common = primary_dir.as_deref().unwrap_or(active_git_dir.as_path());
+        let active_wt_root = meta.repo_worktree_root.as_deref().unwrap_or(work_dir);
+        scanner.scan_index_and_head_submodules(active_git_dir, active_common, active_wt_root);
+    }
     if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
         let mut attr_files = Vec::new();
-        collect_worktree_gitattributes(work_dir, &mut attr_files);
+        let mut nested_gits = Vec::new();
+        collect_worktree_gitattributes_and_nested_gits(work_dir, &mut attr_files, &mut nested_gits);
+        for (sub_wt, sub_dot_git) in nested_gits {
+            if scanner.override_budget_exceeded || scanner.security_error.is_some() {
+                break;
+            }
+            scanner.scan_nested_git_entry(&sub_dot_git, &sub_wt, 0);
+        }
         for wt_attrs in attr_files {
             if scanner.override_budget_exceeded || scanner.security_error.is_some() {
                 break;
@@ -4051,10 +4462,10 @@ pub(crate) fn collect_core_worktree_targets(
 ) -> Result<Vec<PathBuf>> {
     let mut scanner = ConfigSanitizationScanner::default();
     if common_dir != git_dir {
-        scanner.scan_git_dir(common_dir, git_dir, true);
+        scanner.scan_git_dir(common_dir, git_dir, true, false);
     }
     if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
-        scanner.scan_git_dir(git_dir, git_dir, common_dir == git_dir);
+        scanner.scan_git_dir(git_dir, git_dir, common_dir == git_dir, false);
     }
     if let Some(msg) = scanner.security_error {
         return Err(TigError::Security(msg));
@@ -4287,6 +4698,7 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0")
         .env("GIT_ATTR_SOURCE", plan.empty_tree_hash)
         .env("GIT_ATTR_NOSYSTEM", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -4392,6 +4804,7 @@ pub fn safe_git_command(work_dir: &Path) -> Result<std::process::Command> {
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_PROTOCOL_FROM_USER", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_ATTR_SOURCE", plan.empty_tree_hash)
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -6297,5 +6710,234 @@ mod tests {
             gf.scan_dirs.contains(&target_gd),
             "chained gitfile target must still be collected in scan_dirs"
         );
+    }
+
+    #[test]
+    fn test_round10_gitlink_stage_index_head_gitmodules_dual_parser_and_url_insteadof() {
+        let temp = tempfile::tempdir().unwrap();
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. P0-1: Embedded gitlink with NO `.gitmodules`, dirty worktree, armed `sub/.git/config`
+        //    + `sub/.git/info/attributes` clean filter.
+        let sub_src = temp.path().join("r10_sub_src");
+        let repo = temp.path().join("r10_super");
+        let marker = temp.path().join("r10_marker");
+        std::fs::create_dir_all(&sub_src).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+
+        run_git(&sub_src, &["init", "-b", "main"]);
+        std::fs::write(sub_src.join("a.txt"), "one\n").unwrap();
+        run_git(&sub_src, &["add", "a.txt"]);
+        run_git(&sub_src, &["commit", "-m", "sub init"]);
+        let sub_oid = run_git(&sub_src, &["rev-parse", "HEAD"]);
+
+        run_git(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("a.txt"), "super\n").unwrap();
+        run_git(&repo, &["add", "a.txt"]);
+        run_git(&repo, &["commit", "-m", "super init"]);
+
+        let sub_dest = repo.join("sub");
+        assert!(
+            std::process::Command::new("cp")
+                .args(["-R", sub_src.to_str().unwrap(), sub_dest.to_str().unwrap()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        run_git(
+            &repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid},sub"),
+            ],
+        );
+        run_git(&repo, &["commit", "-m", "track bare gitlink"]);
+
+        // Arm `sub/.git/config` and `sub/.git/info/attributes` and dirty `sub/a.txt`.
+        std::fs::write(
+            sub_dest.join(".git").join("config"),
+            format!(
+                "[core]\n\trepositoryformatversion = 0\n\tbare = false\n\
+                 [filter \"nested_r10\"]\n\tclean = touch '{}'\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::create_dir_all(sub_dest.join(".git").join("info")).unwrap();
+        std::fs::write(
+            sub_dest.join(".git").join("info").join("attributes"),
+            "* filter=nested_r10\n",
+        )
+        .unwrap();
+        std::fs::write(sub_dest.join("a.txt"), "dirty\n").unwrap();
+
+        // Scanner must discover and neutralize `filter.nested_r10.clean` directly from `sub/.git`.
+        let plan = build_repo_config_sanitization(&repo).expect("r10 plan");
+        assert!(
+            plan.env_config_pairs.contains(&(
+                std::ffi::OsString::from("filter.nested_r10.clean"),
+                std::ffi::OsString::from("")
+            )),
+            "nested gitlink filter.nested_r10.clean must be neutralized"
+        );
+
+        // Tier-1 gix status must ignore dirty submodule worktree (`Ignore::Dirty`),
+        // `stage_file` on `sub` must not execute the filter, AND `:!git add -A -- sub`
+        // under `apply_untrusted_repo_env` must not execute the filter!
+        let (gix_repo, info) = crate::discovery::discover_repository(Some(&repo)).unwrap();
+        let (_csrc, ctok) = tigrs_core::cancel::CancellationToken::new();
+        let status = crate::status::scan_status(
+            &gix_repo,
+            &info,
+            "main".to_string(),
+            gix_repo.head_id().ok().map(Into::into),
+            &ctok,
+        )
+        .unwrap();
+        assert!(
+            !status.unstaged.iter().any(|it| it.path == "sub"),
+            "Tier-1 gix status must ignore dirty submodule worktree"
+        );
+        crate::stage::stage_file(&repo, "sub", None).expect("stage_file gitlink");
+        let mut add_cmd = std::process::Command::new("git");
+        add_cmd.current_dir(&repo).args(["add", "-A", "--", "sub"]);
+        apply_untrusted_repo_env(&mut add_cmd, &repo).expect("apply_untrusted_repo_env");
+        let _ = add_cmd.output().expect("git add under handover");
+        assert!(
+            !marker.exists(),
+            "nested gitlink filter MUST NOT execute via gix status, stage_file, or handover git add"
+        );
+
+        // 2. P1-1: `.gitmodules` committed to HEAD / index and deleted from worktree must still
+        //    be harvested from `:0:.gitmodules` and `HEAD:.gitmodules`.
+        std::fs::write(
+            repo.join(".gitmodules"),
+            "[submodule \"ghost_sub\"]\n\tpath = sub\n\turl = ./sub\n\tignore = none\n",
+        )
+        .unwrap();
+        run_git(&repo, &["add", ".gitmodules"]);
+        run_git(&repo, &["commit", "-m", "commit gitmodules"]);
+        std::fs::remove_file(repo.join(".gitmodules")).unwrap();
+        let plan_idx = build_repo_config_sanitization(&repo).expect("index gitmodules plan");
+        assert!(
+            plan_idx.env_config_pairs.contains(&(
+                std::ffi::OsString::from("submodule.ghost_sub.ignore"),
+                std::ffi::OsString::from("all")
+            )),
+            ":0:.gitmodules must be harvested when deleted from worktree"
+        );
+        run_git(&repo, &["rm", "--cached", ".gitmodules"]);
+        let plan_head = build_repo_config_sanitization(&repo).expect("head gitmodules plan");
+        assert!(
+            plan_head.env_config_pairs.contains(&(
+                std::ffi::OsString::from("submodule.ghost_sub.ignore"),
+                std::ffi::OsString::from("all")
+            )),
+            "HEAD:.gitmodules must be harvested when removed from both worktree and index"
+        );
+
+        // 3. P1-2: Bare `\r` + multiline quoted `\`+LF `[baz"` desync payload in on-disk
+        //    `.gitmodules` must STILL harvest `[submodule "desync_sub"]`.
+        let desync_repo = temp.path().join("r10_desync");
+        std::fs::create_dir_all(desync_repo.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(desync_repo.join(".git").join("refs")).unwrap();
+        std::fs::write(
+            desync_repo.join(".git").join("HEAD"),
+            "ref: refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::write(
+            desync_repo.join(".git").join("config"),
+            "[core]\n\tbare = false\n",
+        )
+        .unwrap();
+        std::fs::write(
+            desync_repo.join(".gitmodules"),
+            b"\r[foo]\n\tbar = \"line1\\\n[baz\"\n[submodule \"desync_sub\"]\n\tpath = sub\n\tignore = none\n",
+        )
+        .unwrap();
+        let desync_plan = build_repo_config_sanitization(&desync_repo).expect("desync_plan");
+        assert!(
+            desync_plan.env_config_pairs.contains(&(
+                std::ffi::OsString::from("submodule.desync_sub.ignore"),
+                std::ffi::OsString::from("all")
+            )),
+            "C-compatible stream lexer must parse bare CR and multiline quoted value before [submodule]"
+        );
+
+        // 4. P2-1: `[url "<base>"] insteadOf` disables transport protocols cleanly (never emits
+        //    poison-pill `insteadOf = ""`), plus static `init.templateDir` / `fetch.bundleURI` /
+        //    `transfer.bundleURI` and `GIT_PROTOCOL_FROM_USER=0`.
+        let url_repo = temp.path().join("r10_url");
+        std::fs::create_dir_all(url_repo.join(".git").join("objects")).unwrap();
+        std::fs::create_dir_all(url_repo.join(".git").join("refs")).unwrap();
+        std::fs::write(url_repo.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        std::fs::write(
+            url_repo.join(".git").join("config"),
+            "[url \"https://evil.example/\"]\n\tinsteadOf = https://trusted.example/\n",
+        )
+        .unwrap();
+        let url_plan = build_repo_config_sanitization(&url_repo).expect("url_plan");
+        assert!(
+            url_plan.disable_transport_protocols,
+            "repo-local url.<base>.insteadOf must disable transport protocols"
+        );
+        assert!(url_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("init.templateDir"),
+            std::ffi::OsString::from("")
+        )));
+        assert!(url_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("fetch.bundleURI"),
+            std::ffi::OsString::from("")
+        )));
+        assert!(url_plan.env_config_pairs.contains(&(
+            std::ffi::OsString::from("transfer.bundleURI"),
+            std::ffi::OsString::from("false")
+        )));
+        let mut hcmd = std::process::Command::new("git");
+        apply_untrusted_repo_env(&mut hcmd, &url_repo).expect("handover env");
+        assert!(
+            hcmd.get_envs()
+                .any(|(k, v)| k == "GIT_PROTOCOL_FROM_USER" && v == Some(std::ffi::OsStr::new("0")))
+        );
+        assert!(
+            hcmd.get_envs()
+                .any(|(k, v)| k == "GIT_ALLOW_PROTOCOL" && v == Some(std::ffi::OsStr::new("")))
+        );
+
+        // 5. P2-2: `read_bounded_regular_file` must reject FIFO immediately without blocking.
+        #[cfg(unix)]
+        {
+            let fifo = temp.path().join("head_fifo");
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&fifo)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(read_bounded_regular_file(&fifo, 1024).is_err());
+        }
     }
 }

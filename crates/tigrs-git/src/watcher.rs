@@ -437,10 +437,7 @@ struct HeartbeatState {
 /// Resolves the loose ref file pointed to by a symbolic `HEAD` (e.g. `ref: refs/heads/main`),
 /// returning `None` for detached HEAD or invalid/traversal paths.
 fn active_branch_loose_ref_path(git_dir: &Path, common_dir: &Path) -> Option<PathBuf> {
-    let raw = std::fs::read(git_dir.join("HEAD")).ok()?;
-    if raw.len() > 1024 {
-        return None;
-    }
+    let raw = crate::path_security::read_bounded_regular_file(&git_dir.join("HEAD"), 1024).ok()?;
     let text = std::str::from_utf8(&raw).ok()?;
     let target = text.strip_prefix("ref:")?.trim();
     if !target.starts_with("refs/") {

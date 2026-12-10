@@ -6379,4 +6379,21 @@ fn test_piped_mode_external_command_applies_untrusted_repo_env() {
         msg.starts_with("1:") && msg[2..].parse::<usize>().is_ok_and(|n| n > 0),
         "RunFlags::ECHO in piped mode must execute with hardened Git env, got: {msg:?}"
     );
+
+    // Round 10 P3-2: PromptKind::Confirm must strip terminal control chars from expanded command.
+    let mut confirm_app = AppState::default();
+    let confirm_cmd = Arc::new(crate::keymap::RunCommand {
+        flags: crate::keymap::RunFlags::CONFIRM,
+        command: "echo \x1b]52;c;ZXZpbA==\x07ok".to_string(),
+    });
+    let _ = actions::prompt::handle_run_command_action(&mut confirm_app, &confirm_cmd);
+    match confirm_app.prompt.as_ref().map(|p| &p.kind) {
+        Some(PromptKind::Confirm { message, .. }) => {
+            assert!(
+                !message.contains('\x1b') && !message.contains('\x07'),
+                "Confirm prompt message must strip control chars: {message:?}"
+            );
+        }
+        other => panic!("Expected PromptKind::Confirm, got: {other:?}"),
+    }
 }
