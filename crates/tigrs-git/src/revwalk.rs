@@ -188,12 +188,22 @@ fn pathspec_changed_merkle(
     new_tree_id: ObjectId,
     pathspec: &str,
 ) -> bool {
-    let norm = pathspec
-        .trim()
-        .strip_prefix("./")
-        .unwrap_or(pathspec.trim())
-        .trim_end_matches('/');
-    if norm.is_empty() || norm == "." {
+    // Preserve leading/trailing spaces (valid literal filenames in Git); only normalize
+    // path separators, `.` segments, and `..` segments cleanly before computing `is_last`.
+    let mut segs: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
+    for comp in pathspec.split('/') {
+        if comp.is_empty() || comp == "." {
+            continue;
+        }
+        if comp == ".." {
+            if segs.pop().is_none() {
+                return false;
+            }
+        } else {
+            segs.push(comp);
+        }
+    }
+    if segs.is_empty() {
         return old_tree_id != Some(new_tree_id);
     }
     if old_tree_id == Some(new_tree_id) {
@@ -202,18 +212,14 @@ fn pathspec_changed_merkle(
 
     let mut old_curr = old_tree_id;
     let mut new_curr = Some(new_tree_id);
-    let mut comps = norm.split('/').peekable();
 
-    while let Some(comp) = comps.next() {
-        if comp.is_empty() || comp == "." {
-            continue;
-        }
+    for (idx, comp) in segs.iter().enumerate() {
         // Merkle DAG short-circuit: if both trees have the exact same subtree ObjectId
         // (or neither has the directory), nothing underneath could possibly differ.
         if old_curr == new_curr {
             return false;
         }
-        let is_last = comps.peek().is_none();
+        let is_last = idx + 1 == segs.len();
         let comp_bytes = comp.as_bytes();
 
         let old_entry = old_curr.and_then(|tid| find_entry_in_tree(repo, tid, comp_bytes));
@@ -1728,18 +1734,49 @@ mod tests {
             "mode-only chmod +x commit must not be dropped by pathspec filter"
         );
 
-        // 3. Interior `.` segments in pathspec (`./a.txt`, `dir/./file`) must match cleanly.
-        let spec_dot = RevwalkSpec {
+        // 3. Interior `.`, trailing `dir/.`, `dir/./`, `././.`, `..`, and space-padded filenames.
+        std::fs::create_dir_all(path.join("dir")).unwrap();
+        std::fs::write(path.join("dir/sub.txt"), "sub\n").unwrap();
+        std::fs::write(path.join(" padded.txt "), "space\n").unwrap();
+        run(&["add", "dir/sub.txt", " padded.txt "]);
+        run(&["commit", "-m", "dir_and_padded"]);
+        let head = repo.head_id().unwrap().detach();
+
+        for (ps, expected) in [
+            ("././a.txt", vec!["edit_a", "base"]),
+            ("dir/.", vec!["dir_and_padded"]),
+            ("dir/./", vec!["dir_and_padded"]),
+            ("dir/sub/../sub.txt", vec!["dir_and_padded"]),
+            (" padded.txt ", vec!["dir_and_padded"]),
+        ] {
+            let spec = RevwalkSpec {
+                included: vec![head],
+                pathspecs: vec![ps.to_string()],
+                ..Default::default()
+            };
+            let got: Vec<String> =
+                stream_commit_chunks_with_spec(&repo, spec, 16, CancellationToken::none())
+                    .unwrap()
+                    .flat_map(|r| r.unwrap())
+                    .map(|c| c.summary.into_string())
+                    .collect();
+            assert_eq!(got, expected, "pathspec {ps:?} mismatch");
+        }
+
+        // `././.` resolves to repo root -> matches all commits.
+        let spec_root = RevwalkSpec {
             included: vec![head],
-            pathspecs: vec!["././a.txt".to_string()],
+            pathspecs: vec!["././.".to_string()],
             ..Default::default()
         };
-        let dot_summaries: Vec<String> =
-            stream_commit_chunks_with_spec(&repo, spec_dot, 16, CancellationToken::none())
+        let root_count =
+            stream_commit_chunks_with_spec(&repo, spec_root, 16, CancellationToken::none())
                 .unwrap()
                 .flat_map(|r| r.unwrap())
-                .map(|c| c.summary.into_string())
-                .collect();
-        assert_eq!(dot_summaries, vec!["edit_a", "base"]);
+                .count();
+        assert!(
+            root_count >= 5,
+            "././. must match all commits, got {root_count}"
+        );
     }
 }

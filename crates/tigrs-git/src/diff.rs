@@ -928,7 +928,7 @@ pub fn compute_commit_diff_cancellable(
                     pre_cancelled = true;
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
-                if !change.entry_mode().is_blob() {
+                if !change.entry_mode().is_blob_or_symlink() {
                     return Ok(std::ops::ControlFlow::Continue(()));
                 }
                 let oid = match change {

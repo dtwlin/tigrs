@@ -1063,7 +1063,16 @@ pub fn parse_line_porcelain_blame(
             current_parent_id = pid;
         } else if let Some(fname) = line.strip_prefix("filename ") {
             let fname_no_cr = fname.strip_suffix('\r').unwrap_or(fname);
-            let clean_fname = strip_control_chars(fname_no_cr).into_owned();
+            let decoded_cow = if fname_no_cr.len() >= 2
+                && fname_no_cr.starts_with('"')
+                && fname_no_cr.ends_with('"')
+            {
+                let unquoted = crate::patch::unquote_c_path_bytes(fname_no_cr.as_bytes(), false);
+                std::borrow::Cow::Owned(String::from_utf8_lossy(&unquoted).into_owned())
+            } else {
+                std::borrow::Cow::Borrowed(fname_no_cr)
+            };
+            let clean_fname = strip_control_chars(&decoded_cow).into_owned();
             meta.source_path = Some(clean_fname.clone());
             current_source_path = Some(clean_fname);
         }
@@ -1901,5 +1910,14 @@ filename current_file.txt\n\
             parse_line_porcelain_blame(porcelain.as_bytes(), fallback, " padded .txt ").unwrap();
         assert_eq!(res.lines.len(), 1);
         assert_eq!(res.lines[0].source_path.as_deref(), Some(" padded .txt "));
+
+        // C-quoted porcelain filename (emitted by C Git for `"`, `\`, `\t` even with quotePath=false).
+        let quoted_porcelain = format!(
+            "{sha} 1 1 1\nauthor Alice\nauthor-time 1700000000\nsummary init\nfilename \"has\\\"quote.txt\"\n\thello\n"
+        );
+        let qres =
+            parse_line_porcelain_blame(quoted_porcelain.as_bytes(), fallback, "has\"quote.txt")
+                .unwrap();
+        assert_eq!(qres.lines[0].source_path.as_deref(), Some("has\"quote.txt"));
     }
 }

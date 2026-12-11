@@ -1767,9 +1767,24 @@ pub fn compute_status_section_diff_cancellable(
             Ok(wrap_status_diff("Unmerged paths".to_string(), files))
         }
         StatusSection::Staged | StatusSection::Unstaged => {
+            const MAX_SCOPED_DIFF_ARGS: usize = 4_096;
             let staged = section == StatusSection::Staged;
             if staged {
                 crate::path_security::verify_head_tree_dag_for_dir_nonblocking(work_dir, cancel)?;
+            }
+
+            // When scoping an `Unstaged` section diff with a bounded item list, pass the exact
+            // validated worktree paths after `--` so `git diff` skips unrelated `UU`/`AA`/`UD`/`AU`
+            // unmerged paths (preventing large conflicts from starving `MAX_STATUS_DIFF_LINES` and
+            // preventing `UD`/`AU` conflicts from leaking into `Unstaged`).
+            let mut scoped_unstaged_paths: Vec<crate::path_security::RepoRelOsPath> = Vec::new();
+            if !staged && !items.is_empty() && items.len() <= MAX_SCOPED_DIFF_ARGS {
+                scoped_unstaged_paths.reserve(items.len());
+                for item in items {
+                    let clean = crate::path_security::RepoRelOsPath::parse(item.os_path())?;
+                    clean.verify_parent_in_worktree(work_dir)?;
+                    scoped_unstaged_paths.push(clean);
+                }
             }
 
             // Pre-check candidate additions/deletions via zero-blob-inflation `--raw --no-renames`
@@ -1786,6 +1801,11 @@ pub fn compute_status_section_diff_cancellable(
             ]);
             if staged {
                 raw_cmd.args(["--cached", "--diff-filter=u"]);
+            } else if !scoped_unstaged_paths.is_empty() {
+                raw_cmd.arg("--");
+                for clean in &scoped_unstaged_paths {
+                    raw_cmd.arg(clean.as_os_str());
+                }
             }
             let raw_out = run_command_cancellable(&mut raw_cmd, cancel)?;
             let rename_flag = if raw_out.status.success() {
@@ -1883,6 +1903,12 @@ pub fn compute_status_section_diff_cancellable(
             }
             let mut cmd = crate::path_security::safe_git_command(work_dir)?;
             cmd.args(&args);
+            if !scoped_unstaged_paths.is_empty() {
+                cmd.arg("--");
+                for clean in &scoped_unstaged_paths {
+                    cmd.arg(clean.as_os_str());
+                }
+            }
             let output = run_command_cancellable(&mut cmd, cancel)?;
             if !output.status.success() {
                 let stderr =
@@ -2047,7 +2073,7 @@ fn parse_unified_diff_bytes_inner(
 ) -> Vec<FileDiff> {
     enum HeaderAction {
         Unified(Option<Vec<u8>>),
-        Combined(Vec<u8>),
+        Combined { path: Vec<u8>, is_placeholder: bool },
         SkipCombined,
     }
 
@@ -2070,28 +2096,42 @@ fn parse_unified_diff_bytes_inner(
     let mut in_hunk = false;
     let mut combined_prefix_cols: usize = 0;
     let mut skipping_combined = false;
+    let mut current_is_unmerged_placeholder = false;
+    let mut skipped_unmerged_paths: std::collections::HashSet<Vec<u8>> =
+        std::collections::HashSet::new();
     let mut has_file = false;
     let mut current_hunk: Option<DiffHunk> = None;
+    let mut kept_lines = 0usize;
 
-    // Split strictly on b'\n' so trailing b'\r' on CRLF hunk lines is preserved verbatim,
-    // streaming up to MAX_STATUS_DIFF_LINES without allocating an unbounded Vec.
+    // Split strictly on b'\n' so trailing b'\r' on CRLF hunk lines is preserved verbatim.
+    // Enforce `MAX_STATUS_DIFF_LINES` on non-skipped lines so skipped combined diffs (e.g. a
+    // large conflicted `Cargo.lock` ahead of real unstaged edits) cannot starve real entries.
     let trimmed_diff = diff_bytes.strip_suffix(b"\n").unwrap_or(diff_bytes);
-    for raw_line in trimmed_diff
-        .split(|&b| b == b'\n')
-        .take(MAX_STATUS_DIFF_LINES)
-    {
+    for raw_line in trimmed_diff.split(|&b| b == b'\n') {
         let header_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         let header_action: Option<HeaderAction> =
             if let Some(rest) = header_bytes.strip_prefix(b"diff --git ") {
-                Some(HeaderAction::Unified(parse_diff_git_b_path(rest)))
+                let parsed = parse_diff_git_b_path(rest);
+                if !include_combined
+                    && let Some(ref p) = parsed
+                    && skipped_unmerged_paths.contains(p)
+                {
+                    // For `UD`/`AU` conflicts modified in the worktree, C Git emits
+                    // `* Unmerged path <p>` immediately followed by `diff --git a/<p> b/<p>`.
+                    // Suppress the follow-up unified diff from `Staged`/`Unstaged` sections.
+                    Some(HeaderAction::SkipCombined)
+                } else {
+                    Some(HeaderAction::Unified(parsed))
+                }
             } else if let Some(rest) = header_bytes
                 .strip_prefix(b"diff --cc ")
                 .or_else(|| header_bytes.strip_prefix(b"diff --combined "))
             {
                 if include_combined {
-                    Some(HeaderAction::Combined(crate::patch::unquote_c_path_bytes(
-                        rest, false,
-                    )))
+                    Some(HeaderAction::Combined {
+                        path: crate::patch::unquote_c_path_bytes(rest, false),
+                        is_placeholder: false,
+                    })
                 } else {
                     Some(HeaderAction::SkipCombined)
                 }
@@ -2100,8 +2140,12 @@ fn parse_unified_diff_bytes_inner(
                 // `core.quotePath`, so do not run `unquote_c_path_bytes` (which splits on `\t`
                 // and strips surrounding quotes).
                 if include_combined {
-                    Some(HeaderAction::Combined(rest.to_vec()))
+                    Some(HeaderAction::Combined {
+                        path: rest.to_vec(),
+                        is_placeholder: true,
+                    })
                 } else {
+                    skipped_unmerged_paths.insert(rest.to_vec());
                     Some(HeaderAction::SkipCombined)
                 }
             } else {
@@ -2109,47 +2153,62 @@ fn parse_unified_diff_bytes_inner(
             };
 
         if let Some(action) = header_action {
-            if let Some(hunk) = current_hunk.take() {
-                current_hunks.push(hunk);
-            }
-            if has_file {
-                let additions = current_hunks
-                    .iter()
-                    .map(|h: &DiffHunk| {
-                        h.lines
-                            .iter()
-                            .filter(|l| l.kind == DiffLineKind::Add)
-                            .count()
-                    })
-                    .sum();
-                let deletions = current_hunks
-                    .iter()
-                    .map(|h: &DiffHunk| {
-                        h.lines
-                            .iter()
-                            .filter(|l| l.kind == DiffLineKind::Remove)
-                            .count()
-                    })
-                    .sum();
+            // When C Git prints `* Unmerged path <p>` followed immediately by `diff --git a/<p> b/<p>`
+            // (for `UD`/`AU` conflicts edited in the worktree), fold them into a single `FileDiff`
+            // instead of emitting a duplicate empty placeholder before the real diff.
+            let replaces_empty_placeholder = matches!(
+                action,
+                HeaderAction::Unified(Some(ref p))
+                    if has_file
+                        && current_is_unmerged_placeholder
+                        && current_hunks.is_empty()
+                        && current_hunk.is_none()
+                        && !is_binary
+                        && current_raw_path == *p
+            );
+            if !replaces_empty_placeholder {
+                if let Some(hunk) = current_hunk.take() {
+                    current_hunks.push(hunk);
+                }
+                if has_file {
+                    let additions = current_hunks
+                        .iter()
+                        .map(|h: &DiffHunk| {
+                            h.lines
+                                .iter()
+                                .filter(|l| l.kind == DiffLineKind::Add)
+                                .count()
+                        })
+                        .sum();
+                    let deletions = current_hunks
+                        .iter()
+                        .map(|h: &DiffHunk| {
+                            h.lines
+                                .iter()
+                                .filter(|l| l.kind == DiffLineKind::Remove)
+                                .count()
+                        })
+                        .sum();
 
-                let raw_path = (current_raw_path.as_slice() != current_path.as_bytes())
-                    .then(|| current_raw_path.clone().into_boxed_slice());
+                    let raw_path = (current_raw_path.as_slice() != current_path.as_bytes())
+                        .then(|| current_raw_path.clone().into_boxed_slice());
 
-                files.push(FileDiff {
-                    path: current_path.clone(),
-                    raw_path,
-                    raw_old_path: current_raw_old_path.take(),
-                    status: current_status.clone(),
-                    old_id: current_old_id.take(),
-                    new_id: current_new_id.take(),
-                    old_mode: current_old_mode.take(),
-                    new_mode: current_new_mode.take(),
-                    is_binary,
-                    is_generated: false,
-                    additions,
-                    deletions,
-                    hunks: std::mem::take(&mut current_hunks),
-                });
+                    files.push(FileDiff {
+                        path: current_path.clone(),
+                        raw_path,
+                        raw_old_path: current_raw_old_path.take(),
+                        status: current_status.clone(),
+                        old_id: current_old_id.take(),
+                        new_id: current_new_id.take(),
+                        old_mode: current_old_mode.take(),
+                        new_mode: current_new_mode.take(),
+                        is_binary,
+                        is_generated: false,
+                        additions,
+                        deletions,
+                        hunks: std::mem::take(&mut current_hunks),
+                    });
+                }
             }
             current_raw_old_path = None;
             current_minus_raw = None;
@@ -2166,10 +2225,12 @@ fn parse_unified_diff_bytes_inner(
                 HeaderAction::SkipCombined => {
                     has_file = false;
                     skipping_combined = true;
+                    current_is_unmerged_placeholder = false;
                 }
                 HeaderAction::Unified(parsed_path_opt) => {
                     has_file = true;
                     skipping_combined = false;
+                    current_is_unmerged_placeholder = false;
                     if let Some(parsed_b) = parsed_path_opt {
                         current_raw_path.clone_from(&parsed_b);
                         current_path = tigrs_core::ansi::strip_control_chars(
@@ -2177,197 +2238,248 @@ fn parse_unified_diff_bytes_inner(
                         )
                         .into_owned();
                     }
+                    kept_lines += 1;
+                    if kept_lines >= MAX_STATUS_DIFF_LINES {
+                        break;
+                    }
                 }
-                HeaderAction::Combined(parsed_b) => {
+                HeaderAction::Combined {
+                    path: parsed_b,
+                    is_placeholder,
+                } => {
                     has_file = true;
                     skipping_combined = false;
+                    current_is_unmerged_placeholder = is_placeholder;
                     current_raw_path.clone_from(&parsed_b);
                     current_path =
                         tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&parsed_b))
                             .into_owned();
+                    kept_lines += 1;
+                    if kept_lines >= MAX_STATUS_DIFF_LINES {
+                        break;
+                    }
                 }
             }
         } else if skipping_combined {
             // Skip combined/unmerged sections when parsing Staged or Unstaged diffs.
-        } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"new file mode ") {
-            current_status = FileChangeStatus::Added;
-            current_new_mode = std::str::from_utf8(mode_bytes)
-                .ok()
-                .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
-        } else if !in_hunk
-            && let Some(mode_bytes) = header_bytes.strip_prefix(b"deleted file mode ")
-        {
-            current_status = FileChangeStatus::Deleted;
-            current_old_mode = std::str::from_utf8(mode_bytes)
-                .ok()
-                .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
-        } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"old mode ") {
-            current_old_mode = std::str::from_utf8(mode_bytes)
-                .ok()
-                .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
-        } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"new mode ") {
-            current_new_mode = std::str::from_utf8(mode_bytes)
-                .ok()
-                .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
-        } else if !in_hunk && let Some(sim_bytes) = header_bytes.strip_prefix(b"similarity index ")
-        {
-            if let Some(pct_str) = std::str::from_utf8(sim_bytes)
-                .ok()
-                .and_then(|s| s.trim().strip_suffix('%'))
-                && let Ok(pct) = pct_str.parse::<u32>()
+        } else {
+            kept_lines += 1;
+            if kept_lines > MAX_STATUS_DIFF_LINES {
+                break;
+            }
+            if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"new file mode ") {
+                current_status = FileChangeStatus::Added;
+                current_new_mode = std::str::from_utf8(mode_bytes)
+                    .ok()
+                    .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
+            } else if !in_hunk
+                && let Some(mode_bytes) = header_bytes.strip_prefix(b"deleted file mode ")
             {
-                current_similarity = pct;
-            }
-        } else if !in_hunk && let Some(src) = header_bytes.strip_prefix(b"rename from ") {
-            let raw_src = crate::patch::unquote_c_path_bytes(src, false);
-            let safe_src = sanitize_header_path_bytes(src);
-            current_raw_old_path =
-                (raw_src.as_slice() != safe_src.as_bytes()).then(|| raw_src.into_boxed_slice());
-            current_status = FileChangeStatus::Renamed {
-                source_path: safe_src,
-                similarity_pct: current_similarity,
-            };
-        } else if !in_hunk && let Some(dest) = header_bytes.strip_prefix(b"rename to ") {
-            current_raw_path = crate::patch::unquote_c_path_bytes(dest, false);
-            current_path = sanitize_header_path_bytes(dest);
-            if let FileChangeStatus::Renamed { similarity_pct, .. } = &mut current_status {
-                *similarity_pct = current_similarity;
-            } else {
-                current_status = FileChangeStatus::Renamed {
-                    source_path: String::new(),
-                    similarity_pct: current_similarity,
-                };
-            }
-        } else if !in_hunk && let Some(src) = header_bytes.strip_prefix(b"copy from ") {
-            let raw_src = crate::patch::unquote_c_path_bytes(src, false);
-            let safe_src = sanitize_header_path_bytes(src);
-            current_raw_old_path =
-                (raw_src.as_slice() != safe_src.as_bytes()).then(|| raw_src.into_boxed_slice());
-            current_status = FileChangeStatus::Copied {
-                source_path: safe_src,
-                similarity_pct: current_similarity,
-            };
-        } else if !in_hunk && let Some(dest) = header_bytes.strip_prefix(b"copy to ") {
-            current_raw_path = crate::patch::unquote_c_path_bytes(dest, false);
-            current_path = sanitize_header_path_bytes(dest);
-            if let FileChangeStatus::Copied { similarity_pct, .. } = &mut current_status {
-                *similarity_pct = current_similarity;
-            } else {
-                current_status = FileChangeStatus::Copied {
-                    source_path: String::new(),
-                    similarity_pct: current_similarity,
-                };
-            }
-        } else if !in_hunk && let Some(idx_bytes) = header_bytes.strip_prefix(b"index ") {
-            if let Ok(idx_str) = std::str::from_utf8(idx_bytes) {
-                let mut parts = idx_str.split_whitespace();
-                if let Some(range_str) = parts.next()
-                    && let Some((old_hex, new_hex)) = range_str.split_once("..")
+                current_status = FileChangeStatus::Deleted;
+                current_old_mode = std::str::from_utf8(mode_bytes)
+                    .ok()
+                    .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
+            } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"old mode ") {
+                current_old_mode = std::str::from_utf8(mode_bytes)
+                    .ok()
+                    .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
+            } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"new mode ") {
+                current_new_mode = std::str::from_utf8(mode_bytes)
+                    .ok()
+                    .and_then(|s| u32::from_str_radix(s.trim(), 8).ok());
+            } else if !in_hunk
+                && let Some(sim_bytes) = header_bytes.strip_prefix(b"similarity index ")
+            {
+                if let Some(pct_str) = std::str::from_utf8(sim_bytes)
+                    .ok()
+                    .and_then(|s| s.trim().strip_suffix('%'))
+                    && let Ok(pct) = pct_str.parse::<u32>()
                 {
-                    current_old_id = ObjectId::from_hex(old_hex.as_bytes())
-                        .ok()
-                        .filter(|oid| !oid.is_null());
-                    current_new_id = ObjectId::from_hex(new_hex.as_bytes())
-                        .ok()
-                        .filter(|oid| !oid.is_null());
+                    current_similarity = pct;
                 }
-                if let Some(mode_str) = parts.next()
-                    && let Ok(mode) = u32::from_str_radix(mode_str, 8)
+            } else if !in_hunk && let Some(src) = header_bytes.strip_prefix(b"rename from ") {
+                let raw_src = crate::patch::unquote_c_path_bytes(src, false);
+                let safe_src = sanitize_header_path_bytes(src);
+                current_raw_old_path =
+                    (raw_src.as_slice() != safe_src.as_bytes()).then(|| raw_src.into_boxed_slice());
+                current_status = FileChangeStatus::Renamed {
+                    source_path: safe_src,
+                    similarity_pct: current_similarity,
+                };
+            } else if !in_hunk && let Some(dest) = header_bytes.strip_prefix(b"rename to ") {
+                current_raw_path = crate::patch::unquote_c_path_bytes(dest, false);
+                current_path = sanitize_header_path_bytes(dest);
+                if let FileChangeStatus::Renamed { similarity_pct, .. } = &mut current_status {
+                    *similarity_pct = current_similarity;
+                } else {
+                    current_status = FileChangeStatus::Renamed {
+                        source_path: String::new(),
+                        similarity_pct: current_similarity,
+                    };
+                }
+            } else if !in_hunk && let Some(src) = header_bytes.strip_prefix(b"copy from ") {
+                let raw_src = crate::patch::unquote_c_path_bytes(src, false);
+                let safe_src = sanitize_header_path_bytes(src);
+                current_raw_old_path =
+                    (raw_src.as_slice() != safe_src.as_bytes()).then(|| raw_src.into_boxed_slice());
+                current_status = FileChangeStatus::Copied {
+                    source_path: safe_src,
+                    similarity_pct: current_similarity,
+                };
+            } else if !in_hunk && let Some(dest) = header_bytes.strip_prefix(b"copy to ") {
+                current_raw_path = crate::patch::unquote_c_path_bytes(dest, false);
+                current_path = sanitize_header_path_bytes(dest);
+                if let FileChangeStatus::Copied { similarity_pct, .. } = &mut current_status {
+                    *similarity_pct = current_similarity;
+                } else {
+                    current_status = FileChangeStatus::Copied {
+                        source_path: String::new(),
+                        similarity_pct: current_similarity,
+                    };
+                }
+            } else if !in_hunk && let Some(idx_bytes) = header_bytes.strip_prefix(b"index ") {
+                if let Ok(idx_str) = std::str::from_utf8(idx_bytes) {
+                    let mut parts = idx_str.split_whitespace();
+                    if let Some(range_str) = parts.next()
+                        && let Some((old_hex, new_hex)) = range_str.split_once("..")
+                    {
+                        current_old_id = ObjectId::from_hex(old_hex.as_bytes())
+                            .ok()
+                            .filter(|oid| !oid.is_null());
+                        current_new_id = ObjectId::from_hex(new_hex.as_bytes())
+                            .ok()
+                            .filter(|oid| !oid.is_null());
+                    }
+                    if let Some(mode_str) = parts.next()
+                        && let Ok(mode) = u32::from_str_radix(mode_str, 8)
+                    {
+                        if current_old_mode.is_none() && current_status != FileChangeStatus::Added {
+                            current_old_mode = Some(mode);
+                        }
+                        if current_new_mode.is_none() && current_status != FileChangeStatus::Deleted
+                        {
+                            current_new_mode = Some(mode);
+                        }
+                    }
+                }
+            } else if !in_hunk && let Some(plus_rest) = header_bytes.strip_prefix(b"+++ ") {
+                let unquoted = crate::patch::unquote_c_path_bytes(plus_rest, true);
+                if unquoted != b"/dev/null" {
+                    current_raw_path.clone_from(&unquoted);
+                    current_path =
+                        tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&unquoted))
+                            .into_owned();
+                } else if let Some(ref minus_raw) = current_minus_raw {
+                    current_raw_path.clone_from(minus_raw);
+                    current_path =
+                        tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(minus_raw))
+                            .into_owned();
+                }
+            } else if !in_hunk && header_bytes.starts_with(b"Binary files ") {
+                is_binary = true;
+            } else if !in_hunk && let Some(minus_rest) = header_bytes.strip_prefix(b"--- ") {
+                let unquoted = crate::patch::unquote_c_path_bytes(minus_rest, true);
+                if unquoted != b"/dev/null" {
+                    current_minus_raw = Some(unquoted);
+                }
+            } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"mode ") {
+                // Combined diff mode header, e.g. `mode 100644,100644..100644`.
+                if let Ok(mode_str) = std::str::from_utf8(mode_bytes)
+                    && let Some((old_modes, new_mode_str)) = mode_str.trim().split_once("..")
                 {
-                    if current_old_mode.is_none() && current_status != FileChangeStatus::Added {
+                    if let Some(first_old) = old_modes.split(',').next()
+                        && let Ok(mode) = u32::from_str_radix(first_old, 8)
+                    {
                         current_old_mode = Some(mode);
                     }
-                    if current_new_mode.is_none() && current_status != FileChangeStatus::Deleted {
+                    if let Ok(mode) = u32::from_str_radix(new_mode_str, 8) {
                         current_new_mode = Some(mode);
                     }
                 }
-            }
-        } else if !in_hunk && let Some(plus_rest) = header_bytes.strip_prefix(b"+++ ") {
-            let unquoted = crate::patch::unquote_c_path_bytes(plus_rest, true);
-            if unquoted != b"/dev/null" {
-                current_raw_path.clone_from(&unquoted);
-                current_path =
-                    tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&unquoted))
-                        .into_owned();
-            } else if let Some(ref minus_raw) = current_minus_raw {
-                current_raw_path.clone_from(minus_raw);
-                current_path =
-                    tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(minus_raw))
-                        .into_owned();
-            }
-        } else if !in_hunk && header_bytes.starts_with(b"Binary files ") {
-            is_binary = true;
-        } else if !in_hunk && let Some(minus_rest) = header_bytes.strip_prefix(b"--- ") {
-            let unquoted = crate::patch::unquote_c_path_bytes(minus_rest, true);
-            if unquoted != b"/dev/null" {
-                current_minus_raw = Some(unquoted);
-            }
-        } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"mode ") {
-            // Combined diff mode header, e.g. `mode 100644,100644..100644`.
-            if let Ok(mode_str) = std::str::from_utf8(mode_bytes)
-                && let Some((old_modes, new_mode_str)) = mode_str.trim().split_once("..")
+            } else if header_bytes.starts_with(b"@@ ") {
+                if let Some(hunk) = current_hunk.take() {
+                    current_hunks.push(hunk);
+                }
+                in_hunk = true;
+                combined_prefix_cols = 1;
+                let header_str = String::from_utf8_lossy(header_bytes);
+                if let Some(hunk) = parse_hunk_header(&header_str) {
+                    current_hunk = Some(hunk);
+                }
+            } else if let Some((prefix_cols, hunk)) = parse_combined_hunk_header_bytes(header_bytes)
             {
-                if let Some(first_old) = old_modes.split(',').next()
-                    && let Ok(mode) = u32::from_str_radix(first_old, 8)
-                {
-                    current_old_mode = Some(mode);
+                if let Some(prev) = current_hunk.take() {
+                    current_hunks.push(prev);
                 }
-                if let Ok(mode) = u32::from_str_radix(new_mode_str, 8) {
-                    current_new_mode = Some(mode);
-                }
-            }
-        } else if header_bytes.starts_with(b"@@ ") {
-            if let Some(hunk) = current_hunk.take() {
-                current_hunks.push(hunk);
-            }
-            in_hunk = true;
-            combined_prefix_cols = 1;
-            let header_str = String::from_utf8_lossy(header_bytes);
-            if let Some(hunk) = parse_hunk_header(&header_str) {
+                in_hunk = true;
+                combined_prefix_cols = prefix_cols;
                 current_hunk = Some(hunk);
-            }
-        } else if let Some((prefix_cols, hunk)) = parse_combined_hunk_header_bytes(header_bytes) {
-            if let Some(prev) = current_hunk.take() {
-                current_hunks.push(prev);
-            }
-            in_hunk = true;
-            combined_prefix_cols = prefix_cols;
-            current_hunk = Some(hunk);
-        } else if in_hunk && let Some(ref mut hunk) = current_hunk {
-            if header_bytes.starts_with(b"\\ No newline at end of file") {
-                if let Some(last) = hunk.lines.last_mut() {
-                    last.no_newline_at_eof = true;
-                }
-            } else if combined_prefix_cols >= 2 {
-                if raw_line.len() >= combined_prefix_cols
-                    && raw_line[..combined_prefix_cols]
-                        .iter()
-                        .all(|&b| matches!(b, b' ' | b'+' | b'-'))
-                {
-                    let prefix = &raw_line[..combined_prefix_cols];
-                    let raw_rest = &raw_line[combined_prefix_cols..];
-                    let kind = if prefix.contains(&b'+') {
-                        DiffLineKind::Add
-                    } else if prefix.contains(&b'-') {
-                        DiffLineKind::Remove
-                    } else {
-                        DiffLineKind::Context
-                    };
+            } else if in_hunk && let Some(ref mut hunk) = current_hunk {
+                if header_bytes.starts_with(b"\\ No newline at end of file") {
+                    if let Some(last) = hunk.lines.last_mut() {
+                        last.no_newline_at_eof = true;
+                    }
+                } else if combined_prefix_cols >= 2 {
+                    if raw_line.len() >= combined_prefix_cols
+                        && raw_line[..combined_prefix_cols]
+                            .iter()
+                            .all(|&b| matches!(b, b' ' | b'+' | b'-'))
+                    {
+                        let prefix = &raw_line[..combined_prefix_cols];
+                        let raw_rest = &raw_line[combined_prefix_cols..];
+                        let kind = if prefix.contains(&b'+') {
+                            DiffLineKind::Add
+                        } else if prefix.contains(&b'-') {
+                            DiffLineKind::Remove
+                        } else {
+                            DiffLineKind::Context
+                        };
+                        let text = String::from_utf8_lossy(raw_rest);
+                        let content = sanitize_diff_line_preserving_cr(&text);
+                        let line_idx = hunk.lines.len();
+                        hunk.record_raw_line(line_idx, &content, raw_rest);
+                        hunk.lines.push(HunkLine {
+                            kind,
+                            content,
+                            no_newline_at_eof: false,
+                        });
+                    } else if raw_line.iter().all(|&b| b == b' ' || b == b'\r') {
+                        let raw_rest: &[u8] = if raw_line.ends_with(b"\r") {
+                            b"\r"
+                        } else {
+                            b""
+                        };
+                        let text = String::from_utf8_lossy(raw_rest);
+                        let content = sanitize_diff_line_preserving_cr(&text);
+                        let line_idx = hunk.lines.len();
+                        hunk.record_raw_line(line_idx, &content, raw_rest);
+                        hunk.lines.push(HunkLine {
+                            kind: DiffLineKind::Context,
+                            content,
+                            no_newline_at_eof: false,
+                        });
+                    }
+                } else if let Some(raw_rest) = raw_line.strip_prefix(b"+") {
                     let text = String::from_utf8_lossy(raw_rest);
                     let content = sanitize_diff_line_preserving_cr(&text);
                     let line_idx = hunk.lines.len();
                     hunk.record_raw_line(line_idx, &content, raw_rest);
                     hunk.lines.push(HunkLine {
-                        kind,
+                        kind: DiffLineKind::Add,
                         content,
                         no_newline_at_eof: false,
                     });
-                } else if raw_line.iter().all(|&b| b == b' ' || b == b'\r') {
-                    let raw_rest: &[u8] = if raw_line.ends_with(b"\r") {
-                        b"\r"
-                    } else {
-                        b""
-                    };
+                } else if let Some(raw_rest) = raw_line.strip_prefix(b"-") {
+                    let text = String::from_utf8_lossy(raw_rest);
+                    let content = sanitize_diff_line_preserving_cr(&text);
+                    let line_idx = hunk.lines.len();
+                    hunk.record_raw_line(line_idx, &content, raw_rest);
+                    hunk.lines.push(HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content,
+                        no_newline_at_eof: false,
+                    });
+                } else if let Some(raw_rest) = raw_line.strip_prefix(b" ") {
                     let text = String::from_utf8_lossy(raw_rest);
                     let content = sanitize_diff_line_preserving_cr(&text);
                     let line_idx = hunk.lines.len();
@@ -2377,47 +2489,17 @@ fn parse_unified_diff_bytes_inner(
                         content,
                         no_newline_at_eof: false,
                     });
+                } else if raw_line.is_empty() || raw_line == b"\r" {
+                    let text = String::from_utf8_lossy(raw_line);
+                    let content = sanitize_diff_line_preserving_cr(&text);
+                    let line_idx = hunk.lines.len();
+                    hunk.record_raw_line(line_idx, &content, raw_line);
+                    hunk.lines.push(HunkLine {
+                        kind: DiffLineKind::Context,
+                        content,
+                        no_newline_at_eof: false,
+                    });
                 }
-            } else if let Some(raw_rest) = raw_line.strip_prefix(b"+") {
-                let text = String::from_utf8_lossy(raw_rest);
-                let content = sanitize_diff_line_preserving_cr(&text);
-                let line_idx = hunk.lines.len();
-                hunk.record_raw_line(line_idx, &content, raw_rest);
-                hunk.lines.push(HunkLine {
-                    kind: DiffLineKind::Add,
-                    content,
-                    no_newline_at_eof: false,
-                });
-            } else if let Some(raw_rest) = raw_line.strip_prefix(b"-") {
-                let text = String::from_utf8_lossy(raw_rest);
-                let content = sanitize_diff_line_preserving_cr(&text);
-                let line_idx = hunk.lines.len();
-                hunk.record_raw_line(line_idx, &content, raw_rest);
-                hunk.lines.push(HunkLine {
-                    kind: DiffLineKind::Remove,
-                    content,
-                    no_newline_at_eof: false,
-                });
-            } else if let Some(raw_rest) = raw_line.strip_prefix(b" ") {
-                let text = String::from_utf8_lossy(raw_rest);
-                let content = sanitize_diff_line_preserving_cr(&text);
-                let line_idx = hunk.lines.len();
-                hunk.record_raw_line(line_idx, &content, raw_rest);
-                hunk.lines.push(HunkLine {
-                    kind: DiffLineKind::Context,
-                    content,
-                    no_newline_at_eof: false,
-                });
-            } else if raw_line.is_empty() || raw_line == b"\r" {
-                let text = String::from_utf8_lossy(raw_line);
-                let content = sanitize_diff_line_preserving_cr(&text);
-                let line_idx = hunk.lines.len();
-                hunk.record_raw_line(line_idx, &content, raw_line);
-                hunk.lines.push(HunkLine {
-                    kind: DiffLineKind::Context,
-                    content,
-                    no_newline_at_eof: false,
-                });
             }
         }
     }
@@ -3568,6 +3650,93 @@ mode 100644,100644,100644..100644
             unstaged_only.files
         );
         assert_eq!(unstaged_only.files[0].path, "other.txt");
+
+        // UD (modify/delete) conflict edited in worktree must NOT leak into Unstaged
+        // and must NOT duplicate inside Unmerged item/section diffs.
+        let ud_dir = tempfile::TempDir::new().unwrap();
+        let ud_path = ud_dir.path();
+        let ud_run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(ud_path)
+                .output()
+                .expect("run git")
+        };
+        assert!(ud_run(&["init", "-b", "main"]).status.success());
+        assert!(
+            ud_run(&["config", "user.name", "Alice Developer"])
+                .status
+                .success()
+        );
+        assert!(
+            ud_run(&["config", "user.email", "alice@example.com"])
+                .status
+                .success()
+        );
+        std::fs::write(ud_path.join("keep_or_del.rs"), "fn a() {}\n").unwrap();
+        assert!(ud_run(&["add", "."]).status.success());
+        assert!(ud_run(&["commit", "-m", "base"]).status.success());
+        assert!(ud_run(&["checkout", "-b", "del_branch"]).status.success());
+        assert!(ud_run(&["rm", "keep_or_del.rs"]).status.success());
+        assert!(ud_run(&["commit", "-m", "delete file"]).status.success());
+        assert!(ud_run(&["checkout", "main"]).status.success());
+        std::fs::write(ud_path.join("keep_or_del.rs"), "fn a() { 1 }\n").unwrap();
+        assert!(ud_run(&["commit", "-am", "edit file"]).status.success());
+        assert!(!ud_run(&["merge", "del_branch"]).status.success());
+        // Normal resolution workflow: user edits the UD-conflicted file in the worktree.
+        std::fs::write(ud_path.join("keep_or_del.rs"), "fn a() { 2 }\n").unwrap();
+
+        let ud_eng = crate::engine::GitEngine::open(Some(ud_path)).unwrap();
+        let ud_report = ud_eng.load_status(&CancellationToken::none()).unwrap();
+        assert!(ud_report.unstaged.is_empty());
+        assert_eq!(ud_report.unmerged.len(), 1);
+
+        let ud_unstaged =
+            compute_status_section_diff(ud_path, StatusSection::Unstaged, &ud_report.unstaged)
+                .unwrap();
+        assert!(
+            ud_unstaged.files.is_empty(),
+            "edited UD conflict must not leak into empty Unstaged section diff: {:?}",
+            ud_unstaged.files
+        );
+        let ud_unmerged_sec =
+            compute_status_section_diff(ud_path, StatusSection::Unmerged, &ud_report.unmerged)
+                .unwrap();
+        assert_eq!(
+            ud_unmerged_sec.files.len(),
+            1,
+            "edited UD conflict must not duplicate in Unmerged section diff: {:?}",
+            ud_unmerged_sec.files
+        );
+        assert_eq!(ud_unmerged_sec.files[0].hunks.len(), 1);
+        let ud_item = compute_status_item_diff(ud_path, &ud_report.unmerged[0]).unwrap();
+        assert_eq!(
+            ud_item.files.len(),
+            1,
+            "edited UD conflict must not duplicate in single-item Unmerged diff: {:?}",
+            ud_item.files
+        );
+        assert_eq!(ud_item.files[0].hunks.len(), 1);
+
+        // Large skipped `diff --cc` (105,000 lines > MAX_STATUS_DIFF_LINES) ahead of a real
+        // `diff --git` entry must NOT starve the real entry when `include_combined = false`.
+        let mut huge_combined = Vec::with_capacity(1_200_000);
+        huge_combined
+            .extend_from_slice(b"diff --cc Cargo.lock\n@@@ -1,105000 -1,105000 +1,105000 @@@\n");
+        for _ in 0..105_000 {
+            huge_combined.extend_from_slice(b"++line\n");
+        }
+        huge_combined.extend_from_slice(
+            b"diff --git a/src/main.rs b/src/main.rs\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let filtered =
+            parse_unified_diff_bytes_inner(&huge_combined, b"", &FileChangeStatus::Modified, false);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].path, "src/main.rs");
+        assert_eq!(filtered[0].hunks.len(), 1);
     }
 
     #[test]
