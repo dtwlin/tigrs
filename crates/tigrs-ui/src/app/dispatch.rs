@@ -298,7 +298,7 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
 
 /// Synchronizes the split `DiffView` pane with the current `MainView` selection if open.
 pub fn sync_split_diff_if_open(app: &mut AppState) {
-    if !app.views.stack_contains(ViewKind::Diff) || app.views.diff().is_none() {
+    if app.split_views() != Some((ViewKind::Main, ViewKind::Diff)) || app.views.diff().is_none() {
         return;
     }
     refresh_diff_for_main_selection(app);
@@ -328,6 +328,16 @@ pub fn get_or_create_status_item_diff_view(
 /// Synchronizes the split `DiffView` pane with the current `StatusView` item selection if open,
 /// consulting `status_item_diff_cache` first and offloading cold misses to `diff_task`.
 pub fn sync_split_status_diff_if_open(app: &mut AppState) {
+    sync_split_status_diff_if_open_inner(app, false);
+}
+
+/// Synchronizes the split `DiffView` pane with the current `StatusView` item selection if open,
+/// bypassing the same-item short-circuit when `force_recompute` is `true` (e.g. after `Action::Refresh`).
+pub(crate) fn sync_split_status_diff_if_open_force(app: &mut AppState, force_recompute: bool) {
+    sync_split_status_diff_if_open_inner(app, force_recompute);
+}
+
+fn sync_split_status_diff_if_open_inner(app: &mut AppState, force_recompute: bool) {
     if app.split_views() != Some((ViewKind::Status, ViewKind::Diff)) || app.views.diff().is_none() {
         return;
     }
@@ -342,7 +352,7 @@ pub fn sync_split_status_diff_if_open(app: &mut AppState) {
     let Some(engine) = &app.engine else {
         return;
     };
-    if app.views.diff().and_then(DiffView::status_item) == Some(&item) {
+    if !force_recompute && app.views.diff().and_then(DiffView::status_item) == Some(&item) {
         app.tasks.pending_diff_target = None;
         app.tasks.diff_task.cancel_in_flight();
         return;
@@ -388,7 +398,7 @@ pub fn selected_commit_for_view(app: &AppState, kind: ViewKind) -> Option<tigrs_
 
 /// Synchronizes the split `DiffView` pane with `kind`'s selected commit if open.
 pub fn sync_split_commit_diff_if_open(app: &mut AppState, kind: ViewKind) {
-    if !app.views.stack_contains(ViewKind::Diff) || app.views.diff().is_none() {
+    if app.split_views() != Some((kind, ViewKind::Diff)) || app.views.diff().is_none() {
         return;
     }
     if let Some(commit_id) = selected_commit_for_view(app, kind) {
@@ -543,7 +553,7 @@ pub fn sync_split_views_after_scroll(app: &mut AppState, kind: ViewKind) {
 
 /// Synchronizes the split `BlobView` pane with `TreeView`'s selected file entry if open.
 pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
-    if !app.views.stack_contains(ViewKind::Blob) || app.views.blob().is_none() {
+    if app.split_views() != Some((ViewKind::Tree, ViewKind::Blob)) || app.views.blob().is_none() {
         return;
     }
     let Some((entry_kind, entry_oid, entry_path, commit_id)) =
@@ -586,7 +596,7 @@ pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
 
 /// Synchronizes the split `BlobView` pane with `GrepView`'s selected match if open.
 pub fn sync_split_grep_blob_if_open(app: &mut AppState) {
-    if !app.views.stack_contains(ViewKind::Blob) || app.views.blob().is_none() {
+    if app.split_views() != Some((ViewKind::Grep, ViewKind::Blob)) || app.views.blob().is_none() {
         return;
     }
     let Some((path, line_num)) = app

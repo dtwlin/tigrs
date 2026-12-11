@@ -176,6 +176,15 @@ pub struct RefreshWorkerResponse {
     pub payload: RefreshWorkerPayload,
 }
 
+/// Result of an asynchronous `MainView` reference badge (`list_refs`) load.
+#[derive(Debug)]
+pub struct RefsWorkerResponse {
+    /// Monotonic request ID for stale-response rejection.
+    pub request_id: u64,
+    /// Loaded repository reference entries.
+    pub refs: Vec<tigrs_git::RefEntry>,
+}
+
 /// Single-slot cancellation handle that automatically cancels any superseded
 /// task when reset or cleared.
 #[derive(Default)]
@@ -326,6 +335,8 @@ pub struct TaskCoordinator {
     pub grep_task: AsyncTaskSlot<GrepWorkerResponse>,
     /// Async task slot for background `Action::Refresh` execution.
     pub refresh_task: AsyncTaskSlot<RefreshWorkerResponse>,
+    /// Async task slot for background `MainView` ref-badge (`list_refs`) loads.
+    pub refs_task: AsyncTaskSlot<RefsWorkerResponse>,
     /// Dedicated channel sender for idle speculative prefetch and section warmup results,
     /// isolated from foreground [`Self::diff_task`] so speculative work never contends with navigation.
     pub prefetch_tx: Option<crossbeam_channel::Sender<DiffWorkerResponse>>,
@@ -362,6 +373,7 @@ impl Default for TaskCoordinator {
             log_task: AsyncTaskSlot::default(),
             grep_task: AsyncTaskSlot::default(),
             refresh_task: AsyncTaskSlot::default(),
+            refs_task: AsyncTaskSlot::default(),
             prefetch_tx: None,
             cancels: ActiveTaskCancels::default(),
             pending_diff_target: None,
@@ -410,6 +422,7 @@ impl TaskCoordinator {
     /// Cancels background tasks associated with a specific view kind when closed.
     pub fn cancel_for_view(&mut self, kind: ViewKind) {
         match kind {
+            ViewKind::Main => self.refs_task.cancel_in_flight(),
             ViewKind::Diff => {
                 self.pending_diff_target = None;
                 self.diff_task.cancel_in_flight();
@@ -431,6 +444,7 @@ impl TaskCoordinator {
         self.log_task.cancel_in_flight();
         self.grep_task.cancel_in_flight();
         self.refresh_task.cancel_in_flight();
+        self.refs_task.cancel_in_flight();
         if let Some(ref src) = self.history_reload_cancel {
             src.cancel();
         }

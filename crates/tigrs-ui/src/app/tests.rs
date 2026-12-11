@@ -6929,12 +6929,13 @@ fn test_phase5_p0_reconcile_split_state_never_orphans_split_base() {
         Some((ViewKind::Status, ViewKind::Diff))
     );
 
-    // Tab to Status, then close Status via pop_active_view
+    // Tab to Status, then close Status via pop_active_view: Status's diff is no longer owned.
     assert!(app.views.cycle_next());
     assert_eq!(app.active_view(), Some(ViewKind::Status));
     app.pop_active_view();
     assert!(!app.is_view_on_stack(ViewKind::Status));
-    assert_eq!(app.views.split_base(), Some(ViewKind::Main));
+    assert_eq!(app.views.split_base(), None);
+    assert_eq!(app.views.split_views(), None);
 
     // Reopening Status must NOT pair it with Main's commit DiffView
     app.views.open_status(StatusView::new(report));
@@ -7092,4 +7093,229 @@ fn test_phase5_p1_history_size_zero_to_nonzero_preserves_disk_history() {
     app.sync_history_size();
     assert_eq!(app.ui.history.prev(""), Some("old_cmd_2"));
     assert_eq!(app.ui.history.prev(""), Some("old_cmd_1"));
+
+    // Read-only dirty -> 0 -> 50 transition also resets dirty and reloads disk history.
+    app.ui.history_dirty = true;
+    app.config.options.history_size = 0;
+    app.sync_history_size();
+    assert!(!app.ui.history_dirty);
+    assert!(app.ui.history.is_empty());
+    app.config.options.history_size = 50;
+    app.sync_history_size();
+    assert_eq!(app.ui.history.prev(""), Some("old_cmd_2"));
+}
+
+#[test]
+fn test_phase5_r2_p0_refs_task_rejects_stale_out_of_order_responses() {
+    // Round 2 P0-1: refs_task uses monotonic request_id and rejects stale responses.
+    let mut app = app_with(3);
+    let commit_id = app.views.main().unwrap().commits()[0].id;
+
+    let (stale_req_id, _, _) = app.tasks.refs_task.begin_request();
+    let (fresh_req_id, _, _) = app.tasks.refs_task.begin_request();
+    assert_ne!(stale_req_id, fresh_req_id);
+
+    let fresh_entry = tigrs_git::RefEntry {
+        name: "fresh-branch".to_string(),
+        full_name: "refs/heads/fresh-branch".to_string(),
+        kind: tigrs_git::RefKind::LocalBranch,
+        commit_id,
+        author_name: "Alice".to_string(),
+        author_time_secs: 100,
+        summary: "fresh".to_string(),
+    };
+    let stale_entry = tigrs_git::RefEntry {
+        name: "stale-branch".to_string(),
+        full_name: "refs/heads/stale-branch".to_string(),
+        kind: tigrs_git::RefKind::LocalBranch,
+        commit_id,
+        author_name: "Alice".to_string(),
+        author_time_secs: 50,
+        summary: "stale".to_string(),
+    };
+
+    assert!(on_refs_result(
+        &mut app,
+        &RefsWorkerResponse {
+            request_id: fresh_req_id,
+            refs: vec![fresh_entry],
+        }
+    ));
+    assert!(!on_refs_result(
+        &mut app,
+        &RefsWorkerResponse {
+            request_id: stale_req_id,
+            refs: vec![stale_entry],
+        }
+    ));
+    let names = app.views.main().unwrap().ref_names_by_commit();
+    assert_eq!(
+        names.get(&commit_id).map(Vec::as_slice),
+        Some(&["fresh-branch".to_string()][..]),
+        "stale ref-badge response must never overwrite newer ref badges"
+    );
+}
+
+#[test]
+fn test_phase5_r2_p0_pure_prefix_pending_keys_clears_on_async_scope_switch() {
+    // Round 2 P0-2: Pure prefix `z` in Stage scope must clear when on_changes_result
+    // closes DiffView (switching scope to Status), so `z-` doesn't stick or swallow `j`.
+    let (_tmp, engine) = init_phase5_temp_git_repo();
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    let item = tigrs_git::StatusItem::new('M', StatusSection::Unstaged, "README.md", None);
+    let report = tigrs_git::StatusReport {
+        unstaged: vec![item.clone()],
+        ..Default::default()
+    };
+    app.views.open_status(StatusView::new(report));
+    app.views
+        .open_diff(app.create_status_diff_view(test_diff(), item));
+    assert_eq!(app.active_keymap_scope(), KeymapScope::Stage);
+
+    // Press `z` (pure prefix in Stage, no pending_ambiguous)
+    handle_event(&key(KeyCode::Char('z')), &mut app, 24);
+    assert_eq!(app.ui.pending_keys.len(), 1);
+    assert_eq!(app.ui.pending_keys_scope, Some(KeymapScope::Stage));
+    assert!(app.ui.pending_ambiguous.is_none());
+
+    // Async watcher reports clean worktree -> closes DiffView -> active scope becomes Status
+    let _ = on_changes_result(&mut app, tigrs_git::StatusReport::default(), 80, 24);
+    assert_eq!(app.active_keymap_scope(), KeymapScope::Status);
+    assert!(
+        app.ui.pending_keys.is_empty(),
+        "pure-prefix pending_keys must clear when async update changes active scope"
+    );
+    assert!(app.ui.pending_keys_scope.is_none());
+}
+
+#[test]
+fn test_phase5_r2_p0_per_secondary_split_ownership_prevents_fabricated_and_corrupted_splits() {
+    let (_tmp, engine) = init_phase5_temp_git_repo();
+    let head = engine.head_commit_id().unwrap();
+    let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
+    let mut main = MainView::new("main".to_string());
+    main.append_commits(vec![CommitSummary {
+        id: head,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: std::sync::Arc::from("Alice Developer"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("initial commit"),
+    }]);
+    main.set_finished();
+    app.views.open_main(main);
+
+    // Trigger A: Main -> Diff -> Status -> Blob -> close Blob must NOT fabricate (Status, Diff)
+    app.views.open_diff(DiffView::new(test_diff()));
+    assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+
+    let report = tigrs_git::StatusReport {
+        unstaged: vec![tigrs_git::StatusItem::new(
+            'M',
+            StatusSection::Unstaged,
+            "README.md",
+            None,
+        )],
+        ..Default::default()
+    };
+    app.views.open_status(StatusView::new(report.clone()));
+    assert_eq!(app.split_views(), None);
+
+    let blob = engine.read_blob_at_commit_path(head, "README.md").unwrap();
+    app.views
+        .open_blob(BlobView::new_with_options(head, blob, &app.config.options));
+    assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Blob)));
+
+    app.pop_active_view(); // close Blob -> stack [Main, Diff, Status]
+    assert_eq!(
+        app.split_views(),
+        None,
+        "closing Blob in Status must NOT fabricate a split with Main's underlying Diff"
+    );
+    app.pop_active_view(); // close Status -> stack [Main, Diff]
+    assert_eq!(
+        app.split_views(),
+        Some((ViewKind::Main, ViewKind::Diff)),
+        "closing Status must restore Main's original (Main, Diff) split"
+    );
+
+    // Trigger B: Main -> Status -> Diff -> Tree -> Help -> q -> q must preserve (Status, Diff)
+    app.views.open_status(StatusView::new(report));
+    app.views.open_diff(DiffView::new(test_diff()));
+    assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Diff)));
+
+    let listing = engine.read_tree(head, "").unwrap();
+    app.views.open_tree(TreeView::new(listing));
+    app.views.open_help(HelpView::from_keymap(&app.ui.keymap));
+    assert_eq!(app.split_views(), None);
+
+    app.pop_active_view(); // close Help
+    assert_eq!(app.split_views(), None);
+    app.pop_active_view(); // close Tree
+    assert_eq!(
+        app.split_views(),
+        Some((ViewKind::Status, ViewKind::Diff)),
+        "closing nested overlays must preserve (Status, Diff) without falling back to Main"
+    );
+}
+
+#[test]
+fn test_phase5_r2_p0_sibling_sync_guards_and_open_diff_view_cancels_stale_worker() {
+    let (_tmp, engine) = init_phase5_temp_git_repo();
+    let head = engine.head_commit_id().unwrap();
+    let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
+    let mut main = MainView::new("main".to_string());
+    main.append_commits(vec![
+        CommitSummary {
+            id: head,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: std::sync::Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("initial commit"),
+        },
+        CommitSummary {
+            id: head,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: std::sync::Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_001,
+            summary: Box::from("second row"),
+        },
+    ]);
+    main.set_finished();
+    app.views.open_main(main);
+
+    // Open Status + status-item Diff, then push Main on top (unpaired with Diff).
+    let item = tigrs_git::StatusItem::new('M', StatusSection::Unstaged, "README.md", None);
+    let report = tigrs_git::StatusReport {
+        unstaged: vec![item.clone()],
+        ..Default::default()
+    };
+    app.views.open_status(StatusView::new(report));
+    let status_diff = app.create_status_diff_view(test_diff(), item.clone());
+    app.open_diff_view(status_diff, false);
+    assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Diff)));
+
+    // Move to Main (top of stack, not paired with Status's Diff) and navigate down:
+    // sync_split_diff_if_open must NOT overwrite Status's staging DiffView!
+    app.push_view(ViewKind::Main);
+    assert_eq!(app.split_views(), None);
+    handle_event(&key(KeyCode::Char('j')), &mut app, 24);
+    assert_eq!(
+        app.views.diff().and_then(DiffView::status_item),
+        Some(&item),
+        "moving in unpaired MainView must not clobber Status's staging DiffView"
+    );
+
+    // open_diff_view must cancel pending_diff_target and bump diff_task request_id
+    let (stale_req, _, _) = app.tasks.diff_task.begin_request();
+    app.tasks.pending_diff_target = Some((
+        DiffRequestTarget::Commit(head),
+        std::time::Instant::now() + Duration::from_secs(10),
+        stale_req,
+    ));
+    app.open_diff_view(DiffView::new(test_diff()), false);
+    assert!(app.tasks.pending_diff_target.is_none());
+    assert!(
+        !app.tasks.diff_task.is_current(stale_req),
+        "open_diff_view must invalidate any prior in-flight diff_task request_id"
+    );
 }

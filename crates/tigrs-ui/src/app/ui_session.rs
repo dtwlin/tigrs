@@ -35,6 +35,8 @@ pub struct UiSession {
     pub keymap: KeymapEngine,
     /// Pending key sequence currently being typed.
     pub pending_keys: Vec<Key>,
+    /// Keymap scope active when [`Self::pending_keys`] began accumulating.
+    pub pending_keys_scope: Option<KeymapScope>,
     /// Pending ambiguous keymap prefix waiting for a longer chord or [`KEY_AMBIGUOUS_TIMEOUT`].
     pub pending_ambiguous: Option<PendingAmbiguous>,
     /// Persistent command and search history manager.
@@ -74,6 +76,7 @@ impl UiSession {
     /// Clears any in-progress multi-key sequence and pending ambiguous chord timeout.
     pub fn clear_pending_keymap(&mut self) {
         self.pending_keys.clear();
+        self.pending_keys_scope = None;
         self.pending_ambiguous = None;
     }
 }

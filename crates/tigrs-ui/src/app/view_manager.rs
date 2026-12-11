@@ -45,7 +45,12 @@ pub struct ViewManager {
     log_view: Option<LogView>,
     pager_view: Option<PagerView>,
     view_stack: Vec<ViewKind>,
-    split_base: Option<ViewKind>,
+    /// Primary view that opened the live `DiffView` split pane, if any.
+    diff_owner: Option<ViewKind>,
+    /// Primary view that opened the live `PagerView` split pane, if any.
+    pager_owner: Option<ViewKind>,
+    /// Primary view that opened the live `BlobView` split pane, if any.
+    blob_owner: Option<ViewKind>,
     maximized: bool,
 }
 
@@ -128,11 +133,11 @@ impl ViewManager {
         self.view_stack.contains(&kind)
     }
 
-    /// Returns the primary view anchored for split-window layouts, if any.
+    /// Returns the primary view anchored for the active split-window layout, if any.
     #[inline]
     #[must_use]
-    pub const fn split_base(&self) -> Option<ViewKind> {
-        self.split_base
+    pub fn split_base(&self) -> Option<ViewKind> {
+        self.split_views().map(|(primary, _)| primary)
     }
 
     /// Returns `true` when the active pane is temporarily maximized over a split layout.
@@ -254,54 +259,94 @@ impl ViewManager {
         Some(self.view_stack[self.view_stack.len() - 2])
     }
 
-    /// Returns the (primary, secondary) views for dual split-window display, if split view is possible.
+    /// Returns `true` if `kind` can act as the secondary (bottom/right) pane of a split layout.
+    #[inline]
+    const fn is_split_secondary(kind: ViewKind) -> bool {
+        matches!(kind, ViewKind::Diff | ViewKind::Pager | ViewKind::Blob)
+    }
+
+    /// Returns `true` when `owner` is a valid primary split pane for `secondary`.
+    #[inline]
+    const fn can_own_secondary(owner: ViewKind, secondary: ViewKind) -> bool {
+        match secondary {
+            ViewKind::Diff => matches!(
+                owner,
+                ViewKind::Main
+                    | ViewKind::Status
+                    | ViewKind::Log
+                    | ViewKind::Refs
+                    | ViewKind::Stash
+                    | ViewKind::Reflog
+                    | ViewKind::Blame
+            ),
+            ViewKind::Blob => matches!(
+                owner,
+                ViewKind::Tree
+                    | ViewKind::Grep
+                    | ViewKind::Status
+                    | ViewKind::Log
+                    | ViewKind::Blame
+            ),
+            ViewKind::Pager => !Self::is_split_secondary(owner),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    const fn secondary_owner(&self, kind: ViewKind) -> Option<ViewKind> {
+        match kind {
+            ViewKind::Diff => self.diff_owner,
+            ViewKind::Pager => self.pager_owner,
+            ViewKind::Blob => self.blob_owner,
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn set_secondary_owner(&mut self, kind: ViewKind, owner: Option<ViewKind>) {
+        match kind {
+            ViewKind::Diff => self.diff_owner = owner,
+            ViewKind::Pager => self.pager_owner = owner,
+            ViewKind::Blob => self.blob_owner = owner,
+            _ => {}
+        }
+    }
+
+    /// Returns the `(primary, secondary)` views for dual split-window display, if the
+    /// top two views on the stack form an owned split pair.
     #[must_use]
     pub fn split_views(&self) -> Option<(ViewKind, ViewKind)> {
-        if self.view_stack.len() < 2 {
+        let len = self.view_stack.len();
+        if len < 2 {
             return None;
         }
-        let active = self.active_view()?;
-        let base = self.split_base.filter(|b| self.view_stack.contains(b));
-        let primary = base.unwrap_or(self.view_stack[0]);
-        let secondary = self
-            .view_stack
-            .iter()
-            .rev()
-            .find(|&&v| v != primary)
-            .copied()?;
+        let top = self.view_stack[len - 1];
+        let below = self.view_stack[len - 2];
 
-        if !matches!(secondary, ViewKind::Diff | ViewKind::Pager | ViewKind::Blob) {
-            return None;
+        if Self::is_split_secondary(top) && self.secondary_owner(top) == Some(below) {
+            return Some((below, top));
         }
-
-        if active != primary && active != secondary {
-            return None;
+        if Self::is_split_secondary(below) && self.secondary_owner(below) == Some(top) {
+            return Some((top, below));
         }
-
-        Some((primary, secondary))
+        None
     }
 
     /// Pushes an instantiated `kind` to the top of the navigation stack.
     ///
     /// No-ops if `kind` is not currently instantiated, preserving the stack invariant.
+    /// Pushing a secondary view (`Diff`, `Pager`, `Blob`) binds its split ownership to the
+    /// currently focused view when that view is a valid primary owner (and preserves existing
+    /// ownership if `kind` is already the active view).
     pub fn push_view(&mut self, kind: ViewKind) {
         if !self.has_view(kind) {
             return;
         }
-        if matches!(kind, ViewKind::Diff | ViewKind::Pager | ViewKind::Blob)
-            && let Some(current) = self
-                .view_stack
-                .iter()
-                .rev()
-                .find(|&&v| {
-                    v != kind && !matches!(v, ViewKind::Diff | ViewKind::Pager | ViewKind::Blob)
-                })
-                .copied()
-        {
-            self.split_base = Some(current);
-        } else if self.split_base.is_none() && !self.view_stack.is_empty() {
-            let first = self.view_stack[0];
-            self.split_base = Some(first);
+        if Self::is_split_secondary(kind) && self.active_view() != Some(kind) {
+            let owner = self
+                .active_view()
+                .filter(|&v| Self::can_own_secondary(v, kind));
+            self.set_secondary_owner(kind, owner);
         }
         self.view_stack.retain(|&v| v != kind);
         self.view_stack.push(kind);
@@ -314,7 +359,9 @@ impl ViewManager {
         }
         self.view_stack.clear();
         self.view_stack.push(kind);
-        self.split_base = None;
+        self.diff_owner = None;
+        self.pager_owner = None;
+        self.blob_owner = None;
         self.maximized = false;
     }
 
@@ -349,23 +396,24 @@ impl ViewManager {
         false
     }
 
-    /// Reconciles `split_base` and `maximized` after stack removals or slot clears.
+    /// Reconciles per-secondary split ownership and `maximized` after stack removals or slot clears.
     fn reconcile_split_state(&mut self) {
-        if self
-            .split_base
-            .is_some_and(|base| !self.view_stack.contains(&base))
-        {
-            self.split_base = None;
+        if self.diff_owner.is_some_and(|owner| {
+            !self.view_stack.contains(&owner) || !self.view_stack.contains(&ViewKind::Diff)
+        }) {
+            self.diff_owner = None;
         }
-        if self.view_stack.len() < 2 {
-            self.split_base = None;
-        } else {
-            self.split_base = self.split_views().map(|(primary, _)| primary);
+        if self.pager_owner.is_some_and(|owner| {
+            !self.view_stack.contains(&owner) || !self.view_stack.contains(&ViewKind::Pager)
+        }) {
+            self.pager_owner = None;
         }
-        let has_split_secondary = self
-            .view_stack
-            .iter()
-            .any(|&v| matches!(v, ViewKind::Diff | ViewKind::Pager | ViewKind::Blob));
+        if self.blob_owner.is_some_and(|owner| {
+            !self.view_stack.contains(&owner) || !self.view_stack.contains(&ViewKind::Blob)
+        }) {
+            self.blob_owner = None;
+        }
+        let has_split_secondary = self.view_stack.iter().any(|&v| Self::is_split_secondary(v));
         if self.view_stack.len() < 2 || !has_split_secondary {
             self.maximized = false;
         }

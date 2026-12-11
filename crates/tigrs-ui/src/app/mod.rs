@@ -116,8 +116,12 @@ impl AppState {
     /// appends rather than overwriting prior history.
     pub fn sync_history_size(&mut self) {
         let new_size = self.config.options.history_size;
-        let should_reload = new_size > 0
-            && self.ui.history.is_empty()
+        if new_size == 0 {
+            self.ui.history.set_max_entries(0);
+            self.ui.history_dirty = false;
+            return;
+        }
+        let should_reload = self.ui.history.is_empty()
             && !self.ui.history_dirty
             && self.ui.history.path().is_some();
         self.ui.history.set_max_entries(new_size);
@@ -201,8 +205,11 @@ impl AppState {
         }
     }
 
-    /// Opens `diff_view`, cancels speculative prefetch, applies `maximized`, and invalidates the screen.
+    /// Opens `diff_view`, cancels stale pending/in-flight diff & prefetch workers,
+    /// applies `maximized`, and invalidates the screen.
     pub fn open_diff_view(&mut self, diff_view: DiffView, maximized: bool) {
+        self.tasks.pending_diff_target = None;
+        self.tasks.diff_task.cancel_in_flight();
         self.tasks.pending_speculative_prefetch = None;
         self.tasks.cancels.cancel_prefetch();
         self.views.open_diff(diff_view);
@@ -1846,7 +1853,8 @@ pub fn run_app_with_state(
     }
 
     // Populate ref badges on main view asynchronously after first paint so time-to-first-frame is never blocked
-    let (refs_tx, refs_rx) = bounded::<Vec<tigrs_git::RefEntry>>(1);
+    let (refs_tx, refs_rx) = bounded::<RefsWorkerResponse>(4);
+    app.tasks.refs_task.tx = Some(refs_tx);
 
     let mut is_streaming = app.views.main().is_some();
     let mut active_commit_rx = commit_rx.clone();
@@ -1884,7 +1892,7 @@ pub fn run_app_with_state(
     let mut watcher_debounce = Debounce::new(WATCHER_DEBOUNCE_INTERVAL);
     let mut last_input_at: Option<Instant> = None;
     let never_commit_rx = crossbeam_channel::never::<Vec<CommitSummary>>();
-    let never_refs_rx = crossbeam_channel::never::<Vec<tigrs_git::RefEntry>>();
+    let never_refs_rx = crossbeam_channel::never::<RefsWorkerResponse>();
     let never_changes_rx = crossbeam_channel::never::<tigrs_git::StatusReport>();
 
     let mut watcher: Option<tigrs_git::RepoWatcher> = None;
@@ -2112,8 +2120,6 @@ pub fn run_app_with_state(
                 watcher = eng.start_watcher().ok();
                 if app.views.main().is_some() {
                     app.tasks.pending_main_refs_reload = true;
-                    let token = app.tasks.cancels.reset_status();
-                    spawn_changes_scan(eng, &changes_tx, token);
                 }
             }
         }
@@ -2123,13 +2129,26 @@ pub fn run_app_with_state(
             && let Some(ref eng) = app.engine
         {
             app.tasks.pending_main_refs_reload = false;
-            let eng_refs = eng.clone();
-            let tx = refs_tx.clone();
-            tigrs_core::global_compute_pool().spawn(move || {
-                if let Ok(refs) = eng_refs.list_refs() {
-                    let _ = tx.send(refs);
-                }
-            });
+            if let (req_id, token, Some(tx)) = app.tasks.refs_task.begin_request() {
+                let eng_refs = eng.clone();
+                tigrs_core::global_compute_pool().spawn(move || {
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    if let Ok(refs) = eng_refs.list_refs()
+                        && !token.is_cancelled()
+                    {
+                        let _ = tigrs_core::send_or_yield(
+                            &tx,
+                            RefsWorkerResponse {
+                                request_id: req_id,
+                                refs,
+                            },
+                            &token,
+                        );
+                    }
+                });
+            }
             if app.tasks.changes_report.is_none() {
                 let token = app.tasks.cancels.reset_status();
                 spawn_changes_scan(eng, &changes_tx, token);
@@ -2405,11 +2424,9 @@ pub fn run_app_with_state(
 
         select! {
             recv(eff_refs_rx) -> msg => {
-                if let Ok(refs) = msg
-                    && let Some(main) = app.views.main_mut() {
-                        main.set_ref_badges(&refs);
-                        needs_render = true;
-                    }
+                if let Ok(resp) = msg {
+                    needs_render |= on_refs_result(&mut app, &resp);
+                }
             },
 
             recv(diff_rx) -> msg => {
@@ -2703,13 +2720,17 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
     {
         return false;
     }
+    let prev_scope = app.active_keymap_scope();
     if let Some(view) = resp.precomputed_view
         && resp.render_key.as_ref() == Some(&current_key)
     {
         app.views.set_diff(view);
+        if app.active_keymap_scope() != prev_scope {
+            app.ui.clear_pending_keymap();
+        }
         return true;
     }
-    match resp.result {
+    let changed = match resp.result {
         Ok(diff_data) => {
             let view = match resp.target {
                 DiffRequestTarget::StatusItem(item) => {
@@ -2737,7 +2758,22 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
             app.ui.status_message = Some(format!("Failed to compute diff: {err}"));
             true
         }
+    };
+    if app.active_keymap_scope() != prev_scope {
+        app.ui.clear_pending_keymap();
     }
+    changed
+}
+
+fn on_refs_result(app: &mut AppState, resp: &RefsWorkerResponse) -> bool {
+    if !app.tasks.refs_task.is_current(resp.request_id) {
+        return false;
+    }
+    if let Some(main) = app.views.main_mut() {
+        main.set_ref_badges(&resp.refs);
+        return true;
+    }
+    false
 }
 
 fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
@@ -2786,6 +2822,7 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
     if !app.tasks.refresh_task.is_current(resp.request_id) {
         return false;
     }
+    let prev_scope = app.active_keymap_scope();
     match resp.payload {
         RefreshWorkerPayload::Status {
             report: Ok(report),
@@ -2799,7 +2836,7 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                 new_status.set_cursor(old_cursor, visible_height);
                 app.views.set_status(new_status);
             }
-            dispatch::sync_split_status_diff_if_open(app);
+            dispatch::sync_split_status_diff_if_open_force(app, true);
             app.ui.status_message = Some("Refreshed".to_string());
         }
         RefreshWorkerPayload::Refs(Ok(refs)) => {
@@ -2838,6 +2875,9 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
             app.ui.status_message = Some(format!("Refresh failed: {err}"));
         }
     }
+    if app.active_keymap_scope() != prev_scope {
+        app.ui.clear_pending_keymap();
+    }
     app.invalidate_screen();
     true
 }
@@ -2848,6 +2888,7 @@ fn on_changes_result(
     width: u16,
     height: u16,
 ) -> bool {
+    let prev_scope = app.active_keymap_scope();
     let mut needs_render = false;
     if let Some(ref eng) = app.engine {
         let generation = eng.generation();
@@ -2914,6 +2955,12 @@ fn on_changes_result(
     }
     if has_status_in_stack {
         dispatch::sync_split_status_diff_if_open(app);
+    }
+    if app.active_keymap_scope() != prev_scope {
+        if !app.ui.pending_keys.is_empty() || app.ui.pending_ambiguous.is_some() {
+            needs_render = true;
+        }
+        app.ui.clear_pending_keymap();
     }
     app.tasks.changes_report = Some(report);
     if app.apply_changes_rows() && app.active_view() == Some(ViewKind::Main) {
@@ -3117,7 +3164,7 @@ pub fn flush_pending_ambiguous(
     }
     let amb = app.ui.pending_ambiguous.take()?;
     if amb.scope != app.active_keymap_scope() {
-        app.ui.pending_keys.clear();
+        app.ui.clear_pending_keymap();
         return None;
     }
     let trailing: Vec<Key> = if amb.prefix_len <= app.ui.pending_keys.len() {
@@ -3125,7 +3172,7 @@ pub fn flush_pending_ambiguous(
     } else {
         Vec::new()
     };
-    app.ui.pending_keys.clear();
+    app.ui.clear_pending_keymap();
 
     let flow = execute_action(app, &amb.action, visible_height);
     if flow == Flow::Quit {
@@ -3169,13 +3216,17 @@ fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) ->
         }
 
         let scope = app.active_keymap_scope();
-        if app
-            .ui
-            .pending_ambiguous
-            .as_ref()
-            .is_some_and(|amb| amb.scope != scope)
+        if app.ui.pending_keys_scope.is_some_and(|s| s != scope)
+            || app
+                .ui
+                .pending_ambiguous
+                .as_ref()
+                .is_some_and(|amb| amb.scope != scope)
         {
             app.ui.clear_pending_keymap();
+        }
+        if app.ui.pending_keys.is_empty() {
+            app.ui.pending_keys_scope = Some(scope);
         }
         app.ui.pending_keys.push(k);
         match app.ui.keymap.lookup(scope, &app.ui.pending_keys) {
@@ -3201,7 +3252,7 @@ fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) ->
                     } else {
                         Vec::new()
                     };
-                    app.ui.pending_keys.clear();
+                    app.ui.clear_pending_keymap();
                     if execute_action(app, &amb.action, visible_height) == Flow::Quit {
                         return Flow::Quit;
                     }
@@ -3210,7 +3261,7 @@ fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) ->
                         queue.push_front(tk);
                     }
                 } else {
-                    app.ui.pending_keys.clear();
+                    app.ui.clear_pending_keymap();
                 }
             }
         }

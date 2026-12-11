@@ -274,6 +274,7 @@ impl OptionMenuState {
                     OptionCategory::Appearance => &[
                         KeymapScope::Generic,
                         KeymapScope::Diff,
+                        KeymapScope::Stage,
                         KeymapScope::Blob,
                         KeymapScope::Blame,
                         KeymapScope::Main,
