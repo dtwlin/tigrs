@@ -151,6 +151,22 @@ const BLAME_PENDING_BYTES_FLUSH_THRESHOLD: u64 = 32 * 1024;
 /// Upper cap on `dag_memo` entries before clearing between validation batches so 100k-commit
 /// legitimate blame walks stay bounded in RAM.
 const BLAME_DAG_MEMO_MAX_ENTRIES: usize = 250_000;
+/// Maximum blobs loaded within a single blame commit step while similarity rename tracking is
+/// active (strictly bounds `gix-diff`'s per-item `Signature` memory in `find_file_renames`).
+const MAX_BLAME_RENAME_STEP_BLOBS: usize = 128;
+/// Maximum cumulative blob bytes decoded within a single blame commit step while similarity
+/// rename tracking is active (16 MiB).
+const MAX_BLAME_RENAME_STEP_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum cumulative rename-similarity blob lookups across an entire `gix::blame::file` run.
+const MAX_BLAME_RENAME_TOTAL_BLOBS: usize = 1_024;
+/// Maximum cumulative rename-similarity blob bytes across an entire `gix::blame::file` run (64 MiB).
+const MAX_BLAME_RENAME_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum `try_header` lookups within a single blame commit step while similarity rename tracking
+/// is active (guards against header-only unique-basename CPU loops).
+const MAX_BLAME_RENAME_STEP_HEADERS: usize = 1_024;
+/// Maximum lines in any single blob decoded during in-process blame (guards against 49M-`\n`
+/// blobs expanding into multi-GiB `BlameLine` vectors).
+const MAX_BLAME_BLOB_LINES: usize = 500_000;
 
 struct BlameOdbGuardState {
     tree_fetches: usize,
@@ -159,11 +175,18 @@ struct BlameOdbGuardState {
     seen_trees: std::collections::HashSet<ObjectId>,
     pending_trees: Vec<ObjectId>,
     dag_memo: crate::path_security::TreeDagMemo,
+    rename_similarity_active: bool,
+    per_step_blob_finds: usize,
+    per_step_blob_bytes: u64,
+    per_step_header_calls: usize,
+    total_rename_blob_finds: usize,
+    total_rename_blob_bytes: u64,
+    rename_budget_exceeded: bool,
     security_error: Option<String>,
 }
 
 impl BlameOdbGuardState {
-    fn new() -> Self {
+    fn new(rename_similarity_active: bool) -> Self {
         Self {
             tree_fetches: 0,
             total_tree_bytes: 0,
@@ -171,6 +194,13 @@ impl BlameOdbGuardState {
             seen_trees: std::collections::HashSet::new(),
             pending_trees: Vec::with_capacity(BLAME_PENDING_TREES_FLUSH_THRESHOLD),
             dag_memo: crate::path_security::TreeDagMemo::new(),
+            rename_similarity_active,
+            per_step_blob_finds: 0,
+            per_step_blob_bytes: 0,
+            per_step_header_calls: 0,
+            total_rename_blob_finds: 0,
+            total_rename_blob_bytes: 0,
+            rename_budget_exceeded: false,
             security_error: None,
         }
     }
@@ -235,8 +265,20 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
         if self.cancel.is_cancelled() {
             return Err(gix::error::message("blame cancelled").into());
         }
-        if self.state.lock().security_error.is_some() {
-            return Err(gix::error::message("blame security violation").into());
+        {
+            let mut guard = self.state.lock();
+            if guard.security_error.is_some() {
+                return Err(gix::error::message("blame security violation").into());
+            }
+            if guard.rename_similarity_active {
+                guard.per_step_header_calls = guard.per_step_header_calls.saturating_add(1);
+                if guard.per_step_header_calls > MAX_BLAME_RENAME_STEP_HEADERS {
+                    guard.rename_budget_exceeded = true;
+                    return Err(
+                        gix::error::message("blame rename similarity budget exceeded").into(),
+                    );
+                }
+            }
         }
         let oid = id.to_owned();
         if let Err(msg) = self.verify_loose(oid) {
@@ -254,15 +296,32 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                 self.state.lock().security_error = Some(msg);
                 return Err(gix::error::message("blame security violation").into());
             }
-            if hdr.kind == gix::objs::Kind::Blob
-                && hdr.size > crate::diff::MAX_DIFF_BLOB_BYTES as u64
-            {
-                let msg = format!(
-                    "Untrusted repository blob object {oid} exceeds maximum safe size ({} bytes)",
-                    crate::diff::MAX_DIFF_BLOB_BYTES
-                );
-                self.state.lock().security_error = Some(msg);
-                return Err(gix::error::message("blame security violation").into());
+            if hdr.kind == gix::objs::Kind::Blob {
+                if hdr.size > crate::diff::MAX_DIFF_BLOB_BYTES as u64 {
+                    let msg = format!(
+                        "Untrusted repository blob object {oid} exceeds maximum safe size ({} bytes)",
+                        crate::diff::MAX_DIFF_BLOB_BYTES
+                    );
+                    self.state.lock().security_error = Some(msg);
+                    return Err(gix::error::message("blame security violation").into());
+                }
+                let mut guard = self.state.lock();
+                if guard.rename_similarity_active && guard.per_step_blob_finds >= 2 {
+                    let next_step_finds = guard.per_step_blob_finds.saturating_add(1);
+                    let next_step_bytes = guard.per_step_blob_bytes.saturating_add(hdr.size);
+                    let next_total_finds = guard.total_rename_blob_finds.saturating_add(1);
+                    let next_total_bytes = guard.total_rename_blob_bytes.saturating_add(hdr.size);
+                    if next_step_finds > MAX_BLAME_RENAME_STEP_BLOBS
+                        || next_step_bytes > MAX_BLAME_RENAME_STEP_BYTES
+                        || next_total_finds > MAX_BLAME_RENAME_TOTAL_BLOBS
+                        || next_total_bytes > MAX_BLAME_RENAME_TOTAL_BYTES
+                    {
+                        guard.rename_budget_exceeded = true;
+                        return Err(
+                            gix::error::message("blame rename similarity budget exceeded").into(),
+                        );
+                    }
+                }
             }
         }
         if self.cancel.is_cancelled() {
@@ -270,6 +329,44 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
         }
 
         let found = self.inner.try_find(id, buffer)?;
+        if let Some(ref d) = found {
+            match d.kind {
+                gix::objs::Kind::Commit => {
+                    let mut guard = self.state.lock();
+                    guard.per_step_blob_finds = 0;
+                    guard.per_step_blob_bytes = 0;
+                    guard.per_step_header_calls = 0;
+                }
+                gix::objs::Kind::Blob => {
+                    let len = d.data.len() as u64;
+                    let mut guard = self.state.lock();
+                    guard.per_step_blob_finds = guard.per_step_blob_finds.saturating_add(1);
+                    guard.per_step_blob_bytes = guard.per_step_blob_bytes.saturating_add(len);
+                    if guard.per_step_blob_finds > 2 {
+                        guard.total_rename_blob_finds =
+                            guard.total_rename_blob_finds.saturating_add(1);
+                        guard.total_rename_blob_bytes =
+                            guard.total_rename_blob_bytes.saturating_add(len);
+                    }
+                    let check_lines =
+                        !guard.rename_similarity_active || guard.per_step_blob_finds <= 2;
+                    drop(guard);
+                    if check_lines
+                        && memchr::memchr_iter(b'\n', d.data)
+                            .take(MAX_BLAME_BLOB_LINES + 1)
+                            .count()
+                            > MAX_BLAME_BLOB_LINES
+                    {
+                        let msg = format!(
+                            "Untrusted repository blame blob object {oid} exceeds maximum safe line count ({MAX_BLAME_BLOB_LINES})"
+                        );
+                        self.state.lock().security_error = Some(msg);
+                        return Err(gix::error::message("blame security violation").into());
+                    }
+                }
+                _ => {}
+            }
+        }
         let tree_check = found.as_ref().and_then(|d| {
             (d.kind == gix::objs::Kind::Tree).then(|| {
                 let sort_res = crate::path_security::verify_tree_entries_sorted(d.data, oid.kind());
@@ -283,6 +380,9 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                 return Err(gix::error::message("blame security violation").into());
             }
             let mut guard = self.state.lock();
+            guard.per_step_blob_finds = 0;
+            guard.per_step_blob_bytes = 0;
+            guard.per_step_header_calls = 0;
             guard.tree_fetches += 1;
             guard.total_tree_bytes = guard.total_tree_bytes.saturating_add(len);
             if guard.tree_fetches > MAX_BLAME_TREE_FETCHES
@@ -323,8 +423,20 @@ impl<O: gix::objs::FindHeader> gix::objs::FindHeader for CancellableOdb<'_, O> {
         if self.cancel.is_cancelled() {
             return Err(gix::error::message("blame cancelled").into());
         }
-        if self.state.lock().security_error.is_some() {
-            return Err(gix::error::message("blame security violation").into());
+        {
+            let mut guard = self.state.lock();
+            if guard.security_error.is_some() {
+                return Err(gix::error::message("blame security violation").into());
+            }
+            if guard.rename_similarity_active {
+                guard.per_step_header_calls = guard.per_step_header_calls.saturating_add(1);
+                if guard.per_step_header_calls > MAX_BLAME_RENAME_STEP_HEADERS {
+                    guard.rename_budget_exceeded = true;
+                    return Err(
+                        gix::error::message("blame rename similarity budget exceeded").into(),
+                    );
+                }
+            }
         }
         let oid = id.to_owned();
         if let Err(msg) = if self.obj_dirs.is_empty() {
@@ -351,19 +463,64 @@ pub fn compute_blame_gix_cancellable(
         repo.common_dir(),
     )
     .map_err(TigError::Security)?;
-    let guard_state = Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new()));
+    let guard_state = Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(true)));
     let odb = CancellableOdb {
         inner: &repo.objects,
         repo,
-        obj_dirs,
+        obj_dirs: obj_dirs.clone(),
         cancel,
         state: Arc::clone(&guard_state),
     };
-    match compute_blame_gix_with_odb(repo, odb, commit_oid, path, cancel) {
+    let similarity_rewrites = Some(gix::diff::Rewrites {
+        copies: None,
+        percentage: Some(0.5),
+        limit: crate::diff::MAX_SIMILARITY_RENAME_ITEMS,
+        track_empty: false,
+    });
+    match compute_blame_gix_with_odb(repo, odb, commit_oid, path, similarity_rewrites, cancel) {
         Ok(res) => Ok(res),
         Err(err) => {
-            if let Some(msg) = guard_state.lock().security_error.take() {
+            let (sec_err, exceeded) = {
+                let mut g = guard_state.lock();
+                (g.security_error.take(), g.rename_budget_exceeded)
+            };
+            if let Some(msg) = sec_err {
                 return Err(TigError::Security(msg));
+            }
+            if exceeded && !cancel.is_cancelled() {
+                // Retry once in-process with exact-OID renames only (`percentage: None`) so
+                // large refactor commits or adversarial unique-basename rename bombs finish
+                // cleanly with zero `Signature` allocations and without invoking CLI fallback.
+                let retry_state = Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(false)));
+                let retry_odb = CancellableOdb {
+                    inner: &repo.objects,
+                    repo,
+                    obj_dirs,
+                    cancel,
+                    state: Arc::clone(&retry_state),
+                };
+                let exact_rewrites = Some(gix::diff::Rewrites {
+                    copies: None,
+                    percentage: None,
+                    limit: 0,
+                    track_empty: false,
+                });
+                return match compute_blame_gix_with_odb(
+                    repo,
+                    retry_odb,
+                    commit_oid,
+                    path,
+                    exact_rewrites,
+                    cancel,
+                ) {
+                    Ok(res) => Ok(res),
+                    Err(retry_err) => {
+                        if let Some(msg) = retry_state.lock().security_error.take() {
+                            return Err(TigError::Security(msg));
+                        }
+                        Err(retry_err)
+                    }
+                };
             }
             Err(err)
         }
@@ -375,6 +532,7 @@ fn compute_blame_gix_with_odb<O>(
     odb: O,
     commit_oid: ObjectId,
     path: &str,
+    rewrites: Option<gix::diff::Rewrites>,
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<BlameResult>
 where
@@ -411,7 +569,7 @@ where
         diff_algorithm,
         ranges: gix::blame::BlameRanges::default(),
         since: None,
-        rewrites: Some(gix::diff::Rewrites::default()),
+        rewrites,
         debug_track_path: false,
     };
 
@@ -1469,10 +1627,11 @@ filename current_file.txt\n\
                 repo: &repo,
                 obj_dirs: Vec::new(),
                 cancel: &none_token,
-                state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new())),
+                state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(true))),
             },
             head,
             "history.txt",
+            Some(gix::diff::Rewrites::default()),
             &none_token,
         )
         .expect("full tier-1 blame");
@@ -1499,10 +1658,11 @@ filename current_file.txt\n\
                 repo: &repo,
                 obj_dirs: Vec::new(),
                 cancel: &token,
-                state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new())),
+                state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(true))),
             },
             head,
             "history.txt",
+            Some(gix::diff::Rewrites::default()),
             &token,
         );
         let observed_calls = cancel_calls.load(Ordering::Acquire);

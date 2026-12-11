@@ -453,6 +453,195 @@ pub(crate) fn scan_status_gix(
     // every tree object in `HEAD^{tree}` (~220 MB RSS and ~180 ms on a Linux kernel worktree).
     let is_clean_index = index_matches_head_tree(&index, head_tree_id);
 
+    let mut staged = Vec::new();
+    let mut unstaged = Vec::new();
+    let mut untracked = Vec::new();
+    let mut unmerged = Vec::new();
+
+    if !is_clean_index && let Some(tid) = head_tree_id {
+        crate::path_security::verify_tree_dag_bounded_in_repo(repo, tid, Some(&obj_dirs), cancel)?;
+        let tree_index: gix::index::State = repo
+            .index_from_tree(&tid)
+            .map_err(|err| map_gix_status_err("Failed to build HEAD tree index", &err))?
+            .into();
+        let empty_index = gix::index::State::new(repo.object_hash());
+        let search_root = repo.workdir().unwrap_or_else(|| repo.git_dir());
+        let mut pathspec_search =
+            gix::pathspec::Search::from_specs(std::iter::empty(), None, search_root)
+                .map_err(|err| map_gix_status_err("Failed to initialize status pathspec", &err))?;
+
+        let record_tree_index_change =
+            |change: gix::diff::index::ChangeRef<'_, '_>, out: &mut Vec<StatusItem>| {
+                let (status_code, old_path) = match &change {
+                    gix::diff::index::ChangeRef::Addition { .. } => ('A', None),
+                    gix::diff::index::ChangeRef::Deletion { .. } => ('D', None),
+                    gix::diff::index::ChangeRef::Modification { .. } => ('M', None),
+                    gix::diff::index::ChangeRef::Rewrite {
+                        source_location,
+                        copy,
+                        ..
+                    } => {
+                        let code = if *copy { 'C' } else { 'R' };
+                        let src_bytes: &[u8] = source_location.as_ref();
+                        (code, Some(src_bytes.to_vec()))
+                    }
+                };
+                let loc_bytes: &[u8] = change.location().as_ref();
+                out.push(StatusItem::from_raw_bytes(
+                    status_code,
+                    StatusSection::Staged,
+                    loc_bytes.to_vec(),
+                    old_path,
+                ));
+            };
+
+        // Pass 1: pure in-memory index-to-index diff with rewrite tracking disabled to collect
+        // changes and bound similarity rename tracking before `gix-diff` can allocate per-item
+        // `Signature` tables (whose basename loop bypasses `renameLimit`).
+        let mut raw_staged = Vec::new();
+        let mut del_count = 0usize;
+        let mut add_count = 0usize;
+        let mut candidate_bytes = 0u64;
+        let mut over_similarity_budget = false;
+        let mut sec_err: Option<TigError> = None;
+        let mut cancelled_flag = false;
+
+        gix::diff::index(
+            &tree_index,
+            &index,
+            |change| {
+                use gix::objs::FindHeader as _;
+                if cancel.is_cancelled() {
+                    cancelled_flag = true;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                let is_blob_mode = |m: gix::index::entry::Mode| {
+                    matches!(
+                        m,
+                        gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
+                    )
+                };
+                let candidate_blob = match &change {
+                    gix::diff::index::ChangeRef::Addition { entry_mode, id, .. }
+                        if is_blob_mode(*entry_mode) =>
+                    {
+                        add_count += 1;
+                        Some(id.as_ref().to_owned())
+                    }
+                    gix::diff::index::ChangeRef::Deletion { entry_mode, id, .. }
+                        if is_blob_mode(*entry_mode) =>
+                    {
+                        del_count += 1;
+                        Some(id.as_ref().to_owned())
+                    }
+                    _ => None,
+                };
+                if let Some(oid) = candidate_blob
+                    && !over_similarity_budget
+                {
+                    if del_count.saturating_add(add_count)
+                        > crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                    {
+                        over_similarity_budget = true;
+                    } else if let Err(msg) =
+                        crate::path_security::verify_loose_object_nonblocking(&obj_dirs, oid)
+                    {
+                        sec_err = Some(TigError::Security(msg));
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    } else {
+                        match repo.objects.try_header(&oid) {
+                            Ok(Some(hdr))
+                                if hdr.size <= crate::diff::MAX_SIMILARITY_SINGLE_BLOB_BYTES =>
+                            {
+                                candidate_bytes = candidate_bytes.saturating_add(hdr.size);
+                                if candidate_bytes > crate::diff::MAX_SIMILARITY_TOTAL_BLOB_BYTES {
+                                    over_similarity_budget = true;
+                                }
+                            }
+                            _ => over_similarity_budget = true,
+                        }
+                    }
+                }
+                record_tree_index_change(change, &mut raw_staged);
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+            None::<gix::diff::index::RewriteOptions<'_, gix::Repository>>,
+            &mut pathspec_search,
+            &mut |_, _, _, _| false,
+        )
+        .map_err(|err| map_gix_status_err("Failed to diff HEAD tree against index", &err))?;
+
+        if let Some(err) = sec_err {
+            return Err(err);
+        }
+        if cancelled_flag || cancel.is_cancelled() {
+            return Err(TigError::Cancelled);
+        }
+
+        if del_count == 0 || add_count == 0 {
+            staged = raw_staged;
+        } else {
+            let rewrites = if over_similarity_budget {
+                gix::diff::Rewrites {
+                    copies: None,
+                    percentage: None,
+                    limit: 0,
+                    track_empty: false,
+                }
+            } else {
+                gix::diff::Rewrites {
+                    copies: None,
+                    percentage: Some(0.5),
+                    limit: crate::diff::MAX_SIMILARITY_RENAME_ITEMS,
+                    track_empty: false,
+                }
+            };
+            let attr_stack = repo
+                .attributes_only(
+                    &empty_index,
+                    gix::worktree::stack::state::attributes::Source::IdMapping,
+                )
+                .map_err(|err| {
+                    map_gix_status_err("Failed to build status rewrite attributes", &err)
+                })?;
+            let mut resource_cache = gix::diff::resource_cache(
+                repo,
+                gix::diff::blob::pipeline::Mode::ToGit,
+                attr_stack.detach(),
+                gix::diff::blob::pipeline::WorktreeRoots::default(),
+            )
+            .map_err(|err| {
+                map_gix_status_err("Failed to build status rewrite resource cache", &err)
+            })?;
+
+            gix::diff::index(
+                &tree_index,
+                &index,
+                |change| {
+                    if cancel.is_cancelled() {
+                        cancelled_flag = true;
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                    record_tree_index_change(change, &mut staged);
+                    Ok(std::ops::ControlFlow::Continue(()))
+                },
+                Some(gix::diff::index::RewriteOptions {
+                    resource_cache: &mut resource_cache,
+                    find: repo,
+                    rewrites,
+                }),
+                &mut pathspec_search,
+                &mut |_, _, _, _| false,
+            )
+            .map_err(|err| {
+                map_gix_status_err("Failed to compute staged renames against HEAD tree", &err)
+            })?;
+            if cancelled_flag || cancel.is_cancelled() {
+                return Err(TigError::Cancelled);
+            }
+        }
+    }
+
     let platform = repo
         .status(gix::progress::Discard)
         .map_err(|err| map_gix_status_err("Failed to initialize gix status", &err))?
@@ -464,64 +653,15 @@ pub(crate) fn scan_status_gix(
         .untracked_files(gix::status::UntrackedFiles::Files)
         .should_interrupt_owned(cancel.clone_flag());
 
-    let mut staged = Vec::new();
-    let mut unstaged = Vec::new();
-    let mut untracked = Vec::new();
-    let mut unmerged = Vec::new();
-
-    if is_clean_index {
-        let iter = platform
-            .into_index_worktree_iter(Vec::<gix::bstr::BString>::new())
-            .map_err(|err| {
-                map_gix_status_err("Failed to run gix status into_index_worktree_iter", &err)
-            })?;
-        for item in iter {
-            cancel.check_cancelled()?;
-            let item = item.map_err(|err| map_gix_status_err("Error reading status item", &err))?;
-            record_index_worktree_item(&item, &mut unstaged, &mut untracked, &mut unmerged);
-        }
-        return Ok((staged, unstaged, untracked, unmerged));
-    }
-
-    if let Some(tid) = head_tree_id {
-        crate::path_security::verify_tree_dag_bounded_in_repo(repo, tid, Some(&obj_dirs), cancel)?;
-    }
-
     let iter = platform
-        .into_iter(Vec::<gix::bstr::BString>::new())
-        .map_err(|err| map_gix_status_err("Failed to run gix status into_iter", &err))?;
-
+        .into_index_worktree_iter(Vec::<gix::bstr::BString>::new())
+        .map_err(|err| {
+            map_gix_status_err("Failed to run gix status into_index_worktree_iter", &err)
+        })?;
     for item in iter {
         cancel.check_cancelled()?;
         let item = item.map_err(|err| map_gix_status_err("Error reading status item", &err))?;
-        match item {
-            gix::status::Item::TreeIndex(change) => {
-                let (status_code, old_path) = match &change {
-                    gix::diff::index::Change::Addition { .. } => ('A', None),
-                    gix::diff::index::Change::Deletion { .. } => ('D', None),
-                    gix::diff::index::Change::Modification { .. } => ('M', None),
-                    gix::diff::index::Change::Rewrite {
-                        source_location,
-                        copy,
-                        ..
-                    } => {
-                        let code = if *copy { 'C' } else { 'R' };
-                        let src_bytes: &[u8] = source_location.as_ref();
-                        (code, Some(src_bytes.to_vec()))
-                    }
-                };
-                let loc_bytes: &[u8] = change.location().as_ref();
-                staged.push(StatusItem::from_raw_bytes(
-                    status_code,
-                    StatusSection::Staged,
-                    loc_bytes.to_vec(),
-                    old_path,
-                ));
-            }
-            gix::status::Item::IndexWorktree(item) => {
-                record_index_worktree_item(&item, &mut unstaged, &mut untracked, &mut unmerged);
-            }
-        }
+        record_index_worktree_item(&item, &mut unstaged, &mut untracked, &mut unmerged);
     }
 
     Ok((staged, unstaged, untracked, unmerged))
@@ -965,7 +1105,25 @@ fn sanitize_diff_line_preserving_cr(line: &str) -> String {
 /// Untracked files are unknown to `git diff`, so their contents are rendered as
 /// a single all-additions hunk. Protects against FIFOs, symlinks, intermediate directory
 /// symlinks escaping the worktree, and large files.
+/// Maximum cumulative rendered lines across an entire untracked status section diff.
+const MAX_STATUS_DIFF_TOTAL_LINES: usize = 200_000;
+/// Maximum cumulative rendered text bytes across an entire untracked status section diff (64 MiB).
+const MAX_STATUS_DIFF_TOTAL_BYTES: usize = 64 * 1024 * 1024;
+
+/// Builds a synthetic `Added` [`FileDiff`] for an untracked worktree entry, bounded by
+/// cumulative line and byte budgets so many large untracked files cannot exhaust memory.
 fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
+    let mut rem_lines = MAX_STATUS_DIFF_LINES;
+    let mut rem_bytes = MAX_STATUS_DIFF_TOTAL_BYTES;
+    untracked_file_diff_bytes_bounded(work_dir, raw_path, &mut rem_lines, &mut rem_bytes)
+}
+
+fn untracked_file_diff_bytes_bounded(
+    work_dir: &Path,
+    raw_path: &[u8],
+    remaining_lines: &mut usize,
+    remaining_bytes: &mut usize,
+) -> FileDiff {
     let display_path =
         tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(raw_path)).into_owned();
     let raw_path_opt =
@@ -985,6 +1143,10 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         deletions: 0,
         hunks: Vec::new(),
     };
+
+    if *remaining_lines == 0 || *remaining_bytes == 0 {
+        return empty_diff();
+    }
 
     let Ok(clean_path) = crate::path_security::RepoRelOsPath::from_bytes(raw_path) else {
         return empty_diff();
@@ -1044,28 +1206,43 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
         (Vec::new(), 0o100_644, false)
     };
 
-    let hunks = if is_binary || content.is_empty() {
+    let hunks = if is_binary || content.is_empty() || *remaining_lines == 0 || *remaining_bytes == 0
+    {
         Vec::new()
     } else {
         let trimmed = content.strip_suffix(b"\n").unwrap_or(&content);
         let lacks_nl = !content.ends_with(b"\n");
-        let raw_slices: Vec<&[u8]> = trimmed
-            .split(|&b| b == b'\n')
-            .take(MAX_STATUS_DIFF_LINES)
-            .collect();
-        let count_u32 = u32::try_from(raw_slices.len()).unwrap_or(u32::MAX);
+        let line_limit = MAX_STATUS_DIFF_LINES.min(*remaining_lines);
+        let raw_slices: Vec<&[u8]> = trimmed.split(|&b| b == b'\n').take(line_limit).collect();
         let mut hunk = DiffHunk {
             old_start: 0,
             old_len: 0,
             new_start: 1,
-            new_len: count_u32,
+            new_len: 0,
             func_context: None,
-            lines: Vec::with_capacity(raw_slices.len()),
+            lines: Vec::with_capacity(raw_slices.len().min(4_096)),
             raw_lines: Vec::new(),
         };
+        let mut consumed_all = true;
         for (line_idx, raw) in raw_slices.into_iter().enumerate() {
+            if *remaining_lines == 0 || *remaining_bytes == 0 {
+                consumed_all = false;
+                break;
+            }
             let text = String::from_utf8_lossy(raw);
             let clean = sanitize_diff_line_preserving_cr(&text);
+            let approx_bytes = clean.len().saturating_add(if clean.as_bytes() == raw {
+                0
+            } else {
+                raw.len()
+            });
+            if approx_bytes > *remaining_bytes {
+                *remaining_bytes = 0;
+                consumed_all = false;
+                break;
+            }
+            *remaining_bytes = remaining_bytes.saturating_sub(approx_bytes);
+            *remaining_lines = remaining_lines.saturating_sub(1);
             hunk.record_raw_line(line_idx, &clean, raw);
             hunk.lines.push(HunkLine {
                 kind: DiffLineKind::Add,
@@ -1073,10 +1250,18 @@ fn untracked_file_diff_bytes(work_dir: &Path, raw_path: &[u8]) -> FileDiff {
                 no_newline_at_eof: false,
             });
         }
-        if lacks_nl && let Some(last) = hunk.lines.last_mut() {
+        hunk.new_len = u32::try_from(hunk.lines.len()).unwrap_or(u32::MAX);
+        if consumed_all
+            && lacks_nl
+            && let Some(last) = hunk.lines.last_mut()
+        {
             last.no_newline_at_eof = true;
         }
-        vec![hunk]
+        if hunk.lines.is_empty() {
+            Vec::new()
+        } else {
+            vec![hunk]
+        }
     };
 
     let clean_raw_path = clean_path.to_raw_bytes();
@@ -1126,11 +1311,18 @@ pub fn compute_status_section_diff_cancellable(
     match section {
         StatusSection::Untracked => {
             let mut files = Vec::with_capacity(items.len());
+            let mut remaining_lines = MAX_STATUS_DIFF_TOTAL_LINES;
+            let mut remaining_bytes = MAX_STATUS_DIFF_TOTAL_BYTES;
             for (idx, item) in items.iter().enumerate() {
                 if idx % 64 == 0 {
                     cancel.check_cancelled()?;
                 }
-                files.push(untracked_file_diff_bytes(work_dir, item.raw_path_bytes()));
+                files.push(untracked_file_diff_bytes_bounded(
+                    work_dir,
+                    item.raw_path_bytes(),
+                    &mut remaining_lines,
+                    &mut remaining_bytes,
+                ));
             }
             Ok(wrap_status_diff("Untracked changes".to_string(), files))
         }

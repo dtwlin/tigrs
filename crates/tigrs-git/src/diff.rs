@@ -19,6 +19,30 @@ use tigrs_core::error::{Result, TigError};
 /// Maximum blob size (in bytes) loaded for diff computation (50 MB).
 pub const MAX_DIFF_BLOB_BYTES: usize = 50 * 1024 * 1024;
 
+/// Maximum total added + deleted blob entries eligible for similarity rename scoring in a single
+/// tree-to-tree or tree-to-index diff. Above this count, rename detection degrades cleanly to
+/// exact-OID (100% identical) matching so `gix-diff`'s per-item `Signature` table cannot OOM.
+pub(crate) const MAX_SIMILARITY_RENAME_ITEMS: usize = 256;
+
+/// Maximum size (in bytes) of any individual candidate blob for similarity rename scoring (2 MiB).
+pub(crate) const MAX_SIMILARITY_SINGLE_BLOB_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum cumulative candidate blob size (in bytes) hashed across a single similarity rename
+/// pass (16 MiB).
+pub(crate) const MAX_SIMILARITY_TOTAL_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Maximum lines per file eligible for in-process line diffing (matches `status.rs`).
+const MAX_DIFF_LINES_PER_FILE: usize = 100_000;
+
+/// Maximum cumulative rendered hunk lines retained across a single [`CommitDiff`].
+const MAX_COMMIT_DIFF_TOTAL_LINES: usize = 200_000;
+
+/// Maximum cumulative rendered hunk text bytes retained across a single [`CommitDiff`] (64 MiB).
+const MAX_COMMIT_DIFF_TOTAL_TEXT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum number of [`FileDiff`] entries retained in a single [`CommitDiff`].
+const MAX_COMMIT_DIFF_FILES: usize = 100_000;
+
 /// Represents the status of a changed file in a commit diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileChangeStatus {
@@ -334,25 +358,35 @@ fn blob_header_exceeds_limit(
 }
 
 /// Builds a whole-file add or delete hunk for a single blob, checking the
-/// object header size before inflating the payload.
+/// object header size, per-file line limit, and cumulative `CommitDiff` budget
+/// before inflating/rendering the payload.
 fn whole_blob_hunks_checked(
     repo: &gix::Repository,
     oid: Option<ObjectId>,
     is_add: bool,
+    remaining_lines: &mut usize,
+    remaining_bytes: &mut usize,
 ) -> (bool, Vec<DiffHunk>, usize) {
     let Some(id) = oid else {
         return (false, Vec::new(), 0);
     };
+    if *remaining_lines == 0 || *remaining_bytes == 0 {
+        return (false, Vec::new(), 0);
+    }
     if blob_header_exceeds_limit(repo, Some(id), MAX_DIFF_BLOB_BYTES) {
         return (true, Vec::new(), 0);
     }
     let Ok(obj) = repo.find_object(id) else {
         return (false, Vec::new(), 0);
     };
-    if obj.data.len() > MAX_DIFF_BLOB_BYTES || crate::tree::is_binary_data(&obj.data) {
+    if obj.data.len() > MAX_DIFF_BLOB_BYTES
+        || crate::tree::is_binary_data(&obj.data)
+        || count_lines_exceeds(&obj.data, MAX_DIFF_LINES_PER_FILE)
+    {
         return (true, Vec::new(), 0);
     }
-    let (hunks, count) = whole_file_hunk(&obj.data, is_add);
+    let (hunks, count) =
+        whole_file_hunk_bounded(&obj.data, is_add, remaining_lines, remaining_bytes);
     (false, hunks, count)
 }
 
@@ -378,41 +412,84 @@ fn submodule_single_side_hunk(oid: ObjectId, is_add: bool) -> DiffHunk {
     }
 }
 
-/// Builds the single hunk representing an entire blob being added or removed.
+/// Returns `true` if `buf` contains strictly more than `max_lines` newline-delimited lines,
+/// scanning with zero heap allocations and short-circuiting immediately at `max_lines + 1`.
+fn count_lines_exceeds(buf: &[u8], max_lines: usize) -> bool {
+    if buf.is_empty() {
+        return false;
+    }
+    let mut count = 0usize;
+    for _ in memchr::memchr_iter(b'\n', buf) {
+        count += 1;
+        if count > max_lines {
+            return true;
+        }
+    }
+    if !buf.ends_with(b"\n") {
+        count += 1;
+    }
+    count > max_lines
+}
+
+/// Builds the single hunk representing an entire blob being added or removed, bounded by
+/// `remaining_lines` and `remaining_bytes` so shared-blob multi-entry commits cannot exhaust RAM.
 ///
 /// Used for type changes, where Git renders the old object as a full deletion
 /// and the new object as a full addition rather than diffing them against each
 /// other. Returns the hunk list and the number of lines involved.
-fn whole_file_hunk(buf: &[u8], is_add: bool) -> (Vec<DiffHunk>, usize) {
+fn whole_file_hunk_bounded(
+    buf: &[u8],
+    is_add: bool,
+    remaining_lines: &mut usize,
+    remaining_bytes: &mut usize,
+) -> (Vec<DiffHunk>, usize) {
+    if buf.is_empty() || *remaining_lines == 0 || *remaining_bytes == 0 {
+        return (Vec::new(), 0);
+    }
     let lines = split_lines(buf);
     if lines.is_empty() {
         return (Vec::new(), 0);
     }
     let no_newline = lacks_trailing_newline(buf);
-    let count = lines.len();
-    let last = count - 1;
+    let total_count = lines.len();
+    let last_idx = total_count - 1;
+    let take_cap = total_count.min(*remaining_lines);
 
     let mut raw_lines = Vec::new();
-    let hunk_lines: Vec<HunkLine> = lines
-        .iter()
-        .enumerate()
-        .map(|(i, line)| {
-            let content = String::from_utf8_lossy(line).to_string();
-            if content.as_bytes() != *line {
-                raw_lines.push((i, line.to_vec().into_boxed_slice()));
-            }
-            HunkLine {
-                kind: if is_add {
-                    DiffLineKind::Add
-                } else {
-                    DiffLineKind::Remove
-                },
-                content,
-                no_newline_at_eof: i == last && no_newline,
-            }
-        })
-        .collect();
+    let mut hunk_lines = Vec::with_capacity(take_cap.min(4_096));
+    for (i, line) in lines.iter().take(take_cap).enumerate() {
+        let content = String::from_utf8_lossy(line).to_string();
+        let is_non_utf8 = content.as_bytes() != *line;
+        let line_bytes = content
+            .len()
+            .saturating_add(if is_non_utf8 { line.len() } else { 0 });
+        if line_bytes > *remaining_bytes {
+            *remaining_bytes = 0;
+            break;
+        }
+        *remaining_bytes = remaining_bytes.saturating_sub(line_bytes);
+        *remaining_lines = remaining_lines.saturating_sub(1);
+        if is_non_utf8 {
+            raw_lines.push((i, line.to_vec().into_boxed_slice()));
+        }
+        hunk_lines.push(HunkLine {
+            kind: if is_add {
+                DiffLineKind::Add
+            } else {
+                DiffLineKind::Remove
+            },
+            content,
+            no_newline_at_eof: i == last_idx && no_newline,
+        });
+        if *remaining_lines == 0 || *remaining_bytes == 0 {
+            break;
+        }
+    }
 
+    let count = hunk_lines.len();
+    if count == 0 {
+        return (Vec::new(), 0);
+    }
     let len = u32::try_from(count).unwrap_or(u32::MAX);
     let hunk = if is_add {
         DiffHunk {
@@ -461,6 +538,10 @@ struct HunkCollector<'a> {
     last_func_scan: Option<(usize, Option<String>)>,
     /// Cooperative cancellation token checked across hunks and backward scans.
     cancel: &'a tigrs_core::cancel::CancellationToken,
+    /// Remaining cumulative rendered line budget across the owning `CommitDiff`.
+    remaining_lines: &'a mut usize,
+    /// Remaining cumulative rendered text byte budget across the owning `CommitDiff`.
+    remaining_bytes: &'a mut usize,
 }
 
 /// Reads the original raw bytes for a 1-based line number from a split source blob.
@@ -486,7 +567,10 @@ impl ConsumeHunk for HunkCollector<'_> {
                 "diff cancelled",
             ));
         }
-        let mut hunk_lines = Vec::with_capacity(lines.len());
+        if *self.remaining_lines == 0 || *self.remaining_bytes == 0 {
+            return Ok(());
+        }
+        let mut hunk_lines = Vec::with_capacity(lines.len().min(*self.remaining_lines).min(4_096));
         let mut raw_lines = Vec::new();
 
         // Track absolute line numbers for two reasons: to locate the final line
@@ -496,6 +580,9 @@ impl ConsumeHunk for HunkCollector<'_> {
         let mut new_line = header.after_hunk_start;
 
         for (kind, token_bytes) in lines {
+            if *self.remaining_lines == 0 || *self.remaining_bytes == 0 {
+                break;
+            }
             let hunk_kind = match kind {
                 GixDiffLineKind::Context => DiffLineKind::Context,
                 GixDiffLineKind::Add => DiffLineKind::Add,
@@ -507,14 +594,12 @@ impl ConsumeHunk for HunkCollector<'_> {
                     let is_last = new_line == self.new_total_lines;
                     let raw = source_raw(&self.new_lines, new_line);
                     new_line = new_line.saturating_add(1);
-                    self.additions += 1;
                     (raw, is_last && self.new_no_newline)
                 }
                 DiffLineKind::Remove => {
                     let is_last = old_line == self.old_total_lines;
                     let raw = source_raw(&self.old_lines, old_line);
                     old_line = old_line.saturating_add(1);
-                    self.deletions += 1;
                     (raw, is_last && self.old_no_newline)
                 }
                 DiffLineKind::Context => {
@@ -536,7 +621,24 @@ impl ConsumeHunk for HunkCollector<'_> {
             let raw_bytes =
                 raw_opt.unwrap_or_else(|| token_bytes.strip_suffix(b"\n").unwrap_or(token_bytes));
             let content = String::from_utf8_lossy(raw_bytes).into_owned();
-            if content.as_bytes() != raw_bytes {
+            let is_non_utf8 = content.as_bytes() != raw_bytes;
+            let line_bytes =
+                content
+                    .len()
+                    .saturating_add(if is_non_utf8 { raw_bytes.len() } else { 0 });
+            if line_bytes > *self.remaining_bytes {
+                *self.remaining_bytes = 0;
+                break;
+            }
+            *self.remaining_bytes = self.remaining_bytes.saturating_sub(line_bytes);
+            *self.remaining_lines = self.remaining_lines.saturating_sub(1);
+
+            match hunk_kind {
+                DiffLineKind::Add => self.additions += 1,
+                DiffLineKind::Remove => self.deletions += 1,
+                DiffLineKind::Context => {}
+            }
+            if is_non_utf8 {
                 raw_lines.push((hunk_lines.len(), raw_bytes.to_vec().into_boxed_slice()));
             }
 
@@ -545,6 +647,10 @@ impl ConsumeHunk for HunkCollector<'_> {
                 content,
                 no_newline_at_eof,
             });
+        }
+
+        if hunk_lines.is_empty() {
+            return Ok(());
         }
 
         let func_context = find_func_context(
@@ -756,10 +862,6 @@ pub fn compute_commit_diff_cancellable(
         cancel,
     )?;
 
-    let mut old_changes = old_tree
-        .changes()
-        .map_err(|e| TigError::Git(format!("Failed to initialize tree diff: {e}")))?;
-
     // Explicit `IdMapping`-only rewrite resource cache backed by an empty index so
     // `for_each_to_obtain_tree_with_cache` never invokes `repo.diff_resource_cache()` ->
     // `index_or_load_from_head_or_empty()` (which would otherwise open an unvalidated
@@ -778,6 +880,103 @@ pub fn compute_commit_diff_cancellable(
     )
     .map_err(|e| TigError::Git(format!("Failed to create rewrite diff resource cache: {e}")))?;
 
+    // Pre-pass with rewrite tracking disabled (pure tree streaming + object header sizes, zero
+    // blob inflation) to decide whether similarity rename tracking fits safely within memory/CPU
+    // budgets. Above `MAX_SIMILARITY_RENAME_ITEMS` or `MAX_SIMILARITY_TOTAL_BLOB_BYTES`, degrade
+    // cleanly to exact-OID (100%) renames so `gix-diff`'s per-item basename `Signature` loop
+    // (which bypasses `renameLimit`) cannot OOM or hang uninterruptibly.
+    let rewrites = {
+        use gix::objs::FindHeader as _;
+        let mut pre_changes = old_tree
+            .changes()
+            .map_err(|e| TigError::Git(format!("Failed to initialize tree diff pre-check: {e}")))?;
+        pre_changes.options(|opts| {
+            opts.track_rewrites(None);
+        });
+        let mut pre_del = 0usize;
+        let mut pre_add = 0usize;
+        let mut pre_bytes = 0u64;
+        let mut over_budget = false;
+        let mut pre_cancelled = false;
+        let mut pre_sec_err: Option<TigError> = None;
+        let _ = pre_changes.for_each_to_obtain_tree_with_cache(
+            &new_tree,
+            &mut rewrite_cache,
+            |change| {
+                if cancel.is_cancelled() {
+                    pre_cancelled = true;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                if !change.entry_mode().is_blob() {
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                let oid = match change {
+                    gix::object::tree::diff::Change::Addition { id, .. } => {
+                        pre_add += 1;
+                        id.detach()
+                    }
+                    gix::object::tree::diff::Change::Deletion { id, .. } => {
+                        pre_del += 1;
+                        id.detach()
+                    }
+                    _ => return Ok(std::ops::ControlFlow::Continue(())),
+                };
+                if pre_del.saturating_add(pre_add) > MAX_SIMILARITY_RENAME_ITEMS {
+                    over_budget = true;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                if let Err(msg) =
+                    crate::path_security::verify_loose_object_in_repo_nonblocking(repo, oid)
+                {
+                    pre_sec_err = Some(TigError::Security(msg));
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                match repo.objects.try_header(&oid) {
+                    Ok(Some(hdr)) if hdr.size <= MAX_SIMILARITY_SINGLE_BLOB_BYTES => {
+                        pre_bytes = pre_bytes.saturating_add(hdr.size);
+                        if pre_bytes > MAX_SIMILARITY_TOTAL_BLOB_BYTES {
+                            over_budget = true;
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                    }
+                    _ => {
+                        over_budget = true;
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        );
+        if let Some(err) = pre_sec_err {
+            return Err(err);
+        }
+        if pre_cancelled || cancel.is_cancelled() {
+            return Err(TigError::Cancelled);
+        }
+        if !over_budget && pre_del > 0 && pre_add > 0 {
+            gix::diff::Rewrites {
+                copies: None,
+                percentage: Some(0.5),
+                limit: MAX_SIMILARITY_RENAME_ITEMS,
+                track_empty: false,
+            }
+        } else {
+            gix::diff::Rewrites {
+                copies: None,
+                percentage: None,
+                limit: 0,
+                track_empty: false,
+            }
+        }
+    };
+
+    let mut old_changes = old_tree
+        .changes()
+        .map_err(|e| TigError::Git(format!("Failed to initialize tree diff: {e}")))?;
+    old_changes.options(|opts| {
+        opts.track_rewrites(Some(rewrites));
+    });
+
     // Built once: it holds the gitattributes stack and a cache of compiled
     // driver regexes, both far too expensive to rebuild per file.
     let mut drivers = DriverResolver::try_new(repo)?;
@@ -785,6 +984,8 @@ pub fn compute_commit_diff_cancellable(
     let mut files = Vec::new();
     let mut total_insertions = 0;
     let mut total_deletions = 0;
+    let mut remaining_diff_lines = MAX_COMMIT_DIFF_TOTAL_LINES;
+    let mut remaining_diff_bytes = MAX_COMMIT_DIFF_TOTAL_TEXT_BYTES;
     let mut cancelled = false;
     let mut security_err: Option<TigError> = None;
 
@@ -792,6 +993,9 @@ pub fn compute_commit_diff_cancellable(
         old_changes.for_each_to_obtain_tree_with_cache(&new_tree, &mut rewrite_cache, |change| {
             if cancel.is_cancelled() {
                 cancelled = true;
+                return Ok(std::ops::ControlFlow::Break(()));
+            }
+            if files.len() >= MAX_COMMIT_DIFF_FILES {
                 return Ok(std::ops::ControlFlow::Break(()));
             }
             // Ignore directory tree entries; process blobs, symlinks, and submodule commits (0o160000).
@@ -951,7 +1155,13 @@ pub fn compute_commit_diff_cancellable(
                         (false, Vec::new(), 0)
                     }
                 } else {
-                    whole_blob_hunks_checked(repo, old_id, false)
+                    whole_blob_hunks_checked(
+                        repo,
+                        old_id,
+                        false,
+                        &mut remaining_diff_lines,
+                        &mut remaining_diff_bytes,
+                    )
                 };
 
                 let (add_is_binary, add_hunks, add_count) = if new_is_sub {
@@ -961,7 +1171,13 @@ pub fn compute_commit_diff_cancellable(
                         (false, Vec::new(), 0)
                     }
                 } else {
-                    whole_blob_hunks_checked(repo, new_id, true)
+                    whole_blob_hunks_checked(
+                        repo,
+                        new_id,
+                        true,
+                        &mut remaining_diff_lines,
+                        &mut remaining_diff_bytes,
+                    )
                 };
 
                 total_deletions += del_count;
@@ -1035,6 +1251,9 @@ pub fn compute_commit_diff_cancellable(
             } else if old_id.is_some() && old_id == new_id && !is_type_change {
                 // Pure mode change (e.g. chmod +x) or 100% rename/copy: blob contents are identical,
                 // so skip size probing/inflation and never emit a false "Binary files ... differ".
+            } else if remaining_diff_lines == 0 || remaining_diff_bytes == 0 {
+                // Cumulative CommitDiff line/byte budget reached; emit file summary without
+                // inflating further blobs or accumulating unbounded `HunkLine` allocations.
             } else if blob_header_exceeds_limit(repo, old_id, MAX_DIFF_BLOB_BYTES)
                 || blob_header_exceeds_limit(repo, new_id, MAX_DIFF_BLOB_BYTES)
             {
@@ -1078,94 +1297,102 @@ pub fn compute_commit_diff_cancellable(
 
                                 if old_buf.len() > MAX_DIFF_BLOB_BYTES
                                     || new_buf.len() > MAX_DIFF_BLOB_BYTES
+                                    || count_lines_exceeds(old_buf, MAX_DIFF_LINES_PER_FILE)
+                                    || count_lines_exceeds(new_buf, MAX_DIFF_LINES_PER_FILE)
                                 {
                                     is_binary = true;
+                                } else if is_type_change {
+                                    // A symlink/file swap renders as a separate deletion and
+                                    // addition below, so keep both buffers without running a
+                                    // wasted line-diff or consuming diff budget twice.
+                                    type_change_buffers =
+                                        Some((old_buf.to_vec(), new_buf.to_vec()));
+                                } else if old_buf.is_empty() {
+                                    let (h, a) = whole_file_hunk_bounded(
+                                        new_buf,
+                                        true,
+                                        &mut remaining_diff_lines,
+                                        &mut remaining_diff_bytes,
+                                    );
+                                    hunks = h;
+                                    additions = a;
+                                } else if new_buf.is_empty() {
+                                    let (h, d) = whole_file_hunk_bounded(
+                                        old_buf,
+                                        false,
+                                        &mut remaining_diff_lines,
+                                        &mut remaining_diff_bytes,
+                                    );
+                                    hunks = h;
+                                    deletions = d;
                                 } else {
-                                    // A symlink/file swap needs both blobs verbatim so
-                                    // the delete/add pair can be rebuilt below.
-                                    if is_type_change {
-                                        type_change_buffers =
-                                            Some((old_buf.to_vec(), new_buf.to_vec()));
-                                    }
+                                    let old_lines = split_lines(old_buf);
+                                    let new_lines = split_lines(new_buf);
+                                    let old_tokens = split_lines_inclusive(old_buf);
+                                    let new_tokens = split_lines_inclusive(new_buf);
 
-                                    if old_buf.is_empty() {
-                                        let (h, a) = whole_file_hunk(new_buf, true);
-                                        hunks = h;
-                                        additions = a;
-                                    } else if new_buf.is_empty() {
-                                        let (h, d) = whole_file_hunk(old_buf, false);
-                                        hunks = h;
-                                        deletions = d;
-                                    } else {
-                                        let old_lines = split_lines(old_buf);
-                                        let new_lines = split_lines(new_buf);
-                                        let old_tokens = split_lines_inclusive(old_buf);
-                                        let new_tokens = split_lines_inclusive(new_buf);
+                                    // Tokenize here rather than using `prep.interned_input()`:
+                                    // `gix`'s line tokenizer strips a trailing `\r` along with
+                                    // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
+                                    // token and a pure LF->CRLF conversion produces no hunks at
+                                    // all. Git treats `\r` as ordinary content, so the lines
+                                    // must differ. Furthermore, keeping the trailing `\n` on
+                                    // each token ensures that an EOF line without a trailing
+                                    // newline (`"foo"`) does not intern to the same token as a
+                                    // newline-terminated line (`"foo\n"`).
+                                    let mut input: InternedInput<&[u8]> = InternedInput::default();
+                                    input.update_before(old_tokens.iter().copied());
+                                    input.update_after(new_tokens.iter().copied());
 
-                                        // Tokenize here rather than using `prep.interned_input()`:
-                                        // `gix`'s line tokenizer strips a trailing `\r` along with
-                                        // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
-                                        // token and a pure LF->CRLF conversion produces no hunks at
-                                        // all. Git treats `\r` as ordinary content, so the lines
-                                        // must differ. Furthermore, keeping the trailing `\n` on
-                                        // each token ensures that an EOF line without a trailing
-                                        // newline (`"foo"`) does not intern to the same token as a
-                                        // newline-terminated line (`"foo\n"`).
-                                        let mut input: InternedInput<&[u8]> =
-                                            InternedInput::default();
-                                        input.update_before(old_tokens.iter().copied());
-                                        input.update_after(new_tokens.iter().copied());
-
-                                        let diff = gix::diff::blob::diff_with_slider_heuristics(
-                                            algorithm, &input,
-                                        );
-                                        let matcher = match drivers.try_matcher_for_bytes(loc_bytes)
-                                        {
-                                            Ok(m) => m,
-                                            Err(err) => {
-                                                security_err = Some(err);
-                                                active_cache.clear_resource_cache_keep_allocation();
-                                                return Ok(std::ops::ControlFlow::Break(()));
-                                            }
-                                        };
-                                        let collector = HunkCollector {
-                                            hunks: Vec::new(),
-                                            additions: 0,
-                                            deletions: 0,
-                                            old_total_lines: count_lines(old_buf),
-                                            new_total_lines: count_lines(new_buf),
-                                            old_no_newline: lacks_trailing_newline(old_buf),
-                                            new_no_newline: lacks_trailing_newline(new_buf),
-                                            old_lines,
-                                            new_lines,
-                                            matcher,
-                                            last_func_scan: None,
-                                            cancel,
-                                        };
-                                        let unified = gix::diff::blob::UnifiedDiff::new(
-                                            &diff,
-                                            &input,
-                                            collector,
-                                            ContextSize::symmetrical(3),
-                                        );
-
-                                        match unified.consume() {
-                                            Ok((h, a, d)) => {
-                                                hunks = h;
-                                                additions = a;
-                                                deletions = d;
-                                            }
-                                            Err(err)
-                                                if err.kind()
-                                                    == std::io::ErrorKind::Interrupted
-                                                    || cancel.is_cancelled() =>
-                                            {
-                                                cancelled = true;
-                                                active_cache.clear_resource_cache_keep_allocation();
-                                                return Ok(std::ops::ControlFlow::Break(()));
-                                            }
-                                            Err(_) => {}
+                                    let diff = gix::diff::blob::diff_with_slider_heuristics(
+                                        algorithm, &input,
+                                    );
+                                    let matcher = match drivers.try_matcher_for_bytes(loc_bytes) {
+                                        Ok(m) => m,
+                                        Err(err) => {
+                                            security_err = Some(err);
+                                            active_cache.clear_resource_cache_keep_allocation();
+                                            return Ok(std::ops::ControlFlow::Break(()));
                                         }
+                                    };
+                                    let collector = HunkCollector {
+                                        hunks: Vec::new(),
+                                        additions: 0,
+                                        deletions: 0,
+                                        old_total_lines: count_lines(old_buf),
+                                        new_total_lines: count_lines(new_buf),
+                                        old_no_newline: lacks_trailing_newline(old_buf),
+                                        new_no_newline: lacks_trailing_newline(new_buf),
+                                        old_lines,
+                                        new_lines,
+                                        matcher,
+                                        last_func_scan: None,
+                                        cancel,
+                                        remaining_lines: &mut remaining_diff_lines,
+                                        remaining_bytes: &mut remaining_diff_bytes,
+                                    };
+                                    let unified = gix::diff::blob::UnifiedDiff::new(
+                                        &diff,
+                                        &input,
+                                        collector,
+                                        ContextSize::symmetrical(3),
+                                    );
+
+                                    match unified.consume() {
+                                        Ok((h, a, d)) => {
+                                            hunks = h;
+                                            additions = a;
+                                            deletions = d;
+                                        }
+                                        Err(err)
+                                            if err.kind() == std::io::ErrorKind::Interrupted
+                                                || cancel.is_cancelled() =>
+                                        {
+                                            cancelled = true;
+                                            active_cache.clear_resource_cache_keep_allocation();
+                                            return Ok(std::ops::ControlFlow::Break(()));
+                                        }
+                                        Err(_) => {}
                                     }
                                 }
                             }
@@ -1186,8 +1413,18 @@ pub fn compute_commit_diff_cancellable(
             // an addition of the new one, because the two blobs are not
             // meaningfully comparable line-by-line.
             if is_type_change && let Some((old_content, new_content)) = type_change_buffers.take() {
-                let (del_hunks, del_count) = whole_file_hunk(&old_content, false);
-                let (add_hunks, add_count) = whole_file_hunk(&new_content, true);
+                let (del_hunks, del_count) = whole_file_hunk_bounded(
+                    &old_content,
+                    false,
+                    &mut remaining_diff_lines,
+                    &mut remaining_diff_bytes,
+                );
+                let (add_hunks, add_count) = whole_file_hunk_bounded(
+                    &new_content,
+                    true,
+                    &mut remaining_diff_lines,
+                    &mut remaining_diff_bytes,
+                );
 
                 // Replace the single modification's counts with the
                 // delete-plus-add totals the split representation implies.
@@ -2425,6 +2662,8 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         let new_lines: Vec<&[u8]> = vec![b"line1", b"line2_mod", b"line3", b"line4_mod"];
         let (cancel_src, token) = tigrs_core::CancellationToken::new();
 
+        let mut rem_lines = MAX_COMMIT_DIFF_TOTAL_LINES;
+        let mut rem_bytes = MAX_COMMIT_DIFF_TOTAL_TEXT_BYTES;
         let mut collector = HunkCollector {
             hunks: Vec::new(),
             additions: 0,
@@ -2438,6 +2677,8 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
             matcher: Rc::new(FuncMatcher::default_matcher()),
             last_func_scan: None,
             cancel: &token,
+            remaining_lines: &mut rem_lines,
+            remaining_bytes: &mut rem_bytes,
         };
 
         let h1 = HunkHeader {

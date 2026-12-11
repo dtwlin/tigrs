@@ -45,6 +45,32 @@ fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
     meta.source == gix::config::Source::Api
 }
 
+/// Security-hardening `Source::Api` config overrides shared across every `gix` repository open
+/// (main repositories, related submodules/worktrees, and isolated validation handles) so
+/// validators and consumers share identical object-lookup and disambiguation semantics:
+/// - `core.useReplaceRefs=false`: disables `refs/replace/*` substitution and FIFO traps.
+/// - `core.multiPackIndex=false`: prevents lying `multi-pack-index` files from masking or
+///   redirecting packed objects between validators and consumers.
+/// - `core.disambiguate=none`: prevents untrusted `.git/config` from forcing `peel_to_kind`
+///   during prefix resolution in `rev_parse_single`.
+/// - `diff.renames=true` / `status.renames=true`: prevents untrusted `.git/config` from enabling
+///   exhaustive `copies` mode (`FromSetOfModifiedFilesAndAllSources`).
+/// - `gitoxide.objects.allocLimit=134217728`: bounds per-object/index/pack allocation to 128 MiB.
+/// - `index.threads=1`: eliminates `IEOT` multi-threaded index parser differentials.
+/// - `{diff,status,merge}.renameLimit=1000`: bounds rename matrices against untrusted `= 0`.
+const HARDENED_GIX_CONFIG_OVERRIDES: &[&str] = &[
+    "core.useReplaceRefs=false",
+    "core.multiPackIndex=false",
+    "core.disambiguate=none",
+    "diff.renames=true",
+    "status.renames=true",
+    "gitoxide.objects.allocLimit=134217728",
+    "index.threads=1",
+    "diff.renameLimit=1000",
+    "status.renameLimit=1000",
+    "merge.renameLimit=1000",
+];
+
 /// Hardens `gix` open options for related repositories (submodules and linked worktrees)
 /// initiated by an opened repository, validating target gitdir metadata non-blockingly before
 /// `gix` opens any files inside it.
@@ -61,14 +87,7 @@ fn guard_related_repository(
     Ok(std::ops::ControlFlow::Continue(
         options
             .filter_config_section(allow_only_api_config_source)
-            .config_overrides([
-                "core.useReplaceRefs=false",
-                "gitoxide.objects.allocLimit=134217728",
-                "index.threads=1",
-                "diff.renameLimit=1000",
-                "status.renameLimit=1000",
-                "merge.renameLimit=1000",
-            ]),
+            .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied()),
     ))
 }
 
@@ -78,39 +97,27 @@ fn guard_related_repository(
 /// user stays on `gix`'s reduced-permission profile), security-sensitive
 /// configuration lookups accept only programmatic `Source::Api` overrides,
 /// `core.useReplaceRefs=false` disables `refs/replace/*` unconditionally,
+/// `core.multiPackIndex=false` eliminates MIDX validator/consumer differentials,
+/// `core.disambiguate=none` prevents config-triggered `peel_to_kind` loops/panics,
 /// `gitoxide.objects.allocLimit=134217728` (128 MiB) bounds object/index/pack
 /// allocations against untrusted OOM bombs, and `configure_related_repository`
 /// validates related submodules/worktrees non-blockingly before opening them.
 fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> gix::open::Options {
     options
         .filter_config_section(allow_only_api_config_source)
-        .config_overrides([
-            "core.useReplaceRefs=false",
-            "gitoxide.objects.allocLimit=134217728",
-            "index.threads=1",
-            "diff.renameLimit=1000",
-            "status.renameLimit=1000",
-            "merge.renameLimit=1000",
-        ])
+        .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied())
         .configure_related_repository(guard_related_repository)
 }
 
 /// Returns isolated, hardened `gix` open options that ignore global/system config,
-/// reject all non-API security-sensitive configuration sources, disable `refs/replace/*`,
-/// bound `gix` object/index/pack allocations to 128 MiB, pin `index.threads=1` to eliminate
-/// `IEOT` multi-threaded parser differentials, and guard related repository opens.
+/// reject all non-API security-sensitive configuration sources, disable `refs/replace/*` and
+/// `multi-pack-index`, pin `core.disambiguate=none`, bound `gix` object/index/pack allocations to
+/// 128 MiB, pin `index.threads=1` to eliminate `IEOT` multi-threaded parser differentials, and
+/// guard related repository opens.
 pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
     gix::open::Options::isolated()
         .filter_config_section(allow_only_api_config_source)
-        .config_overrides([
-            "core.useReplaceRefs=false",
-            "core.multiPackIndex=false",
-            "gitoxide.objects.allocLimit=134217728",
-            "index.threads=1",
-            "diff.renameLimit=1000",
-            "status.renameLimit=1000",
-            "merge.renameLimit=1000",
-        ])
+        .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied())
         .configure_related_repository(guard_related_repository)
 }
 

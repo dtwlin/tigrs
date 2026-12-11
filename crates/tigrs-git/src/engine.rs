@@ -627,8 +627,12 @@ impl GitEngine {
                 &self.info.git_dir,
             )?;
         }
-        if self.info.is_reftable || rev.contains(['^', '~', ':', '@', '{']) {
-            // Route reftable repos and revspecs containing peel/path/ancestry operators
+        if self.info.is_reftable
+            || rev == "-"
+            || rev.contains(['^', '~', ':', '@', '{'])
+            || rev.contains("..")
+        {
+            // Route reftable repos and revspecs containing peel/path/ancestry/range operators
             // through hardened `git rev-parse --verify` so untrusted cyclic tags or malformed
             // commits cannot trigger `gix::Object::peel_to_kind`'s unbounded loop or `.expect()`.
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
