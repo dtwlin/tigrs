@@ -24,6 +24,8 @@ pub struct BlobView {
     syntax_cache: LazySyntaxCache,
     /// Active cursor line index and scroll offset.
     nav: ViewportCursor,
+    /// Horizontal scroll column offset.
+    col_offset: usize,
 }
 
 impl BlobView {
@@ -56,6 +58,7 @@ impl BlobView {
             blob,
             syntax_cache,
             nav: ViewportCursor::new(),
+            col_offset: 0,
         }
     }
 
@@ -193,6 +196,28 @@ impl BlobView {
         self.nav.scroll_line_up(n, visible_height);
     }
 
+    /// Returns the current horizontal scroll column offset.
+    #[inline]
+    #[must_use]
+    pub fn col_offset(&self) -> usize {
+        self.col_offset
+    }
+
+    /// Scrolls the viewport left by `n` columns.
+    pub fn scroll_left(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_sub(n);
+    }
+
+    /// Scrolls the viewport right by `n` columns.
+    pub fn scroll_right(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_add(n);
+    }
+
+    /// Resets horizontal scroll offset to column 0.
+    pub fn scroll_first_col(&mut self) {
+        self.col_offset = 0;
+    }
+
     /// Renders the blob view to the terminal using default options.
     pub fn render<W: Write>(&self, writer: &mut W, width: u16, height: u16) -> Result<()> {
         self.render_with_options(
@@ -309,7 +334,7 @@ impl BlobView {
                                 y,
                                 raw_line,
                                 line_spans,
-                                0,
+                                self.col_offset,
                                 ctx.options.tab_size,
                                 base_style,
                                 profile,
@@ -383,6 +408,18 @@ impl super::View for BlobView {
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         ctx.file = Some(self.path().to_string());
         ctx.lineno = Some(self.cursor() + 1);
+    }
+
+    fn scroll_left(&mut self, n: usize) {
+        self.scroll_left(n);
+    }
+
+    fn scroll_right(&mut self, n: usize) {
+        self.scroll_right(n);
+    }
+
+    fn scroll_first_col(&mut self) {
+        self.scroll_first_col();
     }
 }
 

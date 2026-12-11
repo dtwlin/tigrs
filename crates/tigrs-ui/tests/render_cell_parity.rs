@@ -317,8 +317,8 @@ fn test_split_view_vertical_and_horizontal_damage_equivalence() {
     app.views.view_stack.push(ViewKind::Main);
     app.views.view_stack.push(ViewKind::Diff);
 
-    // Enable vertical split layout (`vertical_split = true`)
-    app.options.vertical_split = true;
+    // Enable vertical split layout (`vertical_split = Vertical`)
+    app.options.vertical_split = tigrs_ui::options::VerticalSplitMode::Vertical;
 
     let mut term_inc = HeadlessTerminal::new(width, height);
     let mut initial_bytes = Vec::new();

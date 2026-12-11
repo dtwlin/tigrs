@@ -1181,14 +1181,17 @@ fn test_app_option_menu_workflow() {
     handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert!(app.prompt.is_none());
 
-    // 5. Press 'o' and then press hotkey '|' to toggle vertical-split in-place, then 'o' to close
+    // 5. Press 'o' and then press hotkey '|' to cycle vertical-split in-place, then 'o' to close
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
     handle_event(&key(KeyCode::Char('|')), &mut app, 24);
     assert!(app.prompt.is_some());
-    assert!(app.options.vertical_split);
+    assert_eq!(
+        app.options.vertical_split,
+        crate::options::VerticalSplitMode::Horizontal
+    );
     assert_eq!(
         app.status_message.as_deref(),
-        Some(":set vertical-split = yes")
+        Some(":set vertical-split = horizontal")
     );
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
     assert!(app.prompt.is_none());
@@ -1282,7 +1285,7 @@ fn test_split_view_vertical_rendering() {
     app.push_view(ViewKind::Main);
     app.views.diff_view = Some(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = true;
+    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
 
     let mut term = crate::headless::HeadlessTerminal::new(80, 24);
     render_active(&app, &mut term, 80, 24).unwrap();
@@ -1299,13 +1302,14 @@ fn test_split_view_horizontal_rendering() {
     app.push_view(ViewKind::Main);
     app.views.diff_view = Some(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = false;
+    app.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
 
     let mut term = crate::headless::HeadlessTerminal::new(80, 24);
     render_active(&app, &mut term, 80, 24).unwrap();
 
+    // Default split_view_height = 67%: secondary Diff gets 16 rows (y = 8..24), primary Main gets 8 rows (y = 0..8).
     term.assert_line_contains(0, "[main]");
-    term.assert_line_contains(12, "[diff]");
+    term.assert_line_contains(8, "[diff]");
 }
 
 #[test]
@@ -1314,7 +1318,7 @@ fn test_split_view_tab_focus_switching() {
     app.push_view(ViewKind::Main);
     app.views.diff_view = Some(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = true;
+    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
 
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
     let (primary, secondary) = app.split_views().unwrap();
@@ -1356,7 +1360,7 @@ fn test_split_view_maximize_toggle() {
     term.clear();
     render_active(&app, &mut term, 80, 24).unwrap();
     term.assert_line_contains(0, "[main]");
-    term.assert_line_contains(12, "[diff]");
+    term.assert_line_contains(8, "[diff]");
 }
 
 #[test]
@@ -1833,7 +1837,7 @@ fn test_split_view_small_terminal_fallback() {
         },
         ..Default::default()
     };
-    app.options.vertical_split = true;
+    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
     app.push_view(ViewKind::Help);
     app.push_view(ViewKind::Pager);
 
@@ -2095,26 +2099,32 @@ fn test_active_view_visible_height_calculation() {
     app.views.diff_view = Some(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
 
-    // Terminal 80x24: top pane = 12 (visible 10), bottom pane = 12 (visible 10)
-    // Active view is Diff (bottom/secondary) -> 10
-    assert_eq!(app.active_view_visible_height(80, 24), 10);
+    // Terminal 80x24 with default split_view_height = 67%:
+    // top pane = 8 (visible 6), bottom pane = 16 (visible 14)
+    // Active view is Diff (bottom/secondary) -> 14
+    assert_eq!(app.active_view_visible_height(80, 24), 14);
 
-    // Tab focus to Main (top/primary) -> 10
-    handle_event(&key(KeyCode::Tab), &mut app, 10);
+    // Tab focus to Main (top/primary) -> 6
+    handle_event(&key(KeyCode::Tab), &mut app, 6);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
-    assert_eq!(app.active_view_visible_height(80, 24), 10);
+    assert_eq!(app.active_view_visible_height(80, 24), 6);
 
-    // Odd terminal height: 25 -> top_h = 12 (visible 10), bottom_h = 13 (visible 11)
-    assert_eq!(app.active_view_visible_height(80, 25), 10);
+    // Odd terminal height: 25 -> bottom_h = round(25 * 67%) = 17 (visible 15), top_h = 8 (visible 6)
+    assert_eq!(app.active_view_visible_height(80, 25), 6);
     // Tab back to Diff (bottom)
-    handle_event(&key(KeyCode::Tab), &mut app, 10);
+    handle_event(&key(KeyCode::Tab), &mut app, 6);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    assert_eq!(app.active_view_visible_height(80, 25), 15);
+
+    // Explicit 50% horizontal split restores 12/12 (and 12/13 on odd 25)
+    app.options.split_view_height = crate::options::SplitSize::Percent(50);
+    assert_eq!(app.active_view_visible_height(80, 24), 10);
     assert_eq!(app.active_view_visible_height(80, 25), 11);
 
     // Vertical split: full vertical height minus header/status
-    app.options.vertical_split = true;
+    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
     assert_eq!(app.active_view_visible_height(80, 24), 22);
-    app.options.vertical_split = false;
+    app.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
 
     // Maximized view: full height minus header/status
     app.views.maximized = true;
@@ -2136,23 +2146,23 @@ fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
     handle_event_with_dimensions(&key(KeyCode::Tab), &mut app, 80, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
-    // In 80x24 terminal with horizontal split, top pane has 10 visible content rows.
+    // In 80x24 terminal with default 67% horizontal split, top pane has 8 rows (6 visible content rows).
     let main = app.views.main_view.as_ref().unwrap();
     assert_eq!(main.cursor_index(), 0);
     assert_eq!(main.scroll_offset(), 0);
 
-    // Move down 9 times to reach the bottom visible row of the pane (index 9)
-    for _ in 0..9 {
+    // Move down 5 times to reach the bottom visible row of the pane (index 5)
+    for _ in 0..5 {
         handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
     }
     let main = app.views.main_view.as_ref().unwrap();
-    assert_eq!(main.cursor_index(), 9);
+    assert_eq!(main.cursor_index(), 5);
     assert_eq!(main.scroll_offset(), 0);
 
-    // Stepping past the bottom row (10th move) MUST roll the view down (scroll_offset = 1)
+    // Stepping past the bottom row (6th move) MUST roll the view down (scroll_offset = 1)
     handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
     let main = app.views.main_view.as_ref().unwrap();
-    assert_eq!(main.cursor_index(), 10);
+    assert_eq!(main.cursor_index(), 6);
     assert_eq!(
         main.scroll_offset(),
         1,
@@ -2164,11 +2174,11 @@ fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
         handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
     }
     let main = app.views.main_view.as_ref().unwrap();
-    assert_eq!(main.cursor_index(), 15);
+    assert_eq!(main.cursor_index(), 11);
     assert_eq!(main.scroll_offset(), 6);
 
     // Move back up to the top
-    for _ in 0..15 {
+    for _ in 0..11 {
         handle_event_with_dimensions(&key(KeyCode::Up), &mut app, 80, 24);
     }
     let main = app.views.main_view.as_ref().unwrap();
@@ -2295,7 +2305,11 @@ fn split_app(vertical: bool) -> AppState {
     app.push_view(ViewKind::Main);
     app.views.diff_view = Some(DiffView::new(tall_test_diff(400)));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = vertical;
+    app.options.vertical_split = if vertical {
+        crate::options::VerticalSplitMode::Vertical
+    } else {
+        crate::options::VerticalSplitMode::Horizontal
+    };
     app
 }
 
@@ -2367,14 +2381,15 @@ fn test_view_layout_horizontal_split_geometry() {
         panic!("expected split layout, got {layout:?}");
     };
     assert!(!vertical);
+    // Default split_view_height = 67%: primary = 8 rows, secondary = 16 rows
     assert_eq!(primary.y, 0);
-    assert_eq!(primary.height, 12);
-    assert_eq!(secondary.y, 12);
-    assert_eq!(secondary.height, 12);
+    assert_eq!(primary.height, 8);
+    assert_eq!(secondary.y, 8);
+    assert_eq!(secondary.height, 16);
     assert_eq!(primary.width, 80);
     assert_eq!(secondary.width, 80);
 
-    // Odd heights give the extra row to the bottom pane.
+    // Odd heights with 67%: round(25 * 67%) = 17 for bottom, 8 for top.
     let layout = app.view_layout(80, 25).expect("layout");
     let ViewLayout::Split {
         primary, secondary, ..
@@ -2382,11 +2397,23 @@ fn test_view_layout_horizontal_split_geometry() {
     else {
         panic!("expected split layout");
     };
+    assert_eq!(primary.height, 8);
+    assert_eq!(secondary.y, 8);
+    assert_eq!(secondary.height, 17);
+    assert_eq!(primary.visible_height(), 6);
+    assert_eq!(secondary.visible_height(), 15);
+
+    // Explicit 50% split_view_height gives 12/12 on 24 and 12/13 on 25.
+    let mut half_app = split_app(false);
+    half_app.options.split_view_height = crate::options::SplitSize::Percent(50);
+    let ViewLayout::Split {
+        primary, secondary, ..
+    } = half_app.view_layout(80, 25).expect("layout")
+    else {
+        panic!("expected split layout");
+    };
     assert_eq!(primary.height, 12);
-    assert_eq!(secondary.y, 12);
     assert_eq!(secondary.height, 13);
-    assert_eq!(primary.visible_height(), 10);
-    assert_eq!(secondary.visible_height(), 11);
 }
 
 #[test]
@@ -2424,7 +2451,7 @@ fn test_view_layout_single_maximized_and_below_threshold() {
         app.view_layout(80, 5),
         Some(ViewLayout::Single(_))
     ));
-    app.options.vertical_split = true;
+    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
     assert!(matches!(
         app.view_layout(29, 24),
         Some(ViewLayout::Single(_))
@@ -2464,11 +2491,11 @@ fn test_view_layout_pane_hit_testing() {
     assert_eq!(layout.pane_for(ViewKind::Diff).map(|p| p.x), Some(50));
     assert_eq!(layout.pane_for(ViewKind::Status), None);
 
-    // Horizontal split hit testing splits on rows instead of columns.
+    // Horizontal split hit testing splits on rows instead of columns (default 67%: rows 0..8 top, 8..24 bottom).
     let app = split_app(false);
     let layout = app.view_layout(80, 24).expect("layout");
-    assert_eq!(layout.pane_at(40, 11).map(|p| p.kind), Some(ViewKind::Main));
-    assert_eq!(layout.pane_at(40, 12).map(|p| p.kind), Some(ViewKind::Diff));
+    assert_eq!(layout.pane_at(40, 7).map(|p| p.kind), Some(ViewKind::Main));
+    assert_eq!(layout.pane_at(40, 8).map(|p| p.kind), Some(ViewKind::Diff));
 }
 
 #[test]
@@ -2519,16 +2546,16 @@ fn test_mouse_wheel_scrolls_pane_under_pointer_in_horizontal_split() {
 
 #[test]
 fn test_mouse_wheel_clamps_using_the_pointed_pane_height() {
-    // At 80x25 the top pane shows 10 rows and the bottom pane 11, so the
-    // clamp proves the pointed-at pane's own height is used.
+    // At 80x25 with default 67% split, the top pane shows 6 content rows and the bottom pane 15,
+    // so the clamp proves the pointed-at pane's own height is used.
     let mut app = split_app(false);
     for _ in 0..40 {
         handle_event_with_dimensions(&mouse_scroll_down_at(10, 3), &mut app, 80, 25);
     }
     assert_eq!(
         main_offset(&app),
-        40,
-        "main has 50 commits and a 10-row pane, so it clamps at 40"
+        44,
+        "main has 50 commits and a 6-row pane, so it clamps at 44"
     );
 }
 
@@ -3447,8 +3474,8 @@ fn test_view_diff_full_window_and_enter_split_parity() {
             assert_eq!(primary.kind, ViewKind::Main);
             assert_eq!(secondary.kind, ViewKind::Diff);
             assert!(!vertical);
-            assert_eq!(primary.height, 12);
-            assert_eq!(secondary.height, 12);
+            assert_eq!(primary.height, 8);
+            assert_eq!(secondary.height, 16);
         }
         ViewLayout::Single(_) => panic!("expected Split layout on Enter"),
     }
@@ -6397,4 +6424,322 @@ fn test_piped_mode_external_command_applies_untrusted_repo_env() {
         }
         other => panic!("Expected PromptKind::Confirm, got: {other:?}"),
     }
+}
+
+#[test]
+fn test_phase5a_split_view_height_width_and_auto_orientation() {
+    use crate::options::{SplitSize, VerticalSplitMode};
+
+    let mut app = app_with(50);
+    app.push_view(ViewKind::Main);
+    app.views.diff_view = Some(DiffView::new(tall_test_diff(200)));
+    app.push_view(ViewKind::Diff);
+
+    // 1. VerticalSplitMode::Auto chooses horizontal below 160 cols and vertical at >= 160 cols.
+    app.options.vertical_split = VerticalSplitMode::Auto;
+    let narrow = app.view_layout(120, 24).expect("narrow layout");
+    match narrow {
+        ViewLayout::Split {
+            primary,
+            secondary,
+            vertical,
+        } => {
+            assert!(!vertical, "Auto at width 120 must split horizontally");
+            assert_eq!(primary.height, 8);
+            assert_eq!(secondary.height, 16);
+        }
+        ViewLayout::Single(_) => panic!("expected split layout"),
+    }
+
+    let wide = app.view_layout(160, 24).expect("wide layout");
+    match wide {
+        ViewLayout::Split {
+            primary,
+            secondary,
+            vertical,
+        } => {
+            assert!(vertical, "Auto at width 160 must split vertically");
+            assert_eq!(primary.width, 79);
+            assert_eq!(secondary.width, 80);
+            assert_eq!(primary.width + 1 + secondary.width, 160);
+        }
+        ViewLayout::Single(_) => panic!("expected split layout"),
+    }
+
+    // 2. Explicit split_view_height (Cells and clamping).
+    app.options.vertical_split = VerticalSplitMode::Horizontal;
+    app.options.split_view_height = SplitSize::Cells(10);
+    match app.view_layout(80, 24).expect("cells height") {
+        ViewLayout::Split {
+            primary, secondary, ..
+        } => {
+            assert_eq!(secondary.height, 10);
+            assert_eq!(primary.height, 14);
+        }
+        ViewLayout::Single(_) => panic!("expected split"),
+    }
+
+    // Extreme values clamp so both panes retain at least HSPLIT_MIN_PANE_HEIGHT (3).
+    app.options.split_view_height = SplitSize::Cells(999);
+    match app.view_layout(80, 24).expect("clamped high") {
+        ViewLayout::Split {
+            primary, secondary, ..
+        } => {
+            assert_eq!(primary.height, HSPLIT_MIN_PANE_HEIGHT);
+            assert_eq!(secondary.height, 24 - HSPLIT_MIN_PANE_HEIGHT);
+        }
+        ViewLayout::Single(_) => panic!("expected split"),
+    }
+    app.options.split_view_height = SplitSize::Cells(1);
+    match app.view_layout(80, 24).expect("clamped low") {
+        ViewLayout::Split {
+            primary, secondary, ..
+        } => {
+            assert_eq!(secondary.height, HSPLIT_MIN_PANE_HEIGHT);
+            assert_eq!(primary.height, 24 - HSPLIT_MIN_PANE_HEIGHT);
+        }
+        ViewLayout::Single(_) => panic!("expected split"),
+    }
+
+    // 3. Explicit split_view_width (Percent, Cells, and clamping).
+    app.options.vertical_split = VerticalSplitMode::Vertical;
+    app.options.split_view_width = SplitSize::Cells(30);
+    match app.view_layout(100, 24).expect("cells width") {
+        ViewLayout::Split {
+            primary, secondary, ..
+        } => {
+            assert_eq!(secondary.width, 30);
+            assert_eq!(primary.width, 69);
+            assert_eq!(secondary.x, 70);
+        }
+        ViewLayout::Single(_) => panic!("expected split"),
+    }
+
+    app.options.split_view_width = SplitSize::Cells(500);
+    match app.view_layout(100, 24).expect("clamped width") {
+        ViewLayout::Split {
+            primary, secondary, ..
+        } => {
+            assert_eq!(primary.width, VSPLIT_MIN_PANE_WIDTH);
+            assert_eq!(secondary.width, 99 - VSPLIT_MIN_PANE_WIDTH);
+        }
+        ViewLayout::Single(_) => panic!("expected split"),
+    }
+}
+
+#[test]
+fn test_phase5a_ignore_case_and_wrap_search_runtime_behavior() {
+    use crate::options::IgnoreCaseMode;
+
+    let mut app = AppState::default();
+    app.views.pager_view = Some(PagerView::new(
+        "search".to_string(),
+        vec![
+            "alpha line".to_string(),
+            "UPPER_NEEDLE here".to_string(),
+            "lower_needle here".to_string(),
+            "omega line".to_string(),
+        ],
+    ));
+    app.push_view(ViewKind::Pager);
+
+    // 1. IgnoreCaseMode::No (default): case-sensitive
+    assert_eq!(app.options.ignore_case, IgnoreCaseMode::No);
+    execute_search(&mut app, "upper_needle", SearchDirection::Forward, 10);
+    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 0);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("Pattern not found"))
+    );
+
+    // 2. IgnoreCaseMode::Yes: case-insensitive (including via FindNext after `:set`)
+    let _ = execute_parsed_command(&mut app, ParsedCommand::parse(":set ignore-case = yes"), 10);
+    assert_eq!(app.options.ignore_case, IgnoreCaseMode::Yes);
+    handle_event(&key(KeyCode::Char('n')), &mut app, 10);
+    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 1);
+
+    // 3. IgnoreCaseMode::SmartCase: lowercase matches uppercase, uppercase is case-sensitive
+    app.views.pager_view.as_mut().unwrap().set_cursor(0, 10);
+    app.options.ignore_case = IgnoreCaseMode::SmartCase;
+    execute_search(&mut app, "needle", SearchDirection::Forward, 10);
+    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 1);
+    app.views.pager_view.as_mut().unwrap().set_cursor(0, 10);
+    execute_search(&mut app, "LOWER_NEEDLE", SearchDirection::Forward, 10);
+    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 0);
+
+    // 4. wrap_search = false stops at bottom/top without wrapping
+    app.options.ignore_case = IgnoreCaseMode::Yes;
+    app.options.wrap_search = false;
+    app.views.pager_view.as_mut().unwrap().set_cursor(2, 10);
+    execute_search(&mut app, "upper_needle", SearchDirection::Forward, 10);
+    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 2);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("Search hit BOTTOM without match"))
+    );
+
+    app.views.pager_view.as_mut().unwrap().set_cursor(0, 10);
+    execute_search(&mut app, "omega", SearchDirection::Backward, 10);
+    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 0);
+    assert!(
+        app.status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("Search hit TOP without match"))
+    );
+}
+
+#[test]
+fn test_phase5a_history_persistence_respects_read_only_and_history_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let hist_path = dir.path().join("tigrs").join("history");
+
+    let mut app = app_with(5);
+    app.history = HistoryManager::with_path(hist_path.clone(), 500);
+    app.options.read_only = false;
+
+    // Submit two commands in Update Mode -> persisted to disk
+    for cmd in [":set line-number = yes", ":set date = iso"] {
+        handle_event(&key(KeyCode::Char(':')), &mut app, 24);
+        for ch in cmd.trim_start_matches(':').chars() {
+            handle_event(&key(KeyCode::Char(ch)), &mut app, 24);
+        }
+        handle_event(&key(KeyCode::Enter), &mut app, 24);
+    }
+    let content = std::fs::read_to_string(&hist_path).expect("history file must be created");
+    assert!(content.contains("set line-number = yes"), "{content:?}");
+    assert!(content.contains("set date = iso"), "{content:?}");
+
+    // Enable read-only mode: new prompt submission must NOT write to disk
+    app.options.read_only = true;
+    handle_event(&key(KeyCode::Char(':')), &mut app, 24);
+    for ch in "echo ro_secret".chars() {
+        handle_event(&key(KeyCode::Char(ch)), &mut app, 24);
+    }
+    handle_event(&key(KeyCode::Enter), &mut app, 24);
+    app.save_history_if_writable();
+    let ro_content = std::fs::read_to_string(&hist_path).unwrap();
+    assert!(
+        !ro_content.contains("ro_secret"),
+        "read-only mode must never write history to disk, got: {ro_content:?}"
+    );
+
+    // Unlock and shrink history-size = 2 -> trims oldest entry on save
+    app.options.read_only = false;
+    let _ = execute_parsed_command(&mut app, ParsedCommand::parse(":set history-size = 2"), 24);
+    app.history_dirty = true;
+    app.save_history_if_writable();
+    let trimmed = std::fs::read_to_string(&hist_path).unwrap();
+    assert_eq!(trimmed.lines().count(), 2, "trimmed history: {trimmed:?}");
+    assert!(!trimmed.contains("set line-number = yes"));
+
+    // history-size = 0 disables recording and saving
+    let _ = execute_parsed_command(&mut app, ParsedCommand::parse(":set history-size = 0"), 24);
+    let before_zero = std::fs::read_to_string(&hist_path).unwrap();
+    handle_event(&key(KeyCode::Char(':')), &mut app, 24);
+    for ch in "echo disabled_entry".chars() {
+        handle_event(&key(KeyCode::Char(ch)), &mut app, 24);
+    }
+    handle_event(&key(KeyCode::Enter), &mut app, 24);
+    assert_eq!(
+        std::fs::read_to_string(&hist_path).unwrap(),
+        before_zero,
+        "history-size = 0 must not modify history file"
+    );
+}
+
+#[test]
+fn test_phase5a_horizontal_scroll_across_views_and_steps() {
+    use crate::options::HorizontalScrollStep;
+
+    let oid = ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap();
+    let long_line = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_TAIL_MARKER";
+
+    // 1. BlobView with Percent(25) on 80-col terminal -> step = 20 cols
+    let blob = tigrs_git::BlobContent {
+        oid,
+        path: "wide.txt".to_string(),
+        size: long_line.len(),
+        lines: vec![long_line.to_string()].into(),
+        is_binary: false,
+    };
+    let mut app = AppState::default();
+    app.options.horizontal_scroll = HorizontalScrollStep::Percent(25);
+    app.views.blob_view = Some(BlobView::new(oid, blob));
+    app.push_view(ViewKind::Blob);
+    handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
+    assert_eq!(app.views.blob_view.as_ref().unwrap().col_offset(), 20);
+    let mut term = crate::headless::HeadlessTerminal::new(30, 5);
+    render_active(&app, &mut term, 30, 5).unwrap();
+    let blob_row = term.line_text(1);
+    assert!(
+        blob_row.contains("KLMNOP") && !blob_row.contains("012345"),
+        "BlobView must pan horizontally by col_offset=20, got: {blob_row:?}"
+    );
+    handle_event_with_dimensions(&key(KeyCode::Char('|')), &mut app, 80, 10);
+    assert_eq!(app.views.blob_view.as_ref().unwrap().col_offset(), 0);
+
+    // 2. PagerView with fixed Columns(10)
+    app.options.horizontal_scroll = HorizontalScrollStep::Columns(10);
+    app.views.pager_view = Some(PagerView::new(
+        "wide".to_string(),
+        vec![long_line.to_string()],
+    ));
+    app.push_view(ViewKind::Pager);
+    handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
+    assert_eq!(app.views.pager_view.as_ref().unwrap().col_offset(), 10);
+    let mut term_p = crate::headless::HeadlessTerminal::new(30, 5);
+    render_active(&app, &mut term_p, 30, 5).unwrap();
+    let pager_row = term_p.line_text(1);
+    assert!(
+        pager_row.contains("ABCDEF") && !pager_row.contains("012345"),
+        "PagerView must pan horizontally by col_offset=10, got: {pager_row:?}"
+    );
+
+    // 3. GrepView with fixed Columns(10)
+    app.views.grep_view = Some(GrepView::new(
+        "TAIL".to_string(),
+        vec![GrepMatch {
+            path: "a.rs".to_string(),
+            line_num: 1,
+            content: long_line.to_string(),
+        }],
+    ));
+    app.push_view(ViewKind::Grep);
+    handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
+    assert_eq!(app.views.grep_view.as_ref().unwrap().col_offset(), 10);
+    let mut term_g = crate::headless::HeadlessTerminal::new(30, 5);
+    render_active(&app, &mut term_g, 30, 5).unwrap();
+    let grep_row = term_g.line_text(1);
+    assert!(
+        grep_row.contains("ABCDEF") && !grep_row.contains("012345"),
+        "GrepView must pan horizontally by col_offset=10, got: {grep_row:?}"
+    );
+
+    // 4. BlameView with fixed Columns(10)
+    let blame_res = tigrs_git::BlameResult {
+        commit_id: oid,
+        path: "wide.rs".to_string(),
+        is_binary: false,
+        lines: vec![tigrs_git::BlameLine {
+            line_number: 1,
+            commit_id: oid,
+            short_commit_id: Arc::from("01234567"),
+            author: Arc::from("Alice"),
+            author_date: Arc::from("2026-09-10"),
+            summary: Arc::from("Init"),
+            content: long_line.to_string(),
+            is_hunk_start: true,
+            parent_commit_id: None,
+            source_path: None,
+            source_line_number: 1,
+        }],
+    };
+    app.views.blame_view = Some(BlameView::from_result(blame_res));
+    app.push_view(ViewKind::Blame);
+    handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
+    assert_eq!(app.views.blame_view.as_ref().unwrap().col_offset(), 10);
+    handle_event_with_dimensions(&key(KeyCode::Left), &mut app, 80, 10);
+    assert_eq!(app.views.blame_view.as_ref().unwrap().col_offset(), 0);
 }

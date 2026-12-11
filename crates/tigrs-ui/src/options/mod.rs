@@ -12,8 +12,9 @@
 pub use tigrs_core::MainSubjectRuleConfig;
 pub use tigrs_core::config_enums::{
     AuthorFormat, CommitOrder, DateFormat, DiffHintsMode, DiffIndicator, DiffLayout,
-    DiffPresentation, GraphDisplay, IgnoreSpace, LineGraphics, MainAuthorColor, MainSpotlight,
-    MemoryProfile, UiThemeId, WordDiffPairing,
+    DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace,
+    LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, SplitSize, UiThemeId,
+    VerticalSplitMode, WordDiffPairing,
 };
 
 pub mod menu;
@@ -106,8 +107,20 @@ pub struct ViewOptions {
     pub commit_title_overflow: Option<usize>,
     /// Show untracked directories as single entries in status view.
     pub status_show_untracked_dirs: bool,
-    /// Vertical split mode for dual views.
-    pub vertical_split: bool,
+    /// Dual-pane split orientation (`auto`, `horizontal`, or `vertical`).
+    pub vertical_split: VerticalSplitMode,
+    /// Height allocated to the secondary split pane in horizontal splits.
+    pub split_view_height: SplitSize,
+    /// Width allocated to the secondary split pane in vertical splits.
+    pub split_view_width: SplitSize,
+    /// Search case sensitivity (`no`, `yes`, or `smart-case`).
+    pub ignore_case: IgnoreCaseMode,
+    /// Wrap search around when reaching the beginning or end of a view.
+    pub wrap_search: bool,
+    /// Horizontal scroll step per keypress (columns or viewport percentage).
+    pub horizontal_scroll: HorizontalScrollStep,
+    /// Maximum prompt and search history entries retained across sessions (`0` disables history).
+    pub history_size: usize,
     /// Number of diff context lines.
     pub diff_context: usize,
     /// Tab expansion visual width.
@@ -203,7 +216,13 @@ impl Default for ViewOptions {
             rev_filter: false,
             commit_title_overflow: None,
             status_show_untracked_dirs: true,
-            vertical_split: false,
+            vertical_split: VerticalSplitMode::Auto,
+            split_view_height: SplitSize::Percent(67),
+            split_view_width: SplitSize::Percent(50),
+            ignore_case: IgnoreCaseMode::No,
+            wrap_search: true,
+            horizontal_scroll: HorizontalScrollStep::Percent(50),
+            history_size: 500,
             diff_context: 3,
             tab_size: 8,
             editor_line_number: true,
@@ -399,54 +418,29 @@ impl ViewOptions {
 
     /// Applies settings from deserialized TOML `Config`.
     pub fn apply_config(&mut self, config: &tigrs_core::Config) {
+        self.apply_declarative_config(config);
+
         self.tab_size = if (1..=32).contains(&config.general.tab_size) {
             config.general.tab_size
         } else {
             8
         };
         self.editor_line_number = config.general.editor_line_number;
-        self.line_graphics = config.general.line_graphics;
-        self.vertical_split =
-            config.general.vertical_split == tigrs_core::VerticalSplitMode::Vertical;
-        self.line_number = config.view.line_number;
-        self.date_format = config.view.date;
-        self.author_format = config.view.author;
-        self.committer = config.view.committer;
-        self.commit_title_graph = config.view.commit_title_graph;
-        self.file_name = !matches!(
-            config.view.file_name.trim().to_ascii_lowercase().as_str(),
-            "no" | "false" | "off" | "0"
-        );
-        self.file_size = !matches!(
-            config.view.file_size.trim().to_ascii_lowercase().as_str(),
-            "no" | "false" | "off" | "0"
-        );
-        self.commit_order = config.view.commit_order;
-        self.commit_title_refs = config.view.commit_title_refs;
-        self.ignore_space = config.view.ignore_space;
-        self.show_changes = config.view.show_changes;
-        self.show_untracked = config.view.show_untracked;
-        self.commit_id = config.view.id;
-        self.file_filter = config.view.file_filter;
-        self.rev_filter = config.view.rev_filter;
+        self.split_view_height = config.general.split_view_height;
+        self.split_view_width = config.general.split_view_width;
+        self.ignore_case = config.general.ignore_case;
+        self.wrap_search = config.general.wrap_search;
+        self.horizontal_scroll = config.general.horizontal_scroll;
+        self.history_size = config.general.history_size;
+
         self.commit_title_overflow = if config.view.commit_title_overflow > 0 {
             Some(config.view.commit_title_overflow)
         } else {
             None
         };
-        self.status_show_untracked_dirs = config.view.status_show_untracked_dirs;
-
-        self.diff_presentation = config.view.diff_presentation;
-        self.diff_layout = config.view.diff_layout;
-        self.diff_indicator = config.view.diff_indicator;
-        self.word_diff_pairing = config.view.word_diff_pairing;
-        self.word_diff = config.view.word_diff;
         self.side_by_side_min_width = config.view.side_by_side_min_width;
         self.diff_formatter.clone_from(&config.view.diff_formatter);
         self.diff_context_full_max_lines = config.view.diff_context_full_max_lines;
-        self.mouse = config.general.mouse;
-        self.read_only = config.general.read_only;
-        self.syntax_highlighting = config.view.syntax_highlighting;
         self.ui_theme = config.view.ui_theme;
         if !config.view.syntax_theme.trim().is_empty() {
             self.syntax_theme =
@@ -469,20 +463,6 @@ impl ViewOptions {
         };
         self.colors.clone_from(&config.colors);
         self.memory_profile = config.performance.memory_profile;
-        self.wrap_lines = config.view.wrap_lines;
-        self.color_moved = config.view.color_moved;
-        self.diff_sticky_header = config.view.diff_sticky_header;
-        self.diff_hints = config.view.diff_hints;
-        self.diff_collapse_generated = config.view.diff_collapse_generated;
-        self.main_author_color = config.view.main_author_color;
-        self.main_spotlight = config.view.main_spotlight;
-        self.main_spotlight_dim_others = config.view.main_spotlight_dim_others;
-        self.main_dim_unreachable = config.view.main_dim_unreachable;
-        self.main_push_status = config.view.main_push_status;
-        self.main_date_heat = config.view.main_date_heat;
-        self.main_subject_rules = config.view.main_subject_rules;
-        self.main_unique_prefix = config.view.main_unique_prefix;
-        self.main_dim_merges = config.view.main_dim_merges;
         self.author_colors.clone_from(&config.author_colors);
         self.custom_subject_rules
             .clone_from(&config.main_subject_rules);
@@ -490,54 +470,21 @@ impl ViewOptions {
 
     /// Synchronizes all runtime `ViewOptions` values back into a serializable [`tigrs_core::Config`].
     pub fn write_into_config(&self, config: &mut tigrs_core::Config) {
+        self.write_declarative_config(config);
+
         config.general.tab_size = self.tab_size;
         config.general.editor_line_number = self.editor_line_number;
-        config.general.line_graphics = self.line_graphics;
-        config.general.vertical_split = if self.vertical_split {
-            tigrs_core::VerticalSplitMode::Vertical
-        } else if config.general.vertical_split == tigrs_core::VerticalSplitMode::Horizontal {
-            tigrs_core::VerticalSplitMode::Horizontal
-        } else {
-            tigrs_core::VerticalSplitMode::Auto
-        };
-        config.general.mouse = self.mouse;
-        config.general.read_only = self.read_only;
+        config.general.split_view_height = self.split_view_height;
+        config.general.split_view_width = self.split_view_width;
+        config.general.ignore_case = self.ignore_case;
+        config.general.wrap_search = self.wrap_search;
+        config.general.horizontal_scroll = self.horizontal_scroll;
+        config.general.history_size = self.history_size;
 
-        config.view.line_number = self.line_number;
-        config.view.date = self.date_format;
-        config.view.author = self.author_format;
-        config.view.committer = self.committer;
-        config.view.commit_title_graph = self.commit_title_graph;
-        config.view.file_name = if self.file_name {
-            "always".to_string()
-        } else {
-            "no".to_string()
-        };
-        config.view.file_size = if self.file_size {
-            "default".to_string()
-        } else {
-            "no".to_string()
-        };
-        config.view.commit_order = self.commit_order;
-        config.view.commit_title_refs = self.commit_title_refs;
-        config.view.ignore_space = self.ignore_space;
-        config.view.show_changes = self.show_changes;
-        config.view.show_untracked = self.show_untracked;
-        config.view.id = self.commit_id;
-        config.view.file_filter = self.file_filter;
-        config.view.rev_filter = self.rev_filter;
         config.view.commit_title_overflow = self.commit_title_overflow.unwrap_or(0);
-        config.view.status_show_untracked_dirs = self.status_show_untracked_dirs;
-
-        config.view.diff_presentation = self.diff_presentation;
-        config.view.diff_layout = self.diff_layout;
-        config.view.diff_indicator = self.diff_indicator;
-        config.view.word_diff_pairing = self.word_diff_pairing;
-        config.view.word_diff = self.word_diff;
         config.view.side_by_side_min_width = self.side_by_side_min_width;
         config.view.diff_formatter.clone_from(&self.diff_formatter);
         config.view.diff_context_full_max_lines = self.diff_context_full_max_lines;
-        config.view.syntax_highlighting = self.syntax_highlighting;
         config.view.syntax_theme.clone_from(&self.syntax_theme);
         config.view.ui_theme = self.ui_theme;
         config.view.diff_context = if self.diff_context == Self::DIFF_CONTEXT_FULL {
@@ -547,20 +494,6 @@ impl ViewOptions {
                 u32::try_from(self.diff_context).unwrap_or(u32::MAX),
             )
         };
-        config.view.wrap_lines = self.wrap_lines;
-        config.view.color_moved = self.color_moved;
-        config.view.diff_sticky_header = self.diff_sticky_header;
-        config.view.diff_hints = self.diff_hints;
-        config.view.diff_collapse_generated = self.diff_collapse_generated;
-        config.view.main_author_color = self.main_author_color;
-        config.view.main_spotlight = self.main_spotlight;
-        config.view.main_spotlight_dim_others = self.main_spotlight_dim_others;
-        config.view.main_dim_unreachable = self.main_dim_unreachable;
-        config.view.main_push_status = self.main_push_status;
-        config.view.main_date_heat = self.main_date_heat;
-        config.view.main_subject_rules = self.main_subject_rules;
-        config.view.main_unique_prefix = self.main_unique_prefix;
-        config.view.main_dim_merges = self.main_dim_merges;
         config.author_colors.clone_from(&self.author_colors);
         config
             .main_subject_rules
@@ -586,180 +519,6 @@ impl ViewOptions {
         Self::default()
     }
 
-    /// Toggles line number display on/off.
-    pub fn toggle_line_number(&mut self) -> String {
-        self.line_number = !self.line_number;
-        format!(
-            ":set line-number = {}",
-            if self.line_number { "yes" } else { "no" }
-        )
-    }
-
-    /// Cycles commit date display format.
-    pub fn toggle_date(&mut self) -> String {
-        self.date_format = self.date_format.next();
-        format!(":set date = {}", self.date_format.as_str())
-    }
-
-    /// Cycles commit date display format backward.
-    pub fn prev_date(&mut self) -> String {
-        self.date_format = self.date_format.prev();
-        format!(":set date = {}", self.date_format.as_str())
-    }
-
-    /// Cycles commit author display format.
-    pub fn toggle_author(&mut self) -> String {
-        self.author_format = self.author_format.next();
-        format!(":set author = {}", self.author_format.as_str())
-    }
-
-    /// Cycles commit author display format backward.
-    pub fn prev_author(&mut self) -> String {
-        self.author_format = self.author_format.prev();
-        format!(":set author = {}", self.author_format.as_str())
-    }
-
-    /// Toggles committer display on/off.
-    pub fn toggle_committer(&mut self) -> String {
-        self.committer = !self.committer;
-        format!(
-            ":set committer = {}",
-            if self.committer { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles line graphics between UTF-8 and ASCII.
-    pub fn toggle_line_graphics(&mut self) -> String {
-        self.line_graphics = self.line_graphics.next();
-        format!(":set line-graphics = {}", self.line_graphics.as_str())
-    }
-
-    /// Cycles line graphics backward.
-    pub fn prev_line_graphics(&mut self) -> String {
-        self.line_graphics = self.line_graphics.prev();
-        format!(":set line-graphics = {}", self.line_graphics.as_str())
-    }
-
-    /// Cycles revision graph display mode.
-    pub fn toggle_commit_title_graph(&mut self) -> String {
-        self.commit_title_graph = self.commit_title_graph.next();
-        format!(
-            ":set commit-title-graph = {}",
-            self.commit_title_graph.as_str()
-        )
-    }
-
-    /// Cycles revision graph display mode backward.
-    pub fn prev_commit_title_graph(&mut self) -> String {
-        self.commit_title_graph = self.commit_title_graph.prev();
-        format!(
-            ":set commit-title-graph = {}",
-            self.commit_title_graph.as_str()
-        )
-    }
-
-    /// Toggles file name display on/off.
-    pub fn toggle_file_name(&mut self) -> String {
-        self.file_name = !self.file_name;
-        format!(
-            ":set file-name = {}",
-            if self.file_name { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles file size display in tree view on/off.
-    pub fn toggle_file_size(&mut self) -> String {
-        self.file_size = !self.file_size;
-        format!(
-            ":set file-size = {}",
-            if self.file_size { "yes" } else { "no" }
-        )
-    }
-
-    /// Cycles whitespace ignore mode in diffs.
-    pub fn toggle_ignore_space(&mut self) -> String {
-        self.ignore_space = self.ignore_space.next();
-        format!(":set ignore-space = {}", self.ignore_space.as_str())
-    }
-
-    /// Cycles whitespace ignore mode in diffs backward.
-    pub fn prev_ignore_space(&mut self) -> String {
-        self.ignore_space = self.ignore_space.prev();
-        format!(":set ignore-space = {}", self.ignore_space.as_str())
-    }
-
-    /// Toggles word-level emphasis within modified diff lines.
-    pub fn toggle_word_diff(&mut self) -> String {
-        self.word_diff = !self.word_diff;
-        format!(
-            ":set word-diff = {}",
-            if self.word_diff { "yes" } else { "no" }
-        )
-    }
-
-    /// Cycles commit ordering in log/main view.
-    pub fn toggle_commit_order(&mut self) -> String {
-        self.commit_order = self.commit_order.next();
-        format!(":set commit-order = {}", self.commit_order.as_str())
-    }
-
-    /// Cycles commit ordering in log/main view backward.
-    pub fn prev_commit_order(&mut self) -> String {
-        self.commit_order = self.commit_order.prev();
-        format!(":set commit-order = {}", self.commit_order.as_str())
-    }
-
-    /// Toggles ref label display `[main]`, `[v1.0]`.
-    pub fn toggle_commit_title_refs(&mut self) -> String {
-        self.commit_title_refs = !self.commit_title_refs;
-        format!(
-            ":set commit-title-refs = {}",
-            if self.commit_title_refs { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles uncommitted local changes display.
-    pub fn toggle_show_changes(&mut self) -> String {
-        self.show_changes = !self.show_changes;
-        format!(
-            ":set show-changes = {}",
-            if self.show_changes { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles untracked files within the main view's local changes display.
-    pub fn toggle_show_untracked(&mut self) -> String {
-        self.show_untracked = !self.show_untracked;
-        format!(
-            ":set show-untracked = {}",
-            if self.show_untracked { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles commit SHA ID display in main view.
-    pub fn toggle_id(&mut self) -> String {
-        self.commit_id = !self.commit_id;
-        format!(":set id = {}", if self.commit_id { "yes" } else { "no" })
-    }
-
-    /// Toggles file filtering mode.
-    pub fn toggle_file_filter(&mut self) -> String {
-        self.file_filter = !self.file_filter;
-        format!(
-            ":set file-filter = {}",
-            if self.file_filter { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles revision filtering mode.
-    pub fn toggle_rev_filter(&mut self) -> String {
-        self.rev_filter = !self.rev_filter;
-        format!(
-            ":set rev-filter = {}",
-            if self.rev_filter { "yes" } else { "no" }
-        )
-    }
-
     /// Toggles commit title overflow threshold between 50 and off.
     pub fn toggle_commit_title_overflow(&mut self) -> String {
         self.commit_title_overflow = match self.commit_title_overflow {
@@ -772,28 +531,6 @@ impl ViewOptions {
                 Some(limit) => limit.to_string(),
                 None => "no".to_string(),
             }
-        )
-    }
-
-    /// Toggles untracked directory display in status view.
-    pub fn toggle_status_show_untracked_dirs(&mut self) -> String {
-        self.status_show_untracked_dirs = !self.status_show_untracked_dirs;
-        format!(
-            ":set status-show-untracked-dirs = {}",
-            if self.status_show_untracked_dirs {
-                "yes"
-            } else {
-                "no"
-            }
-        )
-    }
-
-    /// Toggles vertical vs horizontal dual view split.
-    pub fn toggle_vertical_split(&mut self) -> String {
-        self.vertical_split = !self.vertical_split;
-        format!(
-            ":set vertical-split = {}",
-            if self.vertical_split { "yes" } else { "no" }
         )
     }
 
@@ -822,85 +559,6 @@ impl ViewOptions {
             self.diff_context.to_string()
         };
         format!(":set diff-context = {ctx_str}")
-    }
-
-    /// Toggles diff presentation between classic and fancy.
-    pub fn toggle_diff_presentation(&mut self) -> String {
-        self.diff_presentation = self.diff_presentation.next();
-        format!(
-            ":set diff-presentation = {}",
-            self.diff_presentation.as_str()
-        )
-    }
-
-    /// Cycles diff presentation backward.
-    pub fn prev_diff_presentation(&mut self) -> String {
-        self.diff_presentation = self.diff_presentation.prev();
-        format!(
-            ":set diff-presentation = {}",
-            self.diff_presentation.as_str()
-        )
-    }
-
-    /// Toggles diff layout between unified and side-by-side.
-    pub fn toggle_diff_layout(&mut self) -> String {
-        self.diff_layout = self.diff_layout.next();
-        format!(":set diff-layout = {}", self.diff_layout.as_str())
-    }
-
-    /// Cycles diff layout backward.
-    pub fn prev_diff_layout(&mut self) -> String {
-        self.diff_layout = self.diff_layout.prev();
-        format!(":set diff-layout = {}", self.diff_layout.as_str())
-    }
-
-    /// Cycles diff indicator setting (auto -> yes -> no).
-    pub fn toggle_diff_indicator(&mut self) -> String {
-        self.diff_indicator = self.diff_indicator.next();
-        format!(":set diff-indicator = {}", self.diff_indicator.as_str())
-    }
-
-    /// Cycles diff indicator setting backward.
-    pub fn prev_diff_indicator(&mut self) -> String {
-        self.diff_indicator = self.diff_indicator.prev();
-        format!(":set diff-indicator = {}", self.diff_indicator.as_str())
-    }
-
-    /// Toggles word diff line pairing between similarity and positional.
-    pub fn toggle_word_diff_pairing(&mut self) -> String {
-        self.word_diff_pairing = self.word_diff_pairing.next();
-        format!(
-            ":set word-diff-pairing = {}",
-            self.word_diff_pairing.as_str()
-        )
-    }
-
-    /// Cycles word diff line pairing backward.
-    pub fn prev_word_diff_pairing(&mut self) -> String {
-        self.word_diff_pairing = self.word_diff_pairing.prev();
-        format!(
-            ":set word-diff-pairing = {}",
-            self.word_diff_pairing.as_str()
-        )
-    }
-
-    /// Toggles mouse tracking support on/off.
-    pub fn toggle_mouse(&mut self) -> String {
-        self.mouse = !self.mouse;
-        format!(":set mouse = {}", if self.mouse { "yes" } else { "no" })
-    }
-
-    /// Toggles code syntax highlighting support on/off.
-    pub fn toggle_syntax_highlighting(&mut self) -> String {
-        self.syntax_highlighting = !self.syntax_highlighting;
-        format!(
-            ":set syntax-highlighting = {}",
-            if self.syntax_highlighting {
-                "yes"
-            } else {
-                "no"
-            }
-        )
     }
 
     /// Cycles to the next available syntax highlighting theme.
@@ -982,159 +640,6 @@ impl ViewOptions {
             ":set read-only = false (Update Mode enabled: repository modifications allowed)"
                 .to_string()
         }
-    }
-
-    /// Toggles soft line wrapping in diff view on/off.
-    pub fn toggle_wrap_lines(&mut self) -> String {
-        self.wrap_lines = !self.wrap_lines;
-        format!(
-            ":set wrap-lines = {}",
-            if self.wrap_lines { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles moved code block detection and highlighting on/off.
-    pub fn toggle_color_moved(&mut self) -> String {
-        self.color_moved = !self.color_moved;
-        format!(
-            ":set color-moved = {}",
-            if self.color_moved { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles adaptive sticky file and function header in diff view on/off.
-    pub fn toggle_diff_sticky_header(&mut self) -> String {
-        self.diff_sticky_header = !self.diff_sticky_header;
-        format!(
-            ":set diff-sticky-header = {}",
-            if self.diff_sticky_header { "yes" } else { "no" }
-        )
-    }
-
-    /// Cycles contextual action hint chips display mode in diff file banners.
-    pub fn toggle_diff_hints(&mut self) -> String {
-        self.diff_hints = self.diff_hints.next();
-        format!(":set diff-hints = {}", self.diff_hints.as_str())
-    }
-
-    /// Cycles contextual action hint chips display mode backward.
-    pub fn prev_diff_hints(&mut self) -> String {
-        self.diff_hints = self.diff_hints.prev();
-        format!(":set diff-hints = {}", self.diff_hints.as_str())
-    }
-
-    /// Toggles automatic collapsing of files marked `linguist-generated` in `.gitattributes`.
-    pub fn toggle_diff_collapse_generated(&mut self) -> String {
-        self.diff_collapse_generated = !self.diff_collapse_generated;
-        format!(
-            ":set diff-collapse-generated = {}",
-            if self.diff_collapse_generated {
-                "yes"
-            } else {
-                "no"
-            }
-        )
-    }
-
-    /// Cycles main view author column coloring mode (`hash` -> `me` -> `off`).
-    pub fn toggle_main_author_color(&mut self) -> String {
-        self.main_author_color = self.main_author_color.next();
-        format!(
-            ":set main-author-color = {}",
-            self.main_author_color.as_str()
-        )
-    }
-
-    /// Cycles main view author column coloring mode backward.
-    pub fn prev_main_author_color(&mut self) -> String {
-        self.main_author_color = self.main_author_color.prev();
-        format!(
-            ":set main-author-color = {}",
-            self.main_author_color.as_str()
-        )
-    }
-
-    /// Cycles main view spotlight mode (`off` -> `author` -> `ancestry`).
-    pub fn toggle_main_spotlight(&mut self) -> String {
-        self.main_spotlight = self.main_spotlight.next();
-        format!(":set main-spotlight = {}", self.main_spotlight.as_str())
-    }
-
-    /// Cycles main view spotlight mode backward.
-    pub fn prev_main_spotlight(&mut self) -> String {
-        self.main_spotlight = self.main_spotlight.prev();
-        format!(":set main-spotlight = {}", self.main_spotlight.as_str())
-    }
-
-    /// Toggles dimming of non-matching rows when a spotlight is active.
-    pub fn toggle_main_spotlight_dim_others(&mut self) -> String {
-        self.main_spotlight_dim_others = !self.main_spotlight_dim_others;
-        format!(
-            ":set main-spotlight-dim-others = {}",
-            if self.main_spotlight_dim_others {
-                "yes"
-            } else {
-                "no"
-            }
-        )
-    }
-
-    /// Toggles dimming of commits not reachable from `HEAD`.
-    pub fn toggle_main_dim_unreachable(&mut self) -> String {
-        self.main_dim_unreachable = !self.main_dim_unreachable;
-        format!(
-            ":set main-dim-unreachable = {}",
-            if self.main_dim_unreachable {
-                "yes"
-            } else {
-                "no"
-            }
-        )
-    }
-
-    /// Toggles push/upstream status SHA coloring (`↑` ahead / unmerged).
-    pub fn toggle_main_push_status(&mut self) -> String {
-        self.main_push_status = !self.main_push_status;
-        format!(
-            ":set main-push-status = {}",
-            if self.main_push_status { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles the 6-bucket age heatmap gradient on the Date column.
-    pub fn toggle_main_date_heat(&mut self) -> String {
-        self.main_date_heat = !self.main_date_heat;
-        format!(
-            ":set main-date-heat = {}",
-            if self.main_date_heat { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles semantic pattern rules on commit subjects (`fixup!`, `Revert`, `WIP`, `#123`).
-    pub fn toggle_main_subject_rules(&mut self) -> String {
-        self.main_subject_rules = !self.main_subject_rules;
-        format!(
-            ":set main-subject-rules = {}",
-            if self.main_subject_rules { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles bolding of the shortest unique SHA prefix when the `id` column is shown.
-    pub fn toggle_main_unique_prefix(&mut self) -> String {
-        self.main_unique_prefix = !self.main_unique_prefix;
-        format!(
-            ":set main-unique-prefix = {}",
-            if self.main_unique_prefix { "yes" } else { "no" }
-        )
-    }
-
-    /// Toggles dimming of merge commit subject boilerplate.
-    pub fn toggle_main_dim_merges(&mut self) -> String {
-        self.main_dim_merges = !self.main_dim_merges;
-        format!(
-            ":set main-dim-merges = {}",
-            if self.main_dim_merges { "yes" } else { "no" }
-        )
     }
 }
 
@@ -1365,7 +870,16 @@ mod tests {
         );
 
         // 18. vertical-split
-        assert_eq!(opts.toggle_vertical_split(), ":set vertical-split = yes");
+        assert_eq!(opts.vertical_split, VerticalSplitMode::Auto);
+        assert_eq!(
+            opts.toggle_vertical_split(),
+            ":set vertical-split = horizontal"
+        );
+        assert_eq!(
+            opts.toggle_vertical_split(),
+            ":set vertical-split = vertical"
+        );
+        assert_eq!(opts.toggle_vertical_split(), ":set vertical-split = auto");
 
         // 19. diff-context
         assert_eq!(opts.diff_context, 3);
@@ -1442,7 +956,7 @@ mod tests {
         );
         assert_eq!(
             opts.toggle_by_name("vertical-split").unwrap(),
-            ":set vertical-split = yes"
+            ":set vertical-split = horizontal"
         );
         assert_eq!(
             opts.toggle_by_name("diff-presentation").unwrap(),
@@ -1471,18 +985,23 @@ mod tests {
     #[test]
     fn test_set_by_name_vertical_split_and_common_options() {
         let mut opts = ViewOptions::default();
-        assert!(!opts.vertical_split);
+        assert_eq!(opts.vertical_split, VerticalSplitMode::Auto);
 
-        // vertical-split yes/true/vertical
+        // vertical-split yes/true/vertical/horizontal/auto
         let (msg, eff) = opts.set_by_name("vertical-split", "yes").unwrap();
-        assert_eq!(msg, ":set vertical-split = yes");
+        assert_eq!(msg, ":set vertical-split = vertical");
         assert_eq!(eff, OptionEffect::None);
-        assert!(opts.vertical_split);
+        assert_eq!(opts.vertical_split, VerticalSplitMode::Vertical);
 
         let (msg, eff) = opts.set_by_name("vertical-split", "horizontal").unwrap();
-        assert_eq!(msg, ":set vertical-split = no");
+        assert_eq!(msg, ":set vertical-split = horizontal");
         assert_eq!(eff, OptionEffect::None);
-        assert!(!opts.vertical_split);
+        assert_eq!(opts.vertical_split, VerticalSplitMode::Horizontal);
+
+        let (msg, eff) = opts.set_by_name("vertical-split", "auto").unwrap();
+        assert_eq!(msg, ":set vertical-split = auto");
+        assert_eq!(eff, OptionEffect::None);
+        assert_eq!(opts.vertical_split, VerticalSplitMode::Auto);
 
         // line-number
         let (msg, _) = opts.set_by_name("line-number", "yes").unwrap();
@@ -1751,7 +1270,7 @@ mod tests {
         );
         let mut opts = ViewOptions::default();
         opts.apply_config(&cfg);
-        assert!(!opts.vertical_split);
+        assert_eq!(opts.vertical_split, VerticalSplitMode::Horizontal);
         opts.line_number = true;
         opts.write_into_config(&mut cfg);
         assert_eq!(

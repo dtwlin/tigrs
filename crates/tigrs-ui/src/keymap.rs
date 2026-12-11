@@ -1091,6 +1091,42 @@ impl KeymapEngine {
         }
         None
     }
+
+    /// Finds the first active key sequence bound to `action` across `scopes` in priority order.
+    ///
+    /// Unlike [`Self::get_key_for_action`], this checks each scope's own binding table in order
+    /// without prematurely falling back to [`KeymapScope::Generic`], and verifies that the
+    /// candidate sequence actually resolves to `action` in that scope.
+    #[must_use]
+    pub fn first_key_for_action_in_scopes(
+        &self,
+        scopes: &[KeymapScope],
+        action: &Action,
+    ) -> Option<KeySequence> {
+        let mut path = Vec::new();
+        for &scope in scopes {
+            let candidate = if let Some(seq) = self.reverse.get(&(scope, action.clone())) {
+                Some(seq.clone())
+            } else if let Some(table) = self.tables.get(&scope) {
+                path.clear();
+                table
+                    .find_action_key(action, &mut path)
+                    .map(KeySequence::new)
+            } else {
+                None
+            };
+            if let Some(seq) = candidate
+                && matches!(
+                    self.lookup(scope, seq.as_slice()),
+                    KeymapLookupResult::Match(ref a) | KeymapLookupResult::Ambiguous(ref a)
+                        if a == action
+                )
+            {
+                return Some(seq);
+            }
+        }
+        None
+    }
 }
 
 /// Declarative helper macro for batch-binding single-key actions into a [`KeymapEngine`].

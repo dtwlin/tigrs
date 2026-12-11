@@ -76,7 +76,11 @@ pub fn handle_run_command_action(app: &mut AppState, cmd: &Arc<RunCommand>) -> F
 /// Handles the `FindNext` action: repeats search in current direction.
 pub fn handle_find_next(app: &mut AppState, visible_height: usize) -> Flow {
     if let Some(search) = app.active_search.clone() {
-        execute_search_with_pattern(app, &search.pattern, search.direction, visible_height);
+        let pattern = crate::search::SearchPattern::new(
+            search.pattern.raw(),
+            crate::app::commands::search_case_sensitive(app.options.ignore_case),
+        );
+        execute_search_with_pattern(app, &pattern, search.direction, visible_height);
     } else {
         app.status_message = Some("No previous search query".to_string());
     }
@@ -86,12 +90,11 @@ pub fn handle_find_next(app: &mut AppState, visible_height: usize) -> Flow {
 /// Handles the `FindPrev` action: repeats search in reverse direction.
 pub fn handle_find_prev(app: &mut AppState, visible_height: usize) -> Flow {
     if let Some(search) = app.active_search.clone() {
-        execute_search_with_pattern(
-            app,
-            &search.pattern,
-            search.direction.reverse(),
-            visible_height,
+        let pattern = crate::search::SearchPattern::new(
+            search.pattern.raw(),
+            crate::app::commands::search_case_sensitive(app.options.ignore_case),
         );
+        execute_search_with_pattern(app, &pattern, search.direction.reverse(), visible_height);
     } else {
         app.status_message = Some("No previous search query".to_string());
     }

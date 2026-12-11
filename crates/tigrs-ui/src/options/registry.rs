@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
-//! Declarative option registry (`OptionId`, `OptionDescriptor`, `OPTIONS_REGISTRY`) and `:set` / `:toggle` dispatch.
+//! Declarative option registry (`define_options!`, `OptionId`, `OptionDescriptor`, `OPTIONS_REGISTRY`)
+//! and `:set` / `:toggle` dispatch.
 
 use super::{
-    AuthorFormat, CommitOrder, DateFormat, DiffIndicator, DiffLayout, DiffPresentation,
-    GraphDisplay, IgnoreSpace, LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile,
-    MenuAction, OptionCategory, TOGGLE_MENU_ITEMS, UiThemeId, ViewOptions, WordDiffPairing,
+    AuthorFormat, CommitOrder, DateFormat, DiffHintsMode, DiffIndicator, DiffLayout,
+    DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace,
+    LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, MenuAction, OptionCategory,
+    SplitSize, TOGGLE_MENU_ITEMS, UiThemeId, VerticalSplitMode, ViewOptions, WordDiffPairing,
 };
 
 /// Side effect required by the application state after an option is modified.
@@ -24,199 +26,6 @@ pub enum OptionEffect {
     ReloadHistory,
 }
 
-/// Strongly-typed identifier for toggleable options in `ViewOptions`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum OptionId {
-    /// Display line numbers (`line-number`).
-    LineNumber,
-    /// Commit date display format (`date`).
-    Date,
-    /// Commit author display format (`author`).
-    Author,
-    /// Display committer instead of or alongside author (`committer`).
-    Committer,
-    /// Box-drawing graphics style (`line-graphics`).
-    LineGraphics,
-    /// Commit DAG graph display mode (`commit-title-graph`).
-    CommitTitleGraph,
-    /// Display file names in diff/tree/status (`file-name`).
-    FileName,
-    /// Display file sizes in tree view (`file-size`).
-    FileSize,
-    /// Ignore whitespace differences in diffs (`ignore-space`).
-    IgnoreSpace,
-    /// Word-level emphasis within modified diff lines (`word-diff`).
-    WordDiff,
-    /// Commit sorting order in log/main view (`commit-order`).
-    CommitOrder,
-    /// Display branch heads and tag ref labels (`commit-title-refs`).
-    CommitTitleRefs,
-    /// Display local uncommitted changes in main view (`show-changes`).
-    ShowChanges,
-    /// Include untracked files among local changes in main view (`show-untracked`).
-    ShowUntracked,
-    /// Display commit SHA IDs in main view (`id`).
-    Id,
-    /// Filter diff view to single file (`file-filter`).
-    FileFilter,
-    /// Filter revisions in main view (`rev-filter`).
-    RevFilter,
-    /// Highlight commit title overflow past column threshold (`commit-title-overflow`).
-    CommitTitleOverflow,
-    /// Show untracked directories as single entries in status view (`status-show-untracked-dirs`).
-    StatusShowUntrackedDirs,
-    /// Vertical split mode for dual views (`vertical-split`).
-    VerticalSplit,
-    /// Diff presentation style: banner, fancy, or classic (`diff-presentation`).
-    DiffPresentation,
-    /// Diff layout mode: unified or side-by-side (`diff-layout`).
-    DiffLayout,
-    /// Diff indicator (+/-) column presentation mode (`diff-indicator`).
-    DiffIndicator,
-    /// Word diff line pairing algorithm (`word-diff-pairing`).
-    WordDiffPairing,
-    /// Mouse tracking support (`mouse`).
-    Mouse,
-    /// Code syntax highlighting in diff, blob, and blame views (`syntax-highlighting`).
-    SyntaxHighlighting,
-    /// Active syntax highlighting color theme (`syntax-theme`).
-    SyntaxTheme,
-    /// Read-only repository protection mode (`read-only`).
-    ReadOnly,
-    /// Active UI color theme across all views and chrome (`ui-theme`).
-    UiTheme,
-    /// Soft line wrapping for long code lines (`wrap-lines`).
-    WrapLines,
-    /// Highlight moved/relocated code blocks in diffs (`color-moved`).
-    ColorMoved,
-    /// Pin adaptive sticky file and function header in diff view (`diff-sticky-header`).
-    DiffStickyHeader,
-    /// Contextual action hint chips in diff file banners (`diff-hints`).
-    DiffHints,
-    /// Automatically collapse files marked `linguist-generated` in `.gitattributes` (`diff-collapse-generated`).
-    DiffCollapseGenerated,
-    /// Author column coloring mode in main view (`main-author-color`).
-    MainAuthorColor,
-    /// Interactive same-author / ancestry spotlight in main view (`main-spotlight`).
-    MainSpotlight,
-    /// Dim non-matching rows when a spotlight is active (`main-spotlight-dim-others`).
-    MainSpotlightDimOthers,
-    /// Dim commits not reachable from `HEAD` (`main-dim-unreachable`).
-    MainDimUnreachable,
-    /// Color commit SHAs by push/upstream status (`main-push-status`).
-    MainPushStatus,
-    /// Apply 6-bucket age heatmap gradient to Date column (`main-date-heat`).
-    MainDateHeat,
-    /// Apply semantic subject highlighting rules (`main-subject-rules`).
-    MainSubjectRules,
-    /// Highlight shortest unique SHA prefix (`main-unique-prefix`).
-    MainUniquePrefix,
-    /// Dim merge commit subject boilerplate (`main-dim-merges`).
-    MainDimMerges,
-}
-
-impl OptionId {
-    /// Returns the canonical action name for toggling this option.
-    #[must_use]
-    pub const fn action_name(self) -> &'static str {
-        match self {
-            Self::LineNumber => "toggle-lineno",
-            Self::Date => "toggle-date",
-            Self::Author => "toggle-author",
-            Self::Committer => "toggle-committer",
-            Self::LineGraphics => "toggle-graphic",
-            Self::CommitTitleGraph => "toggle-rev-graph",
-            Self::FileName => "toggle-filename",
-            Self::FileSize => "toggle-file-size",
-            Self::IgnoreSpace => "toggle-ignore-space",
-            Self::WordDiff => "toggle-word-diff",
-            Self::CommitOrder => "toggle-commit-order",
-            Self::CommitTitleRefs => "toggle-refs",
-            Self::ShowChanges => "toggle-show-changes",
-            Self::ShowUntracked => "toggle-show-untracked",
-            Self::Id => "toggle-id",
-            Self::FileFilter => "toggle-file-filter",
-            Self::RevFilter => "toggle-rev-filter",
-            Self::CommitTitleOverflow => "toggle-title-overflow",
-            Self::StatusShowUntrackedDirs => "toggle-untracked-dirs",
-            Self::VerticalSplit => "toggle-vertical-split",
-            Self::DiffPresentation => "toggle-diff-presentation",
-            Self::DiffLayout => "toggle-diff-layout",
-            Self::DiffIndicator => "toggle-diff-indicator",
-            Self::WordDiffPairing => "toggle-word-diff-pairing",
-            Self::Mouse => "toggle-mouse",
-            Self::SyntaxHighlighting => "toggle-syntax-highlighting",
-            Self::SyntaxTheme => "cycle-syntax-theme",
-            Self::ReadOnly => "toggle-read-only",
-            Self::UiTheme => "cycle-ui-theme",
-            Self::WrapLines => "toggle-wrap-lines",
-            Self::ColorMoved => "toggle-color-moved",
-            Self::DiffStickyHeader => "toggle-diff-sticky-header",
-            Self::DiffHints => "toggle-diff-hints",
-            Self::DiffCollapseGenerated => "toggle-diff-collapse-generated",
-            Self::MainAuthorColor => "toggle-main-author-color",
-            Self::MainSpotlight => "toggle-main-spotlight",
-            Self::MainSpotlightDimOthers => "toggle-main-spotlight-dim-others",
-            Self::MainDimUnreachable => "toggle-main-dim-unreachable",
-            Self::MainPushStatus => "toggle-main-push-status",
-            Self::MainDateHeat => "toggle-main-date-heat",
-            Self::MainSubjectRules => "toggle-main-subject-rules",
-            Self::MainUniquePrefix => "toggle-main-unique-prefix",
-            Self::MainDimMerges => "toggle-main-dim-merges",
-        }
-    }
-
-    /// Returns the static `OptionDescriptor` for this option ID via exhaustive match.
-    #[must_use]
-    pub const fn descriptor(self) -> &'static OptionDescriptor {
-        match self {
-            Self::LineNumber => &OPTIONS_REGISTRY[0],
-            Self::Date => &OPTIONS_REGISTRY[1],
-            Self::Author => &OPTIONS_REGISTRY[2],
-            Self::Committer => &OPTIONS_REGISTRY[3],
-            Self::LineGraphics => &OPTIONS_REGISTRY[4],
-            Self::CommitTitleGraph => &OPTIONS_REGISTRY[5],
-            Self::FileName => &OPTIONS_REGISTRY[6],
-            Self::FileSize => &OPTIONS_REGISTRY[7],
-            Self::IgnoreSpace => &OPTIONS_REGISTRY[8],
-            Self::WordDiff => &OPTIONS_REGISTRY[9],
-            Self::CommitOrder => &OPTIONS_REGISTRY[10],
-            Self::CommitTitleRefs => &OPTIONS_REGISTRY[11],
-            Self::ShowChanges => &OPTIONS_REGISTRY[12],
-            Self::ShowUntracked => &OPTIONS_REGISTRY[13],
-            Self::Id => &OPTIONS_REGISTRY[14],
-            Self::FileFilter => &OPTIONS_REGISTRY[15],
-            Self::RevFilter => &OPTIONS_REGISTRY[16],
-            Self::CommitTitleOverflow => &OPTIONS_REGISTRY[17],
-            Self::StatusShowUntrackedDirs => &OPTIONS_REGISTRY[18],
-            Self::VerticalSplit => &OPTIONS_REGISTRY[19],
-            Self::DiffPresentation => &OPTIONS_REGISTRY[20],
-            Self::DiffLayout => &OPTIONS_REGISTRY[21],
-            Self::DiffIndicator => &OPTIONS_REGISTRY[22],
-            Self::WordDiffPairing => &OPTIONS_REGISTRY[23],
-            Self::Mouse => &OPTIONS_REGISTRY[24],
-            Self::SyntaxHighlighting => &OPTIONS_REGISTRY[25],
-            Self::SyntaxTheme => &OPTIONS_REGISTRY[26],
-            Self::ReadOnly => &OPTIONS_REGISTRY[27],
-            Self::UiTheme => &OPTIONS_REGISTRY[28],
-            Self::WrapLines => &OPTIONS_REGISTRY[29],
-            Self::ColorMoved => &OPTIONS_REGISTRY[30],
-            Self::DiffStickyHeader => &OPTIONS_REGISTRY[31],
-            Self::DiffHints => &OPTIONS_REGISTRY[32],
-            Self::DiffCollapseGenerated => &OPTIONS_REGISTRY[33],
-            Self::MainAuthorColor => &OPTIONS_REGISTRY[34],
-            Self::MainSpotlight => &OPTIONS_REGISTRY[35],
-            Self::MainSpotlightDimOthers => &OPTIONS_REGISTRY[36],
-            Self::MainDimUnreachable => &OPTIONS_REGISTRY[37],
-            Self::MainPushStatus => &OPTIONS_REGISTRY[38],
-            Self::MainDateHeat => &OPTIONS_REGISTRY[39],
-            Self::MainSubjectRules => &OPTIONS_REGISTRY[40],
-            Self::MainUniquePrefix => &OPTIONS_REGISTRY[41],
-            Self::MainDimMerges => &OPTIONS_REGISTRY[42],
-        }
-    }
-}
-
 /// Function signature for setting an option by variable name and value string.
 pub type OptionSetterFn =
     fn(&mut ViewOptions, &str, &str) -> Result<(String, OptionEffect), String>;
@@ -229,10 +38,12 @@ pub struct OptionDescriptor {
     pub canonical_name: &'static str,
     /// Accepted alias names in `config.toml` and `:set` / `:toggle` commands.
     pub aliases: &'static [&'static str],
-    /// Single-character hotkey in the interactive options menu (`O`).
+    /// Single-character hotkey in the interactive options menu (`o`).
     pub menu_hotkey: Option<char>,
-    /// Human-readable label shown in the interactive options menu.
+    /// Short lowercase label shown in compact fallback menu lines.
     pub menu_label: Option<&'static str>,
+    /// Title-Case label displayed in the interactive Options & Config Panel.
+    pub human_title: &'static str,
     /// Logical category tab in the Options & Config Panel.
     pub category: OptionCategory,
     /// Target section in `config.toml` (`"general"` or `"view"`).
@@ -253,347 +64,863 @@ pub struct OptionDescriptor {
     pub set: OptionSetterFn,
 }
 
-/// Registry table mapping all toggleable/settable options to their names, aliases, side effects, and mutators.
-pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
-    OptionDescriptor {
-        id: OptionId::LineNumber,
-        canonical_name: "line-number",
+struct WidgetStyles {
+    on: crate::canvas::Style,
+    off: crate::canvas::Style,
+    active: crate::canvas::Style,
+    dim: crate::canvas::Style,
+    slot_width: usize,
+    limit: usize,
+}
+
+fn write_bool_pill(
+    canvas: &mut crate::canvas::Canvas<'_>,
+    x: usize,
+    y: usize,
+    value: bool,
+    styles: &WidgetStyles,
+) -> usize {
+    if value {
+        canvas.put_str_max(x, y, " ● ON  ", styles.limit, styles.on)
+    } else {
+        canvas.put_str_max(x, y, " ○ OFF ", styles.limit, styles.off)
+    }
+}
+
+fn write_choices_pill(
+    canvas: &mut crate::canvas::Canvas<'_>,
+    x: usize,
+    y: usize,
+    choices: &[&str],
+    active: &str,
+    styles: &WidgetStyles,
+) -> usize {
+    use crate::canvas::{Style, display_width_graphemes};
+
+    let mut plain_w = 2usize; // "◀ "
+    for (i, &c) in choices.iter().enumerate() {
+        if i > 0 {
+            plain_w += 3; // " · "
+        }
+        if c.eq_ignore_ascii_case(active) {
+            plain_w += 2 + display_width_graphemes(c);
+        } else {
+            plain_w += display_width_graphemes(c);
+        }
+    }
+    plain_w += 2; // " ▶"
+
+    let limit = styles.limit;
+    let mut col = 0usize;
+    let mut push = |c: &mut crate::canvas::Canvas<'_>, s: &str, st: Style| {
+        if col < limit {
+            col += c.put_str_max(x + col, y, s, limit - col, st);
+        }
+    };
+
+    if plain_w > styles.slot_width {
+        let idx = choices
+            .iter()
+            .position(|&c| c.eq_ignore_ascii_case(active))
+            .unwrap_or(0);
+        let idx_str = format!(" ({}/{}) ▶", idx + 1, choices.len());
+        push(canvas, "◀ ", styles.dim);
+        push(canvas, " ", styles.active);
+        push(canvas, active, styles.active);
+        push(canvas, " ", styles.active);
+        push(canvas, &idx_str, styles.dim);
+    } else {
+        push(canvas, "◀ ", styles.dim);
+        for (i, &choice) in choices.iter().enumerate() {
+            if i > 0 {
+                push(canvas, " · ", styles.dim);
+            }
+            if choice.eq_ignore_ascii_case(active) {
+                push(canvas, " ", styles.active);
+                push(canvas, choice, styles.active);
+                push(canvas, " ", styles.active);
+            } else {
+                push(canvas, choice, styles.dim);
+            }
+        }
+        push(canvas, " ▶", styles.dim);
+    }
+    col
+}
+
+fn parse_bool(value: &str) -> Option<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "yes" | "1" | "on" => Some(true),
+        "false" | "no" | "0" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_config_bool_str(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "no" | "false" | "off" | "0"
+    )
+}
+
+/// Declares all registered interactive options from a single source of truth.
+///
+/// Generates [`OptionId`], [`OptionId::action_name`], [`OptionId::descriptor`],
+/// [`OPTIONS_REGISTRY`], `ViewOptions` toggle/prev/set mutators, value formatting,
+/// options-panel widget rendering, and `apply_config` / `write_into_config` syncing.
+macro_rules! define_options {
+    (
+        $(
+            $(#[$doc:meta])+
+            $variant:ident {
+                field: $field:ident,
+                kind: $kind_tag:ident ( $($kind_args:tt)* ),
+                action: $action_name:literal,
+                canonical: $canonical:literal,
+                aliases: $aliases:expr,
+                hotkey: $hotkey:literal,
+                menu_label: $menu_label:literal,
+                human_title: $human_title:literal,
+                category: $category:expr,
+                toml: ($toml_section:literal, $toml_key:literal),
+                description: $description:literal,
+                effect: $effect:expr,
+                invalidates_screen: $invalidates_screen:expr,
+                toggle_fn: $toggle_fn:ident,
+                prev_fn: $prev_fn:ident,
+                set_fn: $set_fn:ident $(,)?
+            }
+        ),* $(,)?
+    ) => {
+        /// Strongly-typed identifier for toggleable options in [`ViewOptions`].
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(usize)]
+        pub enum OptionId {
+            $(
+                $(#[$doc])+
+                $variant,
+            )*
+        }
+
+        impl OptionId {
+            /// Returns the canonical action name for toggling this option.
+            #[must_use]
+            pub const fn action_name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $action_name,)*
+                }
+            }
+
+            /// Returns the static [`OptionDescriptor`] for this option ID.
+            #[must_use]
+            pub const fn descriptor(self) -> &'static OptionDescriptor {
+                &OPTIONS_REGISTRY[self as usize]
+            }
+        }
+
+        /// Registry table mapping all toggleable/settable options to their names, aliases, side effects, and mutators.
+        pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
+            $(
+                OptionDescriptor {
+                    id: OptionId::$variant,
+                    canonical_name: $canonical,
+                    aliases: $aliases,
+                    menu_hotkey: Some($hotkey),
+                    menu_label: Some($menu_label),
+                    human_title: $human_title,
+                    category: $category,
+                    toml_section: $toml_section,
+                    toml_key: $toml_key,
+                    description: $description,
+                    effect: $effect,
+                    invalidates_screen: $invalidates_screen,
+                    toggle: ViewOptions::$toggle_fn,
+                    prev: ViewOptions::$prev_fn,
+                    set: ViewOptions::$set_fn,
+                },
+            )*
+        ];
+
+        impl ViewOptions {
+            $(
+                define_options!(@methods
+                    $variant, $field, $canonical, $toggle_fn, $prev_fn, $set_fn,
+                    $kind_tag ( $($kind_args)* )
+                );
+            )*
+
+            /// Returns the canonical string value of `id` in `self`.
+            #[must_use]
+            pub fn option_value_string(&self, id: OptionId) -> String {
+                match id {
+                    $(
+                        OptionId::$variant => define_options!(@value_string self, $field, $kind_tag ( $($kind_args)* )),
+                    )*
+                }
+            }
+
+            fn render_option_id_widget(
+                &self,
+                canvas: &mut crate::canvas::Canvas<'_>,
+                x: usize,
+                y: usize,
+                id: OptionId,
+                styles: &WidgetStyles,
+            ) -> usize {
+                match id {
+                    $(
+                        OptionId::$variant => define_options!(@widget self, canvas, x, y, styles, $field, $kind_tag ( $($kind_args)* )),
+                    )*
+                }
+            }
+
+            pub(super) fn apply_declarative_config(&mut self, config: &tigrs_core::Config) {
+                $(
+                    define_options!(@apply_config self, config, $field, $kind_tag ( $($kind_args)* ));
+                )*
+            }
+
+            pub(super) fn write_declarative_config(&self, config: &mut tigrs_core::Config) {
+                $(
+                    define_options!(@write_config self, config, $field, $kind_tag ( $($kind_args)* ));
+                )*
+            }
+        }
+    };
+
+    // ---- Method generators per option kind ----------------------------------
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, bool($sec:ident . $ckey:ident)) => {
+        /// Toggles this boolean option on/off and returns the `:set` status message.
+        pub fn $toggle_fn(&mut self) -> String {
+            self.$field = !self.$field;
+            format!(
+                concat!(":set ", $canonical, " = {}"),
+                if self.$field { "yes" } else { "no" }
+            )
+        }
+
+        fn $set_fn(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
+            if let Some(b) = parse_bool(value) {
+                self.$field = b;
+                Ok((
+                    format!(
+                        concat!(":set ", $canonical, " = {}"),
+                        if b { "yes" } else { "no" }
+                    ),
+                    OptionId::$variant.descriptor().effect,
+                ))
+            } else {
+                Err(format!(
+                    concat!("Invalid value for '", $canonical, "': '{}' (expected yes/no/on/off)"),
+                    value
+                ))
+            }
+        }
+    };
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, bool_str($sec:ident . $ckey:ident, $on:literal, $off:literal)) => {
+        define_options!(@methods $variant, $field, $canonical, $toggle_fn, $prev_fn, $set_fn, bool($sec . $ckey));
+    };
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, bool_custom($sec:ident . $ckey:ident)) => {};
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
+        /// Cycles this option forward to its next variant and returns the `:set` status message.
+        pub fn $toggle_fn(&mut self) -> String {
+            self.$field = self.$field.next();
+            format!(concat!(":set ", $canonical, " = {}"), self.$field.as_str())
+        }
+
+        /// Cycles this option backward to its previous variant and returns the `:set` status message.
+        pub fn $prev_fn(&mut self) -> String {
+            self.$field = self.$field.prev();
+            format!(concat!(":set ", $canonical, " = {}"), self.$field.as_str())
+        }
+
+        fn $set_fn(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
+            match value.parse::<$ty>() {
+                Ok(parsed) => {
+                    self.$field = parsed;
+                    Ok((
+                        format!(concat!(":set ", $canonical, " = {}"), parsed.as_str()),
+                        OptionId::$variant.descriptor().effect,
+                    ))
+                }
+                Err(_) => Err(format!(
+                    concat!("Invalid value for '", $canonical, "': '{}' (expected {})"),
+                    value,
+                    <$ty>::EXPECTED.join("/")
+                )),
+            }
+        }
+    };
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
+        define_options!(@methods $variant, $field, $canonical, $toggle_fn, $prev_fn, $set_fn, config_enum($ty, $sec . $ckey));
+    };
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
+        /// Cycles this option forward to its next variant and returns the `:set` status message.
+        pub fn $toggle_fn(&mut self) -> String {
+            self.$field = self.$field.next();
+            format!(concat!(":set ", $canonical, " = {}"), self.$field.as_str())
+        }
+
+        /// Cycles this option backward to its previous variant and returns the `:set` status message.
+        pub fn $prev_fn(&mut self) -> String {
+            self.$field = self.$field.prev();
+            format!(concat!(":set ", $canonical, " = {}"), self.$field.as_str())
+        }
+
+        fn $set_fn(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
+            match value.parse::<$ty>() {
+                Ok(parsed) => {
+                    let changed = self.$field != parsed;
+                    self.$field = parsed;
+                    Ok((
+                        format!(concat!(":set ", $canonical, " = {}"), parsed.as_str()),
+                        if changed {
+                            OptionId::$variant.descriptor().effect
+                        } else {
+                            OptionEffect::None
+                        },
+                    ))
+                }
+                Err(_) => Err(format!(
+                    concat!("Invalid value for '", $canonical, "': '{}' (expected {})"),
+                    value,
+                    <$ty>::EXPECTED.join("/")
+                )),
+            }
+        }
+    };
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, config_enum_custom_set($ty:ty, $sec:ident . $ckey:ident)) => {
+        /// Cycles this option forward to its next variant and returns the `:set` status message.
+        pub fn $toggle_fn(&mut self) -> String {
+            self.$field = self.$field.next();
+            format!(concat!(":set ", $canonical, " = {}"), self.$field.as_str())
+        }
+
+        /// Cycles this option backward to its previous variant and returns the `:set` status message.
+        pub fn $prev_fn(&mut self) -> String {
+            self.$field = self.$field.prev();
+            format!(concat!(":set ", $canonical, " = {}"), self.$field.as_str())
+        }
+    };
+
+    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, custom($vfn:ident, $wfn:ident)) => {};
+
+    // ---- Value string formatters --------------------------------------------
+
+    (@value_string $self:ident, $field:ident, bool($sec:ident . $ckey:ident)) => {
+        if $self.$field { "yes" } else { "no" }.to_string()
+    };
+    (@value_string $self:ident, $field:ident, bool_str($sec:ident . $ckey:ident, $on:literal, $off:literal)) => {
+        if $self.$field { "yes" } else { "no" }.to_string()
+    };
+    (@value_string $self:ident, $field:ident, bool_custom($sec:ident . $ckey:ident)) => {
+        if $self.$field { "yes" } else { "no" }.to_string()
+    };
+    (@value_string $self:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field.as_str().to_string()
+    };
+    (@value_string $self:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
+        $self.$field.as_str().to_string()
+    };
+    (@value_string $self:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field.as_str().to_string()
+    };
+    (@value_string $self:ident, $field:ident, config_enum_custom_set($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field.as_str().to_string()
+    };
+    (@value_string $self:ident, $field:ident, custom($vfn:ident, $wfn:ident)) => {
+        $self.$vfn()
+    };
+
+    // ---- Option widget painters ---------------------------------------------
+
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, bool($sec:ident . $ckey:ident)) => {
+        write_bool_pill($canvas, $x, $y, $self.$field, $styles)
+    };
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, bool_str($sec:ident . $ckey:ident, $on:literal, $off:literal)) => {
+        write_bool_pill($canvas, $x, $y, $self.$field, $styles)
+    };
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, bool_custom($sec:ident . $ckey:ident)) => {
+        write_bool_pill($canvas, $x, $y, $self.$field, $styles)
+    };
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
+        write_choices_pill($canvas, $x, $y, <$ty>::EXPECTED, $self.$field.as_str(), $styles)
+    };
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
+        write_choices_pill($canvas, $x, $y, $choices, $self.$disp(), $styles)
+    };
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
+        write_choices_pill($canvas, $x, $y, <$ty>::EXPECTED, $self.$field.as_str(), $styles)
+    };
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum_custom_set($ty:ty, $sec:ident . $ckey:ident)) => {
+        write_choices_pill($canvas, $x, $y, <$ty>::EXPECTED, $self.$field.as_str(), $styles)
+    };
+    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, custom($vfn:ident, $wfn:ident)) => {
+        $self.$wfn($canvas, $x, $y, $styles)
+    };
+
+    // ---- Config synchronization ---------------------------------------------
+
+    (@apply_config $self:ident, $cfg:ident, $field:ident, bool($sec:ident . $ckey:ident)) => {
+        $self.$field = $cfg.$sec.$ckey;
+    };
+    (@apply_config $self:ident, $cfg:ident, $field:ident, bool_custom($sec:ident . $ckey:ident)) => {
+        $self.$field = $cfg.$sec.$ckey;
+    };
+    (@apply_config $self:ident, $cfg:ident, $field:ident, bool_str($sec:ident . $ckey:ident, $on:literal, $off:literal)) => {
+        $self.$field = parse_config_bool_str(&$cfg.$sec.$ckey);
+    };
+    (@apply_config $self:ident, $cfg:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field = $cfg.$sec.$ckey;
+    };
+    (@apply_config $self:ident, $cfg:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
+        $self.$field = $cfg.$sec.$ckey;
+    };
+    (@apply_config $self:ident, $cfg:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field = $cfg.$sec.$ckey;
+    };
+    (@apply_config $self:ident, $cfg:ident, $field:ident, config_enum_custom_set($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field = $cfg.$sec.$ckey;
+    };
+    (@apply_config $self:ident, $cfg:ident, $field:ident, custom($vfn:ident, $wfn:ident)) => {};
+
+    (@write_config $self:ident, $cfg:ident, $field:ident, bool($sec:ident . $ckey:ident)) => {
+        $cfg.$sec.$ckey = $self.$field;
+    };
+    (@write_config $self:ident, $cfg:ident, $field:ident, bool_custom($sec:ident . $ckey:ident)) => {
+        $cfg.$sec.$ckey = $self.$field;
+    };
+    (@write_config $self:ident, $cfg:ident, $field:ident, bool_str($sec:ident . $ckey:ident, $on:literal, $off:literal)) => {
+        $cfg.$sec.$ckey = if $self.$field { $on } else { $off }.to_string();
+    };
+    (@write_config $self:ident, $cfg:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
+        $cfg.$sec.$ckey = $self.$field;
+    };
+    (@write_config $self:ident, $cfg:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
+        $cfg.$sec.$ckey = $self.$field;
+    };
+    (@write_config $self:ident, $cfg:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
+        $cfg.$sec.$ckey = $self.$field;
+    };
+    (@write_config $self:ident, $cfg:ident, $field:ident, config_enum_custom_set($ty:ty, $sec:ident . $ckey:ident)) => {
+        $cfg.$sec.$ckey = $self.$field;
+    };
+    (@write_config $self:ident, $cfg:ident, $field:ident, custom($vfn:ident, $wfn:ident)) => {};
+}
+
+define_options! {
+    /// Display line numbers (`line-number`).
+    LineNumber {
+        field: line_number,
+        kind: bool(view.line_number),
+        action: "toggle-lineno",
+        canonical: "line-number",
         aliases: &["lineno", "line_number", "number", "nu"],
-        menu_hotkey: Some('.'),
-        menu_label: Some("line numbers"),
+        hotkey: '.',
+        menu_label: "line numbers",
+        human_title: "Line Numbers",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "line_number",
+        toml: ("view", "line_number"),
         description: "Show source line numbers in diff, blob, and main views",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_line_number,
-        prev: ViewOptions::toggle_line_number,
-        set: ViewOptions::set_line_number,
+        toggle_fn: toggle_line_number,
+        prev_fn: toggle_line_number,
+        set_fn: set_line_number,
     },
-    OptionDescriptor {
-        id: OptionId::Date,
-        canonical_name: "date",
+    /// Commit date display format (`date`).
+    Date {
+        field: date_format,
+        kind: config_enum(DateFormat, view.date),
+        action: "toggle-date",
+        canonical: "date",
         aliases: &[],
-        menu_hotkey: Some('D'),
-        menu_label: Some("dates"),
+        hotkey: 'D',
+        menu_label: "dates",
+        human_title: "Commit Date",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "date",
+        toml: ("view", "date"),
         description: "Commit timestamp format (relative, short, iso, or hidden)",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_date,
-        prev: ViewOptions::prev_date,
-        set: ViewOptions::set_date,
+        toggle_fn: toggle_date,
+        prev_fn: prev_date,
+        set_fn: set_date,
     },
-    OptionDescriptor {
-        id: OptionId::Author,
-        canonical_name: "author",
+    /// Commit author display format (`author`).
+    Author {
+        field: author_format,
+        kind: config_enum_short(AuthorFormat, view.author, &["full", "abbrev", "email", "no"], author_short_str),
+        action: "toggle-author",
+        canonical: "author",
         aliases: &[],
-        menu_hotkey: Some('A'),
-        menu_label: Some("author"),
+        hotkey: 'A',
+        menu_label: "author",
+        human_title: "Commit Author",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "author",
+        toml: ("view", "author"),
         description: "Commit author column style (full, abbreviated, email, hidden)",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_author,
-        prev: ViewOptions::prev_author,
-        set: ViewOptions::set_author,
+        toggle_fn: toggle_author,
+        prev_fn: prev_author,
+        set_fn: set_author,
     },
-    OptionDescriptor {
-        id: OptionId::Committer,
-        canonical_name: "committer",
+    /// Display committer instead of or alongside author (`committer`).
+    Committer {
+        field: committer,
+        kind: bool(view.committer),
+        action: "toggle-committer",
+        canonical: "committer",
         aliases: &[],
-        menu_hotkey: Some('T'),
-        menu_label: Some("committer"),
+        hotkey: 'T',
+        menu_label: "committer",
+        human_title: "Committer Column",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "committer",
+        toml: ("view", "committer"),
         description: "Display committer alongside or instead of author",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_committer,
-        prev: ViewOptions::toggle_committer,
-        set: ViewOptions::set_committer,
+        toggle_fn: toggle_committer,
+        prev_fn: toggle_committer,
+        set_fn: set_committer,
     },
-    OptionDescriptor {
-        id: OptionId::LineGraphics,
-        canonical_name: "line-graphics",
+    /// Box-drawing graphics style (`line-graphics`).
+    LineGraphics {
+        field: line_graphics,
+        kind: config_enum(LineGraphics, general.line_graphics),
+        action: "toggle-graphic",
+        canonical: "line-graphics",
         aliases: &["graphics", "graphic"],
-        menu_hotkey: Some('~'),
-        menu_label: Some("graphics"),
+        hotkey: '~',
+        menu_label: "graphics",
+        human_title: "Box & Graph Chars",
         category: OptionCategory::Appearance,
-        toml_section: "general",
-        toml_key: "line_graphics",
+        toml: ("general", "line_graphics"),
         description: "Box-drawing character style (utf-8 or ascii)",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_line_graphics,
-        prev: ViewOptions::prev_line_graphics,
-        set: ViewOptions::set_line_graphics,
+        toggle_fn: toggle_line_graphics,
+        prev_fn: prev_line_graphics,
+        set_fn: set_line_graphics,
     },
-    OptionDescriptor {
-        id: OptionId::CommitTitleGraph,
-        canonical_name: "commit-title-graph",
+    /// Commit DAG graph display mode (`commit-title-graph`).
+    CommitTitleGraph {
+        field: commit_title_graph,
+        kind: config_enum(GraphDisplay, view.commit_title_graph),
+        action: "toggle-rev-graph",
+        canonical: "commit-title-graph",
         aliases: &["rev-graph"],
-        menu_hotkey: Some('b'),
-        menu_label: Some("revision graph"),
+        hotkey: 'b',
+        menu_label: "revision graph",
+        human_title: "Revision Graph",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "commit_title_graph",
+        toml: ("view", "commit_title_graph"),
         description: "Commit DAG revision graph rendering mode (auto, v2, no)",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_commit_title_graph,
-        prev: ViewOptions::prev_commit_title_graph,
-        set: ViewOptions::set_commit_title_graph,
+        toggle_fn: toggle_commit_title_graph,
+        prev_fn: prev_commit_title_graph,
+        set_fn: set_commit_title_graph,
     },
-    OptionDescriptor {
-        id: OptionId::FileName,
-        canonical_name: "file-name",
+    /// Display file names in diff/tree/status (`file-name`).
+    FileName {
+        field: file_name,
+        kind: bool_str(view.file_name, "always", "no"),
+        action: "toggle-filename",
+        canonical: "file-name",
         aliases: &["filename"],
-        menu_hotkey: Some('#'),
-        menu_label: Some("file names"),
+        hotkey: '#',
+        menu_label: "file names",
+        human_title: "File Name Column",
         category: OptionCategory::Files,
-        toml_section: "view",
-        toml_key: "file_name",
+        toml: ("view", "file_name"),
         description: "Show file name column in diff, tree, and status views",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_file_name,
-        prev: ViewOptions::toggle_file_name,
-        set: ViewOptions::set_file_name,
+        toggle_fn: toggle_file_name,
+        prev_fn: toggle_file_name,
+        set_fn: set_file_name,
     },
-    OptionDescriptor {
-        id: OptionId::FileSize,
-        canonical_name: "file-size",
+    /// Display file sizes in tree view (`file-size`).
+    FileSize {
+        field: file_size,
+        kind: bool_str(view.file_size, "default", "no"),
+        action: "toggle-file-size",
+        canonical: "file-size",
         aliases: &[],
-        menu_hotkey: Some('*'),
-        menu_label: Some("file sizes"),
+        hotkey: '*',
+        menu_label: "file sizes",
+        human_title: "File Size Column",
         category: OptionCategory::Files,
-        toml_section: "view",
-        toml_key: "file_size",
+        toml: ("view", "file_size"),
         description: "Show file size column in tree view",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_file_size,
-        prev: ViewOptions::toggle_file_size,
-        set: ViewOptions::set_file_size,
+        toggle_fn: toggle_file_size,
+        prev_fn: toggle_file_size,
+        set_fn: set_file_size,
     },
-    OptionDescriptor {
-        id: OptionId::IgnoreSpace,
-        canonical_name: "ignore-space",
+    /// Ignore whitespace differences in diffs (`ignore-space`).
+    IgnoreSpace {
+        field: ignore_space,
+        kind: config_enum(IgnoreSpace, view.ignore_space),
+        action: "toggle-ignore-space",
+        canonical: "ignore-space",
         aliases: &[],
-        menu_hotkey: Some('W'),
-        menu_label: Some("space changes"),
+        hotkey: 'W',
+        menu_label: "space changes",
+        human_title: "Ignore Whitespace",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "ignore_space",
+        toml: ("view", "ignore_space"),
         description: "Ignore whitespace changes in diffs (no, all, some, at-eol)",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_ignore_space,
-        prev: ViewOptions::prev_ignore_space,
-        set: ViewOptions::set_ignore_space,
+        toggle_fn: toggle_ignore_space,
+        prev_fn: prev_ignore_space,
+        set_fn: set_ignore_space,
     },
-    OptionDescriptor {
-        id: OptionId::WordDiff,
-        canonical_name: "word-diff",
+    /// Word-level emphasis within modified diff lines (`word-diff`).
+    WordDiff {
+        field: word_diff,
+        kind: bool(view.word_diff),
+        action: "toggle-word-diff",
+        canonical: "word-diff",
         aliases: &["word_diff"],
-        menu_hotkey: Some('w'),
-        menu_label: Some("word diff"),
+        hotkey: 'w',
+        menu_label: "word diff",
+        human_title: "Inline Word Diff",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "word_diff",
+        toml: ("view", "word_diff"),
         description: "Highlight changed tokens within modified diff lines",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_word_diff,
-        prev: ViewOptions::toggle_word_diff,
-        set: ViewOptions::set_word_diff,
+        toggle_fn: toggle_word_diff,
+        prev_fn: toggle_word_diff,
+        set_fn: set_word_diff,
     },
-    OptionDescriptor {
-        id: OptionId::CommitOrder,
-        canonical_name: "commit-order",
+    /// Commit sorting order in log/main view (`commit-order`).
+    CommitOrder {
+        field: commit_order,
+        kind: config_enum_if_changed(CommitOrder, view.commit_order),
+        action: "toggle-commit-order",
+        canonical: "commit-order",
         aliases: &[],
-        menu_hotkey: Some('I'),
-        menu_label: Some("commit order"),
+        hotkey: 'I',
+        menu_label: "commit order",
+        human_title: "Commit Sort Order",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "commit_order",
+        toml: ("view", "commit_order"),
         description: "Commit sorting order in main log view",
         effect: OptionEffect::ReloadHistory,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_commit_order,
-        prev: ViewOptions::prev_commit_order,
-        set: ViewOptions::set_commit_order,
+        toggle_fn: toggle_commit_order,
+        prev_fn: prev_commit_order,
+        set_fn: set_commit_order,
     },
-    OptionDescriptor {
-        id: OptionId::CommitTitleRefs,
-        canonical_name: "commit-title-refs",
+    /// Display branch heads and tag ref labels (`commit-title-refs`).
+    CommitTitleRefs {
+        field: commit_title_refs,
+        kind: bool(view.commit_title_refs),
+        action: "toggle-refs",
+        canonical: "commit-title-refs",
         aliases: &["refs"],
-        menu_hotkey: Some('F'),
-        menu_label: Some("reference display"),
+        hotkey: 'F',
+        menu_label: "reference display",
+        human_title: "Branch & Tag Badges",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "commit_title_refs",
+        toml: ("view", "commit_title_refs"),
         description: "Show branch and tag ref badges on commit titles",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_commit_title_refs,
-        prev: ViewOptions::toggle_commit_title_refs,
-        set: ViewOptions::set_commit_title_refs,
+        toggle_fn: toggle_commit_title_refs,
+        prev_fn: toggle_commit_title_refs,
+        set_fn: set_commit_title_refs,
     },
-    OptionDescriptor {
-        id: OptionId::ShowChanges,
-        canonical_name: "show-changes",
+    /// Display local uncommitted changes in main view (`show-changes`).
+    ShowChanges {
+        field: show_changes,
+        kind: bool(view.show_changes),
+        action: "toggle-show-changes",
+        canonical: "show-changes",
         aliases: &["show_changes"],
-        menu_hotkey: Some('C'),
-        menu_label: Some("local change display"),
+        hotkey: 'C',
+        menu_label: "local change display",
+        human_title: "Uncommitted Changes",
         category: OptionCategory::Files,
-        toml_section: "view",
-        toml_key: "show_changes",
+        toml: ("view", "show_changes"),
         description: "Show staged/unstaged working tree changes in main view",
         effect: OptionEffect::RefreshChanges,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_show_changes,
-        prev: ViewOptions::toggle_show_changes,
-        set: ViewOptions::set_show_changes,
+        toggle_fn: toggle_show_changes,
+        prev_fn: toggle_show_changes,
+        set_fn: set_show_changes,
     },
-    OptionDescriptor {
-        id: OptionId::ShowUntracked,
-        canonical_name: "show-untracked",
+    /// Include untracked files among local changes in main view (`show-untracked`).
+    ShowUntracked {
+        field: show_untracked,
+        kind: bool(view.show_untracked),
+        action: "toggle-show-untracked",
+        canonical: "show-untracked",
         aliases: &["show_untracked"],
-        menu_hotkey: Some('u'),
-        menu_label: Some("untracked change display"),
+        hotkey: 'u',
+        menu_label: "untracked change display",
+        human_title: "Untracked Files",
         category: OptionCategory::Files,
-        toml_section: "view",
-        toml_key: "show_untracked",
+        toml: ("view", "show_untracked"),
         description: "Show untracked working tree files in main/status views",
         effect: OptionEffect::RefreshChanges,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_show_untracked,
-        prev: ViewOptions::toggle_show_untracked,
-        set: ViewOptions::set_show_untracked,
+        toggle_fn: toggle_show_untracked,
+        prev_fn: toggle_show_untracked,
+        set_fn: set_show_untracked,
     },
-    OptionDescriptor {
-        id: OptionId::Id,
-        canonical_name: "id",
+    /// Display commit SHA IDs in main view (`id`).
+    Id {
+        field: commit_id,
+        kind: bool(view.id),
+        action: "toggle-id",
+        canonical: "id",
         aliases: &[],
-        menu_hotkey: Some('X'),
-        menu_label: Some("commit ID display"),
+        hotkey: 'X',
+        menu_label: "commit ID display",
+        human_title: "Commit SHA Column",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "id",
+        toml: ("view", "id"),
         description: "Show abbreviated commit SHA column in main view",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_id,
-        prev: ViewOptions::toggle_id,
-        set: ViewOptions::set_id,
+        toggle_fn: toggle_id,
+        prev_fn: toggle_id,
+        set_fn: set_id,
     },
-    OptionDescriptor {
-        id: OptionId::FileFilter,
-        canonical_name: "file-filter",
+    /// Filter diff view to single file (`file-filter`).
+    FileFilter {
+        field: file_filter,
+        kind: bool(view.file_filter),
+        action: "toggle-file-filter",
+        canonical: "file-filter",
         aliases: &[],
-        menu_hotkey: Some('%'),
-        menu_label: Some("file filtering"),
+        hotkey: '%',
+        menu_label: "file filtering",
+        human_title: "Pathspec Filter",
         category: OptionCategory::Files,
-        toml_section: "view",
-        toml_key: "file_filter",
+        toml: ("view", "file_filter"),
         description: "Filter commits and diffs by active path filter",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_file_filter,
-        prev: ViewOptions::toggle_file_filter,
-        set: ViewOptions::set_file_filter,
+        toggle_fn: toggle_file_filter,
+        prev_fn: toggle_file_filter,
+        set_fn: set_file_filter,
     },
-    OptionDescriptor {
-        id: OptionId::RevFilter,
-        canonical_name: "rev-filter",
+    /// Filter revisions in main view (`rev-filter`).
+    RevFilter {
+        field: rev_filter,
+        kind: bool(view.rev_filter),
+        action: "toggle-rev-filter",
+        canonical: "rev-filter",
         aliases: &[],
-        menu_hotkey: Some('^'),
-        menu_label: Some("revision filtering"),
+        hotkey: '^',
+        menu_label: "revision filtering",
+        human_title: "Revision Filter",
         category: OptionCategory::Files,
-        toml_section: "view",
-        toml_key: "rev_filter",
+        toml: ("view", "rev_filter"),
         description: "Filter main view commits by active revision arguments",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_rev_filter,
-        prev: ViewOptions::toggle_rev_filter,
-        set: ViewOptions::set_rev_filter,
+        toggle_fn: toggle_rev_filter,
+        prev_fn: toggle_rev_filter,
+        set_fn: set_rev_filter,
     },
-    OptionDescriptor {
-        id: OptionId::CommitTitleOverflow,
-        canonical_name: "commit-title-overflow",
+    /// Highlight commit title overflow past column threshold (`commit-title-overflow`).
+    CommitTitleOverflow {
+        field: commit_title_overflow,
+        kind: custom(value_commit_title_overflow, widget_commit_title_overflow),
+        action: "toggle-title-overflow",
+        canonical: "commit-title-overflow",
         aliases: &["title-overflow"],
-        menu_hotkey: Some('$'),
-        menu_label: Some("commit title overflow display"),
+        hotkey: '$',
+        menu_label: "commit title overflow display",
+        human_title: "Title Overflow (>50c)",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "commit_title_overflow",
+        toml: ("view", "commit_title_overflow"),
         description: "Highlight commit subjects exceeding 50 columns",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_commit_title_overflow,
-        prev: ViewOptions::toggle_commit_title_overflow,
-        set: ViewOptions::set_commit_title_overflow,
+        toggle_fn: toggle_commit_title_overflow,
+        prev_fn: toggle_commit_title_overflow,
+        set_fn: set_commit_title_overflow,
     },
-    OptionDescriptor {
-        id: OptionId::StatusShowUntrackedDirs,
-        canonical_name: "status-show-untracked-dirs",
+    /// Show untracked directories as single entries in status view (`status-show-untracked-dirs`).
+    StatusShowUntrackedDirs {
+        field: status_show_untracked_dirs,
+        kind: bool(view.status_show_untracked_dirs),
+        action: "toggle-untracked-dirs",
+        canonical: "status-show-untracked-dirs",
         aliases: &["untracked-dirs"],
-        menu_hotkey: Some('d'),
-        menu_label: Some("untracked directory info"),
+        hotkey: 'd',
+        menu_label: "untracked directory info",
+        human_title: "Untracked Dirs",
         category: OptionCategory::Files,
-        toml_section: "view",
-        toml_key: "status_show_untracked_dirs",
+        toml: ("view", "status_show_untracked_dirs"),
         description: "Show untracked directories as collapsed entries in status view",
         effect: OptionEffect::RefreshChanges,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_status_show_untracked_dirs,
-        prev: ViewOptions::toggle_status_show_untracked_dirs,
-        set: ViewOptions::set_status_show_untracked_dirs,
+        toggle_fn: toggle_status_show_untracked_dirs,
+        prev_fn: toggle_status_show_untracked_dirs,
+        set_fn: set_status_show_untracked_dirs,
     },
-    OptionDescriptor {
-        id: OptionId::VerticalSplit,
-        canonical_name: "vertical-split",
+    /// Split view orientation (`vertical-split`: `auto`, `horizontal`, `vertical`).
+    VerticalSplit {
+        field: vertical_split,
+        kind: config_enum(VerticalSplitMode, general.vertical_split),
+        action: "toggle-vertical-split",
+        canonical: "vertical-split",
         aliases: &[],
-        menu_hotkey: Some('|'),
-        menu_label: Some("view split"),
+        hotkey: '|',
+        menu_label: "view split",
+        human_title: "Split Orientation",
         category: OptionCategory::Appearance,
-        toml_section: "general",
-        toml_key: "vertical_split",
-        description: "Use side-by-side vertical split for dual panes",
+        toml: ("general", "vertical_split"),
+        description: "Dual-pane split orientation (auto, horizontal, or vertical)",
         effect: OptionEffect::None,
         invalidates_screen: true,
-        toggle: ViewOptions::toggle_vertical_split,
-        prev: ViewOptions::toggle_vertical_split,
-        set: ViewOptions::set_vertical_split,
+        toggle_fn: toggle_vertical_split,
+        prev_fn: prev_vertical_split,
+        set_fn: set_vertical_split,
     },
-    OptionDescriptor {
-        id: OptionId::DiffPresentation,
-        canonical_name: "diff-presentation",
+    /// Diff presentation style: banner, fancy, or classic (`diff-presentation`).
+    DiffPresentation {
+        field: diff_presentation,
+        kind: config_enum(DiffPresentation, view.diff_presentation),
+        action: "toggle-diff-presentation",
+        canonical: "diff-presentation",
         aliases: &["presentation"],
-        menu_hotkey: Some('y'),
-        menu_label: Some("presentation style"),
+        hotkey: 'y',
+        menu_label: "presentation style",
+        human_title: "Diff Header Style",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "diff_presentation",
+        toml: ("view", "diff_presentation"),
         description: "Diff header and hunk decoration style (banner, fancy, or classic)",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_diff_presentation,
-        prev: ViewOptions::prev_diff_presentation,
-        set: ViewOptions::set_diff_presentation,
+        toggle_fn: toggle_diff_presentation,
+        prev_fn: prev_diff_presentation,
+        set_fn: set_diff_presentation,
     },
-    OptionDescriptor {
-        id: OptionId::DiffLayout,
-        canonical_name: "diff-layout",
+    /// Diff layout mode: unified or side-by-side (`diff-layout`).
+    DiffLayout {
+        field: diff_layout,
+        kind: config_enum_custom_set(DiffLayout, view.diff_layout),
+        action: "toggle-diff-layout",
+        canonical: "diff-layout",
         aliases: &[
             "layout",
             "diff-mode",
@@ -602,355 +929,418 @@ pub const OPTIONS_REGISTRY: &[OptionDescriptor] = &[
             "single",
             "unified",
         ],
-        menu_hotkey: Some('s'),
-        menu_label: Some("diff layout"),
+        hotkey: 's',
+        menu_label: "diff layout",
+        human_title: "Diff Layout",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "diff_layout",
+        toml: ("view", "diff_layout"),
         description: "Compare old and new files in unified or side-by-side panes",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_diff_layout,
-        prev: ViewOptions::prev_diff_layout,
-        set: ViewOptions::set_diff_layout,
+        toggle_fn: toggle_diff_layout,
+        prev_fn: prev_diff_layout,
+        set_fn: set_diff_layout,
     },
-    OptionDescriptor {
-        id: OptionId::DiffIndicator,
-        canonical_name: "diff-indicator",
+    /// Diff indicator (+/-) column presentation mode (`diff-indicator`).
+    DiffIndicator {
+        field: diff_indicator,
+        kind: config_enum(DiffIndicator, view.diff_indicator),
+        action: "toggle-diff-indicator",
+        canonical: "diff-indicator",
         aliases: &["indicator"],
-        menu_hotkey: Some('+'),
-        menu_label: Some("diff +/- indicators"),
+        hotkey: '+',
+        menu_label: "diff +/- indicators",
+        human_title: "Diff +/- Signs",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "diff_indicator",
+        toml: ("view", "diff_indicator"),
         description: "Leading +/- indicator column in diff view (auto, yes, no)",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_diff_indicator,
-        prev: ViewOptions::prev_diff_indicator,
-        set: ViewOptions::set_diff_indicator,
+        toggle_fn: toggle_diff_indicator,
+        prev_fn: prev_diff_indicator,
+        set_fn: set_diff_indicator,
     },
-    OptionDescriptor {
-        id: OptionId::WordDiffPairing,
-        canonical_name: "word-diff-pairing",
+    /// Word diff line pairing algorithm (`word-diff-pairing`).
+    WordDiffPairing {
+        field: word_diff_pairing,
+        kind: config_enum(WordDiffPairing, view.word_diff_pairing),
+        action: "toggle-word-diff-pairing",
+        canonical: "word-diff-pairing",
         aliases: &["pairing"],
-        menu_hotkey: Some('='),
-        menu_label: Some("word diff pairing"),
+        hotkey: '=',
+        menu_label: "word diff pairing",
+        human_title: "Word Diff Pairing",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "word_diff_pairing",
+        toml: ("view", "word_diff_pairing"),
         description: "Word diff line pairing algorithm (similarity or positional)",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_word_diff_pairing,
-        prev: ViewOptions::prev_word_diff_pairing,
-        set: ViewOptions::set_word_diff_pairing,
+        toggle_fn: toggle_word_diff_pairing,
+        prev_fn: prev_word_diff_pairing,
+        set_fn: set_word_diff_pairing,
     },
-    OptionDescriptor {
-        id: OptionId::Mouse,
-        canonical_name: "mouse",
+    /// Mouse tracking support (`mouse`).
+    Mouse {
+        field: mouse,
+        kind: bool(general.mouse),
+        action: "toggle-mouse",
+        canonical: "mouse",
         aliases: &[],
-        menu_hotkey: Some('m'),
-        menu_label: Some("mouse support"),
+        hotkey: 'm',
+        menu_label: "mouse support",
+        human_title: "Mouse Support",
         category: OptionCategory::Appearance,
-        toml_section: "general",
-        toml_key: "mouse",
+        toml: ("general", "mouse"),
         description: "Enable mouse wheel scrolling and row click selection",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_mouse,
-        prev: ViewOptions::toggle_mouse,
-        set: ViewOptions::set_mouse,
+        toggle_fn: toggle_mouse,
+        prev_fn: toggle_mouse,
+        set_fn: set_mouse,
     },
-    OptionDescriptor {
-        id: OptionId::SyntaxHighlighting,
-        canonical_name: "syntax-highlighting",
+    /// Code syntax highlighting in diff, blob, and blame views (`syntax-highlighting`).
+    SyntaxHighlighting {
+        field: syntax_highlighting,
+        kind: bool(view.syntax_highlighting),
+        action: "toggle-syntax-highlighting",
+        canonical: "syntax-highlighting",
         aliases: &["syntax-highlight", "syntax"],
-        menu_hotkey: Some('S'),
-        menu_label: Some("syntax highlighting"),
+        hotkey: 'S',
+        menu_label: "syntax highlighting",
+        human_title: "Syntax Highlighting",
         category: OptionCategory::Appearance,
-        toml_section: "view",
-        toml_key: "syntax_highlighting",
+        toml: ("view", "syntax_highlighting"),
         description: "Enable Tree-sitter / syntect syntax highlighting in code views",
         effect: OptionEffect::RefreshSyntax,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_syntax_highlighting,
-        prev: ViewOptions::toggle_syntax_highlighting,
-        set: ViewOptions::set_syntax_highlighting,
+        toggle_fn: toggle_syntax_highlighting,
+        prev_fn: toggle_syntax_highlighting,
+        set_fn: set_syntax_highlighting,
     },
-    OptionDescriptor {
-        id: OptionId::SyntaxTheme,
-        canonical_name: "syntax-theme",
+    /// Active syntax highlighting color theme (`syntax-theme`).
+    SyntaxTheme {
+        field: syntax_theme,
+        kind: custom(value_syntax_theme, widget_syntax_theme),
+        action: "cycle-syntax-theme",
+        canonical: "syntax-theme",
         aliases: &["theme"],
-        menu_hotkey: Some('H'),
-        menu_label: Some("syntax theme"),
+        hotkey: 'H',
+        menu_label: "syntax theme",
+        human_title: "Code Syntax Theme",
         category: OptionCategory::Appearance,
-        toml_section: "view",
-        toml_key: "syntax_theme",
+        toml: ("view", "syntax_theme"),
         description: "Color theme for syntax highlighting (Dracula, Nord, etc.)",
         effect: OptionEffect::RefreshSyntax,
         invalidates_screen: false,
-        toggle: ViewOptions::cycle_syntax_theme,
-        prev: ViewOptions::prev_syntax_theme,
-        set: ViewOptions::set_syntax_theme,
+        toggle_fn: cycle_syntax_theme,
+        prev_fn: prev_syntax_theme,
+        set_fn: set_syntax_theme,
     },
-    OptionDescriptor {
-        id: OptionId::ReadOnly,
-        canonical_name: "read-only",
+    /// Read-only repository protection mode (`read-only`).
+    ReadOnly {
+        field: read_only,
+        kind: bool_custom(general.read_only),
+        action: "toggle-read-only",
+        canonical: "read-only",
         aliases: &["readonly", "read_only", "ro"],
-        menu_hotkey: Some('!'),
-        menu_label: Some("read-only mode"),
+        hotkey: '!',
+        menu_label: "read-only mode",
+        human_title: "Read-Only Lock",
         category: OptionCategory::Appearance,
-        toml_section: "general",
-        toml_key: "read_only",
+        toml: ("general", "read_only"),
         description: "Prevent repository state mutations (staging, commits, stash)",
         effect: OptionEffect::None,
         invalidates_screen: true,
-        toggle: ViewOptions::toggle_read_only,
-        prev: ViewOptions::toggle_read_only,
-        set: ViewOptions::set_read_only,
+        toggle_fn: toggle_read_only,
+        prev_fn: toggle_read_only,
+        set_fn: set_read_only,
     },
-    OptionDescriptor {
-        id: OptionId::UiTheme,
-        canonical_name: "ui-theme",
+    /// Active UI color theme across all views and chrome (`ui-theme`).
+    UiTheme {
+        field: ui_theme,
+        kind: custom(value_ui_theme, widget_ui_theme),
+        action: "cycle-ui-theme",
+        canonical: "ui-theme",
         aliases: &["color-theme", "ui_theme", "color_theme", "uitheme"],
-        menu_hotkey: Some('t'),
-        menu_label: Some("UI color theme"),
+        hotkey: 't',
+        menu_label: "UI color theme",
+        human_title: "UI Color Theme",
         category: OptionCategory::Appearance,
-        toml_section: "view",
-        toml_key: "ui_theme",
+        toml: ("view", "ui_theme"),
         description: "Full UI color theme (Adaptive, Dark, Light, High-Contrast)",
         effect: OptionEffect::RefreshSyntax,
         invalidates_screen: true,
-        toggle: ViewOptions::cycle_ui_theme,
-        prev: ViewOptions::prev_ui_theme,
-        set: ViewOptions::set_ui_theme,
+        toggle_fn: cycle_ui_theme,
+        prev_fn: prev_ui_theme,
+        set_fn: set_ui_theme,
     },
-    OptionDescriptor {
-        id: OptionId::WrapLines,
-        canonical_name: "wrap-lines",
+    /// Soft line wrapping for long code lines (`wrap-lines`).
+    WrapLines {
+        field: wrap_lines,
+        kind: bool(view.wrap_lines),
+        action: "toggle-wrap-lines",
+        canonical: "wrap-lines",
         aliases: &["wrap_lines", "wrap", "line-wrap"],
-        menu_hotkey: Some('L'),
-        menu_label: Some("wrap long lines"),
+        hotkey: 'L',
+        menu_label: "wrap long lines",
+        human_title: "Soft Wrap Lines",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "wrap_lines",
+        toml: ("view", "wrap_lines"),
         description: "Soft-wrap long code lines in diff view instead of horizontal clipping",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_wrap_lines,
-        prev: ViewOptions::toggle_wrap_lines,
-        set: ViewOptions::set_wrap_lines,
+        toggle_fn: toggle_wrap_lines,
+        prev_fn: toggle_wrap_lines,
+        set_fn: set_wrap_lines,
     },
-    OptionDescriptor {
-        id: OptionId::ColorMoved,
-        canonical_name: "color-moved",
+    /// Highlight moved/relocated code blocks in diffs (`color-moved`).
+    ColorMoved {
+        field: color_moved,
+        kind: bool(view.color_moved),
+        action: "toggle-color-moved",
+        canonical: "color-moved",
         aliases: &["color_moved", "moved-blocks"],
-        menu_hotkey: Some('V'),
-        menu_label: Some("color moved blocks"),
+        hotkey: 'V',
+        menu_label: "color moved blocks",
+        human_title: "Moved Code Detection",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "color_moved",
+        toml: ("view", "color_moved"),
         description: "Highlight relocated code blocks with distinct moved-from / moved-to tints",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_color_moved,
-        prev: ViewOptions::toggle_color_moved,
-        set: ViewOptions::set_color_moved,
+        toggle_fn: toggle_color_moved,
+        prev_fn: toggle_color_moved,
+        set_fn: set_color_moved,
     },
-    OptionDescriptor {
-        id: OptionId::DiffStickyHeader,
-        canonical_name: "diff-sticky-header",
+    /// Pin adaptive sticky file and function header in diff view (`diff-sticky-header`).
+    DiffStickyHeader {
+        field: diff_sticky_header,
+        kind: bool(view.diff_sticky_header),
+        action: "toggle-diff-sticky-header",
+        canonical: "diff-sticky-header",
         aliases: &["diff_sticky_header", "sticky-header", "sticky_header"],
-        menu_hotkey: Some('K'),
-        menu_label: Some("sticky file header"),
+        hotkey: 'K',
+        menu_label: "sticky file header",
+        human_title: "Sticky File Header",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "diff_sticky_header",
+        toml: ("view", "diff_sticky_header"),
         description: "Pin an adaptive sticky file and function header when scrolling",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_diff_sticky_header,
-        prev: ViewOptions::toggle_diff_sticky_header,
-        set: ViewOptions::set_diff_sticky_header,
+        toggle_fn: toggle_diff_sticky_header,
+        prev_fn: toggle_diff_sticky_header,
+        set_fn: set_diff_sticky_header,
     },
-    OptionDescriptor {
-        id: OptionId::DiffHints,
-        canonical_name: "diff-hints",
+    /// Contextual action hint chips in diff file banners (`diff-hints`).
+    DiffHints {
+        field: diff_hints,
+        kind: config_enum(DiffHintsMode, view.diff_hints),
+        action: "toggle-diff-hints",
+        canonical: "diff-hints",
         aliases: &["diff_hints", "banner-hints"],
-        menu_hotkey: Some('B'),
-        menu_label: Some("diff banner hints"),
+        hotkey: 'B',
+        menu_label: "diff banner hints",
+        human_title: "Banner Key Hints",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "diff_hints",
+        toml: ("view", "diff_hints"),
         description: "Contextual keyboard action hint chips in diff file banners (auto, always, never)",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_diff_hints,
-        prev: ViewOptions::prev_diff_hints,
-        set: ViewOptions::set_diff_hints,
+        toggle_fn: toggle_diff_hints,
+        prev_fn: prev_diff_hints,
+        set_fn: set_diff_hints,
     },
-    OptionDescriptor {
-        id: OptionId::DiffCollapseGenerated,
-        canonical_name: "diff-collapse-generated",
+    /// Automatically collapse files marked `linguist-generated` in `.gitattributes` (`diff-collapse-generated`).
+    DiffCollapseGenerated {
+        field: diff_collapse_generated,
+        kind: bool(view.diff_collapse_generated),
+        action: "toggle-diff-collapse-generated",
+        canonical: "diff-collapse-generated",
         aliases: &["diff_collapse_generated", "collapse-generated"],
-        menu_hotkey: Some('E'),
-        menu_label: Some("collapse generated files"),
+        hotkey: 'E',
+        menu_label: "collapse generated files",
+        human_title: "Collapse Generated Files",
         category: OptionCategory::Diff,
-        toml_section: "view",
-        toml_key: "diff_collapse_generated",
+        toml: ("view", "diff_collapse_generated"),
         description: "Automatically collapse files marked linguist-generated in .gitattributes",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_diff_collapse_generated,
-        prev: ViewOptions::toggle_diff_collapse_generated,
-        set: ViewOptions::set_diff_collapse_generated,
+        toggle_fn: toggle_diff_collapse_generated,
+        prev_fn: toggle_diff_collapse_generated,
+        set_fn: set_diff_collapse_generated,
     },
-    OptionDescriptor {
-        id: OptionId::MainAuthorColor,
-        canonical_name: "main-author-color",
+    /// Author column coloring mode in main view (`main-author-color`).
+    MainAuthorColor {
+        field: main_author_color,
+        kind: config_enum(MainAuthorColor, view.main_author_color),
+        action: "toggle-main-author-color",
+        canonical: "main-author-color",
         aliases: &["main_author_color", "author-color", "author_color"],
-        menu_hotkey: Some('a'),
-        menu_label: Some("author color"),
+        hotkey: 'a',
+        menu_label: "author color",
+        human_title: "Author Coloring",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_author_color",
+        toml: ("view", "main_author_color"),
         description: "Author column color mode in main view (hash, me, off)",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_author_color,
-        prev: ViewOptions::prev_main_author_color,
-        set: ViewOptions::set_main_author_color,
+        toggle_fn: toggle_main_author_color,
+        prev_fn: prev_main_author_color,
+        set_fn: set_main_author_color,
     },
-    OptionDescriptor {
-        id: OptionId::MainSpotlight,
-        canonical_name: "main-spotlight",
+    /// Interactive same-author / ancestry spotlight in main view (`main-spotlight`).
+    MainSpotlight {
+        field: main_spotlight,
+        kind: config_enum(MainSpotlight, view.main_spotlight),
+        action: "toggle-main-spotlight",
+        canonical: "main-spotlight",
         aliases: &["main_spotlight", "spotlight"],
-        menu_hotkey: Some('&'),
-        menu_label: Some("author/ancestry spotlight"),
+        hotkey: '&',
+        menu_label: "author/ancestry spotlight",
+        human_title: "Commit Spotlight",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_spotlight",
+        toml: ("view", "main_spotlight"),
         description: "Interactive spotlight in main view (off, author, ancestry)",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_spotlight,
-        prev: ViewOptions::prev_main_spotlight,
-        set: ViewOptions::set_main_spotlight,
+        toggle_fn: toggle_main_spotlight,
+        prev_fn: prev_main_spotlight,
+        set_fn: set_main_spotlight,
     },
-    OptionDescriptor {
-        id: OptionId::MainSpotlightDimOthers,
-        canonical_name: "main-spotlight-dim-others",
+    /// Dim non-matching rows when a spotlight is active (`main-spotlight-dim-others`).
+    MainSpotlightDimOthers {
+        field: main_spotlight_dim_others,
+        kind: bool(view.main_spotlight_dim_others),
+        action: "toggle-main-spotlight-dim-others",
+        canonical: "main-spotlight-dim-others",
         aliases: &["main_spotlight_dim_others", "spotlight-dim-others"],
-        menu_hotkey: Some('_'),
-        menu_label: Some("spotlight dim others"),
+        hotkey: '_',
+        menu_label: "spotlight dim others",
+        human_title: "Spotlight Dim Others",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_spotlight_dim_others",
+        toml: ("view", "main_spotlight_dim_others"),
         description: "Dim non-matching rows when author/ancestry spotlight is active",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_spotlight_dim_others,
-        prev: ViewOptions::toggle_main_spotlight_dim_others,
-        set: ViewOptions::set_main_spotlight_dim_others,
+        toggle_fn: toggle_main_spotlight_dim_others,
+        prev_fn: toggle_main_spotlight_dim_others,
+        set_fn: set_main_spotlight_dim_others,
     },
-    OptionDescriptor {
-        id: OptionId::MainDimUnreachable,
-        canonical_name: "main-dim-unreachable",
+    /// Dim commits not reachable from `HEAD` (`main-dim-unreachable`).
+    MainDimUnreachable {
+        field: main_dim_unreachable,
+        kind: bool(view.main_dim_unreachable),
+        action: "toggle-main-dim-unreachable",
+        canonical: "main-dim-unreachable",
         aliases: &["main_dim_unreachable", "dim-unreachable"],
-        menu_hotkey: Some('?'),
-        menu_label: Some("dim unreachable"),
+        hotkey: '?',
+        menu_label: "dim unreachable",
+        human_title: "Dim Unreachable Commits",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_dim_unreachable",
+        toml: ("view", "main_dim_unreachable"),
         description: "Dim commits not reachable from HEAD when browsing --all",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_dim_unreachable,
-        prev: ViewOptions::toggle_main_dim_unreachable,
-        set: ViewOptions::set_main_dim_unreachable,
+        toggle_fn: toggle_main_dim_unreachable,
+        prev_fn: toggle_main_dim_unreachable,
+        set_fn: set_main_dim_unreachable,
     },
-    OptionDescriptor {
-        id: OptionId::MainPushStatus,
-        canonical_name: "main-push-status",
+    /// Color commit SHAs by push/upstream status (`main-push-status`).
+    MainPushStatus {
+        field: main_push_status,
+        kind: bool(view.main_push_status),
+        action: "toggle-main-push-status",
+        canonical: "main-push-status",
         aliases: &["main_push_status", "push-status"],
-        menu_hotkey: Some('U'),
-        menu_label: Some("push status indicator"),
+        hotkey: 'U',
+        menu_label: "push status indicator",
+        human_title: "Push Status Indicator",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_push_status",
+        toml: ("view", "main_push_status"),
         description: "Highlight ahead/unpushed (↑) and unmerged commit SHAs in main view",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_push_status,
-        prev: ViewOptions::toggle_main_push_status,
-        set: ViewOptions::set_main_push_status,
+        toggle_fn: toggle_main_push_status,
+        prev_fn: toggle_main_push_status,
+        set_fn: set_main_push_status,
     },
-    OptionDescriptor {
-        id: OptionId::MainDateHeat,
-        canonical_name: "main-date-heat",
+    /// Apply 6-bucket age heatmap gradient to Date column (`main-date-heat`).
+    MainDateHeat {
+        field: main_date_heat,
+        kind: bool(view.main_date_heat),
+        action: "toggle-main-date-heat",
+        canonical: "main-date-heat",
         aliases: &["main_date_heat", "date-heat"],
-        menu_hotkey: Some('@'),
-        menu_label: Some("date heatmap"),
+        hotkey: '@',
+        menu_label: "date heatmap",
+        human_title: "Date Age Heatmap",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_date_heat",
+        toml: ("view", "main_date_heat"),
         description: "Apply 6-bucket age heatmap gradient to Date column in main view",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_date_heat,
-        prev: ViewOptions::toggle_main_date_heat,
-        set: ViewOptions::set_main_date_heat,
+        toggle_fn: toggle_main_date_heat,
+        prev_fn: toggle_main_date_heat,
+        set_fn: set_main_date_heat,
     },
-    OptionDescriptor {
-        id: OptionId::MainSubjectRules,
-        canonical_name: "main-subject-rules",
+    /// Apply semantic subject highlighting rules (`main-subject-rules`).
+    MainSubjectRules {
+        field: main_subject_rules,
+        kind: bool(view.main_subject_rules),
+        action: "toggle-main-subject-rules",
+        canonical: "main-subject-rules",
         aliases: &["main_subject_rules", "subject-rules"],
-        menu_hotkey: Some(';'),
-        menu_label: Some("subject rules"),
+        hotkey: ';',
+        menu_label: "subject rules",
+        human_title: "Commit Subject Rules",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_subject_rules",
+        toml: ("view", "main_subject_rules"),
         description: "Highlight fixup!, Revert, WIP, conventional prefixes, and #123 in subjects",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_subject_rules,
-        prev: ViewOptions::toggle_main_subject_rules,
-        set: ViewOptions::set_main_subject_rules,
+        toggle_fn: toggle_main_subject_rules,
+        prev_fn: toggle_main_subject_rules,
+        set_fn: set_main_subject_rules,
     },
-    OptionDescriptor {
-        id: OptionId::MainUniquePrefix,
-        canonical_name: "main-unique-prefix",
+    /// Highlight shortest unique SHA prefix (`main-unique-prefix`).
+    MainUniquePrefix {
+        field: main_unique_prefix,
+        kind: bool(view.main_unique_prefix),
+        action: "toggle-main-unique-prefix",
+        canonical: "main-unique-prefix",
         aliases: &["main_unique_prefix", "unique-prefix"],
-        menu_hotkey: Some('x'),
-        menu_label: Some("unique SHA prefix"),
+        hotkey: 'x',
+        menu_label: "unique SHA prefix",
+        human_title: "Unique SHA Prefix",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_unique_prefix",
+        toml: ("view", "main_unique_prefix"),
         description: "Bold shortest unique SHA prefix when id column is shown",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_unique_prefix,
-        prev: ViewOptions::toggle_main_unique_prefix,
-        set: ViewOptions::set_main_unique_prefix,
+        toggle_fn: toggle_main_unique_prefix,
+        prev_fn: toggle_main_unique_prefix,
+        set_fn: set_main_unique_prefix,
     },
-    OptionDescriptor {
-        id: OptionId::MainDimMerges,
-        canonical_name: "main-dim-merges",
+    /// Dim merge commit subject boilerplate (`main-dim-merges`).
+    MainDimMerges {
+        field: main_dim_merges,
+        kind: bool(view.main_dim_merges),
+        action: "toggle-main-dim-merges",
+        canonical: "main-dim-merges",
         aliases: &["main_dim_merges", "dim-merges"],
-        menu_hotkey: Some('z'),
-        menu_label: Some("dim merge subjects"),
+        hotkey: 'z',
+        menu_label: "dim merge subjects",
+        human_title: "Dim Merge Subjects",
         category: OptionCategory::History,
-        toml_section: "view",
-        toml_key: "main_dim_merges",
+        toml: ("view", "main_dim_merges"),
         description: "Dim Merge branch / Merge pull request boilerplate in commit subjects",
         effect: OptionEffect::None,
         invalidates_screen: false,
-        toggle: ViewOptions::toggle_main_dim_merges,
-        prev: ViewOptions::toggle_main_dim_merges,
-        set: ViewOptions::set_main_dim_merges,
+        toggle_fn: toggle_main_dim_merges,
+        prev_fn: toggle_main_dim_merges,
+        set_fn: set_main_dim_merges,
     },
-];
+}
 
 /// Looks up an [`OptionDescriptor`] in [`OPTIONS_REGISTRY`] by canonical name or alias (case-insensitive).
 #[must_use]
@@ -959,14 +1349,6 @@ pub fn find_descriptor(name: &str) -> Option<&'static OptionDescriptor> {
         d.canonical_name.eq_ignore_ascii_case(name)
             || d.aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
     })
-}
-
-fn parse_bool(value: &str) -> Option<bool> {
-    match value.to_lowercase().as_str() {
-        "true" | "yes" | "1" | "on" => Some(true),
-        "false" | "no" | "0" | "off" => Some(false),
-        _ => None,
-    }
 }
 
 impl ViewOptions {
@@ -1038,93 +1420,6 @@ impl ViewOptions {
         }
     }
 
-    /// Returns the canonical string value of `id` in `self`.
-    #[must_use]
-    pub fn option_value_string(&self, id: OptionId) -> String {
-        match id {
-            OptionId::LineNumber => if self.line_number { "yes" } else { "no" }.to_string(),
-            OptionId::Date => self.date_format.as_str().to_string(),
-            OptionId::Author => self.author_format.as_str().to_string(),
-            OptionId::Committer => if self.committer { "yes" } else { "no" }.to_string(),
-            OptionId::LineGraphics => self.line_graphics.as_str().to_string(),
-            OptionId::CommitTitleGraph => self.commit_title_graph.as_str().to_string(),
-            OptionId::FileName => if self.file_name { "yes" } else { "no" }.to_string(),
-            OptionId::FileSize => if self.file_size { "yes" } else { "no" }.to_string(),
-            OptionId::IgnoreSpace => self.ignore_space.as_str().to_string(),
-            OptionId::WordDiff => if self.word_diff { "yes" } else { "no" }.to_string(),
-            OptionId::CommitOrder => self.commit_order.as_str().to_string(),
-            OptionId::CommitTitleRefs => {
-                if self.commit_title_refs { "yes" } else { "no" }.to_string()
-            }
-            OptionId::ShowChanges => if self.show_changes { "yes" } else { "no" }.to_string(),
-            OptionId::ShowUntracked => if self.show_untracked { "yes" } else { "no" }.to_string(),
-            OptionId::Id => if self.commit_id { "yes" } else { "no" }.to_string(),
-            OptionId::FileFilter => if self.file_filter { "yes" } else { "no" }.to_string(),
-            OptionId::RevFilter => if self.rev_filter { "yes" } else { "no" }.to_string(),
-            OptionId::CommitTitleOverflow => self
-                .commit_title_overflow
-                .map_or_else(|| "no".to_string(), |v| v.to_string()),
-            OptionId::StatusShowUntrackedDirs => if self.status_show_untracked_dirs {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-            OptionId::VerticalSplit => if self.vertical_split { "yes" } else { "no" }.to_string(),
-            OptionId::DiffPresentation => self.diff_presentation.as_str().to_string(),
-            OptionId::DiffLayout => self.diff_layout.as_str().to_string(),
-            OptionId::DiffIndicator => self.diff_indicator.as_str().to_string(),
-            OptionId::WordDiffPairing => self.word_diff_pairing.as_str().to_string(),
-            OptionId::Mouse => if self.mouse { "yes" } else { "no" }.to_string(),
-            OptionId::SyntaxHighlighting => if self.syntax_highlighting {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-            OptionId::SyntaxTheme => self.syntax_theme.clone(),
-            OptionId::ReadOnly => if self.read_only { "yes" } else { "no" }.to_string(),
-            OptionId::UiTheme => self.ui_theme.as_str().to_string(),
-            OptionId::WrapLines => if self.wrap_lines { "yes" } else { "no" }.to_string(),
-            OptionId::ColorMoved => if self.color_moved { "yes" } else { "no" }.to_string(),
-            OptionId::DiffStickyHeader => {
-                if self.diff_sticky_header { "yes" } else { "no" }.to_string()
-            }
-            OptionId::DiffHints => self.diff_hints.as_str().to_string(),
-            OptionId::DiffCollapseGenerated => if self.diff_collapse_generated {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-            OptionId::MainAuthorColor => self.main_author_color.as_str().to_string(),
-            OptionId::MainSpotlight => self.main_spotlight.as_str().to_string(),
-            OptionId::MainSpotlightDimOthers => if self.main_spotlight_dim_others {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-            OptionId::MainDimUnreachable => if self.main_dim_unreachable {
-                "yes"
-            } else {
-                "no"
-            }
-            .to_string(),
-            OptionId::MainPushStatus => {
-                if self.main_push_status { "yes" } else { "no" }.to_string()
-            }
-            OptionId::MainDateHeat => if self.main_date_heat { "yes" } else { "no" }.to_string(),
-            OptionId::MainSubjectRules => {
-                if self.main_subject_rules { "yes" } else { "no" }.to_string()
-            }
-            OptionId::MainUniquePrefix => {
-                if self.main_unique_prefix { "yes" } else { "no" }.to_string()
-            }
-            OptionId::MainDimMerges => if self.main_dim_merges { "yes" } else { "no" }.to_string(),
-        }
-    }
-
     fn author_short_str(&self) -> &'static str {
         match self.author_format {
             AuthorFormat::Abbreviated => "abbrev",
@@ -1132,12 +1427,96 @@ impl ViewOptions {
         }
     }
 
+    fn value_commit_title_overflow(&self) -> String {
+        self.commit_title_overflow
+            .map_or_else(|| "no".to_string(), |v| v.to_string())
+    }
+
+    fn value_syntax_theme(&self) -> String {
+        self.syntax_theme.clone()
+    }
+
+    fn value_ui_theme(&self) -> String {
+        self.ui_theme.as_str().to_string()
+    }
+
+    fn widget_commit_title_overflow(
+        &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        x: usize,
+        y: usize,
+        styles: &WidgetStyles,
+    ) -> usize {
+        match self.commit_title_overflow {
+            Some(limit_col) => {
+                let p = format!(" ● {limit_col} col ");
+                canvas.put_str_max(x, y, &p, styles.limit, styles.on)
+            }
+            None => canvas.put_str_max(x, y, " ○ OFF ", styles.limit, styles.off),
+        }
+    }
+
+    fn widget_syntax_theme(
+        &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        x: usize,
+        y: usize,
+        styles: &WidgetStyles,
+    ) -> usize {
+        let themes = crate::highlight::available_theme_names();
+        let pos = themes
+            .iter()
+            .position(|&t| t.eq_ignore_ascii_case(&self.syntax_theme))
+            .map_or(1, |i| i + 1);
+        let suffix = format!(" ({}/{}) ▶", pos, themes.len());
+        let max_name = styles
+            .slot_width
+            .saturating_sub(7 + suffix.len().saturating_sub(2))
+            .max(6);
+        let short_name = tigrs_core::ansi::truncate_display_width(&self.syntax_theme, max_name);
+        let pill = format!(" {short_name} ");
+        let mut col = 0usize;
+        col += canvas.put_str_max(x + col, y, "◀ ", styles.limit - col, styles.dim);
+        if col < styles.limit {
+            col += canvas.put_str_max(x + col, y, &pill, styles.limit - col, styles.active);
+        }
+        if col < styles.limit {
+            col += canvas.put_str_max(x + col, y, &suffix, styles.limit - col, styles.dim);
+        }
+        col
+    }
+
+    fn widget_ui_theme(
+        &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        x: usize,
+        y: usize,
+        styles: &WidgetStyles,
+    ) -> usize {
+        let suffix = format!(
+            " {} {}/{} ▶",
+            self.ui_theme.family_label(),
+            self.ui_theme.position(),
+            UiThemeId::ALL.len()
+        );
+        let pill = format!(" {} ", self.ui_theme.as_str());
+        let mut col = 0usize;
+        col += canvas.put_str_max(x + col, y, "◀ ", styles.limit - col, styles.dim);
+        if col < styles.limit {
+            col += canvas.put_str_max(x + col, y, &pill, styles.limit - col, styles.active);
+        }
+        if col < styles.limit {
+            col += canvas.put_str_max(x + col, y, &suffix, styles.limit - col, styles.dim);
+        }
+        col
+    }
+
     /// Paints the interactive option value widget pill (` ● ON  `, ` ○ OFF `, or
     /// `◀  active  · other ▶`) directly onto `canvas` starting at `(x, y)` within
     /// `slot_width` columns, padded with `base_style`.
     ///
     /// Returns the number of columns written (`slot_width.min(remaining_width)`).
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub fn render_option_widget_to_canvas(
         &self,
         canvas: &mut crate::canvas::Canvas<'_>,
@@ -1148,7 +1527,7 @@ impl ViewOptions {
         palette: &crate::ui_theme::UiPalette,
         slot_width: usize,
     ) -> usize {
-        use crate::canvas::{CellAttrs, Color, Style, display_width_graphemes};
+        use crate::canvas::{CellAttrs, Color, Style};
 
         let on_style = if self.no_color {
             Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
@@ -1181,66 +1560,14 @@ impl ViewOptions {
         if limit == 0 {
             return 0;
         }
-
-        let write_bool = |canvas: &mut crate::canvas::Canvas<'_>, v: bool| -> usize {
-            if v {
-                canvas.put_str_max(x, y, " ● ON  ", limit, on_style)
-            } else {
-                canvas.put_str_max(x, y, " ○ OFF ", limit, off_style)
-            }
+        let styles = WidgetStyles {
+            on: on_style,
+            off: off_style,
+            active: active_style,
+            dim: dim_style,
+            slot_width,
+            limit,
         };
-
-        let write_choices =
-            |canvas: &mut crate::canvas::Canvas<'_>, choices: &[&str], active: &str| -> usize {
-                let mut plain_w = 2usize; // "◀ "
-                for (i, &c) in choices.iter().enumerate() {
-                    if i > 0 {
-                        plain_w += 3; // " · "
-                    }
-                    if c.eq_ignore_ascii_case(active) {
-                        plain_w += 2 + display_width_graphemes(c);
-                    } else {
-                        plain_w += display_width_graphemes(c);
-                    }
-                }
-                plain_w += 2; // " ▶"
-
-                let mut col = 0usize;
-                let mut push = |c: &mut crate::canvas::Canvas<'_>, s: &str, st: Style| {
-                    if col < limit {
-                        col += c.put_str_max(x + col, y, s, limit - col, st);
-                    }
-                };
-
-                if plain_w > slot_width {
-                    let idx = choices
-                        .iter()
-                        .position(|&c| c.eq_ignore_ascii_case(active))
-                        .unwrap_or(0);
-                    let idx_str = format!(" ({}/{}) ▶", idx + 1, choices.len());
-                    push(canvas, "◀ ", dim_style);
-                    push(canvas, " ", active_style);
-                    push(canvas, active, active_style);
-                    push(canvas, " ", active_style);
-                    push(canvas, &idx_str, dim_style);
-                } else {
-                    push(canvas, "◀ ", dim_style);
-                    for (i, &choice) in choices.iter().enumerate() {
-                        if i > 0 {
-                            push(canvas, " · ", dim_style);
-                        }
-                        if choice.eq_ignore_ascii_case(active) {
-                            push(canvas, " ", active_style);
-                            push(canvas, choice, active_style);
-                            push(canvas, " ", active_style);
-                        } else {
-                            push(canvas, choice, dim_style);
-                        }
-                    }
-                    push(canvas, " ▶", dim_style);
-                }
-                col
-            };
 
         let written = match action {
             MenuAction::DiffContext(_) => {
@@ -1260,148 +1587,9 @@ impl ViewOptions {
                 }
                 col
             }
-            MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => match id {
-                OptionId::LineNumber => write_bool(canvas, self.line_number),
-                OptionId::Committer => write_bool(canvas, self.committer),
-                OptionId::FileName => write_bool(canvas, self.file_name),
-                OptionId::FileSize => write_bool(canvas, self.file_size),
-                OptionId::WordDiff => write_bool(canvas, self.word_diff),
-                OptionId::CommitTitleRefs => write_bool(canvas, self.commit_title_refs),
-                OptionId::ShowChanges => write_bool(canvas, self.show_changes),
-                OptionId::ShowUntracked => write_bool(canvas, self.show_untracked),
-                OptionId::Id => write_bool(canvas, self.commit_id),
-                OptionId::FileFilter => write_bool(canvas, self.file_filter),
-                OptionId::RevFilter => write_bool(canvas, self.rev_filter),
-                OptionId::StatusShowUntrackedDirs => {
-                    write_bool(canvas, self.status_show_untracked_dirs)
-                }
-                OptionId::VerticalSplit => write_bool(canvas, self.vertical_split),
-                OptionId::Mouse => write_bool(canvas, self.mouse),
-                OptionId::SyntaxHighlighting => write_bool(canvas, self.syntax_highlighting),
-                OptionId::ReadOnly => write_bool(canvas, self.read_only),
-                OptionId::WrapLines => write_bool(canvas, self.wrap_lines),
-                OptionId::ColorMoved => write_bool(canvas, self.color_moved),
-                OptionId::DiffStickyHeader => write_bool(canvas, self.diff_sticky_header),
-                OptionId::DiffCollapseGenerated => write_bool(canvas, self.diff_collapse_generated),
-                OptionId::MainSpotlightDimOthers => {
-                    write_bool(canvas, self.main_spotlight_dim_others)
-                }
-                OptionId::MainDimUnreachable => write_bool(canvas, self.main_dim_unreachable),
-                OptionId::MainPushStatus => write_bool(canvas, self.main_push_status),
-                OptionId::MainDateHeat => write_bool(canvas, self.main_date_heat),
-                OptionId::MainSubjectRules => write_bool(canvas, self.main_subject_rules),
-                OptionId::MainUniquePrefix => write_bool(canvas, self.main_unique_prefix),
-                OptionId::MainDimMerges => write_bool(canvas, self.main_dim_merges),
-                OptionId::MainAuthorColor => write_choices(
-                    canvas,
-                    &["hash", "me", "off"],
-                    self.main_author_color.as_str(),
-                ),
-                OptionId::MainSpotlight => write_choices(
-                    canvas,
-                    &["off", "author", "ancestry"],
-                    self.main_spotlight.as_str(),
-                ),
-                OptionId::CommitTitleOverflow => match self.commit_title_overflow {
-                    Some(limit_col) => {
-                        let p = format!(" ● {limit_col} col ");
-                        canvas.put_str_max(x, y, &p, limit, on_style)
-                    }
-                    None => canvas.put_str_max(x, y, " ○ OFF ", limit, off_style),
-                },
-                OptionId::Date => write_choices(
-                    canvas,
-                    &["relative", "short", "iso", "no"],
-                    self.date_format.as_str(),
-                ),
-                OptionId::Author => write_choices(
-                    canvas,
-                    &["full", "abbrev", "email", "no"],
-                    self.author_short_str(),
-                ),
-                OptionId::LineGraphics => {
-                    write_choices(canvas, &["utf-8", "ascii"], self.line_graphics.as_str())
-                }
-                OptionId::CommitTitleGraph => write_choices(
-                    canvas,
-                    &["auto", "v2", "no"],
-                    self.commit_title_graph.as_str(),
-                ),
-                OptionId::IgnoreSpace => write_choices(
-                    canvas,
-                    &["no", "all", "some", "at-eol"],
-                    self.ignore_space.as_str(),
-                ),
-                OptionId::CommitOrder => write_choices(
-                    canvas,
-                    &["default", "topo", "date", "author-date", "reverse"],
-                    self.commit_order.as_str(),
-                ),
-                OptionId::DiffPresentation => write_choices(
-                    canvas,
-                    &["banner", "fancy", "classic"],
-                    self.diff_presentation.as_str(),
-                ),
-                OptionId::DiffHints => write_choices(
-                    canvas,
-                    &["auto", "always", "never"],
-                    self.diff_hints.as_str(),
-                ),
-                OptionId::DiffLayout => write_choices(
-                    canvas,
-                    &["unified", "side-by-side"],
-                    self.diff_layout.as_str(),
-                ),
-                OptionId::DiffIndicator => {
-                    write_choices(canvas, &["auto", "yes", "no"], self.diff_indicator.as_str())
-                }
-                OptionId::WordDiffPairing => write_choices(
-                    canvas,
-                    &["similarity", "positional"],
-                    self.word_diff_pairing.as_str(),
-                ),
-                OptionId::SyntaxTheme => {
-                    let themes = crate::highlight::available_theme_names();
-                    let pos = themes
-                        .iter()
-                        .position(|&t| t.eq_ignore_ascii_case(&self.syntax_theme))
-                        .map_or(1, |i| i + 1);
-                    let suffix = format!(" ({}/{}) ▶", pos, themes.len());
-                    let max_name = slot_width
-                        .saturating_sub(7 + suffix.len().saturating_sub(2))
-                        .max(6);
-                    let short_name =
-                        tigrs_core::ansi::truncate_display_width(&self.syntax_theme, max_name);
-                    let pill = format!(" {short_name} ");
-                    let mut col = 0usize;
-                    col += canvas.put_str_max(x + col, y, "◀ ", limit - col, dim_style);
-                    if col < limit {
-                        col += canvas.put_str_max(x + col, y, &pill, limit - col, active_style);
-                    }
-                    if col < limit {
-                        col += canvas.put_str_max(x + col, y, &suffix, limit - col, dim_style);
-                    }
-                    col
-                }
-                OptionId::UiTheme => {
-                    let suffix = format!(
-                        " {} {}/{} ▶",
-                        self.ui_theme.family_label(),
-                        self.ui_theme.position(),
-                        UiThemeId::ALL.len()
-                    );
-                    let pill = format!(" {} ", self.ui_theme.as_str());
-                    let mut col = 0usize;
-                    col += canvas.put_str_max(x + col, y, "◀ ", limit - col, dim_style);
-                    if col < limit {
-                        col += canvas.put_str_max(x + col, y, &pill, limit - col, active_style);
-                    }
-                    if col < limit {
-                        col += canvas.put_str_max(x + col, y, &suffix, limit - col, dim_style);
-                    }
-                    col
-                }
-            },
+            MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => {
+                self.render_option_id_widget(canvas, x, y, id, &styles)
+            }
             MenuAction::ResetAll => 0,
         };
 
@@ -1456,6 +1644,23 @@ impl ViewOptions {
                     OptionEffect::RefreshDiff,
                 ))
             }
+            "ignore-case" | "ignore_case" => {
+                self.ignore_case = self.ignore_case.next();
+                Ok((
+                    format!(":set ignore-case = {}", self.ignore_case.as_str()),
+                    OptionEffect::None,
+                ))
+            }
+            "wrap-search" | "wrap_search" => {
+                self.wrap_search = !self.wrap_search;
+                Ok((
+                    format!(
+                        ":set wrap-search = {}",
+                        if self.wrap_search { "yes" } else { "no" }
+                    ),
+                    OptionEffect::None,
+                ))
+            }
             _ => Err(format!("Unknown option: '{name}'")),
         }
     }
@@ -1478,8 +1683,8 @@ impl ViewOptions {
         if let Some(desc) = find_descriptor(variable) {
             return (desc.set)(self, variable, value);
         }
-        let key_lower = variable.to_lowercase();
-        let val_text = value.to_lowercase();
+        let key_lower = variable.to_ascii_lowercase();
+        let val_text = value.trim().to_ascii_lowercase();
         match key_lower.as_str() {
             "update-mode" | "update_mode" | "rw" => {
                 if let Some(b) = parse_bool(value) {
@@ -1492,32 +1697,92 @@ impl ViewOptions {
                     ))
                 }
             }
-            "memory-profile" | "memory_profile" => match val_text.trim() {
-                "lean" | "low" => {
-                    self.memory_profile = MemoryProfile::Lean;
+            "memory-profile" | "memory_profile" => match value.parse::<MemoryProfile>() {
+                Ok(profile) => {
+                    self.memory_profile = profile;
                     Ok((
-                        ":set memory-profile = lean".to_string(),
+                        format!(":set memory-profile = {}", profile.as_str()),
                         OptionEffect::RefreshDiff,
                     ))
                 }
-                "balanced" | "medium" | "normal" => {
-                    self.memory_profile = MemoryProfile::Balanced;
-                    Ok((
-                        ":set memory-profile = balanced".to_string(),
-                        OptionEffect::RefreshDiff,
-                    ))
-                }
-                "greedy" | "high" | "fast" | "default" => {
-                    self.memory_profile = MemoryProfile::Greedy;
-                    Ok((
-                        ":set memory-profile = greedy".to_string(),
-                        OptionEffect::RefreshDiff,
-                    ))
-                }
-                _ => Err(format!(
+                Err(_) => Err(format!(
                     "Invalid value for 'memory-profile': '{value}' (expected lean, balanced, or greedy)"
                 )),
             },
+            "ignore-case" | "ignore_case" => match value.parse::<IgnoreCaseMode>() {
+                Ok(mode) => {
+                    self.ignore_case = mode;
+                    Ok((
+                        format!(":set ignore-case = {}", mode.as_str()),
+                        OptionEffect::None,
+                    ))
+                }
+                Err(_) => Err(format!(
+                    "Invalid value for 'ignore-case': '{value}' (expected {})",
+                    IgnoreCaseMode::EXPECTED.join("/")
+                )),
+            },
+            "wrap-search" | "wrap_search" => {
+                if let Some(b) = parse_bool(value) {
+                    self.wrap_search = b;
+                    Ok((
+                        format!(":set wrap-search = {}", if b { "yes" } else { "no" }),
+                        OptionEffect::None,
+                    ))
+                } else {
+                    Err(format!(
+                        "Invalid value for 'wrap-search': '{value}' (expected yes/no/on/off)"
+                    ))
+                }
+            }
+            "split-view-height" | "split_view_height" => match value.parse::<SplitSize>() {
+                Ok(size) => {
+                    self.split_view_height = size;
+                    Ok((
+                        format!(":set split-view-height = {size}"),
+                        OptionEffect::None,
+                    ))
+                }
+                Err(_) => Err(format!(
+                    "Invalid value for 'split-view-height': '{value}' (expected percentage e.g. 67% or positive integer)"
+                )),
+            },
+            "split-view-width" | "split_view_width" => match value.parse::<SplitSize>() {
+                Ok(size) => {
+                    self.split_view_width = size;
+                    Ok((
+                        format!(":set split-view-width = {size}"),
+                        OptionEffect::None,
+                    ))
+                }
+                Err(_) => Err(format!(
+                    "Invalid value for 'split-view-width': '{value}' (expected percentage e.g. 50% or positive integer)"
+                )),
+            },
+            "horizontal-scroll" | "horizontal_scroll" => {
+                match value.parse::<HorizontalScrollStep>() {
+                    Ok(step) => {
+                        self.horizontal_scroll = step;
+                        Ok((
+                            format!(":set horizontal-scroll = {step}"),
+                            OptionEffect::None,
+                        ))
+                    }
+                    Err(_) => Err(format!(
+                        "Invalid value for 'horizontal-scroll': '{value}' (expected percentage e.g. 50% or positive integer)"
+                    )),
+                }
+            }
+            "history-size" | "history_size" => {
+                if let Ok(n) = value.trim().parse::<usize>() {
+                    self.history_size = n;
+                    Ok((format!(":set history-size = {n}"), OptionEffect::None))
+                } else {
+                    Err(format!(
+                        "Invalid value for 'history-size': '{value}' (expected non-negative integer)"
+                    ))
+                }
+            }
             "side-by-side-min-width" | "side-to-side-min-width" => {
                 if let Ok(min_w) = value.trim().parse::<u16>() {
                     self.side_by_side_min_width = min_w;
@@ -1572,341 +1837,7 @@ impl ViewOptions {
         }
     }
 
-    fn set_line_number(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.line_number = b;
-            Ok((
-                format!(":set line-number = {}", if b { "yes" } else { "no" }),
-                OptionId::LineNumber.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'line-number': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_date(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "relative" | "default" => {
-                self.date_format = DateFormat::Relative;
-                Ok((
-                    ":set date = relative".to_string(),
-                    OptionId::Date.descriptor().effect,
-                ))
-            }
-            "local" | "iso" => {
-                self.date_format = DateFormat::Iso;
-                Ok((
-                    format!(":set date = {}", self.date_format.as_str()),
-                    OptionId::Date.descriptor().effect,
-                ))
-            }
-            "short" => {
-                self.date_format = DateFormat::Short;
-                Ok((
-                    ":set date = short".to_string(),
-                    OptionId::Date.descriptor().effect,
-                ))
-            }
-            "no" | "false" | "off" | "0" => {
-                self.date_format = DateFormat::Off;
-                Ok((
-                    ":set date = no".to_string(),
-                    OptionId::Date.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'date': '{value}' (expected relative/local/iso/short/no)"
-            )),
-        }
-    }
-
-    fn set_author(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "full" | "default" => {
-                self.author_format = AuthorFormat::Full;
-                Ok((
-                    ":set author = full".to_string(),
-                    OptionId::Author.descriptor().effect,
-                ))
-            }
-            "abbreviated" | "abbr" => {
-                self.author_format = AuthorFormat::Abbreviated;
-                Ok((
-                    ":set author = abbreviated".to_string(),
-                    OptionId::Author.descriptor().effect,
-                ))
-            }
-            "email" | "email-user" => {
-                self.author_format = AuthorFormat::Email;
-                Ok((
-                    ":set author = email".to_string(),
-                    OptionId::Author.descriptor().effect,
-                ))
-            }
-            "no" | "false" | "off" | "0" => {
-                self.author_format = AuthorFormat::Off;
-                Ok((
-                    ":set author = no".to_string(),
-                    OptionId::Author.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'author': '{value}' (expected full/abbreviated/email/email-user/no)"
-            )),
-        }
-    }
-
-    fn set_committer(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.committer = b;
-            Ok((
-                format!(":set committer = {}", if b { "yes" } else { "no" }),
-                OptionId::Committer.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'committer': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_line_graphics(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "ascii" => {
-                self.line_graphics = LineGraphics::Ascii;
-                Ok((
-                    ":set line-graphics = ascii".to_string(),
-                    OptionId::LineGraphics.descriptor().effect,
-                ))
-            }
-            "utf-8" | "utf8" | "default" => {
-                self.line_graphics = LineGraphics::Utf8;
-                Ok((
-                    ":set line-graphics = default".to_string(),
-                    OptionId::LineGraphics.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'line-graphics': '{value}' (expected ascii or default/utf-8)"
-            )),
-        }
-    }
-
-    fn set_commit_title_graph(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.parse::<GraphDisplay>() {
-            Ok(mode) => {
-                self.commit_title_graph = mode;
-                Ok((
-                    format!(":set commit-title-graph = {}", mode.as_str()),
-                    OptionId::CommitTitleGraph.descriptor().effect,
-                ))
-            }
-            Err(_) => Err(format!(
-                "Invalid value for 'commit-title-graph': '{value}' (expected auto/v2/no)"
-            )),
-        }
-    }
-
-    fn set_file_name(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.file_name = b;
-            Ok((
-                format!(":set file-name = {}", if b { "yes" } else { "no" }),
-                OptionId::FileName.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'file-name': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_file_size(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.file_size = b;
-            Ok((
-                format!(":set file-size = {}", if b { "yes" } else { "no" }),
-                OptionId::FileSize.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'file-size': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_ignore_space(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Ok(mode) = value.parse::<IgnoreSpace>() {
-            self.ignore_space = mode;
-            Ok((
-                format!(":set ignore-space = {}", mode.as_str()),
-                OptionId::IgnoreSpace.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'ignore-space': '{value}' (expected yes/no/all/some/at-eol)"
-            ))
-        }
-    }
-
-    fn set_word_diff(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.word_diff = b;
-            Ok((
-                format!(":set word-diff = {}", if b { "yes" } else { "no" }),
-                OptionId::WordDiff.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'word-diff': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_commit_order(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Ok(order) = value.parse::<CommitOrder>() {
-            let changed = self.commit_order != order;
-            self.commit_order = order;
-            Ok((
-                format!(":set commit-order = {}", order.as_str()),
-                if changed {
-                    OptionId::CommitOrder.descriptor().effect
-                } else {
-                    OptionEffect::None
-                },
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'commit-order': '{value}' (expected topo/date/author-date/reverse/default)"
-            ))
-        }
-    }
-
-    fn set_commit_title_refs(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.commit_title_refs = b;
-            Ok((
-                format!(":set commit-title-refs = {}", if b { "yes" } else { "no" }),
-                OptionId::CommitTitleRefs.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'commit-title-refs': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_show_changes(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.show_changes = b;
-            Ok((
-                format!(":set show-changes = {}", if b { "yes" } else { "no" }),
-                OptionId::ShowChanges.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'show-changes': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_show_untracked(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.show_untracked = b;
-            Ok((
-                format!(":set show-untracked = {}", if b { "yes" } else { "no" }),
-                OptionId::ShowUntracked.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'show-untracked': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_id(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.commit_id = b;
-            Ok((
-                format!(":set id = {}", if b { "yes" } else { "no" }),
-                OptionId::Id.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'id': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_file_filter(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.file_filter = b;
-            Ok((
-                format!(":set file-filter = {}", if b { "yes" } else { "no" }),
-                OptionId::FileFilter.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'file-filter': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_rev_filter(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.rev_filter = b;
-            Ok((
-                format!(":set rev-filter = {}", if b { "yes" } else { "no" }),
-                OptionId::RevFilter.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'rev-filter': '{value}' (expected yes/no)"
-            ))
-        }
-    }
+    // ---- Custom option setters (for the 5 options with specialized semantics) ---
 
     fn set_commit_title_overflow(
         &mut self,
@@ -1942,90 +1873,13 @@ impl ViewOptions {
         }
     }
 
-    fn set_status_show_untracked_dirs(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.status_show_untracked_dirs = b;
-            Ok((
-                format!(
-                    ":set status-show-untracked-dirs = {}",
-                    if b { "yes" } else { "no" }
-                ),
-                OptionId::StatusShowUntrackedDirs.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'status-show-untracked-dirs': '{value}' (expected yes/no)"
-            ))
-        }
-    }
-
-    fn set_vertical_split(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        let is_vertical = match value.to_lowercase().as_str() {
-            "vertical" | "yes" | "true" | "1" | "on" => Some(true),
-            "horizontal" | "no" | "false" | "0" | "off" => Some(false),
-            _ => None,
-        };
-        if let Some(b) = is_vertical {
-            self.vertical_split = b;
-            Ok((
-                format!(":set vertical-split = {}", if b { "yes" } else { "no" }),
-                OptionId::VerticalSplit.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'vertical-split': '{value}' (expected vertical/horizontal or yes/no)"
-            ))
-        }
-    }
-
-    fn set_diff_presentation(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "banner" | "default" | "compact" | "gerrit" => {
-                self.diff_presentation = DiffPresentation::Banner;
-                Ok((
-                    ":set diff-presentation = banner".to_string(),
-                    OptionId::DiffPresentation.descriptor().effect,
-                ))
-            }
-            "fancy" => {
-                self.diff_presentation = DiffPresentation::Fancy;
-                Ok((
-                    ":set diff-presentation = fancy".to_string(),
-                    OptionId::DiffPresentation.descriptor().effect,
-                ))
-            }
-            "classic" | "git" | "raw" => {
-                self.diff_presentation = DiffPresentation::Classic;
-                Ok((
-                    ":set diff-presentation = classic".to_string(),
-                    OptionId::DiffPresentation.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'diff-presentation': '{value}' (expected banner, fancy, or classic)"
-            )),
-        }
-    }
-
     fn set_diff_layout(
         &mut self,
         var: &str,
         value: &str,
     ) -> Result<(String, OptionEffect), String> {
-        let key_lower = var.to_lowercase();
-        let val_text = value.to_lowercase();
+        let key_lower = var.to_ascii_lowercase();
+        let val_text = value.trim().to_ascii_lowercase();
         match key_lower.as_str() {
             "side-by-side" | "side-to-side" => {
                 let b = parse_bool(value).unwrap_or(true);
@@ -2051,8 +1905,8 @@ impl ViewOptions {
                     OptionId::DiffLayout.descriptor().effect,
                 ))
             }
-            _ => match val_text.as_str() {
-                "side-by-side" | "side_by_side" | "side-to-side" | "side_to_side" => {
+            _ => match value.parse::<DiffLayout>() {
+                Ok(DiffLayout::SideBySide) => {
                     self.diff_layout = DiffLayout::SideBySide;
                     let disp = if val_text.contains("to") {
                         "side-to-side"
@@ -2064,7 +1918,7 @@ impl ViewOptions {
                         OptionId::DiffLayout.descriptor().effect,
                     ))
                 }
-                "unified" | "single" | "default" => {
+                Ok(DiffLayout::Unified) => {
                     self.diff_layout = DiffLayout::Unified;
                     let disp = if val_text == "single" {
                         "single"
@@ -2076,104 +1930,10 @@ impl ViewOptions {
                         OptionId::DiffLayout.descriptor().effect,
                     ))
                 }
-                _ => Err(format!(
+                Err(_) => Err(format!(
                     "Invalid value for '{key_lower}': '{value}' (expected side-by-side/side-to-side or unified/single)"
                 )),
             },
-        }
-    }
-
-    fn set_diff_indicator(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "auto" | "default" => {
-                self.diff_indicator = DiffIndicator::Auto;
-                Ok((
-                    ":set diff-indicator = auto".to_string(),
-                    OptionId::DiffIndicator.descriptor().effect,
-                ))
-            }
-            "yes" | "true" | "1" | "on" => {
-                self.diff_indicator = DiffIndicator::Yes;
-                Ok((
-                    ":set diff-indicator = yes".to_string(),
-                    OptionId::DiffIndicator.descriptor().effect,
-                ))
-            }
-            "no" | "false" | "0" | "off" => {
-                self.diff_indicator = DiffIndicator::No;
-                Ok((
-                    ":set diff-indicator = no".to_string(),
-                    OptionId::DiffIndicator.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'diff-indicator': '{value}' (expected auto/yes/no)"
-            )),
-        }
-    }
-
-    fn set_word_diff_pairing(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "similarity" | "default" => {
-                self.word_diff_pairing = WordDiffPairing::Similarity;
-                Ok((
-                    ":set word-diff-pairing = similarity".to_string(),
-                    OptionId::WordDiffPairing.descriptor().effect,
-                ))
-            }
-            "positional" => {
-                self.word_diff_pairing = WordDiffPairing::Positional;
-                Ok((
-                    ":set word-diff-pairing = positional".to_string(),
-                    OptionId::WordDiffPairing.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'word-diff-pairing': '{value}' (expected similarity or positional)"
-            )),
-        }
-    }
-
-    fn set_mouse(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.mouse = b;
-            Ok((
-                format!(":set mouse = {}", if b { "yes" } else { "no" }),
-                OptionId::Mouse.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'mouse': '{value}' (expected true/false/yes/no)"
-            ))
-        }
-    }
-
-    fn set_syntax_highlighting(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.syntax_highlighting = b;
-            Ok((
-                format!(
-                    ":set syntax-highlighting = {}",
-                    if b { "yes" } else { "no" }
-                ),
-                OptionId::SyntaxHighlighting.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'syntax-highlighting': '{value}' (expected yes/no/on/off)"
-            ))
         }
     }
 
@@ -2182,7 +1942,7 @@ impl ViewOptions {
         _var: &str,
         value: &str,
     ) -> Result<(String, OptionEffect), String> {
-        let val_text = value.to_lowercase();
+        let val_text = value.trim().to_ascii_lowercase();
         if value == "?" || val_text == "list" {
             let themes = crate::highlight::available_theme_names().join(", ");
             Ok((
@@ -2219,7 +1979,7 @@ impl ViewOptions {
     }
 
     fn set_ui_theme(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
-        let val_text = value.trim().to_lowercase();
+        let val_text = value.trim().to_ascii_lowercase();
         if val_text == "?" || val_text == "list" {
             let names: Vec<String> = UiThemeId::ALL
                 .iter()
@@ -2245,309 +2005,6 @@ impl ViewOptions {
         } else {
             Err(format!(
                 "Unknown UI color theme: '{value}' (use ':set ui-theme ?' to list available themes)"
-            ))
-        }
-    }
-
-    fn set_wrap_lines(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.wrap_lines = b;
-            Ok((
-                format!(":set wrap-lines = {}", if b { "yes" } else { "no" }),
-                OptionId::WrapLines.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'wrap-lines': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_color_moved(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.color_moved = b;
-            Ok((
-                format!(":set color-moved = {}", if b { "yes" } else { "no" }),
-                OptionId::ColorMoved.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'color-moved': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_diff_sticky_header(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.diff_sticky_header = b;
-            Ok((
-                format!(":set diff-sticky-header = {}", if b { "yes" } else { "no" }),
-                OptionId::DiffStickyHeader.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'diff-sticky-header': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_diff_hints(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.to_lowercase().as_str() {
-            "auto" | "default" => {
-                self.diff_hints = tigrs_core::DiffHintsMode::Auto;
-                Ok((
-                    ":set diff-hints = auto".to_string(),
-                    OptionId::DiffHints.descriptor().effect,
-                ))
-            }
-            "always" | "yes" | "true" | "1" | "on" => {
-                self.diff_hints = tigrs_core::DiffHintsMode::Always;
-                Ok((
-                    ":set diff-hints = always".to_string(),
-                    OptionId::DiffHints.descriptor().effect,
-                ))
-            }
-            "never" | "no" | "false" | "0" | "off" => {
-                self.diff_hints = tigrs_core::DiffHintsMode::Never;
-                Ok((
-                    ":set diff-hints = never".to_string(),
-                    OptionId::DiffHints.descriptor().effect,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'diff-hints': '{value}' (expected auto, always, or never)"
-            )),
-        }
-    }
-
-    fn set_diff_collapse_generated(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.diff_collapse_generated = b;
-            Ok((
-                format!(
-                    ":set diff-collapse-generated = {}",
-                    if b { "yes" } else { "no" }
-                ),
-                OptionId::DiffCollapseGenerated.descriptor().effect,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'diff-collapse-generated': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_main_author_color(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "hash" | "default" | "yes" | "true" | "on" | "1" => {
-                self.main_author_color = MainAuthorColor::Hash;
-                Ok((
-                    ":set main-author-color = hash".to_string(),
-                    OptionEffect::None,
-                ))
-            }
-            "me" | "self" => {
-                self.main_author_color = MainAuthorColor::Me;
-                Ok((
-                    ":set main-author-color = me".to_string(),
-                    OptionEffect::None,
-                ))
-            }
-            "off" | "no" | "false" | "0" | "none" => {
-                self.main_author_color = MainAuthorColor::Off;
-                Ok((
-                    ":set main-author-color = off".to_string(),
-                    OptionEffect::None,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'main-author-color': '{value}' (expected hash, me, or off)"
-            )),
-        }
-    }
-
-    fn set_main_spotlight(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "off" | "no" | "false" | "0" | "none" | "default" => {
-                self.main_spotlight = MainSpotlight::Off;
-                Ok((":set main-spotlight = off".to_string(), OptionEffect::None))
-            }
-            "author" | "same-author" | "same_author" | "yes" | "true" | "on" | "1" => {
-                self.main_spotlight = MainSpotlight::Author;
-                Ok((
-                    ":set main-spotlight = author".to_string(),
-                    OptionEffect::None,
-                ))
-            }
-            "ancestry" | "lineage" | "dag" => {
-                self.main_spotlight = MainSpotlight::Ancestry;
-                Ok((
-                    ":set main-spotlight = ancestry".to_string(),
-                    OptionEffect::None,
-                ))
-            }
-            _ => Err(format!(
-                "Invalid value for 'main-spotlight': '{value}' (expected off, author, or ancestry)"
-            )),
-        }
-    }
-
-    fn set_main_spotlight_dim_others(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.main_spotlight_dim_others = b;
-            Ok((
-                format!(
-                    ":set main-spotlight-dim-others = {}",
-                    if b { "yes" } else { "no" }
-                ),
-                OptionEffect::None,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'main-spotlight-dim-others': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_main_dim_unreachable(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.main_dim_unreachable = b;
-            Ok((
-                format!(
-                    ":set main-dim-unreachable = {}",
-                    if b { "yes" } else { "no" }
-                ),
-                OptionEffect::None,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'main-dim-unreachable': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_main_push_status(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.main_push_status = b;
-            Ok((
-                format!(":set main-push-status = {}", if b { "yes" } else { "no" }),
-                OptionEffect::None,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'main-push-status': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_main_date_heat(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.main_date_heat = b;
-            Ok((
-                format!(":set main-date-heat = {}", if b { "yes" } else { "no" }),
-                OptionEffect::None,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'main-date-heat': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_main_subject_rules(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.main_subject_rules = b;
-            Ok((
-                format!(":set main-subject-rules = {}", if b { "yes" } else { "no" }),
-                OptionEffect::None,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'main-subject-rules': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_main_unique_prefix(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.main_unique_prefix = b;
-            Ok((
-                format!(":set main-unique-prefix = {}", if b { "yes" } else { "no" }),
-                OptionEffect::None,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'main-unique-prefix': '{value}' (expected yes/no/on/off)"
-            ))
-        }
-    }
-
-    fn set_main_dim_merges(
-        &mut self,
-        _var: &str,
-        value: &str,
-    ) -> Result<(String, OptionEffect), String> {
-        if let Some(b) = parse_bool(value) {
-            self.main_dim_merges = b;
-            Ok((
-                format!(":set main-dim-merges = {}", if b { "yes" } else { "no" }),
-                OptionEffect::None,
-            ))
-        } else {
-            Err(format!(
-                "Invalid value for 'main-dim-merges': '{value}' (expected yes/no/on/off)"
             ))
         }
     }
@@ -2580,6 +2037,7 @@ mod tests {
                 desc.canonical_name
             );
             assert!(!desc.toml_section.is_empty() && !desc.toml_key.is_empty());
+            assert!(!desc.human_title.is_empty());
             assert!(
                 !desc.description.is_empty(),
                 "Description for {:?} must not be empty",

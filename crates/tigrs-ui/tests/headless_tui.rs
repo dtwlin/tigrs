@@ -735,8 +735,8 @@ fn test_snapshot_full_view_stack_transitions() {
     term.clear();
     render_active(&app, &mut term, 80, 24).unwrap();
     term.assert_line_contains(0, "[main]");
-    term.assert_line_contains(12, "[diff]");
-    term.assert_line_contains(12, "Commit 2: update main");
+    term.assert_line_contains(8, "[diff]");
+    term.assert_line_contains(8, "Commit 2: update main");
 
     // Step 3: 't' -> TreeView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('t')), &mut app, 24);
@@ -765,9 +765,9 @@ fn test_snapshot_full_view_stack_transitions() {
     app.invalidate_screen();
     render_active(&app, &mut term, 80, 24).unwrap();
     term.assert_line_contains(0, "[tree]");
-    term.assert_line_contains(12, "[blob]");
-    term.assert_line_contains(12, "src/main.rs");
-    term.assert_line_contains(14, "println!(\"v2\")");
+    term.assert_line_contains(8, "[blob]");
+    term.assert_line_contains(8, "src/main.rs");
+    term.assert_line_contains(10, "println!(\"v2\")");
 
     // Step 6: 'b' -> BlameView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('b')), &mut app, 24);
@@ -1115,26 +1115,26 @@ fn test_headless_split_view_scrolling_rolls_down_content() {
     handle_event_with_dimensions(&key(KeyCode::Tab), &mut app, 80, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
-    // Terminal 80x24: top pane occupies lines 0..12.
-    // Line 0 is header, lines 1..=10 are commits, line 11 is status/border.
+    // Terminal 80x24 with default split_view_height = 67%: top pane occupies lines 0..8.
+    // Line 0 is header, lines 1..=6 are commits, line 7 is status/border.
     let mut term = HeadlessTerminal::new(80, 24);
     render_active(&app, &mut term, 80, 24).expect("render");
 
-    // Line 1 should have commit 1, Line 10 should have commit 10
+    // Line 1 should have commit 1, Line 6 should have commit 6
     term.assert_line_contains(1, "Commit subject message number 1");
-    term.assert_line_contains(10, "Commit subject message number 10");
+    term.assert_line_contains(6, "Commit subject message number 6");
 
-    // Move cursor down 9 times to row 9 (still fits within visible height 10, offset remains 0)
-    for _ in 0..9 {
+    // Move cursor down 5 times to row 5 (still fits within visible height 6, offset remains 0)
+    for _ in 0..5 {
         handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
     }
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 9);
+    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 5);
     assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
 
-    // 10th move: cursor steps to index 10.
+    // 6th move: cursor steps to index 6.
     // The view MUST roll down: scroll_offset becomes 1!
     handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 10);
+    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 6);
     assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 1);
 
     // Re-render and verify the buffer content actually rolled down!
@@ -1143,8 +1143,8 @@ fn test_headless_split_view_scrolling_rolls_down_content() {
 
     // Commit 1 rolled off top, so Line 1 now contains Commit 2!
     term.assert_line_contains(1, "Commit subject message number 2");
-    // Line 10 now contains Commit 11!
-    term.assert_line_contains(10, "Commit subject message number 11");
+    // Line 6 now contains Commit 7!
+    term.assert_line_contains(6, "Commit subject message number 7");
     // Commit 1 is no longer visible in the top pane
     assert!(!term.line_text_raw(1).contains("number 1 "));
 
@@ -1180,7 +1180,7 @@ fn test_headless_vertical_split_wheel_scrolls_pane_under_pointer() {
     };
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = true;
+    app.options.vertical_split = tigrs_ui::options::VerticalSplitMode::Vertical;
 
     // The Diff pane (right) holds focus; the Main pane (left) does not.
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
@@ -1441,8 +1441,8 @@ fn test_headless_enter_on_changes_row_opens_section_diff() {
         "untracked section diff must cover the untracked file"
     );
     render_active(&app, &mut term, 80, 24).expect("render");
-    term.assert_line_contains(12, "[diff]");
-    term.assert_line_contains(12, "Untracked changes");
+    term.assert_line_contains(8, "[diff]");
+    term.assert_line_contains(8, "Untracked changes");
 
     // `,` walks the parent main view downwards, refreshing the split diff in place.
     tigrs_ui::handle_event(&key(KeyCode::Char(',')), &mut app, 24);
@@ -1603,8 +1603,8 @@ fn test_headless_grep_view_enter_opens_blob_view() {
     app.invalidate_screen();
     render_active(&app, &mut term, 80, 24).unwrap();
     term.assert_line_contains(1, "tracked.txt:1");
-    term.assert_line_contains(12, "[blob]");
-    term.assert_line_contains(13, "v1");
+    term.assert_line_contains(8, "[blob]");
+    term.assert_line_contains(9, "v1");
 
     // Press 'q' to return to GrepView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
@@ -2811,7 +2811,7 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     // Step 1: Initial state is full-window MainView
     render_active(&app, &mut term, 80, 24).expect("render main");
     term.assert_line_contains(0, "[main]");
-    assert!(!term.line_text_raw(12).contains("[diff]"));
+    assert!(!term.line_text_raw(8).contains("[diff]"));
 
     // Step 2: Press Enter on commit -> opens DiffView in SPLIT mode
     let flow = tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
@@ -2822,7 +2822,7 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render split");
     term.assert_line_contains(0, "[main]");
-    term.assert_line_contains(12, "[diff]");
+    term.assert_line_contains(8, "[diff]");
 
     // Step 3: Press 'd' -> maximizes DiffView to full-window
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
@@ -2834,7 +2834,7 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     render_active(&app, &mut term, 80, 24).expect("render full diff");
     term.assert_line_contains(0, "[diff]");
     assert!(!term.line_text_raw(0).contains("[main]"));
-    assert!(!term.line_text_raw(12).contains("[diff]"));
+    assert!(!term.line_text_raw(8).contains("[diff]"));
 
     // Step 4: Redundant 'd' while already maximized -> silent no-op
     app.status_message = None;
@@ -2854,7 +2854,7 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render split restored");
     term.assert_line_contains(0, "[main]");
-    term.assert_line_contains(12, "[diff]");
+    term.assert_line_contains(8, "[diff]");
 
     // Step 6: Press 'q' -> closes DiffView, returns to full-window MainView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);

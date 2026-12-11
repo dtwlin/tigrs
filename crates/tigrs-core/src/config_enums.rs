@@ -756,10 +756,10 @@ config_enum! {
         /// Conservative memory footprint (~410 MB on a 1.5M-commit repo).
         Lean = "lean", "low", "minimal";
         /// Mid-tier caches and prefetch depth (~700 MB on a 1.5M-commit repo).
-        Balanced = "balanced", "medium";
+        Balanced = "balanced", "medium", "normal";
         /// Aggressive caching, larger delta-base/object caches, and wider prefetch (~1.5 GB on a 1.5M-commit repo).
         #[default]
-        Greedy = "greedy", "high", "max", "default";
+        Greedy = "greedy", "high", "max", "fast", "default";
     }
 }
 
@@ -785,7 +785,7 @@ config_enum! {
         #[default]
         Author = "author", "same-author", "same_author", "who", "yes", "true", "on", "1", "default";
         /// Highlight all commits that are ancestors of the currently selected commit.
-        Ancestry = "ancestry", "branch", "lineage", "parents";
+        Ancestry = "ancestry", "branch", "lineage", "parents", "dag";
     }
 }
 

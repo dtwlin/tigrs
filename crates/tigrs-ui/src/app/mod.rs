@@ -85,6 +85,9 @@ pub struct AppState {
     pub prompt: Option<PromptState>,
     /// Persistent command and search history manager.
     pub history: HistoryManager,
+    /// Whether in-memory history has unsaved additions since the last load/save.
+    #[doc(hidden)]
+    pub history_dirty: bool,
     /// Last status message displayed on the status bar.
     pub status_message: Option<String>,
     /// Active search state containing query pattern and direction.
@@ -185,6 +188,53 @@ impl AppState {
     pub fn sync_read_only_state(&mut self) {
         if let Some(ref eng) = self.engine {
             eng.set_read_only(self.options.read_only);
+        }
+    }
+
+    /// Synchronizes [`Self::history`]'s maximum entry limit with `self.options.history_size`.
+    pub fn sync_history_size(&mut self) {
+        self.history.set_max_entries(self.options.history_size);
+    }
+
+    /// Binds [`Self::history`] to its persistent path (`$TIGRS_HISTORY` / `$XDG_DATA_HOME/tigrs/history`
+    /// / `$HOME/.local/share/tigrs/history`) if not already bound, and loads existing entries.
+    pub fn init_persistent_history(&mut self) {
+        if self.history.path().is_none()
+            && let Some(path) = HistoryManager::default_history_path()
+        {
+            self.history = HistoryManager::with_path(path, self.options.history_size);
+        } else {
+            self.history.set_max_entries(self.options.history_size);
+        }
+        let _ = self.history.load();
+        self.history_dirty = false;
+    }
+
+    /// Persists command/search history to disk if modified and repository is NOT in read-only mode.
+    pub fn save_history_if_writable(&mut self) {
+        if self.history_dirty && !self.is_read_only() && self.options.history_size > 0 {
+            if let Err(err) = self.history.save() {
+                self.status_message = Some(format!("Failed to save history: {err}"));
+            } else {
+                self.history_dirty = false;
+            }
+        }
+    }
+
+    /// Computes the horizontal scroll step (in columns) for `kind` from `options.horizontal_scroll`
+    /// and the pane's current width (falling back to 80 columns when terminal dimensions are unknown).
+    #[must_use]
+    pub fn horizontal_scroll_step(&self, kind: ViewKind) -> usize {
+        let pane_w = self
+            .last_terminal_size
+            .and_then(|(w, h)| self.view_layout(w, h))
+            .and_then(|layout| layout.pane_for(kind))
+            .map_or(80usize, |p| usize::from(p.width));
+        match self.options.horizontal_scroll {
+            crate::options::HorizontalScrollStep::Columns(cols) => usize::from(cols).max(1),
+            crate::options::HorizontalScrollStep::Percent(pct) => {
+                (pane_w.saturating_mul(usize::from(pct)) / 100).max(1)
+            }
         }
     }
 
@@ -659,6 +709,7 @@ impl AppState {
                 self.loaded_config = cfg;
                 self.config_file_path = Some(target_path.clone());
                 self.sync_read_only_state();
+                self.sync_history_size();
                 self.invalidate_screen();
                 self.apply_changes_rows();
                 self.status_message = Some(format!(
@@ -681,6 +732,7 @@ impl AppState {
         match self.options.toggle_by_name_with_effect(name) {
             Ok((msg, effect)) => {
                 self.sync_read_only_state();
+                self.sync_history_size();
                 self.invalidate_screen();
                 self.status_message = Some(msg);
                 self.apply_option_effect(effect);
@@ -942,7 +994,11 @@ impl AppState {
             && self.views.view_stack.len() >= 2
             && let Some((primary, secondary)) = self.split_views()
         {
-            let vertical = self.options.vertical_split;
+            let vertical = match self.options.vertical_split {
+                crate::options::VerticalSplitMode::Vertical => true,
+                crate::options::VerticalSplitMode::Horizontal => false,
+                crate::options::VerticalSplitMode::Auto => width >= VSPLIT_AUTO_MIN_WIDTH,
+            };
             let can_split = if vertical {
                 width >= VSPLIT_MIN_WIDTH && height >= VSPLIT_MIN_HEIGHT
             } else {
@@ -951,8 +1007,13 @@ impl AppState {
             if can_split {
                 let (primary, secondary) = if vertical {
                     // One column is reserved between the panes for the separator.
-                    let left_w = width.saturating_sub(1) / 2;
-                    let right_w = width.saturating_sub(left_w).saturating_sub(1);
+                    let avail_w = width.saturating_sub(1);
+                    let right_w = compute_split_secondary(
+                        avail_w,
+                        self.options.split_view_width,
+                        VSPLIT_MIN_PANE_WIDTH,
+                    );
+                    let left_w = avail_w.saturating_sub(right_w);
                     (
                         PaneLayout {
                             kind: primary,
@@ -970,8 +1031,12 @@ impl AppState {
                         },
                     )
                 } else {
-                    let top_h = height / 2;
-                    let bottom_h = height.saturating_sub(top_h);
+                    let bottom_h = compute_split_secondary(
+                        height,
+                        self.options.split_view_height,
+                        HSPLIT_MIN_PANE_HEIGHT,
+                    );
+                    let top_h = height.saturating_sub(bottom_h);
                     (
                         PaneLayout {
                             kind: primary,
@@ -1212,9 +1277,11 @@ impl AppState {
         let diff_document_cache = std::cell::RefCell::new(
             crate::diff::DiffDocumentCache::with_profile(options.memory_profile),
         );
+        let history = HistoryManager::new(options.history_size);
         Self {
             engine,
             keymap,
+            history,
             status_message,
             options,
             diff_document_cache,
@@ -1807,6 +1874,7 @@ pub fn run_app_with_state(
 
     app.caps = crate::term_cap::TerminalCapabilities::detect();
     app.options = app.options.with_capabilities(&app.caps);
+    app.init_persistent_history();
     app.async_history_reload = true;
     app.ensure_view_stack();
 
@@ -1884,10 +1952,9 @@ pub fn run_app_with_state(
         }
     }
 
-    loop {
+    let exit_res: Result<()> = loop {
         if cancel_source.is_cancelled() {
-            app.cancel_all();
-            return Ok(());
+            break Ok(());
         }
 
         // Drain any pending input events with highest priority before rendering or waiting,
@@ -1915,9 +1982,11 @@ pub fn run_app_with_state(
             ) == Flow::Quit
             {
                 app.defer_view_refresh = false;
-                app.cancel_all();
-                return Ok(());
+                break;
             }
+        }
+        if !app.defer_view_refresh {
+            break Ok(());
         }
         app.defer_view_refresh = false;
         app.flush_deferred_view_refresh();
@@ -2014,10 +2083,9 @@ pub fn run_app_with_state(
                             || io_err.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()))
                     {
                         cancel_source.cancel();
-                        app.cancel_all();
-                        return Ok(());
+                        break Ok(());
                     }
-                    return Err(err);
+                    break Err(err);
                 }
                 needs_render = width > 0
                     && height > 0
@@ -2407,20 +2475,29 @@ pub fn run_app_with_state(
 
             recv(signals.receiver()) -> msg => {
                 if msg.is_ok() {
+                    let mut should_quit = false;
                     for sig in signals.take_pending() {
-                        match handle_signal(sig, &mut app, &mut tty, &input_reader, &signals, &mut width, &mut height)? {
-                            Flow::Quit => {
+                        match handle_signal(sig, &mut app, &mut tty, &input_reader, &signals, &mut width, &mut height) {
+                            Ok(Flow::Quit) => {
+                                cancel_source.cancel();
+                                should_quit = true;
+                                break;
+                            }
+                            Ok(Flow::Continue) => needs_render = true,
+                            Err(err) => {
                                 cancel_source.cancel();
                                 app.cancel_all();
-                                return Ok(());
+                                app.save_history_if_writable();
+                                return Err(err);
                             }
-                            Flow::Continue => needs_render = true,
                         }
+                    }
+                    if should_quit {
+                        break Ok(());
                     }
                 } else {
                     cancel_source.cancel();
-                    app.cancel_all();
-                    return Ok(());
+                    break Ok(());
                 }
             },
 
@@ -2454,8 +2531,7 @@ pub fn run_app_with_state(
                         &mut needs_render,
                     ) == Flow::Quit
                     {
-                        app.cancel_all();
-                        return Ok(());
+                        break Ok(());
                     }
                 } else {
                     // The reader thread died (e.g. controlling terminal hangup);
@@ -2465,14 +2541,18 @@ pub fn run_app_with_state(
                         .unwrap_or(signal_hook::consts::SIGHUP);
                     crate::signal::record_exit_signal(sig);
                     cancel_source.cancel();
-                    app.cancel_all();
-                    return Ok(());
+                    break Ok(());
                 }
             },
 
             default(wait) => {}
         }
-    }
+    };
+
+    app.defer_view_refresh = false;
+    app.cancel_all();
+    app.save_history_if_writable();
+    exit_res
 }
 
 /// Generic debounce timer that tracks a pending payload and its deadline.
@@ -2990,17 +3070,10 @@ fn handle_event_impl(
                         let Some(prompt_obj) = app.prompt.take() else {
                             return Flow::Continue;
                         };
-                        if !text.is_empty() {
+                        if !text.is_empty() && app.options.history_size > 0 {
                             app.history.add(&text);
-                            let history_inside_repo = app
-                                .history
-                                .path()
-                                .is_some_and(|p| app.is_path_inside_repo(p));
-                            if !(app.is_read_only() && history_inside_repo)
-                                && let Err(err) = app.history.save()
-                            {
-                                app.status_message = Some(format!("Failed to save history: {err}"));
-                            }
+                            app.history_dirty = true;
+                            app.save_history_if_writable();
                         }
                         match prompt_obj.kind {
                             PromptKind::OptionMenu(_) => {

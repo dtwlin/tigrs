@@ -136,13 +136,15 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
         }
         Action::ScrollLeft => {
             if let Some(kind) = app.active_view() {
-                scroll_view_left(app, kind, 4);
+                let step = app.horizontal_scroll_step(kind);
+                scroll_view_left(app, kind, step);
             }
             Flow::Continue
         }
         Action::ScrollRight => {
             if let Some(kind) = app.active_view() {
-                scroll_view_right(app, kind, 4);
+                let step = app.horizontal_scroll_step(kind);
+                scroll_view_right(app, kind, step);
             }
             Flow::Continue
         }

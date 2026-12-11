@@ -16,6 +16,7 @@ pub struct GrepView {
     pattern: String,
     matches: Vec<GrepMatch>,
     nav: ViewportCursor,
+    col_offset: usize,
 }
 
 impl GrepView {
@@ -26,6 +27,7 @@ impl GrepView {
             pattern: tigrs_core::ansi::strip_control_chars(&pattern).into_owned(),
             matches,
             nav: ViewportCursor::new(),
+            col_offset: 0,
         }
     }
 
@@ -108,6 +110,28 @@ impl GrepView {
         self.nav.scroll_line_up(n, visible_height);
     }
 
+    /// Returns the current horizontal scroll column offset.
+    #[inline]
+    #[must_use]
+    pub fn col_offset(&self) -> usize {
+        self.col_offset
+    }
+
+    /// Scrolls grep match content left by `n` columns.
+    pub fn scroll_left(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_sub(n);
+    }
+
+    /// Scrolls grep match content right by `n` columns.
+    pub fn scroll_right(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_add(n);
+    }
+
+    /// Resets horizontal scroll offset to column 0.
+    pub fn scroll_first_col(&mut self) {
+        self.col_offset = 0;
+    }
+
     /// Renders the grep view into the writer with explicit view options.
     pub fn render_with_options<W: Write>(
         &self,
@@ -186,7 +210,7 @@ impl GrepView {
                             y,
                             &m.content,
                             ctx.options.tab_size,
-                            0,
+                            self.col_offset,
                             rem,
                             row_style,
                         );
@@ -227,6 +251,18 @@ impl super::View for GrepView {
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
+    }
+
+    fn scroll_left(&mut self, n: usize) {
+        self.scroll_left(n);
+    }
+
+    fn scroll_right(&mut self, n: usize) {
+        self.scroll_right(n);
+    }
+
+    fn scroll_first_col(&mut self) {
+        self.scroll_first_col();
     }
 }
 

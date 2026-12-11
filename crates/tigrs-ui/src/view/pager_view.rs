@@ -14,6 +14,7 @@ pub struct PagerView {
     title: String,
     lines: Vec<String>,
     nav: ViewportCursor,
+    col_offset: usize,
 }
 
 impl PagerView {
@@ -31,6 +32,7 @@ impl PagerView {
             title: clean_title,
             lines: clean_lines,
             nav: ViewportCursor::new(),
+            col_offset: 0,
         }
     }
 
@@ -107,6 +109,28 @@ impl PagerView {
         self.nav.scroll_line_up(n, visible_height);
     }
 
+    /// Returns the current horizontal scroll column offset.
+    #[inline]
+    #[must_use]
+    pub fn col_offset(&self) -> usize {
+        self.col_offset
+    }
+
+    /// Scrolls the pager content left by `n` columns.
+    pub fn scroll_left(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_sub(n);
+    }
+
+    /// Scrolls the pager content right by `n` columns.
+    pub fn scroll_right(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_add(n);
+    }
+
+    /// Resets horizontal scroll offset to column 0.
+    pub fn scroll_first_col(&mut self) {
+        self.col_offset = 0;
+    }
+
     /// Renders the pager view into the writer with explicit options.
     pub fn render_with_options<W: Write>(
         &self,
@@ -172,7 +196,7 @@ impl PagerView {
                         num_written,
                         y,
                         text,
-                        0,
+                        self.col_offset,
                         ctx.options.tab_size,
                         row_style,
                         rem,
@@ -216,6 +240,18 @@ impl super::View for PagerView {
             let clean = tigrs_core::ansi::strip_control_chars(text);
             pat.is_match(&clean)
         })
+    }
+
+    fn scroll_left(&mut self, n: usize) {
+        self.scroll_left(n);
+    }
+
+    fn scroll_right(&mut self, n: usize) {
+        self.scroll_right(n);
+    }
+
+    fn scroll_first_col(&mut self) {
+        self.scroll_first_col();
     }
 }
 

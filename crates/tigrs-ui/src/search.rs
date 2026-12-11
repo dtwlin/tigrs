@@ -203,6 +203,31 @@ pub fn search_items<F>(
     direction: SearchDirection,
     pattern: &SearchPattern,
     token: Option<&CancellationToken>,
+    item_matches: F,
+) -> SearchResult
+where
+    F: FnMut(usize, &SearchPattern) -> bool,
+{
+    search_items_with_wrap(
+        total_count,
+        start_cursor,
+        direction,
+        pattern,
+        true,
+        token,
+        item_matches,
+    )
+}
+
+/// Progressively searches an indexed collection of items, optionally wrapping around
+/// boundaries when `wrap` is `true`, and checking for cancellation periodically.
+pub fn search_items_with_wrap<F>(
+    total_count: usize,
+    start_cursor: usize,
+    direction: SearchDirection,
+    pattern: &SearchPattern,
+    wrap: bool,
+    token: Option<&CancellationToken>,
     mut item_matches: F,
 ) -> SearchResult
 where
@@ -232,6 +257,10 @@ where
                         wrapped: false,
                     };
                 }
+            }
+
+            if !wrap {
+                return SearchResult::NotFound;
             }
 
             // Second phase: wrap around from 0 up to start
@@ -269,6 +298,10 @@ where
                         };
                     }
                 }
+            }
+
+            if !wrap {
+                return SearchResult::NotFound;
             }
 
             // Second phase: wrap around from (start .. total_count).rev()

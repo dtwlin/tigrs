@@ -94,6 +94,7 @@ pub fn execute_parsed_command(
             match app.options.set_by_name(&variable, &value) {
                 Ok((msg, effect)) => {
                     app.sync_read_only_state();
+                    app.sync_history_size();
                     app.invalidate_screen();
                     app.status_message = Some(msg);
                     app.apply_option_effect(effect);
@@ -231,6 +232,17 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
     }
 }
 
+/// Resolves [`tigrs_core::IgnoreCaseMode`] into [`SearchPattern::new`]'s `case_sensitive` flag.
+#[inline]
+#[must_use]
+pub(crate) const fn search_case_sensitive(mode: crate::options::IgnoreCaseMode) -> Option<bool> {
+    match mode {
+        crate::options::IgnoreCaseMode::No => Some(true),
+        crate::options::IgnoreCaseMode::Yes => Some(false),
+        crate::options::IgnoreCaseMode::SmartCase => None,
+    }
+}
+
 /// Searches the active view for a query string in the given direction and moves the cursor to the first match.
 pub fn execute_search(
     app: &mut AppState,
@@ -243,7 +255,7 @@ pub fn execute_search(
         return;
     }
 
-    let pattern = SearchPattern::new(trimmed, None);
+    let pattern = SearchPattern::new(trimmed, search_case_sensitive(app.options.ignore_case));
     app.active_search = Some(ActiveSearch {
         pattern: pattern.clone(),
         direction,
@@ -262,15 +274,17 @@ pub fn execute_search_with_pattern(
     visible_height: usize,
 ) {
     let (_search_source, search_cancel) = tigrs_core::cancel::CancellationToken::new();
+    let wrap_search = app.options.wrap_search;
     let result = if let Some(kind) = app.active_view() {
         let search_res = if let Some(view) = app.view_ref(kind) {
             let total = view.line_count().min(MAX_SEARCH_SCAN_ITEMS);
             let start = view.cursor().min(total.saturating_sub(1));
-            crate::search::search_items(
+            crate::search::search_items_with_wrap(
                 total,
                 start,
                 direction,
                 pattern,
+                wrap_search,
                 Some(&search_cancel),
                 |idx, pat| view.matches_search(idx, pat),
             )
@@ -299,10 +313,14 @@ pub fn execute_search_with_pattern(
             app.status_message = None;
         }
         SearchResult::NotFound => {
-            app.status_message = Some(format!(
-                "Pattern not found: '{}'",
-                tigrs_core::strip_control_chars(pattern.raw())
-            ));
+            let clean_pat = tigrs_core::strip_control_chars(pattern.raw());
+            app.status_message = Some(if wrap_search {
+                format!("Pattern not found: '{clean_pat}'")
+            } else if direction.is_forward() {
+                format!("Search hit BOTTOM without match for '{clean_pat}'")
+            } else {
+                format!("Search hit TOP without match for '{clean_pat}'")
+            });
         }
         SearchResult::Cancelled => {
             app.status_message = Some("Search cancelled".to_string());

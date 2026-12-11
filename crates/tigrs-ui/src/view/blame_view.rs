@@ -37,6 +37,8 @@ pub struct BlameView {
     syntax_cache: LazySyntaxCache,
     /// Active cursor line index and viewport scroll.
     nav: ViewportCursor,
+    /// Horizontal scroll column offset.
+    col_offset: usize,
     /// Whether background blame calculation is still running.
     is_loading: bool,
     /// Transient status message displayed in status bar.
@@ -68,6 +70,7 @@ impl BlameView {
             path,
             syntax_cache: LazySyntaxCache::new(),
             nav: ViewportCursor::new(),
+            col_offset: 0,
             is_loading: false,
             status_message: None,
             history: Vec::new(),
@@ -125,6 +128,7 @@ impl BlameView {
             path,
             syntax_cache: LazySyntaxCache::new(),
             nav: ViewportCursor::new(),
+            col_offset: 0,
             is_loading: true,
             status_message: None,
             history: Vec::new(),
@@ -423,6 +427,28 @@ impl BlameView {
         self.nav.scroll_line_up(n, visible_height);
     }
 
+    /// Returns the current horizontal scroll column offset.
+    #[inline]
+    #[must_use]
+    pub fn col_offset(&self) -> usize {
+        self.col_offset
+    }
+
+    /// Scrolls the code column left by `n` columns.
+    pub fn scroll_left(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_sub(n);
+    }
+
+    /// Scrolls the code column right by `n` columns.
+    pub fn scroll_right(&mut self, n: usize) {
+        self.col_offset = self.col_offset.saturating_add(n);
+    }
+
+    /// Resets horizontal scroll offset to column 0.
+    pub fn scroll_first_col(&mut self) {
+        self.col_offset = 0;
+    }
+
     /// Renders the blame view to the terminal output writer using default options.
     pub fn render<W: Write>(&self, writer: &mut W, width: u16, height: u16) -> Result<()> {
         self.render_with_options(
@@ -598,7 +624,7 @@ impl BlameView {
                                 y,
                                 &line.content,
                                 line_spans,
-                                0,
+                                self.col_offset,
                                 ctx.options.tab_size,
                                 base_style,
                                 profile,
@@ -673,6 +699,18 @@ impl super::View for BlameView {
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         ctx.file = Some(self.path().to_string());
         ctx.lineno = Some(self.cursor() + 1);
+    }
+
+    fn scroll_left(&mut self, n: usize) {
+        self.scroll_left(n);
+    }
+
+    fn scroll_right(&mut self, n: usize) {
+        self.scroll_right(n);
+    }
+
+    fn scroll_first_col(&mut self) {
+        self.scroll_first_col();
     }
 
     fn cursor(&self) -> usize {

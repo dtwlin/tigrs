@@ -516,28 +516,22 @@ pub fn scroll_view_up(app: &mut AppState, kind: ViewKind, n: usize, visible_heig
 
 /// Scrolls `kind`'s viewport left by `n` columns.
 pub fn scroll_view_left(app: &mut AppState, kind: ViewKind, n: usize) {
-    if kind == ViewKind::Diff
-        && let Some(ref mut diff) = app.views.diff_view
-    {
-        diff.scroll_left(n);
+    if let Some(view) = app.view_mut(kind) {
+        view.scroll_left(n);
     }
 }
 
 /// Scrolls `kind`'s viewport right by `n` columns.
 pub fn scroll_view_right(app: &mut AppState, kind: ViewKind, n: usize) {
-    if kind == ViewKind::Diff
-        && let Some(ref mut diff) = app.views.diff_view
-    {
-        diff.scroll_right(n);
+    if let Some(view) = app.view_mut(kind) {
+        view.scroll_right(n);
     }
 }
 
 /// Resets `kind`'s horizontal scroll offset to column 0.
 pub fn scroll_view_first_col(app: &mut AppState, kind: ViewKind) {
-    if kind == ViewKind::Diff
-        && let Some(ref mut diff) = app.views.diff_view
-    {
-        diff.scroll_first_col();
+    if let Some(view) = app.view_mut(kind) {
+        view.scroll_first_col();
     }
 }
 

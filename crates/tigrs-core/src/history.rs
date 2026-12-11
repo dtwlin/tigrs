@@ -42,25 +42,38 @@ impl Default for HistoryManager {
 }
 
 impl HistoryManager {
-    /// Creates a new in-memory [`HistoryManager`] with the given capacity limit.
+    /// Creates a new in-memory [`HistoryManager`] with the given capacity limit (`0` disables history).
     pub fn new(max_entries: usize) -> Self {
         Self {
             entries: Vec::new(),
-            max_entries: max_entries.max(1),
+            max_entries,
             cursor: None,
             draft: String::new(),
             path: None,
         }
     }
 
-    /// Creates a [`HistoryManager`] bound to a persistent file path.
+    /// Creates a [`HistoryManager`] bound to a persistent file path (`max_entries == 0` disables history).
     pub fn with_path(path: PathBuf, max_entries: usize) -> Self {
         Self {
             entries: Vec::new(),
-            max_entries: max_entries.max(1),
+            max_entries,
             cursor: None,
             draft: String::new(),
             path: Some(path),
+        }
+    }
+
+    /// Updates the maximum retained history entry count, trimming oldest entries if needed.
+    ///
+    /// Setting `max_entries` to `0` clears in-memory history and disables further recording/saving.
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries;
+        if self.entries.len() > max_entries {
+            let excess = self.entries.len() - max_entries;
+            self.entries.drain(0..excess);
+            self.cursor = None;
+            self.draft.clear();
         }
     }
 
@@ -167,6 +180,11 @@ impl HistoryManager {
     /// - Discards oldest entries if `max_entries` is exceeded.
     /// - Resets navigation state.
     pub fn add(&mut self, entry: &str) {
+        if self.max_entries == 0 {
+            self.cursor = None;
+            self.draft.clear();
+            return;
+        }
         let sanitized = crate::ansi::strip_control_chars(entry);
         let single_line: Cow<'_, str> = if sanitized.contains('\n') {
             Cow::Owned(sanitized.chars().filter(|&c| c != '\n').collect())
@@ -263,6 +281,12 @@ impl HistoryManager {
 
     /// Loads history entries from a specific file path.
     fn load_from_path(&mut self, path: &Path) -> Result<()> {
+        if self.max_entries == 0 {
+            self.entries.clear();
+            self.cursor = None;
+            self.draft.clear();
+            return Ok(());
+        }
         let bytes = match crate::fs::read_bounded_file(path, MAX_HISTORY_FILE_BYTES, "history") {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -293,6 +317,9 @@ impl HistoryManager {
 
     /// Saves the current history entries atomically to the configured persistent file path.
     pub fn save(&self) -> Result<()> {
+        if self.max_entries == 0 {
+            return Ok(());
+        }
         if let Some(path) = &self.path {
             self.save_to_path(path)
         } else {

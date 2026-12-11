@@ -651,16 +651,27 @@ fn test_app_state_diff_layout_and_context_keybindings() {
     let back_cursor = app.views.diff_view.as_ref().unwrap().cursor_index();
     assert_eq!(back_cursor, hunk1_cursor);
 
-    // Horizontal scrolling keys
+    // Horizontal scrolling keys (default horizontal_scroll = 50% of 120 cols = 60 cols)
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 4);
+    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 60);
 
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 8);
+    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 120);
 
     handle_event_with_dimensions(&key(KeyCode::Left), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 4);
+    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 60);
 
+    handle_event_with_dimensions(&key(KeyCode::Char('|')), &mut app, 120, 30);
+    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 0);
+
+    // Explicit fixed-column horizontal_scroll = 4
+    app.options.horizontal_scroll = tigrs_ui::options::HorizontalScrollStep::Columns(4);
+    handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
+    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 4);
+    handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
+    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 8);
+    handle_event_with_dimensions(&key(KeyCode::Left), &mut app, 120, 30);
+    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 4);
     handle_event_with_dimensions(&key(KeyCode::Char('|')), &mut app, 120, 30);
     assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 0);
 }

@@ -246,35 +246,55 @@ impl OptionMenuState {
         }
     }
 
-    /// Returns the optional in-view keyboard shortcut badge (e.g. `"[v]"`, `"[w]"`) for a menu action.
+    /// Derives the in-view keyboard shortcut badge (e.g. `"[v]"`, `"[zW]"`, `"[[/]]"`)
+    /// dynamically from the live [`crate::keymap::KeymapEngine`].
     #[must_use]
-    pub const fn item_view_shortcut(action: MenuAction) -> Option<&'static str> {
+    pub fn item_view_shortcut_for_keymap(
+        action: MenuAction,
+        keymap: &crate::keymap::KeymapEngine,
+    ) -> Option<String> {
+        use crate::keymap::{Action, KeymapScope};
+
         match action {
-            MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => match id {
-                OptionId::VerticalSplit => Some("[|]"),
-                OptionId::LineGraphics => Some("[~]"),
-                OptionId::DiffLayout => Some("[v]"),
-                OptionId::DiffPresentation | OptionId::CommitTitleRefs => Some("[F]"),
-                OptionId::WordDiff => Some("[w]"),
-                OptionId::ColorMoved => Some("[M]"),
-                OptionId::IgnoreSpace => Some("[W]"),
-                OptionId::WrapLines => Some("[zW]"),
-                OptionId::LineNumber => Some("[.]"),
-                OptionId::CommitTitleGraph => Some("[G]"),
-                OptionId::CommitOrder => Some("[I]"),
-                OptionId::MainAuthorColor => Some("[a]"),
-                OptionId::MainSpotlight => Some("[*]"),
-                OptionId::MainPushStatus => Some("[U]"),
-                OptionId::Date => Some("[D]"),
-                OptionId::Author => Some("[A]"),
-                OptionId::Id => Some("[X]"),
-                OptionId::ShowChanges => Some("[C]"),
-                OptionId::FileFilter => Some("[%]"),
-                OptionId::RevFilter => Some("[^]"),
-                OptionId::FileName => Some("[#]"),
-                _ => None,
-            },
-            MenuAction::DiffContext(_) => Some("[/]"),
+            MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => {
+                let scopes: &[KeymapScope] = match id.descriptor().category {
+                    OptionCategory::Diff => &[
+                        KeymapScope::Diff,
+                        KeymapScope::Stage,
+                        KeymapScope::Blob,
+                        KeymapScope::Blame,
+                        KeymapScope::Generic,
+                    ],
+                    OptionCategory::History => {
+                        &[KeymapScope::Main, KeymapScope::Log, KeymapScope::Generic]
+                    }
+                    OptionCategory::Files => {
+                        &[KeymapScope::Status, KeymapScope::Tree, KeymapScope::Generic]
+                    }
+                    OptionCategory::Appearance => &[
+                        KeymapScope::Generic,
+                        KeymapScope::Diff,
+                        KeymapScope::Blob,
+                        KeymapScope::Blame,
+                        KeymapScope::Main,
+                    ],
+                };
+                keymap
+                    .first_key_for_action_in_scopes(scopes, &Action::ToggleOption(id))
+                    .map(|seq| format!("[{seq}]"))
+            }
+            MenuAction::DiffContext(_) => {
+                let scopes = &[KeymapScope::Diff, KeymapScope::Stage, KeymapScope::Generic];
+                let dec =
+                    keymap.first_key_for_action_in_scopes(scopes, &Action::ToggleDiffContext(-1));
+                let inc =
+                    keymap.first_key_for_action_in_scopes(scopes, &Action::ToggleDiffContext(1));
+                match (dec, inc) {
+                    (Some(d), Some(i)) => Some(format!("[{d}/{i}]")),
+                    (Some(k), None) | (None, Some(k)) => Some(format!("[{k}]")),
+                    (None, None) => None,
+                }
+            }
             MenuAction::ResetAll => None,
         }
     }
@@ -506,51 +526,9 @@ impl OptionMenuState {
     #[must_use]
     pub const fn item_human_title(action: MenuAction) -> &'static str {
         match action {
-            MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => match id {
-                OptionId::LineNumber => "Line Numbers",
-                OptionId::Date => "Commit Date",
-                OptionId::Author => "Commit Author",
-                OptionId::Committer => "Committer Column",
-                OptionId::LineGraphics => "Box & Graph Chars",
-                OptionId::CommitTitleGraph => "Revision Graph",
-                OptionId::FileName => "File Name Column",
-                OptionId::FileSize => "File Size Column",
-                OptionId::IgnoreSpace => "Ignore Whitespace",
-                OptionId::WordDiff => "Inline Word Diff",
-                OptionId::CommitOrder => "Commit Sort Order",
-                OptionId::CommitTitleRefs => "Branch & Tag Badges",
-                OptionId::ShowChanges => "Uncommitted Changes",
-                OptionId::ShowUntracked => "Untracked Files",
-                OptionId::Id => "Commit SHA Column",
-                OptionId::FileFilter => "Pathspec Filter",
-                OptionId::RevFilter => "Revision Filter",
-                OptionId::CommitTitleOverflow => "Title Overflow (>50c)",
-                OptionId::StatusShowUntrackedDirs => "Untracked Dirs",
-                OptionId::VerticalSplit => "Split Orientation",
-                OptionId::DiffPresentation => "Diff Header Style",
-                OptionId::DiffLayout => "Diff Layout",
-                OptionId::DiffIndicator => "Diff +/- Signs",
-                OptionId::WordDiffPairing => "Word Diff Pairing",
-                OptionId::Mouse => "Mouse Support",
-                OptionId::SyntaxHighlighting => "Syntax Highlighting",
-                OptionId::SyntaxTheme => "Code Syntax Theme",
-                OptionId::ReadOnly => "Read-Only Lock",
-                OptionId::UiTheme => "UI Color Theme",
-                OptionId::WrapLines => "Soft Wrap Lines",
-                OptionId::ColorMoved => "Moved Code Detection",
-                OptionId::DiffStickyHeader => "Sticky File Header",
-                OptionId::DiffHints => "Banner Key Hints",
-                OptionId::DiffCollapseGenerated => "Collapse Generated Files",
-                OptionId::MainAuthorColor => "Author Coloring",
-                OptionId::MainSpotlight => "Commit Spotlight",
-                OptionId::MainSpotlightDimOthers => "Spotlight Dim Others",
-                OptionId::MainDimUnreachable => "Dim Unreachable Commits",
-                OptionId::MainPushStatus => "Push Status Indicator",
-                OptionId::MainDateHeat => "Date Age Heatmap",
-                OptionId::MainSubjectRules => "Commit Subject Rules",
-                OptionId::MainUniquePrefix => "Unique SHA Prefix",
-                OptionId::MainDimMerges => "Dim Merge Subjects",
-            },
+            MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => {
+                id.descriptor().human_title
+            }
             MenuAction::DiffContext(_) => "Context Lines",
             MenuAction::ResetAll => "Reset All Options",
         }
@@ -594,6 +572,7 @@ impl OptionMenuState {
         current: &ViewOptions,
         saved_baseline: &ViewOptions,
         default_baseline: &ViewOptions,
+        keymap: &crate::keymap::KeymapEngine,
         target_path: Option<&std::path::Path>,
         max_rows: usize,
     ) {
@@ -780,7 +759,8 @@ impl OptionMenuState {
                     }
                     MenuAction::ResetAll => "Reset all options to built-in defaults",
                 };
-                let shortcut_badge = Self::item_view_shortcut(item.action).unwrap_or("");
+                let shortcut_badge =
+                    Self::item_view_shortcut_for_keymap(item.action, keymap).unwrap_or_default();
 
                 let scroll_ch = if total_vis > list_rows {
                     if row_i >= thumb_start && row_i < thumb_start + thumb_size {
@@ -798,7 +778,7 @@ impl OptionMenuState {
                 let badge_w = if shortcut_badge.is_empty() || desc_total_avail < 12 {
                     0
                 } else {
-                    display_width_graphemes(shortcut_badge) + 1
+                    display_width_graphemes(&shortcut_badge) + 1
                 }
                 .min(desc_total_avail);
                 let desc_avail = desc_total_avail.saturating_sub(badge_w);
@@ -877,7 +857,7 @@ impl OptionMenuState {
                     } else {
                         row_modified_style.add_attrs(CellAttrs::BOLD)
                     };
-                    canvas.put_str_max(col, y, shortcut_badge, usable_w - col, badge_style);
+                    canvas.put_str_max(col, y, &shortcut_badge, usable_w - col, badge_style);
                 }
                 let scroll_style = if is_selected {
                     base
@@ -961,13 +941,39 @@ impl OptionMenuState {
     }
 
     /// Renders the interactive Options & Config Panel drawer to formatted ANSI lines
-    /// via [`Self::render_panel_to_canvas`].
+    /// via [`Self::render_panel_to_canvas`] using the default keymap.
     #[must_use]
     pub fn render_panel_lines(
         &self,
         current: &ViewOptions,
         saved_baseline: &ViewOptions,
         default_baseline: &ViewOptions,
+        target_path: Option<&std::path::Path>,
+        width: usize,
+        max_rows: usize,
+    ) -> Vec<String> {
+        let default_keymap = crate::keymap::KeymapEngine::default();
+        self.render_panel_lines_with_keymap(
+            current,
+            saved_baseline,
+            default_baseline,
+            &default_keymap,
+            target_path,
+            width,
+            max_rows,
+        )
+    }
+
+    /// Renders the interactive Options & Config Panel drawer to formatted ANSI lines
+    /// via [`Self::render_panel_to_canvas`] using an explicit [`crate::keymap::KeymapEngine`].
+    #[allow(clippy::too_many_arguments)]
+    #[must_use]
+    pub fn render_panel_lines_with_keymap(
+        &self,
+        current: &ViewOptions,
+        saved_baseline: &ViewOptions,
+        default_baseline: &ViewOptions,
+        keymap: &crate::keymap::KeymapEngine,
         target_path: Option<&std::path::Path>,
         width: usize,
         max_rows: usize,
@@ -983,6 +989,7 @@ impl OptionMenuState {
                 current,
                 saved_baseline,
                 default_baseline,
+                keymap,
                 target_path,
                 max_rows,
             );
@@ -1157,5 +1164,61 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_option_menu_dynamic_shortcuts_reflect_live_keymap() {
+        let mut km = crate::keymap::KeymapEngine::default();
+        assert_eq!(
+            OptionMenuState::item_view_shortcut_for_keymap(
+                MenuAction::Toggle(OptionId::DiffLayout),
+                &km
+            )
+            .as_deref(),
+            Some("[v]")
+        );
+        assert_eq!(
+            OptionMenuState::item_view_shortcut_for_keymap(
+                MenuAction::Toggle(OptionId::WrapLines),
+                &km
+            )
+            .as_deref(),
+            Some("[zW]")
+        );
+        assert_eq!(
+            OptionMenuState::item_view_shortcut_for_keymap(MenuAction::DiffContext(1), &km)
+                .as_deref(),
+            Some("[[/]]")
+        );
+        // Unbound options report None instead of stale hardcoded badges.
+        assert_eq!(
+            OptionMenuState::item_view_shortcut_for_keymap(
+                MenuAction::Toggle(OptionId::VerticalSplit),
+                &km
+            ),
+            None
+        );
+
+        // Rebind diff.v -> none and diff.V -> toggle-diff-layout and verify panel renders [V].
+        km.bind_str("diff", "v", "none").unwrap();
+        km.bind_str("diff", "V", "toggle-diff-layout").unwrap();
+        assert_eq!(
+            OptionMenuState::item_view_shortcut_for_keymap(
+                MenuAction::Toggle(OptionId::DiffLayout),
+                &km
+            )
+            .as_deref(),
+            Some("[V]")
+        );
+
+        let mut menu = OptionMenuState::new();
+        menu.set_category_tab(2); // Diff & Code
+        let opts = ViewOptions::default();
+        let lines = menu.render_panel_lines_with_keymap(&opts, &opts, &opts, &km, None, 130, 14);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("[V]") && !joined.contains("[v]"),
+            "Options Panel must render dynamically updated shortcut badge [V], got:\n{joined}"
+        );
     }
 }

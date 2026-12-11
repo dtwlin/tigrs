@@ -173,6 +173,7 @@ fn paint_overlay_to_canvas(
                 &app.options,
                 &app.saved_options_baseline,
                 &DEFAULT_VIEW_OPTIONS,
+                &app.keymap,
                 app.config_file_path.as_deref(),
                 max_panel_rows,
             );

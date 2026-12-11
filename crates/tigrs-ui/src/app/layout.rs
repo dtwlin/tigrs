@@ -86,12 +86,37 @@ impl ViewKind {
 
 /// Minimum terminal width required to render a side-by-side (vertical) split.
 pub const VSPLIT_MIN_WIDTH: u16 = 30;
+/// Minimum terminal width at which [`tigrs_core::VerticalSplitMode::Auto`] chooses a vertical split.
+pub const VSPLIT_AUTO_MIN_WIDTH: u16 = 160;
+/// Minimum width reserved for each pane in a vertical split.
+pub const VSPLIT_MIN_PANE_WIDTH: u16 = 10;
 /// Minimum terminal height required to render a side-by-side (vertical) split.
 pub const VSPLIT_MIN_HEIGHT: u16 = 4;
 /// Minimum terminal width required to render a stacked (horizontal) split.
 pub const HSPLIT_MIN_WIDTH: u16 = 20;
 /// Minimum terminal height required to render a stacked (horizontal) split.
 pub const HSPLIT_MIN_HEIGHT: u16 = 6;
+/// Minimum height reserved for each pane in a horizontal split (title + 1 content row + status).
+pub const HSPLIT_MIN_PANE_HEIGHT: u16 = 3;
+
+/// Resolves the secondary pane size for a split viewport of `total` cells, clamped so
+/// both primary and secondary panes retain at least `min_pane` cells.
+#[must_use]
+pub(crate) fn compute_split_secondary(
+    total: u16,
+    spec: tigrs_core::SplitSize,
+    min_pane: u16,
+) -> u16 {
+    let raw = match spec {
+        tigrs_core::SplitSize::Percent(pct) => {
+            (usize::from(total).saturating_mul(usize::from(pct)) + 50) / 100
+        }
+        tigrs_core::SplitSize::Cells(cells) => usize::from(cells),
+    };
+    let max_secondary = total.saturating_sub(min_pane).max(min_pane);
+    let clamped = raw.clamp(usize::from(min_pane), usize::from(max_secondary));
+    u16::try_from(clamped).unwrap_or(max_secondary)
+}
 
 /// Rows every view reserves for chrome: one title bar plus one status bar.
 pub const VIEW_CHROME_ROWS: usize = 2;
