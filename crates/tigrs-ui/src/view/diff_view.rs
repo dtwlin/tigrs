@@ -73,6 +73,9 @@ pub struct DiffView {
     cached_blobs: std::sync::Arc<std::sync::Mutex<CachedBlobMap>>,
     /// Whether the on-demand File Details popover (`i`) is currently open.
     pub show_file_details: bool,
+    /// Optional 0-based initial target line (from CLI `tigrs show +N`), applied once
+    /// the deferred `DiffDocument` is populated by [`Self::refresh_with_document`].
+    initial_target_line: Option<usize>,
 }
 
 impl DiffView {
@@ -167,6 +170,18 @@ impl DiffView {
                 std::collections::HashMap::new(),
             )),
             show_file_details: false,
+            initial_target_line: None,
+        }
+    }
+
+    /// Sets a 0-based initial target line (from CLI `+N`), jumping immediately when the
+    /// diff document is already built or deferring until the first non-empty document refresh.
+    pub fn set_initial_target_line(&mut self, line: usize) {
+        if self.document.is_empty() {
+            self.initial_target_line = Some(line);
+        } else {
+            self.initial_target_line = None;
+            self.set_cursor(line, 24);
         }
     }
 
@@ -246,6 +261,7 @@ impl DiffView {
                 hunk_extra_context: std::collections::BTreeMap::new(),
                 cached_blobs,
                 show_file_details: false,
+                initial_target_line: None,
             });
         }
         let folded_files = crate::diff::layout::default_folded_files(&diff, options);
@@ -278,6 +294,7 @@ impl DiffView {
             hunk_extra_context: std::collections::BTreeMap::new(),
             cached_blobs,
             show_file_details: false,
+            initial_target_line: None,
         })
     }
 
@@ -377,6 +394,7 @@ impl DiffView {
             hunk_extra_context: std::collections::BTreeMap::new(),
             cached_blobs,
             show_file_details: false,
+            initial_target_line: None,
         }
     }
 
@@ -405,6 +423,9 @@ impl DiffView {
         if self.document.is_empty() {
             self.nav.cursor = 0;
             self.nav.scroll_offset = 0;
+        } else if let Some(target) = self.initial_target_line.take() {
+            self.nav.cursor = target.min(self.document.len().saturating_sub(1));
+            self.adjust_scroll(24);
         } else {
             self.nav.cursor = new_cursor.min(self.document.len().saturating_sub(1));
             self.nav.scroll_offset = self.nav.cursor.saturating_sub(screen_delta);
@@ -785,9 +806,13 @@ impl DiffView {
         Some((file, lineno))
     }
 
-    /// Sets the cursor position directly, clamping to valid line range.
+    /// Sets the cursor position directly, clamping to valid line range (or deferring
+    /// until the first non-empty document refresh when called on a deferred `DiffView`).
     pub fn set_cursor(&mut self, cursor: usize, visible_height: usize) {
-        if !self.document.is_empty() {
+        if self.document.is_empty() {
+            self.initial_target_line = Some(cursor);
+        } else {
+            self.initial_target_line = None;
             self.nav.cursor = cursor.min(self.document.len().saturating_sub(1));
             self.adjust_scroll(visible_height);
         }
@@ -2383,5 +2408,37 @@ mod tests {
             Some(101),
             "populate_macro_context must populate 1-based file line number, not hunk offset"
         );
+    }
+
+    #[test]
+    fn test_deferred_diff_view_applies_initial_target_line_on_first_refresh_only() {
+        let diff = make_test_diff();
+        let mut view = DiffView::new_deferred(diff);
+        assert_eq!(view.line_count(), 0);
+        assert_eq!(view.cursor_index(), 0);
+
+        // Request jump to 0-based row 5 before the deferred document has been built.
+        view.set_initial_target_line(5);
+        let opts = ViewOptions::default();
+        let caps = TerminalCapabilities::detect();
+        view.refresh_with_caps(&opts, &caps, None);
+        assert!(view.line_count() > 5);
+        assert_eq!(
+            view.cursor_index(),
+            5,
+            "deferred DiffView must apply initial_target_line once the document is populated"
+        );
+
+        // User moves cursor elsewhere; subsequent refresh must preserve new cursor rather than re-jumping.
+        view.set_cursor(1, 24);
+        assert_eq!(view.cursor_index(), 1);
+        view.refresh_with_caps(&opts, &caps, None);
+        assert_eq!(view.cursor_index(), 1);
+
+        // Calling set_cursor directly on a deferred view also defers until first refresh.
+        let mut via_set_cursor = DiffView::new_deferred(make_test_diff());
+        via_set_cursor.set_cursor(4, 24);
+        via_set_cursor.refresh_with_caps(&opts, &caps, None);
+        assert_eq!(via_set_cursor.cursor_index(), 4);
     }
 }

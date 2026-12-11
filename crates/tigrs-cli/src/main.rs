@@ -169,9 +169,12 @@ fn parse_plus_line_token(arg: &str) -> Option<usize> {
     num_str.parse::<usize>().ok()
 }
 
-/// Extracts an optional `+N` (1-based initial line jump) argument from a slice of CLI arguments
-/// (ignoring arguments after `--`), returning `(filtered_args, initial_line)`.
-fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
+/// Extracts at most one optional `+N` (1-based initial line jump) argument from a slice
+/// of CLI arguments (ignoring arguments after `--`), returning `(filtered_args, initial_line)`.
+fn extract_plus_line_arg(
+    args: &[String],
+    view_name: &str,
+) -> tigrs_core::error::Result<(Vec<String>, Option<usize>)> {
     let mut filtered = Vec::with_capacity(args.len());
     let mut initial_line = None;
     let mut after_double_dash = false;
@@ -182,12 +185,17 @@ fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
             continue;
         }
         if !after_double_dash && let Some(line_no) = parse_plus_line_token(arg) {
+            if initial_line.is_some() {
+                return Err(TigError::Argument(format!(
+                    "unexpected extra line jump '{arg}' for {view_name} view"
+                )));
+            }
             initial_line = Some(line_no);
             continue;
         }
         filtered.push(arg.clone());
     }
-    (filtered, initial_line)
+    Ok((filtered, initial_line))
 }
 
 /// Combines pre-`--` revision arguments and post-`--` pathspecs while extracting
@@ -195,15 +203,16 @@ fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
 fn combine_rev_args_and_pathspecs(
     raw_args: &[String],
     pathspecs: &[String],
-) -> (Vec<String>, Option<usize>) {
-    let (mut combined, initial_line) = extract_plus_line_arg(raw_args);
+    view_name: &str,
+) -> tigrs_core::error::Result<(Vec<String>, Option<usize>)> {
+    let (mut combined, initial_line) = extract_plus_line_arg(raw_args, view_name)?;
     if !pathspecs.is_empty() {
         if !combined.iter().any(|a| a == "--") {
             combined.push("--".to_string());
         }
         combined.extend(pathspecs.iter().cloned());
     }
-    (combined, initial_line)
+    Ok((combined, initial_line))
 }
 
 /// Extracts at most one `+N` line jump (before any `--`) and returns all remaining
@@ -391,7 +400,7 @@ fn prepare_main_launch(
     config: &tigrs_core::Config,
     engine: &GitEngine,
 ) -> tigrs_core::error::Result<PreparedLaunch> {
-    let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs);
+    let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs, "main")?;
 
     let mut spec = engine.parse_rev_args(&raw_args)?;
     spec.order = config.view.commit_order;
@@ -402,13 +411,7 @@ fn prepare_main_launch(
     // rendered as an empty history, matching `git log` on a fresh repository.
     let spec = engine.resolve_spec_tips(spec)?;
 
-    let branch_name = if raw_args.is_empty() {
-        engine
-            .current_branch()
-            .unwrap_or_else(|_| "HEAD".to_string())
-    } else {
-        raw_args.join(" ")
-    };
+    let branch_name = spec.display_title.clone();
 
     let (walk_cancel_src, token) = CancellationToken::new();
     let (tx, rx) = bounded::<Vec<CommitSummary>>(CHANNEL_DEPTH);
@@ -522,19 +525,13 @@ fn prepare_log_launch(
     config: &tigrs_core::Config,
     engine: &GitEngine,
 ) -> tigrs_core::error::Result<PreparedLaunch> {
-    let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs);
+    let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs, "log")?;
 
     let mut spec = engine.parse_rev_args(&raw_args)?;
     spec.order = config.view.commit_order;
     let spec = engine.resolve_spec_tips(spec)?;
 
-    let branch_name = if raw_args.is_empty() {
-        engine
-            .current_branch()
-            .unwrap_or_else(|_| "HEAD".to_string())
-    } else {
-        raw_args.join(" ")
-    };
+    let branch_name = spec.display_title.clone();
 
     let (_cancel_src, token) = CancellationToken::new();
     let mut log_view = LogView::new(branch_name);
@@ -622,7 +619,7 @@ fn prepare_repository_launch(
             let diff = engine.compute_commit_diff(commit_id)?;
             let mut view = DiffView::new_deferred(diff);
             if let Some(line_no) = initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_initial_target_line(line_no.saturating_sub(1));
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Diff(view),
@@ -676,7 +673,9 @@ fn prepare_repository_launch(
                 extract_rev_and_required_path(engine, sub_args, literal_path.as_deref(), "blame")?;
             let commit_id = engine.resolve_revision(&rev_target)?;
             let blob = engine.read_blob_at_commit_path(commit_id, &path_target)?;
-            let mut view = BlameView::from_blob(commit_id, blob);
+            let mut opts = tigrs_ui::ViewOptions::default();
+            opts.apply_config(config);
+            let mut view = BlameView::from_blob_with_options(commit_id, &blob, &opts);
             if let Some(line_no) = initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
             }
@@ -1599,6 +1598,13 @@ only/path/and/line.rs:99
                 .map(|s| s.pathspecs.as_slice()),
             Some(&["deleted_file.txt".to_string()][..])
         );
+        assert_eq!(
+            prep_bare
+                .active_spec
+                .as_ref()
+                .map(|s| s.display_title.as_str()),
+            Some("main -- deleted_file.txt")
+        );
         stop_walk(prep_bare);
 
         let log_path_named_main =
@@ -1702,5 +1708,27 @@ only/path/and/line.rs:99
         let tree_extra =
             CliArgs::try_parse_from(["tigrs", "tree", "HEAD", "subdir", "extra"]).unwrap();
         assert!(prepare_repository_launch(&tree_extra, &config, &engine).is_err());
+
+        // 6. Duplicate `+N` jumps are rejected consistently on `main`, `log`, and `show`.
+        let main_dup_line = CliArgs::try_parse_from(["tigrs", "main", "+1", "+2"]).unwrap();
+        assert!(prepare_repository_launch(&main_dup_line, &config, &engine).is_err());
+
+        let log_dup_line = CliArgs::try_parse_from(["tigrs", "log", "+1", "+2"]).unwrap();
+        assert!(prepare_repository_launch(&log_dup_line, &config, &engine).is_err());
+
+        // 7. `tigrs show +N` applies the deferred initial target line once the diff document is built.
+        let show_jump = CliArgs::try_parse_from(["tigrs", "show", "+3", "HEAD"]).unwrap();
+        match prepare_repository_launch(&show_jump, &config, &engine)
+            .expect("show +3 HEAD")
+            .initial_view
+        {
+            InitialView::Diff(mut diff_view) => {
+                let mut opts = tigrs_ui::ViewOptions::default();
+                opts.apply_config(&config);
+                diff_view.refresh(&opts, None);
+                assert_eq!(diff_view.cursor_index(), 2);
+            }
+            _ => panic!("expected DiffView"),
+        }
     }
 }

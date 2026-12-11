@@ -146,7 +146,7 @@ fn normalize_top_level_double_dash(raw: Vec<std::ffi::OsString>) -> Vec<std::ffi
             i += 2;
             continue;
         }
-        if tok.to_str().is_some_and(|s| s.starts_with('-') && s != "-") {
+        if tok.as_encoded_bytes().starts_with(b"-") && tok != "-" {
             i += 1;
             continue;
         }
@@ -829,6 +829,36 @@ mod tests {
             Some(CliCommand::Blame {
                 args: vec!["HEAD".to_string()],
                 literal_path: Some("+10".to_string()),
+            })
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_normalize_top_level_double_dash_preserves_attached_non_utf8_dir_option() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let mut attached_dir = b"-C/tmp/repo_".to_vec();
+        attached_dir.push(0xFF);
+        let args = CliArgs::try_parse_cli_from([
+            OsString::from("tigrs"),
+            OsString::from_vec(attached_dir.clone()),
+            OsString::from("--"),
+            OsString::from("deleted_file.txt"),
+        ])
+        .expect("attached non-UTF-8 -C<path> -- <file>");
+        assert_eq!(
+            args.directory,
+            Some(PathBuf::from(OsString::from_vec(
+                attached_dir[2..].to_vec()
+            )))
+        );
+        assert_eq!(
+            args.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["deleted_file.txt".to_string()],
             })
         );
     }
