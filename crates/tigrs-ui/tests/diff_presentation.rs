@@ -603,17 +603,18 @@ fn test_app_state_diff_layout_and_context_keybindings() {
     let diff = sample_diff();
     let mut app = AppState::default();
     app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(DiffView::new(diff));
+    app.views.set_diff(DiffView::new(diff));
 
     // Initial state
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
-    assert_eq!(app.options.diff_context, 3);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
+    assert_eq!(app.config.options.diff_context, 3);
 
     // 'v' toggles diff-layout to SideBySide
     handle_event_with_dimensions(&key(KeyCode::Char('v')), &mut app, 120, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::SideBySide);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::SideBySide);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_ref()
             .unwrap()
             .contains("side-by-side")
@@ -621,59 +622,59 @@ fn test_app_state_diff_layout_and_context_keybindings() {
 
     // 'v' again toggles back to Unified
     handle_event_with_dimensions(&key(KeyCode::Char('v')), &mut app, 120, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
-    assert!(app.status_message.as_ref().unwrap().contains("unified"));
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
+    assert!(app.ui.status_message.as_ref().unwrap().contains("unified"));
 
     // ']' increases diff-context (upstream Tig parity)
     handle_event_with_dimensions(&key(KeyCode::Char(']')), &mut app, 120, 30);
-    assert_eq!(app.options.diff_context, 4);
+    assert_eq!(app.config.options.diff_context, 4);
 
     // '[' decreases diff-context (upstream Tig parity)
     handle_event_with_dimensions(&key(KeyCode::Char('[')), &mut app, 120, 30);
-    assert_eq!(app.options.diff_context, 3);
+    assert_eq!(app.config.options.diff_context, 3);
 
     // Initially cursor is at 0 (commit header)
-    let initial_cursor = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let initial_cursor = app.views.diff().unwrap().cursor_index();
     assert_eq!(initial_cursor, 0);
 
     // ')' navigates to first hunk header
     handle_event_with_dimensions(&key(KeyCode::Char(')')), &mut app, 120, 30);
-    let hunk1_cursor = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let hunk1_cursor = app.views.diff().unwrap().cursor_index();
     assert!(hunk1_cursor > initial_cursor);
 
     // ')' again navigates to second hunk header
     handle_event_with_dimensions(&key(KeyCode::Char(')')), &mut app, 120, 30);
-    let hunk2_cursor = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let hunk2_cursor = app.views.diff().unwrap().cursor_index();
     assert!(hunk2_cursor > hunk1_cursor);
 
     // '(' navigates back to first hunk header
     handle_event_with_dimensions(&key(KeyCode::Char('(')), &mut app, 120, 30);
-    let back_cursor = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let back_cursor = app.views.diff().unwrap().cursor_index();
     assert_eq!(back_cursor, hunk1_cursor);
 
     // Horizontal scrolling keys (default horizontal_scroll = 50% of 120 cols = 60 cols)
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 60);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 60);
 
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 120);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 120);
 
     handle_event_with_dimensions(&key(KeyCode::Left), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 60);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 60);
 
     handle_event_with_dimensions(&key(KeyCode::Char('|')), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 0);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 0);
 
     // Explicit fixed-column horizontal_scroll = 4
-    app.options.horizontal_scroll = tigrs_ui::options::HorizontalScrollStep::Columns(4);
+    app.config.options.horizontal_scroll = tigrs_ui::options::HorizontalScrollStep::Columns(4);
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 4);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 4);
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 8);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 8);
     handle_event_with_dimensions(&key(KeyCode::Left), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 4);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 4);
     handle_event_with_dimensions(&key(KeyCode::Char('|')), &mut app, 120, 30);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().col_offset(), 0);
+    assert_eq!(app.views.diff().unwrap().col_offset(), 0);
 }
 
 #[test]
@@ -900,17 +901,18 @@ fn test_diff_layout_switching_modes_and_aliases() {
     let diff = sample_diff();
     let mut app = AppState::default();
     app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(DiffView::new(diff));
+    app.views.set_diff(DiffView::new(diff));
 
     // Initial default: Unified / single
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
 
     // 1. :set diff-layout = side-to-side
     let cmd = tigrs_ui::prompt::ParsedCommand::parse(":set diff-layout = side-to-side");
     tigrs_ui::app::commands::execute_parsed_command(&mut app, cmd, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::SideBySide);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::SideBySide);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_ref()
             .unwrap()
             .contains("side-to-side")
@@ -919,15 +921,16 @@ fn test_diff_layout_switching_modes_and_aliases() {
     // 2. :set layout = single
     let cmd = tigrs_ui::prompt::ParsedCommand::parse(":set layout = single");
     tigrs_ui::app::commands::execute_parsed_command(&mut app, cmd, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
-    assert!(app.status_message.as_ref().unwrap().contains("single"));
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
+    assert!(app.ui.status_message.as_ref().unwrap().contains("single"));
 
     // 3. :set diff-mode = side_by_side
     let cmd = tigrs_ui::prompt::ParsedCommand::parse(":set diff-mode = side_by_side");
     tigrs_ui::app::commands::execute_parsed_command(&mut app, cmd, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::SideBySide);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::SideBySide);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_ref()
             .unwrap()
             .contains("side-by-side")
@@ -936,26 +939,26 @@ fn test_diff_layout_switching_modes_and_aliases() {
     // 3b. :set side-to-side-min-width = 96
     let cmd = tigrs_ui::prompt::ParsedCommand::parse(":set side-to-side-min-width = 96");
     tigrs_ui::app::commands::execute_parsed_command(&mut app, cmd, 30);
-    assert_eq!(app.options.side_by_side_min_width, 96);
+    assert_eq!(app.config.options.side_by_side_min_width, 96);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set side-to-side-min-width = 96")
     );
 
     // 4. :toggle single
     let cmd = tigrs_ui::prompt::ParsedCommand::parse(":toggle single");
     tigrs_ui::app::commands::execute_parsed_command(&mut app, cmd, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
 
     // 5. :toggle side-to-side
     let cmd = tigrs_ui::prompt::ParsedCommand::parse(":toggle side-to-side");
     tigrs_ui::app::commands::execute_parsed_command(&mut app, cmd, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::SideBySide);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::SideBySide);
 
     // 6. :toggle layout
     let cmd = tigrs_ui::prompt::ParsedCommand::parse(":toggle layout");
     tigrs_ui::app::commands::execute_parsed_command(&mut app, cmd, 30);
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
 
     // 7. Verify TOML config parsing
     let cfg = tigrs_core::Config::parse_toml(
@@ -1274,47 +1277,47 @@ fn test_syntax_highlighting_toggle_and_theme_switching() {
     };
 
     let mut app = AppState::default();
-    app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(DiffView::new_with_options(
-        diff,
-        &ViewOptions::default(),
-        None,
-    ));
-    app.views.blob_view = Some(BlobView::new_with_options(
+    app.views.set_blob(BlobView::new_with_options(
         make_oid(1),
         blob,
         &ViewOptions::default(),
     ));
+    app.views.open_diff(DiffView::new_with_options(
+        diff,
+        &ViewOptions::default(),
+        None,
+    ));
 
     assert!(
-        app.options.syntax_highlighting,
+        app.config.options.syntax_highlighting,
         "Syntax highlighting defaults to enabled"
     );
 
     // 1. Press 'S' in DiffView -> toggles syntax highlighting OFF
     let key_s = Event::Key(KeyEvent::new(KeyCode::Char('S'), KeyModifiers::NONE));
     assert_eq!(handle_event(&key_s, &mut app, 24), Flow::Continue);
-    assert!(!app.options.syntax_highlighting);
+    assert!(!app.config.options.syntax_highlighting);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set syntax-highlighting = no")
     );
 
     // Press 'S' again -> toggles syntax highlighting back ON
     assert_eq!(handle_event(&key_s, &mut app, 24), Flow::Continue);
-    assert!(app.options.syntax_highlighting);
+    assert!(app.config.options.syntax_highlighting);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set syntax-highlighting = yes")
     );
 
     // 2. Press 'T' in DiffView -> cycles syntax theme
-    let prev_theme = app.options.syntax_theme.clone();
+    let prev_theme = app.config.options.syntax_theme.clone();
     let key_t = Event::Key(KeyEvent::new(KeyCode::Char('T'), KeyModifiers::NONE));
     assert_eq!(handle_event(&key_t, &mut app, 24), Flow::Continue);
-    assert_ne!(app.options.syntax_theme, prev_theme);
+    assert_ne!(app.config.options.syntax_theme, prev_theme);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .starts_with(":set syntax-theme = ")
@@ -1323,26 +1326,17 @@ fn test_syntax_highlighting_toggle_and_theme_switching() {
     // 3. Switch to BlobView and verify 'S' and 'T' work there too
     app.push_view(ViewKind::Blob);
     assert_eq!(handle_event(&key_s, &mut app, 24), Flow::Continue);
-    assert!(!app.options.syntax_highlighting);
+    assert!(!app.config.options.syntax_highlighting);
     assert_eq!(
-        app.views
-            .blob_view
-            .as_ref()
-            .unwrap()
-            .highlighted_lines_len(),
+        app.views.blob().unwrap().highlighted_lines_len(),
         0,
         "Disabling syntax highlighting clears highlighted lines in BlobView"
     );
 
     assert_eq!(handle_event(&key_s, &mut app, 24), Flow::Continue);
-    assert!(app.options.syntax_highlighting);
+    assert!(app.config.options.syntax_highlighting);
     assert!(
-        app.views
-            .blob_view
-            .as_ref()
-            .unwrap()
-            .highlighted_lines_len()
-            > 0,
+        app.views.blob().unwrap().highlighted_lines_len() > 0,
         "Re-enabling syntax highlighting rebuilds highlighted lines in BlobView"
     );
 }
@@ -1374,7 +1368,7 @@ fn test_config_and_set_command_syntax_theme() {
     // :set syntax-theme ? -> lists available themes
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":set syntax-theme ?"), 24);
     assert_eq!(flow, Flow::Continue);
-    let msg = app.status_message.as_deref().unwrap();
+    let msg = app.ui.status_message.as_deref().unwrap();
     assert!(
         msg.starts_with("Available syntax themes:")
             && msg.contains("Dracula")
@@ -1388,9 +1382,9 @@ fn test_config_and_set_command_syntax_theme() {
         ParsedCommand::parse(":set syntax-theme = monokai"),
         24,
     );
-    assert_eq!(app.options.syntax_theme, "Monokai Extended");
+    assert_eq!(app.config.options.syntax_theme, "Monokai Extended");
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set syntax-theme = Monokai Extended")
     );
 
@@ -1401,7 +1395,8 @@ fn test_config_and_set_command_syntax_theme() {
         24,
     );
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .contains("Unknown syntax theme: 'unknown-xyz'")
@@ -1413,9 +1408,9 @@ fn test_config_and_set_command_syntax_theme() {
         ParsedCommand::parse(":set syntax-highlighting = off"),
         24,
     );
-    assert!(!app.options.syntax_highlighting);
+    assert!(!app.config.options.syntax_highlighting);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set syntax-highlighting = no")
     );
 }
@@ -1501,12 +1496,13 @@ fn test_prompt_set_and_toggle_commands_comprehensive_edge_cases() {
 
     // :set mouse = yes / no / invalid
     execute_parsed_command(&mut app, ParsedCommand::parse(":set mouse = yes"), 24);
-    assert!(app.options.mouse);
+    assert!(app.config.options.mouse);
     execute_parsed_command(&mut app, ParsedCommand::parse(":set mouse = no"), 24);
-    assert!(!app.options.mouse);
+    assert!(!app.config.options.mouse);
     execute_parsed_command(&mut app, ParsedCommand::parse(":set mouse = invalid"), 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .contains("Invalid value for 'mouse'")
@@ -1518,13 +1514,13 @@ fn test_prompt_set_and_toggle_commands_comprehensive_edge_cases() {
         ParsedCommand::parse(":set side-by-side = yes"),
         24,
     );
-    assert_eq!(app.options.diff_layout, DiffLayout::SideBySide);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::SideBySide);
     execute_parsed_command(&mut app, ParsedCommand::parse(":set side-by-side = no"), 24);
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
     execute_parsed_command(&mut app, ParsedCommand::parse(":set unified = no"), 24);
-    assert_eq!(app.options.diff_layout, DiffLayout::SideBySide);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::SideBySide);
     execute_parsed_command(&mut app, ParsedCommand::parse(":set unified = yes"), 24);
-    assert_eq!(app.options.diff_layout, DiffLayout::Unified);
+    assert_eq!(app.config.options.diff_layout, DiffLayout::Unified);
 
     // :set diff-layout = invalid
     execute_parsed_command(
@@ -1533,7 +1529,8 @@ fn test_prompt_set_and_toggle_commands_comprehensive_edge_cases() {
         24,
     );
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .contains("Invalid value for 'diff-layout'")
@@ -1546,7 +1543,8 @@ fn test_prompt_set_and_toggle_commands_comprehensive_edge_cases() {
         24,
     );
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .contains("expected positive integer")
@@ -1559,7 +1557,8 @@ fn test_prompt_set_and_toggle_commands_comprehensive_edge_cases() {
         24,
     );
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .contains("Invalid value for 'syntax-highlighting'")
@@ -1577,7 +1576,8 @@ fn test_prompt_set_and_toggle_commands_comprehensive_edge_cases() {
     execute_parsed_command(&mut app, ParsedCommand::parse(":toggle mouse"), 24);
     execute_parsed_command(&mut app, ParsedCommand::parse(":toggle unknown-opt"), 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .contains("Unknown option")
@@ -1586,7 +1586,8 @@ fn test_prompt_set_and_toggle_commands_comprehensive_edge_cases() {
     // :goto invalid revision
     execute_parsed_command(&mut app, ParsedCommand::parse(":deadbeefcafebabe"), 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap()
             .contains("Cannot resolve revision")
@@ -1807,20 +1808,20 @@ fn test_line_number_in_diff_view() {
     // 3. Verify `:set number` / `:set nu` / `:set nonumber` / `:set nonu` in DiffView
     let mut app = AppState::default();
     app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(DiffView::new(diff));
-    assert!(!app.options.line_number);
+    app.views.set_diff(DiffView::new(diff));
+    assert!(!app.config.options.line_number);
 
     for ch in ":set nu".chars() {
         handle_event_with_dimensions(&key(KeyCode::Char(ch)), &mut app, 100, 25);
     }
     handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 100, 25);
-    assert!(app.options.line_number);
+    assert!(app.config.options.line_number);
 
     for ch in ":set nonu".chars() {
         handle_event_with_dimensions(&key(KeyCode::Char(ch)), &mut app, 100, 25);
     }
     handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 100, 25);
-    assert!(!app.options.line_number);
+    assert!(!app.config.options.line_number);
 }
 
 #[test]
@@ -2300,20 +2301,20 @@ fn test_tier1_file_folding_and_diffstat_jump() {
     let diff = sample_diff();
     let mut app = AppState::default();
     app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(DiffView::new(diff));
+    app.views.set_diff(DiffView::new(diff));
 
-    let full_row_count = app.views.diff_view.as_ref().unwrap().line_count();
+    let full_row_count = app.views.diff().unwrap().line_count();
 
     // 1. Fold all files with 'zM'
     handle_event_with_dimensions(&key(KeyCode::Char('z')), &mut app, 120, 30);
     handle_event_with_dimensions(&key(KeyCode::Char('M')), &mut app, 120, 30);
-    let folded_row_count = app.views.diff_view.as_ref().unwrap().line_count();
+    let folded_row_count = app.views.diff().unwrap().line_count();
     assert!(
         folded_row_count < full_row_count,
         "Folding all files (zM) should reduce visible row count ({folded_row_count} < {full_row_count})"
     );
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().folded_file_count(),
+        app.views.diff().unwrap().folded_file_count(),
         1,
         "Expected 1 folded file after zM"
     );
@@ -2321,8 +2322,7 @@ fn test_tier1_file_folding_and_diffstat_jump() {
     // Check that the FileHeader row shows the folded summary badge
     let file_header_row = app
         .views
-        .diff_view
-        .as_ref()
+        .diff()
         .unwrap()
         .document()
         .rows
@@ -2339,29 +2339,23 @@ fn test_tier1_file_folding_and_diffstat_jump() {
     //    Should unfold the file and jump cursor directly to its FileHeader row!
     let stat_idx = app
         .views
-        .diff_view
-        .as_ref()
+        .diff()
         .unwrap()
         .document()
         .rows
         .iter()
         .position(|r| r.row_type == DiffLineType::StatFile)
         .expect("Diffstat StatFile row must exist");
-    app.views
-        .diff_view
-        .as_mut()
-        .unwrap()
-        .set_cursor(stat_idx, 30);
+    app.views.diff_mut().unwrap().set_cursor(stat_idx, 30);
 
     handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 120, 30);
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().folded_file_count(),
+        app.views.diff().unwrap().folded_file_count(),
         0,
         "Pressing Enter on a folded file's diffstat row must unfold that file"
     );
-    let cursor_after_jump = app.views.diff_view.as_ref().unwrap().cursor_index();
-    let jumped_row_type =
-        app.views.diff_view.as_ref().unwrap().document().rows[cursor_after_jump].row_type;
+    let cursor_after_jump = app.views.diff().unwrap().cursor_index();
+    let jumped_row_type = app.views.diff().unwrap().document().rows[cursor_after_jump].row_type;
     assert_eq!(
         jumped_row_type,
         DiffLineType::FileHeader,
@@ -2372,7 +2366,7 @@ fn test_tier1_file_folding_and_diffstat_jump() {
     handle_event_with_dimensions(&key(KeyCode::Char('z')), &mut app, 120, 30);
     handle_event_with_dimensions(&key(KeyCode::Char('a')), &mut app, 120, 30);
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().folded_file_count(),
+        app.views.diff().unwrap().folded_file_count(),
         1,
         "Pressing za on FileHeader should fold the file"
     );
@@ -2381,14 +2375,11 @@ fn test_tier1_file_folding_and_diffstat_jump() {
     handle_event_with_dimensions(&key(KeyCode::Char('z')), &mut app, 120, 30);
     handle_event_with_dimensions(&key(KeyCode::Char('R')), &mut app, 120, 30);
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().folded_file_count(),
+        app.views.diff().unwrap().folded_file_count(),
         0,
         "Pressing zR should unfold all files"
     );
-    assert_eq!(
-        app.views.diff_view.as_ref().unwrap().line_count(),
-        full_row_count
-    );
+    assert_eq!(app.views.diff().unwrap().line_count(), full_row_count);
 }
 
 #[test]
@@ -2881,19 +2872,22 @@ fn test_continuous_diff_context_toggle_never_freezes_on_huge_files() {
     // 2. Simulate holding `]` 30 times and `[` 30 times in AppState
     let mut app = AppState::default();
     app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(full_view);
-    app.options.diff_context = 3;
+    app.views.set_diff(full_view);
+    app.config.options.diff_context = 3;
     app.refresh_diff_view();
 
     for _ in 0..30 {
         handle_event_with_dimensions(&key(KeyCode::Char(']')), &mut app, 120, 30);
     }
-    assert_eq!(app.options.diff_context, ViewOptions::DIFF_CONTEXT_FULL);
+    assert_eq!(
+        app.config.options.diff_context,
+        ViewOptions::DIFF_CONTEXT_FULL
+    );
 
     // Pressing `]` again when already at DIFF_CONTEXT_FULL must be a true O(1) no-op
-    let doc_before_noop = Arc::clone(app.views.diff_view.as_ref().unwrap().document_arc());
+    let doc_before_noop = Arc::clone(app.views.diff().unwrap().document_arc());
     handle_event_with_dimensions(&key(KeyCode::Char(']')), &mut app, 120, 30);
-    let doc_after_noop = Arc::clone(app.views.diff_view.as_ref().unwrap().document_arc());
+    let doc_after_noop = Arc::clone(app.views.diff().unwrap().document_arc());
     assert!(
         Arc::ptr_eq(&doc_before_noop, &doc_after_noop),
         "Pressing ] when already at DIFF_CONTEXT_FULL must not rebuild DiffDocument"
@@ -2902,16 +2896,13 @@ fn test_continuous_diff_context_toggle_never_freezes_on_huge_files() {
     for _ in 0..30 {
         handle_event_with_dimensions(&key(KeyCode::Char('[')), &mut app, 120, 30);
     }
-    assert_eq!(app.options.diff_context, 0);
+    assert_eq!(app.config.options.diff_context, 0);
 
     // Pressing `[` again when already at 0 must be a true O(1) no-op
-    let doc_at_zero = Arc::clone(app.views.diff_view.as_ref().unwrap().document_arc());
+    let doc_at_zero = Arc::clone(app.views.diff().unwrap().document_arc());
     handle_event_with_dimensions(&key(KeyCode::Char('[')), &mut app, 120, 30);
     assert!(
-        Arc::ptr_eq(
-            &doc_at_zero,
-            app.views.diff_view.as_ref().unwrap().document_arc()
-        ),
+        Arc::ptr_eq(&doc_at_zero, app.views.diff().unwrap().document_arc()),
         "Pressing [ when already at 0 must not rebuild DiffDocument"
     );
 
@@ -3265,7 +3256,7 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
     // Verify P5 On-Demand File Details Popover (`i` to open, `Esc` to close)
     let mut app = AppState::default();
     app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(view);
+    app.views.set_diff(view);
 
     let key_i = Event::Key(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
     assert_eq!(
@@ -3273,18 +3264,13 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
         Flow::Continue
     );
     assert!(
-        app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .is_showing_file_details(),
+        app.views.diff().unwrap().is_showing_file_details(),
         "Pressing 'i' in DiffView must open the File Details popover"
     );
 
     let mut popover_term = HeadlessTerminal::new(120, 30);
     app.views
-        .diff_view
-        .as_ref()
+        .diff()
         .unwrap()
         .render_with_capabilities(&mut popover_term, 120, 30, &opts, &caps)
         .unwrap();
@@ -3303,11 +3289,7 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
         Flow::Continue
     );
     assert!(
-        !app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .is_showing_file_details(),
+        !app.views.diff().unwrap().is_showing_file_details(),
         "Pressing Esc when File Details popover is open must close the popover first"
     );
     assert_eq!(
@@ -3475,24 +3457,12 @@ fn test_e2e_gitattributes_linguist_generated_and_sticky_popover_yank_boundaries(
     // 3. Verify `y` (YankDiffText) when File Details popover is open vs on code lines
     let mut app = AppState::default();
     app.push_view(ViewKind::Diff);
-    app.views.diff_view = Some(view);
+    app.views.set_diff(view);
 
     // Press `i` to open File Details popover, then press `y` -> yanks full multi-line file header
     handle_event_with_dimensions(&key(KeyCode::Char('i')), &mut app, 120, 20);
-    assert!(
-        app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .is_showing_file_details()
-    );
-    let popover_yank = app
-        .views
-        .diff_view
-        .as_ref()
-        .unwrap()
-        .yank_text_at_cursor()
-        .unwrap();
+    assert!(app.views.diff().unwrap().is_showing_file_details());
+    let popover_yank = app.views.diff().unwrap().yank_text_at_cursor().unwrap();
     assert!(
         popover_yank.contains("diff --git a/src/driver.c b/src/driver.c")
             && popover_yank.contains("--- a/src/driver.c")
@@ -3504,38 +3474,27 @@ fn test_e2e_gitattributes_linguist_generated_and_sticky_popover_yank_boundaries(
         Flow::Continue
     );
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some("Copied: diff --git a/src/driver.c b/src/driver.c")
     );
 
     // Pressing `y` while File Details popover is open copies the full header and keeps the popover open
-    assert!(
-        app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .is_showing_file_details()
-    );
+    assert!(app.views.diff().unwrap().is_showing_file_details());
 
     // Press `i` (or Esc) -> dismisses the File Details popover
     handle_event_with_dimensions(&key(KeyCode::Char('i')), &mut app, 120, 20);
-    assert!(
-        !app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .is_showing_file_details()
-    );
+    assert!(!app.views.diff().unwrap().is_showing_file_details());
 
     // Press `y` on a code line -> copies code line and sets "Copied: ..." status message
     handle_event_with_dimensions(&key(KeyCode::Char('y')), &mut app, 120, 20);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap_or("")
             .starts_with("Copied: "),
         "Pressing 'y' on a code line must copy the line content, got: {:?}",
-        app.status_message
+        app.ui.status_message
     );
 }
 

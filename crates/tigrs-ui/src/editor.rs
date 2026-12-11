@@ -7,10 +7,9 @@
 //! editor command resolution precedence, POSIX shell path escaping, hunk line-number
 //! computation, and per-view target resolution.
 
-use crate::ViewKind;
 use crate::app::AppState;
-use crate::view::TreeRow;
-use tigrs_git::{DiffHunk, DiffLineKind, FileChangeStatus};
+use crate::view::{SelectedFileTarget, View};
+use tigrs_git::{DiffHunk, DiffLineKind};
 
 /// A file target to be opened in an external editor.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,158 +146,28 @@ fn validate_target_readable(
 
 /// Resolves the edit target for the currently active view in `app`.
 ///
-/// Returns `Ok(EditTarget)` if the active view has an editable file under cursor,
-/// or `Err(EditRefusal)` with the specific refusal reason.
+/// Delegates to [`View::selected_file_target`] so every view defines its own file
+/// and line selection semantics once.
 pub fn resolve_edit_target(app: &AppState) -> Result<EditTarget, EditRefusal> {
-    match app.active_view() {
-        Some(ViewKind::Status) => {
-            let item = app
-                .views
-                .status_view
-                .as_ref()
-                .and_then(|s| s.selected_item())
-                .ok_or(EditRefusal::NothingToEdit)?;
-            if item.status_code == 'D' {
-                return Err(EditRefusal::Deleted);
-            }
-            let target = EditTarget {
-                path: item.path.clone(),
-                line: None,
-                temp: false,
-            };
-            validate_target_readable(app, target)
-        }
+    let target = app
+        .active_view()
+        .and_then(|kind| app.view_ref(kind))
+        .and_then(View::selected_file_target)
+        .ok_or(EditRefusal::NothingToEdit)?;
 
-        Some(ViewKind::Diff) => {
-            let diff = app
-                .views
-                .diff_view
-                .as_ref()
-                .ok_or(EditRefusal::NothingToEdit)?;
-
-            let (path, line) = if let Some((file, hunk, line_idx)) = diff.selected_line() {
-                if file.status == FileChangeStatus::Deleted || file.path == "/dev/null" {
-                    return Err(EditRefusal::Deleted);
-                }
-                (file.path.clone(), Some(hunk_new_lineno(hunk, line_idx)))
-            } else if let Some((file, hunk)) = diff.selected_hunk() {
-                if file.status == FileChangeStatus::Deleted || file.path == "/dev/null" {
-                    return Err(EditRefusal::Deleted);
-                }
-                (file.path.clone(), Some(hunk.new_start))
-            } else if let Some(file) = diff.current_file_diff() {
-                if file.status == FileChangeStatus::Deleted || file.path == "/dev/null" {
-                    return Err(EditRefusal::Deleted);
-                }
-                (file.path.clone(), None)
-            } else if let Some(path) = diff.current_file() {
-                if path == "/dev/null" {
-                    return Err(EditRefusal::Deleted);
-                }
-                (path.to_string(), None)
-            } else {
-                return Err(EditRefusal::NothingToEdit);
-            };
-
-            let target = EditTarget {
+    match target {
+        SelectedFileTarget::NotAFile => Err(EditRefusal::NotAFile),
+        SelectedFileTarget::File {
+            is_deleted: true, ..
+        } => Err(EditRefusal::Deleted),
+        SelectedFileTarget::File { path, line, .. } => validate_target_readable(
+            app,
+            EditTarget {
                 path,
                 line,
                 temp: false,
-            };
-            validate_target_readable(app, target)
-        }
-
-        Some(ViewKind::Blob) => {
-            let blob = app
-                .views
-                .blob_view
-                .as_ref()
-                .ok_or(EditRefusal::NothingToEdit)?;
-            let line = (blob.cursor() + 1) as u32;
-            let target = EditTarget {
-                path: blob.path().to_string(),
-                line: Some(line),
-                temp: false,
-            };
-            validate_target_readable(app, target)
-        }
-
-        Some(ViewKind::Tree) => {
-            let tree = app
-                .views
-                .tree_view
-                .as_ref()
-                .ok_or(EditRefusal::NothingToEdit)?;
-            let row = tree.selected_row().ok_or(EditRefusal::NothingToEdit)?;
-            match row {
-                TreeRow::ParentDir => Err(EditRefusal::NotAFile),
-                TreeRow::Entry(entry) => {
-                    if entry.is_dir() {
-                        Err(EditRefusal::NotAFile)
-                    } else {
-                        let target = EditTarget {
-                            path: entry.path.clone(),
-                            line: None,
-                            temp: false,
-                        };
-                        validate_target_readable(app, target)
-                    }
-                }
-            }
-        }
-
-        Some(ViewKind::Grep) => {
-            let grep = app
-                .views
-                .grep_view
-                .as_ref()
-                .ok_or(EditRefusal::NothingToEdit)?;
-            let m = grep.selected_match().ok_or(EditRefusal::NothingToEdit)?;
-            let target = EditTarget {
-                path: m.path.clone(),
-                line: Some(m.line_num as u32),
-                temp: false,
-            };
-            validate_target_readable(app, target)
-        }
-
-        Some(ViewKind::Blame) => {
-            let blame = app
-                .views
-                .blame_view
-                .as_ref()
-                .ok_or(EditRefusal::NothingToEdit)?;
-            let line = blame
-                .selected_line()
-                .map(|l| l.line_number as u32)
-                .or_else(|| Some((blame.cursor() + 1) as u32));
-            let target = EditTarget {
-                path: blame.path().to_string(),
-                line,
-                temp: false,
-            };
-            validate_target_readable(app, target)
-        }
-
-        Some(ViewKind::Log) => {
-            let log = app
-                .views
-                .log_view
-                .as_ref()
-                .ok_or(EditRefusal::NothingToEdit)?;
-            if let Some((path, _commit_id)) = log.selected_file() {
-                let target = EditTarget {
-                    path: path.to_string(),
-                    line: None,
-                    temp: false,
-                };
-                validate_target_readable(app, target)
-            } else {
-                Err(EditRefusal::NothingToEdit)
-            }
-        }
-
-        _ => Err(EditRefusal::NothingToEdit),
+            },
+        ),
     }
 }
 
@@ -474,8 +343,7 @@ mod tests {
     #[test]
     fn test_resolve_edit_target_status_view() {
         let mut app = AppState::default();
-        // Empty status view -> NothingToEdit
-        app.push_view(ViewKind::Status);
+        // No active view -> NothingToEdit
         assert_eq!(resolve_edit_target(&app), Err(EditRefusal::NothingToEdit));
 
         // Status view with a modified file
@@ -492,7 +360,7 @@ mod tests {
             branch: "main".to_string(),
             head_commit: None,
         };
-        app.views.status_view = Some(crate::view::StatusView::new(report));
+        app.views.open_status(crate::view::StatusView::new(report));
         let target = resolve_edit_target(&app).expect("target for status M");
         assert_eq!(target.path, "src/main.rs");
         assert_eq!(target.line, None);
@@ -511,7 +379,8 @@ mod tests {
             branch: "main".to_string(),
             head_commit: None,
         };
-        app.views.status_view = Some(crate::view::StatusView::new(del_report));
+        app.views
+            .open_status(crate::view::StatusView::new(del_report));
         assert_eq!(resolve_edit_target(&app), Err(EditRefusal::Deleted));
     }
 
@@ -547,8 +416,7 @@ mod tests {
         };
         let mut diff_view = crate::view::DiffView::new(commit_diff);
         diff_view.next_file(24);
-        app.views.diff_view = Some(diff_view);
-        app.push_view(ViewKind::Diff);
+        app.views.open_diff(diff_view);
 
         assert_eq!(resolve_edit_target(&app), Err(EditRefusal::Deleted));
     }
@@ -561,8 +429,8 @@ mod tests {
             line_num: 42,
             content: "pub mod editor;".to_string(),
         }];
-        app.views.grep_view = Some(crate::view::GrepView::new("editor".to_string(), matches));
-        app.push_view(ViewKind::Grep);
+        app.views
+            .open_grep(crate::view::GrepView::new("editor".to_string(), matches));
 
         let target = resolve_edit_target(&app).expect("grep target");
         assert_eq!(target.path, "crates/tigrs-ui/src/lib.rs");
@@ -598,13 +466,12 @@ mod tests {
 
         let tree_view = crate::view::TreeView::new(listing);
         // Cursor starts at 0 (directory: src)
-        app.views.tree_view = Some(tree_view);
-        app.push_view(ViewKind::Tree);
+        app.views.open_tree(tree_view);
 
         assert_eq!(resolve_edit_target(&app), Err(EditRefusal::NotAFile));
 
         // Move cursor to file (Cargo.toml)
-        if let Some(ref mut t) = app.views.tree_view {
+        if let Some(t) = app.views.tree_mut() {
             t.move_down(24);
         }
         let target = resolve_edit_target(&app).expect("file in tree");
@@ -632,8 +499,7 @@ mod tests {
 
         let mut blob_view = crate::view::BlobView::new(ObjectId::null(gix::hash::Kind::Sha1), blob);
         blob_view.set_cursor(2, 24); // 0-indexed cursor at 2 -> line 3
-        app.views.blob_view = Some(blob_view);
-        app.push_view(ViewKind::Blob);
+        app.views.open_blob(blob_view);
 
         let target = resolve_edit_target(&app).expect("blob target");
         assert_eq!(target.path, "src/lib.rs");
@@ -680,8 +546,7 @@ mod tests {
 
         let mut blame_view = crate::view::BlameView::from_result(res);
         blame_view.set_cursor(1, 24); // cursor at index 1 -> line_number 2
-        app.views.blame_view = Some(blame_view);
-        app.push_view(ViewKind::Blame);
+        app.views.open_blame(blame_view);
 
         let target = resolve_edit_target(&app).expect("blame target");
         assert_eq!(target.path, "src/main.rs");
@@ -696,27 +561,27 @@ mod tests {
             line_num: 120,
             content: "pub fn run_app".to_string(),
         }];
-        app.views.grep_view = Some(crate::view::GrepView::new("run_app".to_string(), matches));
-        app.push_view(ViewKind::Grep);
+        app.views
+            .open_grep(crate::view::GrepView::new("run_app".to_string(), matches));
 
-        assert!(!app.options.read_only);
+        assert!(!app.config.options.read_only);
 
         // Blocked when Read-Only mode is enabled
-        app.options.read_only = true;
+        app.config.options.read_only = true;
         let flow_ro = crate::app::execute_action(&mut app, &crate::keymap::Action::Edit, 24);
         assert_eq!(flow_ro, crate::app::Flow::Continue);
-        assert!(app.pending_editor.is_none());
+        assert!(app.ui.pending_editor.is_none());
         assert_eq!(
-            app.status_message.as_deref(),
+            app.ui.status_message.as_deref(),
             Some(crate::app::READ_ONLY_WARNING_MSG)
         );
 
         // Unlock Update Mode
-        app.options.read_only = false;
+        app.config.options.read_only = false;
         let flow = crate::app::execute_action(&mut app, &crate::keymap::Action::Edit, 24);
         assert_eq!(flow, crate::app::Flow::Continue);
 
-        let inv = app.pending_editor.expect("pending editor should be set");
+        let inv = app.ui.pending_editor.expect("pending editor should be set");
         assert_eq!(inv.target.path, "crates/tigrs-ui/src/app.rs");
         assert_eq!(inv.target.line, Some(120));
         assert!(inv.used_line_number);

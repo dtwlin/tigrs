@@ -5,8 +5,8 @@
 
 use crate::app::dispatch::{open_diff_for_main_selection, refresh_diff_for_main_selection};
 use crate::app::layout::ViewKind;
-use crate::app::{AppState, Flow};
-use crate::view::{BlameView, BlobView, LogView, TreeRow, TreeView};
+use crate::app::{AppState, Flow, with_engine_blob_provider};
+use crate::view::{BlobView, TreeRow, TreeView, View};
 use std::sync::Arc;
 
 /// Handles the `Enter` action: drilling down into commits, diffs, directories, or blobs.
@@ -14,27 +14,20 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
     match app.active_view() {
         Some(ViewKind::Main) => open_diff_for_main_selection(app),
         Some(ViewKind::Status) => {
-            let item = app
-                .views
-                .status_view
-                .as_ref()
-                .and_then(|s| s.selected_item().cloned());
+            let item = app.views.status().and_then(|s| s.selected_item().cloned());
             let section = app
                 .views
-                .status_view
-                .as_ref()
+                .status()
                 .and_then(crate::view::status_view::StatusView::selected_section);
-            if let Some(engine) = &app.engine {
+            if let Some(engine) = app.engine.clone() {
                 if let Some(item) = item {
                     match engine.compute_status_item_diff(&item) {
                         Ok(diff_data) => {
-                            app.views.diff_view =
-                                Some(app.create_status_diff_view(diff_data, item));
-                            app.push_view(ViewKind::Diff);
-                            app.views.maximized = false;
+                            let view = app.create_status_diff_view(diff_data, item);
+                            app.open_diff_view(view, false);
                         }
                         Err(e) => {
-                            app.status_message = Some(format!("Failed to load diff: {e}"));
+                            app.ui.status_message = Some(format!("Failed to load diff: {e}"));
                         }
                     }
                 } else if let Some(sec) = section {
@@ -51,17 +44,15 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                     let generation = engine.generation();
                     if let Some(kind) = kind_opt
                         && let Some((_, cached_view)) =
-                            app.changes_diff_cache.get(&(kind, generation))
+                            app.tasks.changes_diff_cache.get(&(kind, generation))
                     {
-                        app.views.diff_view = Some(cached_view.clone());
-                        app.push_view(ViewKind::Diff);
-                        app.views.maximized = false;
+                        let view = cached_view.clone();
+                        app.open_diff_view(view, false);
                         return Flow::Continue;
                     }
                     let items: Vec<tigrs_git::StatusItem> = app
                         .views
-                        .status_view
-                        .as_ref()
+                        .status()
                         .map(|s| {
                             let r = s.report();
                             match sec {
@@ -75,43 +66,38 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                     let (_src, token) = tigrs_core::cancel::CancellationToken::new();
                     match engine.compute_status_section_diff_cancellable(sec, &items, &token) {
                         Ok(diff_data) => {
-                            let diff_arc = std::sync::Arc::new(diff_data);
-                            let view = app.create_diff_view(std::sync::Arc::clone(&diff_arc));
+                            let diff_arc = Arc::new(diff_data);
+                            let view = app.create_diff_view(Arc::clone(&diff_arc));
                             if let Some(kind) = kind_opt {
-                                app.changes_diff_cache
-                                    .insert((kind, generation), (diff_arc, view.clone()));
+                                app.tasks
+                                    .changes_diff_cache
+                                    .put((kind, generation), (diff_arc, view.clone()));
                             }
-                            app.views.diff_view = Some(view);
-                            app.push_view(ViewKind::Diff);
-                            app.views.maximized = false;
+                            app.open_diff_view(view, false);
                         }
                         Err(e) => {
-                            app.status_message = Some(format!("Failed to load section diff: {e}"));
+                            app.ui.status_message =
+                                Some(format!("Failed to load section diff: {e}"));
                         }
                     }
                 }
             }
         }
         Some(ViewKind::Tree) => {
-            let selected = app
-                .views
-                .tree_view
-                .as_ref()
-                .and_then(|t| t.selected_row().cloned());
-            let commit_oid = app.views.tree_view.as_ref().map(TreeView::commit_oid);
+            let selected = app.views.tree().and_then(|t| t.selected_row().cloned());
+            let commit_oid = app.views.tree().map(TreeView::commit_oid);
             if let (Some(row), Some(commit_id)) = (selected, commit_oid) {
                 match row {
                     TreeRow::ParentDir => {
                         let parent = app
                             .views
-                            .tree_view
-                            .as_ref()
+                            .tree()
                             .and_then(|t| t.parent_path())
                             .unwrap_or("")
                             .to_string();
                         if let Some(engine) = &app.engine
                             && let Ok(listing) = engine.read_tree(commit_id, &parent)
-                            && let Some(ref mut tree) = app.views.tree_view
+                            && let Some(tree) = app.views.tree_mut()
                         {
                             tree.set_listing(listing);
                         }
@@ -121,7 +107,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                             let subpath = entry.path.clone();
                             if let Some(engine) = &app.engine
                                 && let Ok(listing) = engine.read_tree(commit_id, &subpath)
-                                && let Some(ref mut tree) = app.views.tree_view
+                                && let Some(tree) = app.views.tree_mut()
                             {
                                 tree.set_listing(listing);
                             }
@@ -144,13 +130,12 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                                     engine.read_blob(oid, &file_path)
                                 };
                                 if let Ok(blob) = blob_res {
-                                    app.views.blob_view = Some(BlobView::new_with_options(
+                                    let bv = BlobView::new_with_options(
                                         commit_id,
                                         blob,
-                                        &app.options,
-                                    ));
-                                    app.push_view(ViewKind::Blob);
-                                    app.views.maximized = false;
+                                        &app.config.options,
+                                    );
+                                    app.open_blob_view(bv, false);
                                 }
                             }
                         }
@@ -158,137 +143,57 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                 }
             }
         }
-        Some(ViewKind::Blame) => {
-            let commit_id = app
-                .views
-                .blame_view
-                .as_ref()
-                .and_then(BlameView::current_commit_id);
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
+        Some(
+            kind @ (ViewKind::Blame
+            | ViewKind::Refs
+            | ViewKind::Stash
+            | ViewKind::Reflog
+            | ViewKind::Log),
+        ) => {
+            let commit_id = app.view_ref(kind).and_then(View::selected_commit_id);
+            if let (Some(commit_id), Some(engine)) = (commit_id, app.engine.clone()) {
                 match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
-                        app.views.diff_view = Some(app.create_diff_view(diff_data));
-                        app.push_view(ViewKind::Diff);
-                        app.views.maximized = false;
+                        let view = app.create_diff_view(diff_data);
+                        app.open_diff_view(view, false);
                     }
                     Err(err) => {
-                        app.status_message = Some(format!("Failed to compute diff: {err}"));
-                    }
-                }
-            }
-        }
-        Some(ViewKind::Refs) => {
-            let commit_id = app
-                .views
-                .refs_view
-                .as_ref()
-                .and_then(|r| r.selected_ref().map(|re| re.commit_id));
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff(commit_id) {
-                    Ok(diff_data) => {
-                        app.views.diff_view = Some(app.create_diff_view(diff_data));
-                        app.push_view(ViewKind::Diff);
-                        app.views.maximized = false;
-                    }
-                    Err(err) => {
-                        app.status_message = Some(format!("Failed to compute diff: {err}"));
-                    }
-                }
-            }
-        }
-        Some(ViewKind::Stash) => {
-            let commit_id = app
-                .views
-                .stash_view
-                .as_ref()
-                .and_then(|s| s.selected_stash().map(|se| se.commit_id));
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff(commit_id) {
-                    Ok(diff_data) => {
-                        app.views.diff_view = Some(app.create_diff_view(diff_data));
-                        app.push_view(ViewKind::Diff);
-                        app.views.maximized = false;
-                    }
-                    Err(err) => {
-                        app.status_message = Some(format!("Failed to compute stash diff: {err}"));
-                    }
-                }
-            }
-        }
-        Some(ViewKind::Reflog) => {
-            let commit_id = app
-                .views
-                .reflog_view
-                .as_ref()
-                .and_then(|r| r.selected_entry().map(|re| re.new_id));
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff(commit_id) {
-                    Ok(diff_data) => {
-                        app.views.diff_view = Some(app.create_diff_view(diff_data));
-                        app.push_view(ViewKind::Diff);
-                        app.views.maximized = false;
-                    }
-                    Err(err) => {
-                        app.status_message = Some(format!("Failed to compute reflog diff: {err}"));
-                    }
-                }
-            }
-        }
-        Some(ViewKind::Log) => {
-            let commit_id = app
-                .views
-                .log_view
-                .as_ref()
-                .and_then(LogView::selected_commit_id);
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                match engine.compute_commit_diff(commit_id) {
-                    Ok(diff_data) => {
-                        app.views.diff_view = Some(app.create_diff_view(diff_data));
-                        app.push_view(ViewKind::Diff);
-                        app.views.maximized = false;
-                    }
-                    Err(err) => {
-                        app.status_message = Some(format!("Failed to compute log diff: {err}"));
+                        app.ui.status_message = Some(format!("Failed to compute diff: {err}"));
                     }
                 }
             }
         }
         Some(ViewKind::Grep) => {
-            let m = app
-                .views
-                .grep_view
-                .as_ref()
-                .and_then(|g| g.selected_match().cloned());
+            let m = app.views.grep().and_then(|g| g.selected_match().cloned());
             if let (Some(m), Some(engine)) = (m, &app.engine)
                 && let Ok(head_id) = engine.head_commit_id()
             {
                 match engine.read_blob_at_commit_path(head_id, &m.path) {
                     Ok(blob) => {
-                        let mut bv = BlobView::new_with_options(head_id, blob, &app.options);
+                        let mut bv = BlobView::new_with_options(head_id, blob, &app.config.options);
                         bv.set_cursor(m.line_num.saturating_sub(1), visible_height);
-                        app.views.blob_view = Some(bv);
-                        app.push_view(ViewKind::Blob);
-                        app.views.maximized = false;
+                        app.open_blob_view(bv, false);
                     }
                     Err(err) => {
-                        app.status_message = Some(format!("Cannot open '{}': {err}", m.path));
+                        app.ui.status_message = Some(format!("Cannot open '{}': {err}", m.path));
                     }
                 }
             }
         }
         Some(ViewKind::Diff) => {
-            if let Some(mut diff_view) = app.views.diff_view.take() {
-                let options = app.options.clone();
+            let (msg, target, is_worktree_status) = if let Some(diff_view) = app.views.diff_mut() {
                 let fallback_path = diff_view.worktree_fallback_path();
-                let msg = app
-                    .with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-                        diff_view.handle_enter(&options, provider, visible_height)
-                    });
-                if let Some(msg) = msg {
-                    app.status_message = Some(msg);
-                    app.views.diff_view = Some(diff_view);
+                let msg = with_engine_blob_provider(
+                    app.engine.as_ref(),
+                    fallback_path.as_deref(),
+                    |provider| {
+                        diff_view.handle_enter(&app.config.options, provider, visible_height)
+                    },
+                );
+                if msg.is_some() {
+                    (msg, None, false)
                 } else {
-                    let is_worktree_status = match diff_view.status_item() {
+                    let is_wt = match diff_view.status_item() {
                         Some(item) => matches!(
                             item.section,
                             tigrs_git::StatusSection::Unstaged
@@ -307,48 +212,51 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                             lineno,
                         )
                     });
-                    app.views.diff_view = Some(diff_view);
-                    if let (Some((path, blob_oid, commit_id, lineno)), Some(engine)) =
-                        (target, &app.engine)
-                    {
-                        let target_commit = if commit_id.is_null()
-                            || commit_id == tigrs_git::ObjectId::empty_tree(commit_id.kind())
-                        {
-                            engine.head_commit_id().unwrap_or(commit_id)
-                        } else {
-                            commit_id
-                        };
-                        let non_empty_oid = blob_oid.filter(|oid| {
-                            !oid.is_null() && *oid != tigrs_git::ObjectId::empty_tree(oid.kind())
-                        });
-                        let blob_res = if is_worktree_status {
-                            engine.read_worktree_blob(&path).map(Arc::new).or_else(|_| {
-                                if let Some(oid) = non_empty_oid {
-                                    engine.read_blob(oid, &path).or_else(|_| {
-                                        engine.read_blob_at_commit_path(target_commit, &path)
-                                    })
-                                } else {
-                                    engine.read_blob_at_commit_path(target_commit, &path)
-                                }
-                            })
-                        } else if let Some(oid) = non_empty_oid {
+                    (None, target, is_wt)
+                }
+            } else {
+                (None, None, false)
+            };
+
+            if let Some(msg) = msg {
+                app.ui.status_message = Some(msg);
+            } else if let (Some((path, blob_oid, commit_id, lineno)), Some(engine)) =
+                (target, &app.engine)
+            {
+                let target_commit = if commit_id.is_null()
+                    || commit_id == tigrs_git::ObjectId::empty_tree(commit_id.kind())
+                {
+                    engine.head_commit_id().unwrap_or(commit_id)
+                } else {
+                    commit_id
+                };
+                let non_empty_oid = blob_oid.filter(|oid| {
+                    !oid.is_null() && *oid != tigrs_git::ObjectId::empty_tree(oid.kind())
+                });
+                let blob_res = if is_worktree_status {
+                    engine.read_worktree_blob(&path).map(Arc::new).or_else(|_| {
+                        if let Some(oid) = non_empty_oid {
                             engine
                                 .read_blob(oid, &path)
                                 .or_else(|_| engine.read_blob_at_commit_path(target_commit, &path))
                         } else {
-                            engine
-                                .read_blob_at_commit_path(target_commit, &path)
-                                .or_else(|_| engine.read_worktree_blob(&path).map(Arc::new))
-                        };
-                        if let Ok(blob) = blob_res {
-                            let mut bv =
-                                BlobView::new_with_options(target_commit, blob, &app.options);
-                            bv.set_cursor(lineno.saturating_sub(1) as usize, visible_height);
-                            app.views.blob_view = Some(bv);
-                            app.push_view(ViewKind::Blob);
-                            app.views.maximized = false;
+                            engine.read_blob_at_commit_path(target_commit, &path)
                         }
-                    }
+                    })
+                } else if let Some(oid) = non_empty_oid {
+                    engine
+                        .read_blob(oid, &path)
+                        .or_else(|_| engine.read_blob_at_commit_path(target_commit, &path))
+                } else {
+                    engine
+                        .read_blob_at_commit_path(target_commit, &path)
+                        .or_else(|_| engine.read_worktree_blob(&path).map(Arc::new))
+                };
+                if let Ok(blob) = blob_res {
+                    let mut bv =
+                        BlobView::new_with_options(target_commit, blob, &app.config.options);
+                    bv.set_cursor(lineno.saturating_sub(1) as usize, visible_height);
+                    app.open_blob_view(bv, false);
                 }
             }
         }
@@ -361,26 +269,26 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
 pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
     match app.active_view() {
         Some(ViewKind::Diff) => {
-            if let Some(ref mut main) = app.views.main_view {
+            if let Some(main) = app.views.main_mut() {
                 main.move_down(1, visible_height);
             }
             refresh_diff_for_main_selection(app);
         }
         Some(ViewKind::Tree) => {
-            let sub_info = app.views.tree_view.as_ref().and_then(|t| {
+            let sub_info = app.views.tree().and_then(|t| {
                 (!t.current_path().is_empty())
                     .then(|| (t.parent_path().unwrap_or("").to_string(), t.commit_oid()))
             });
             if let Some((parent, commit_oid)) = sub_info
                 && let Some(engine) = &app.engine
                 && let Ok(listing) = engine.read_tree(commit_oid, &parent)
-                && let Some(ref mut tree) = app.views.tree_view
+                && let Some(tree) = app.views.tree_mut()
             {
                 tree.set_listing(listing);
             }
         }
         Some(ViewKind::Blame) => {
-            let blame_info = app.views.blame_view.as_ref().and_then(|b| {
+            let blame_info = app.views.blame().and_then(|b| {
                 b.current_parent_commit_id()
                     .map(|parent| (parent, b.path().to_string(), b.cursor()))
             });
@@ -388,19 +296,21 @@ pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
                 if let Some(engine) = &app.engine
                     && let Some(cached) = engine.get_cached_blame(parent_id, &path)
                 {
-                    if let Some(ref mut blame) = app.views.blame_view {
+                    if let Some(blame) = app.views.blame_mut() {
                         blame.navigate_to(parent_id, path, cursor);
-                        blame.apply_blame_result_with_options(cached, &app.options);
+                        blame.apply_blame_result_with_options(cached, &app.config.options);
                         blame.set_cursor(cursor, visible_height);
                     }
                     return Flow::Continue;
                 }
-                if app.blame_task.has_sender() {
+                if app.tasks.blame_task.has_sender() {
                     if let Some(engine) = &app.engine {
                         let eng = engine.clone();
-                        if let (req_id, token, Some(worker_tx)) = app.blame_task.begin_request() {
+                        if let (req_id, token, Some(worker_tx)) =
+                            app.tasks.blame_task.begin_request()
+                        {
                             let p = path.clone();
-                            if let Some(ref mut blame) = app.views.blame_view {
+                            if let Some(blame) = app.views.blame_mut() {
                                 blame.set_status_message("Loading blame...".to_string());
                             }
                             tigrs_core::global_compute_pool().spawn(move || {
@@ -433,20 +343,20 @@ pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
                 } else if let Some(engine) = &app.engine {
                     match engine.blame_file(parent_id, &path) {
                         Ok(res) => {
-                            if let Some(ref mut blame) = app.views.blame_view {
+                            if let Some(blame) = app.views.blame_mut() {
                                 blame.navigate_to(parent_id, path, cursor);
                                 blame.apply_blame_result(res);
                                 blame.set_cursor(cursor, visible_height);
                             }
                         }
                         Err(err) => {
-                            if let Some(ref mut blame) = app.views.blame_view {
+                            if let Some(blame) = app.views.blame_mut() {
                                 blame.set_status_message(format!("Cannot blame parent: {err}"));
                             }
                         }
                     }
                 }
-            } else if let Some(ref mut blame) = app.views.blame_view {
+            } else if let Some(blame) = app.views.blame_mut() {
                 blame.set_status_message("The selected commit has no parents".to_string());
             }
         }
@@ -459,33 +369,31 @@ pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
 pub fn handle_back(app: &mut AppState, visible_height: usize) -> Flow {
     match app.active_view() {
         Some(ViewKind::Blame) => {
-            let prev_entry = app
-                .views
-                .blame_view
-                .as_ref()
-                .and_then(|b| b.peek_history().cloned());
+            let prev_entry = app.views.blame().and_then(|b| b.peek_history().cloned());
             if let Some(prev) = prev_entry {
                 if let Some(engine) = &app.engine
                     && let Some(cached) = engine.get_cached_blame(prev.commit_oid, &prev.path)
                 {
-                    if let Some(ref mut blame) = app.views.blame_view {
+                    if let Some(blame) = app.views.blame_mut() {
                         let _ = blame.pop_history();
                         blame.navigate_back_to_with_options(
                             prev,
                             cached,
-                            &app.options,
+                            &app.config.options,
                             visible_height,
                         );
                     }
                     return Flow::Continue;
                 }
-                if app.blame_task.has_sender() {
+                if app.tasks.blame_task.has_sender() {
                     if let Some(engine) = &app.engine {
                         let eng = engine.clone();
-                        if let (req_id, token, Some(worker_tx)) = app.blame_task.begin_request() {
+                        if let (req_id, token, Some(worker_tx)) =
+                            app.tasks.blame_task.begin_request()
+                        {
                             let commit_oid = prev.commit_oid;
                             let path = prev.path.clone();
-                            if let Some(ref mut blame) = app.views.blame_view {
+                            if let Some(blame) = app.views.blame_mut() {
                                 blame.set_status_message("Loading blame...".to_string());
                             }
                             tigrs_core::global_compute_pool().spawn(move || {
@@ -515,33 +423,33 @@ pub fn handle_back(app: &mut AppState, visible_height: usize) -> Flow {
                     }
                 } else if let Some(engine) = &app.engine
                     && let Ok(res) = engine.blame_file(prev.commit_oid, &prev.path)
-                    && let Some(ref mut blame) = app.views.blame_view
+                    && let Some(blame) = app.views.blame_mut()
                 {
                     let _ = blame.pop_history();
                     blame.navigate_back_to(prev, res, visible_height);
                 }
-            } else if let Some(ref mut blame) = app.views.blame_view {
+            } else if let Some(blame) = app.views.blame_mut() {
                 blame.set_status_message("Already at start of blame history".to_string());
             }
         }
         Some(ViewKind::Tree) => {
-            let sub_info = app.views.tree_view.as_ref().and_then(|t| {
+            let sub_info = app.views.tree().and_then(|t| {
                 (!t.current_path().is_empty())
                     .then(|| (t.parent_path().unwrap_or("").to_string(), t.commit_oid()))
             });
             if let Some((parent, commit_oid)) = sub_info {
                 if let Some(engine) = &app.engine
                     && let Ok(listing) = engine.read_tree(commit_oid, &parent)
-                    && let Some(ref mut tree) = app.views.tree_view
+                    && let Some(tree) = app.views.tree_mut()
                 {
                     tree.set_listing(listing);
                 }
-            } else if app.views.view_stack.len() > 1 {
+            } else if app.views.stack_len() > 1 {
                 app.pop_active_view();
             }
         }
         _ => {
-            if app.views.view_stack.len() > 1 {
+            if app.views.stack_len() > 1 {
                 app.pop_active_view();
             }
         }
@@ -551,7 +459,7 @@ pub fn handle_back(app: &mut AppState, visible_height: usize) -> Flow {
 
 /// Handles the `NextHunk` action in `DiffView`.
 pub fn handle_next_hunk(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(ref mut diff) = app.views.diff_view {
+    if let Some(diff) = app.views.diff_mut() {
         diff.next_hunk(visible_height);
     }
     Flow::Continue
@@ -559,7 +467,7 @@ pub fn handle_next_hunk(app: &mut AppState, visible_height: usize) -> Flow {
 
 /// Handles the `PrevHunk` action in `DiffView`.
 pub fn handle_prev_hunk(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(ref mut diff) = app.views.diff_view {
+    if let Some(diff) = app.views.diff_mut() {
         diff.prev_hunk(visible_height);
     }
     Flow::Continue
@@ -567,7 +475,7 @@ pub fn handle_prev_hunk(app: &mut AppState, visible_height: usize) -> Flow {
 
 /// Handles the `NextFile` action in `DiffView`.
 pub fn handle_next_file(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(ref mut diff) = app.views.diff_view {
+    if let Some(diff) = app.views.diff_mut() {
         diff.next_file(visible_height);
     }
     Flow::Continue
@@ -575,7 +483,7 @@ pub fn handle_next_file(app: &mut AppState, visible_height: usize) -> Flow {
 
 /// Handles the `PrevFile` action in `DiffView`.
 pub fn handle_prev_file(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(ref mut diff) = app.views.diff_view {
+    if let Some(diff) = app.views.diff_mut() {
         diff.prev_file(visible_height);
     }
     Flow::Continue
@@ -583,83 +491,88 @@ pub fn handle_prev_file(app: &mut AppState, visible_height: usize) -> Flow {
 
 /// Handles the `ToggleFileFold` (`za`) action in `DiffView`.
 pub fn handle_toggle_file_fold(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(mut diff_view) = app.views.diff_view.take() {
-        let options = app.options.clone();
+    if let Some(diff_view) = app.views.diff_mut() {
         let fallback_path = diff_view.worktree_fallback_path();
-        let msg = app.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-            diff_view.toggle_fold_current_file(&options, provider, visible_height)
-        });
+        let msg =
+            with_engine_blob_provider(app.engine.as_ref(), fallback_path.as_deref(), |provider| {
+                diff_view.toggle_fold_current_file(&app.config.options, provider, visible_height)
+            });
         if let Some(msg) = msg {
-            app.status_message = Some(msg);
+            app.ui.status_message = Some(msg);
         }
-        app.views.diff_view = Some(diff_view);
     }
     Flow::Continue
 }
 
 /// Handles the `FoldAllFiles` (`zM`) action in `DiffView`.
 pub fn handle_fold_all_files(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(mut diff_view) = app.views.diff_view.take() {
-        let options = app.options.clone();
+    if let Some(diff_view) = app.views.diff_mut() {
         let fallback_path = diff_view.worktree_fallback_path();
-        let msg = app.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-            diff_view.fold_all_files(&options, provider, visible_height)
-        });
-        app.status_message = Some(msg);
-        app.views.diff_view = Some(diff_view);
+        let msg =
+            with_engine_blob_provider(app.engine.as_ref(), fallback_path.as_deref(), |provider| {
+                diff_view.fold_all_files(&app.config.options, provider, visible_height)
+            });
+        app.ui.status_message = Some(msg);
     }
     Flow::Continue
 }
 
 /// Handles the `UnfoldAllFiles` (`zR`) action in `DiffView`.
 pub fn handle_unfold_all_files(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(mut diff_view) = app.views.diff_view.take() {
-        let options = app.options.clone();
+    if let Some(diff_view) = app.views.diff_mut() {
         let fallback_path = diff_view.worktree_fallback_path();
-        let msg = app.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-            diff_view.unfold_all_files(&options, provider, visible_height)
-        });
-        app.status_message = Some(msg);
-        app.views.diff_view = Some(diff_view);
+        let msg =
+            with_engine_blob_provider(app.engine.as_ref(), fallback_path.as_deref(), |provider| {
+                diff_view.unfold_all_files(&app.config.options, provider, visible_height)
+            });
+        app.ui.status_message = Some(msg);
     }
     Flow::Continue
 }
 
 /// Handles the `ExpandHunkContext` (`+` / `=`) action in `DiffView`.
 pub fn handle_expand_hunk_context(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(mut diff_view) = app.views.diff_view.take() {
-        let options = app.options.clone();
+    if let Some(diff_view) = app.views.diff_mut() {
         let fallback_path = diff_view.worktree_fallback_path();
-        let msg = app.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-            diff_view.expand_current_hunk_context(10, &options, provider, visible_height)
-        });
+        let msg =
+            with_engine_blob_provider(app.engine.as_ref(), fallback_path.as_deref(), |provider| {
+                diff_view.expand_current_hunk_context(
+                    10,
+                    &app.config.options,
+                    provider,
+                    visible_height,
+                )
+            });
         if let Some(msg) = msg {
-            app.status_message = Some(msg);
+            app.ui.status_message = Some(msg);
         }
-        app.views.diff_view = Some(diff_view);
     }
     Flow::Continue
 }
 
 /// Handles the `ShrinkHunkContext` (`_`) action in `DiffView`.
 pub fn handle_shrink_hunk_context(app: &mut AppState, visible_height: usize) -> Flow {
-    if let Some(mut diff_view) = app.views.diff_view.take() {
-        let options = app.options.clone();
+    if let Some(diff_view) = app.views.diff_mut() {
         let fallback_path = diff_view.worktree_fallback_path();
-        let msg = app.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-            diff_view.shrink_current_hunk_context(10, &options, provider, visible_height)
-        });
+        let msg =
+            with_engine_blob_provider(app.engine.as_ref(), fallback_path.as_deref(), |provider| {
+                diff_view.shrink_current_hunk_context(
+                    10,
+                    &app.config.options,
+                    provider,
+                    visible_height,
+                )
+            });
         if let Some(msg) = msg {
-            app.status_message = Some(msg);
+            app.ui.status_message = Some(msg);
         }
-        app.views.diff_view = Some(diff_view);
     }
     Flow::Continue
 }
 
 /// Handles the `ToggleDiffFileDetails` (`i`) action in `DiffView`.
 pub fn handle_toggle_diff_file_details(app: &mut AppState) -> Flow {
-    if let Some(ref mut diff_view) = app.views.diff_view {
+    if let Some(diff_view) = app.views.diff_mut() {
         diff_view.toggle_file_details();
     }
     Flow::Continue
@@ -669,13 +582,13 @@ pub fn handle_toggle_diff_file_details(app: &mut AppState) -> Flow {
 /// `diff --git` or `@@` header when on a file banner or hunk separator, and queuing
 /// a bounded (64 KiB) OSC 52 clipboard payload for emission on the next render flush.
 pub fn handle_yank_diff_text(app: &mut AppState) -> Flow {
-    if let Some(ref diff_view) = app.views.diff_view
+    if let Some(diff_view) = app.views.diff()
         && let Some(yanked) = diff_view.yank_text_at_cursor()
     {
         let (bounded, truncated) = crate::canvas::bound_osc52_payload(&yanked);
-        *app.pending_clipboard_yank.borrow_mut() = Some(bounded.to_string());
+        *app.ui.pending_clipboard_yank.borrow_mut() = Some(bounded.to_string());
         let first_line = bounded.lines().next().unwrap_or(bounded);
-        app.status_message = Some(if truncated {
+        app.ui.status_message = Some(if truncated {
             format!("Copied (truncated to 64 KiB): {first_line}")
         } else {
             format!("Copied: {first_line}")

@@ -141,9 +141,9 @@ fn test_differential_damage_tracking_algebraic_equivalence_main_and_diff() {
     let mut app = AppState::default();
     let mut main_view = MainView::new("main".to_string());
     main_view.append_commits(build_unicode_commits());
-    app.views.main_view = Some(main_view);
-    app.views.diff_view = Some(DiffView::new(build_sample_diff()));
-    app.views.view_stack.push(ViewKind::Main);
+    app.views.set_main(main_view);
+    app.views.set_diff(DiffView::new(build_sample_diff()));
+    app.views.focus_only(ViewKind::Main);
 
     let mut term_incremental = HeadlessTerminal::new(width, height);
 
@@ -174,7 +174,7 @@ fn test_differential_damage_tracking_algebraic_equivalence_main_and_diff() {
     );
 
     // Now perform a cold full repaint of Frame 2 into `term_cold_full`
-    app.renderer.borrow_mut().invalidate();
+    app.ui.renderer.borrow_mut().invalidate();
     let mut term_cold_full = HeadlessTerminal::new(width, height);
     let mut frame2_cold_bytes = Vec::new();
     render_active(&app, &mut frame2_cold_bytes, width, height).unwrap();
@@ -198,8 +198,7 @@ fn test_wide_unicode_cjk_and_emoji_cell_continuation_invariants() {
     let height = 25u16;
 
     let mut app = AppState::default();
-    app.views.diff_view = Some(DiffView::new(build_sample_diff()));
-    app.views.view_stack.push(ViewKind::Diff);
+    app.views.open_diff(DiffView::new(build_sample_diff()));
 
     let mut term = HeadlessTerminal::new(width, height);
     let mut buf = Vec::new();
@@ -233,12 +232,11 @@ fn test_color_profile_downsampling_cell_invariants() {
     let height = 25u16;
 
     let mut app = AppState::default();
-    app.views.diff_view = Some(DiffView::new(build_sample_diff()));
-    app.views.view_stack.push(ViewKind::Diff);
+    app.views.open_diff(DiffView::new(build_sample_diff()));
 
     // 1. Monochrome profile: NO cell may have `fg: Some(_)` or `bg: Some(_)`
-    app.caps.color_profile = ColorProfile::Monochrome;
-    app.renderer.borrow_mut().invalidate();
+    app.config.caps.color_profile = ColorProfile::Monochrome;
+    app.ui.renderer.borrow_mut().invalidate();
     let mut term_mono = HeadlessTerminal::new(width, height);
     let mut buf_mono = Vec::new();
     render_active(&app, &mut buf_mono, width, height).unwrap();
@@ -262,8 +260,8 @@ fn test_color_profile_downsampling_cell_invariants() {
     );
 
     // 2. Ansi256 profile: NO cell may contain `Color::Rgb`
-    app.caps.color_profile = ColorProfile::Ansi256;
-    app.renderer.borrow_mut().invalidate();
+    app.config.caps.color_profile = ColorProfile::Ansi256;
+    app.ui.renderer.borrow_mut().invalidate();
     let mut term_256 = HeadlessTerminal::new(width, height);
     let mut buf_256 = Vec::new();
     render_active(&app, &mut buf_256, width, height).unwrap();
@@ -283,8 +281,8 @@ fn test_color_profile_downsampling_cell_invariants() {
     }
 
     // 3. Ansi16 profile: NO cell may contain `Color::Rgb` or `Color::Ansi256`
-    app.caps.color_profile = ColorProfile::Ansi16;
-    app.renderer.borrow_mut().invalidate();
+    app.config.caps.color_profile = ColorProfile::Ansi16;
+    app.ui.renderer.borrow_mut().invalidate();
     let mut term_16 = HeadlessTerminal::new(width, height);
     let mut buf_16 = Vec::new();
     render_active(&app, &mut buf_16, width, height).unwrap();
@@ -312,13 +310,11 @@ fn test_split_view_vertical_and_horizontal_damage_equivalence() {
     let mut app = AppState::default();
     let mut main_view = MainView::new("main".to_string());
     main_view.append_commits(build_unicode_commits());
-    app.views.main_view = Some(main_view);
-    app.views.diff_view = Some(DiffView::new(build_sample_diff()));
-    app.views.view_stack.push(ViewKind::Main);
-    app.views.view_stack.push(ViewKind::Diff);
+    app.views.open_main(main_view);
+    app.views.open_diff(DiffView::new(build_sample_diff()));
 
     // Enable vertical split layout (`vertical_split = Vertical`)
-    app.options.vertical_split = tigrs_ui::options::VerticalSplitMode::Vertical;
+    app.config.options.vertical_split = tigrs_ui::options::VerticalSplitMode::Vertical;
 
     let mut term_inc = HeadlessTerminal::new(width, height);
     let mut initial_bytes = Vec::new();
@@ -344,7 +340,7 @@ fn test_split_view_vertical_and_horizontal_damage_equivalence() {
         term_inc.write_all(&inc_bytes).unwrap();
 
         // Force a cold full repaint on a fresh HeadlessTerminal
-        app.renderer.borrow_mut().invalidate();
+        app.ui.renderer.borrow_mut().invalidate();
         let mut term_cold = HeadlessTerminal::new(width, height);
         let mut cold_bytes = Vec::new();
         render_active(&app, &mut cold_bytes, width, height).unwrap();
@@ -371,11 +367,10 @@ fn test_all_14_themes_across_4_color_profiles_and_high_contrast_cursor_legibilit
     let mut app = AppState::default();
     let mut main_view = MainView::new("main".to_string());
     main_view.append_commits(build_unicode_commits());
-    app.views.main_view = Some(main_view);
-    app.views.view_stack.push(ViewKind::Main);
+    app.views.open_main(main_view);
 
     for &theme_id in UiThemeId::ALL {
-        app.options.ui_theme = theme_id;
+        app.config.options.ui_theme = theme_id;
         let palette = UiPalette::for_theme(theme_id);
 
         for profile in [
@@ -384,8 +379,8 @@ fn test_all_14_themes_across_4_color_profiles_and_high_contrast_cursor_legibilit
             ColorProfile::Ansi16,
             ColorProfile::Monochrome,
         ] {
-            app.caps.color_profile = profile;
-            app.renderer.borrow_mut().invalidate();
+            app.config.caps.color_profile = profile;
+            app.ui.renderer.borrow_mut().invalidate();
             let mut term = HeadlessTerminal::new(width, height);
             let mut bytes = Vec::new();
             render_active(&app, &mut bytes, width, height).unwrap();
@@ -428,14 +423,14 @@ fn test_all_views_narrow_terminal_widths_no_panic() {
     let mut app = AppState::default();
     let mut main_view = MainView::new("main".to_string());
     main_view.append_commits(build_unicode_commits());
-    app.views.main_view = Some(main_view);
-    app.views.diff_view = Some(DiffView::new(build_sample_diff()));
+    app.views.set_main(main_view);
+    app.views.set_diff(DiffView::new(build_sample_diff()));
+    app.views.set_help(tigrs_ui::HelpView::new());
 
     for view_kind in [ViewKind::Main, ViewKind::Diff, ViewKind::Help] {
-        app.views.view_stack.clear();
-        app.views.view_stack.push(view_kind);
+        app.views.focus_only(view_kind);
         for width in [1u16, 5, 12, 20, 40] {
-            app.renderer.borrow_mut().invalidate();
+            app.ui.renderer.borrow_mut().invalidate();
             let mut term = HeadlessTerminal::new(width, 10);
             let mut bytes = Vec::new();
             render_active(&app, &mut bytes, width, 10).unwrap();
@@ -499,16 +494,16 @@ fn build_all_13_views_app() -> AppState {
 
     let mut main_view = MainView::new("main".to_string());
     main_view.append_commits(commits.clone());
-    app.views.main_view = Some(main_view);
+    app.views.set_main(main_view);
 
     let sample_diff = build_sample_diff();
-    app.views.diff_view = Some(DiffView::new(sample_diff.clone()));
+    app.views.set_diff(DiffView::new(sample_diff.clone()));
 
     let mut log_view = LogView::new("main");
     log_view.append_commit_diff(&sample_diff, None);
-    app.views.log_view = Some(log_view);
+    app.views.set_log(log_view);
 
-    app.views.status_view = Some(StatusView::new(StatusReport {
+    app.views.set_status(StatusView::new(StatusReport {
         staged: Vec::new(),
         unstaged: Vec::new(),
         untracked: Vec::new(),
@@ -517,7 +512,7 @@ fn build_all_13_views_app() -> AppState {
         head_commit: Some(head_oid),
     }));
 
-    app.views.tree_view = Some(TreeView::new(TreeListing {
+    app.views.set_tree(TreeView::new(TreeListing {
         commit_oid: head_oid,
         path: String::new(),
         parent_path: None,
@@ -538,10 +533,10 @@ fn build_all_13_views_app() -> AppState {
         is_binary: false,
         lines: vec!["pub fn hello() -> usize { 42 }".to_string()].into(),
     };
-    app.views.blob_view = Some(BlobView::new(head_oid, blob.clone()));
-    app.views.blame_view = Some(BlameView::from_blob(head_oid, blob));
+    app.views.set_blob(BlobView::new(head_oid, blob.clone()));
+    app.views.set_blame(BlameView::from_blob(head_oid, blob));
 
-    app.views.refs_view = Some(RefsView::new(vec![RefEntry {
+    app.views.set_refs(RefsView::new(vec![RefEntry {
         name: "main".to_string(),
         full_name: "refs/heads/main".to_string(),
         kind: RefKind::LocalBranch,
@@ -551,14 +546,14 @@ fn build_all_13_views_app() -> AppState {
         author_time_secs: 1_700_000_500,
     }]));
 
-    app.views.stash_view = Some(StashView::new(vec![StashEntry {
+    app.views.set_stash(StashView::new(vec![StashEntry {
         index: 0,
         commit_id: head_oid,
         summary: "WIP on main: quick save".to_string(),
         time_secs: 1_700_000_500,
     }]));
 
-    app.views.reflog_view = Some(ReflogView::new(
+    app.views.set_reflog(ReflogView::new(
         "HEAD".to_string(),
         vec![ReflogEntry {
             index: 0,
@@ -570,7 +565,7 @@ fn build_all_13_views_app() -> AppState {
         }],
     ));
 
-    app.views.grep_view = Some(GrepView::new(
+    app.views.set_grep(GrepView::new(
         "hello",
         vec![GrepMatch {
             path: "src/lib.rs".to_string(),
@@ -579,12 +574,12 @@ fn build_all_13_views_app() -> AppState {
         }],
     ));
 
-    app.views.pager_view = Some(PagerView::new(
+    app.views.set_pager(PagerView::new(
         "stdin".to_string(),
         vec!["\x1b[32mhello\x1b[0m pager".to_string()],
     ));
 
-    app.views.help_view = Some(HelpView::new());
+    app.views.set_help(HelpView::new());
     app
 }
 
@@ -611,16 +606,15 @@ fn test_all_13_views_across_all_14_themes_uniform_chrome_and_read_only_badge() {
 
     let width = 80u16;
     let height = 14u16;
-    app.options.read_only = true;
+    app.config.options.read_only = true;
 
     for &theme_id in UiThemeId::ALL {
-        app.options.ui_theme = theme_id;
-        let expected_badge = app.options.ui_palette().read_only_badge;
+        app.config.options.ui_theme = theme_id;
+        let expected_badge = app.config.options.ui_palette().read_only_badge;
 
         for (kind, expected_tag) in all_views {
-            app.views.view_stack.clear();
-            app.views.view_stack.push(kind);
-            app.renderer.borrow_mut().invalidate();
+            app.views.focus_only(kind);
+            app.ui.renderer.borrow_mut().invalidate();
 
             let mut term = HeadlessTerminal::new(width, height);
             let mut bytes = Vec::new();
@@ -657,13 +651,12 @@ fn test_all_13_views_across_all_14_themes_uniform_chrome_and_read_only_badge() {
     }
 
     // Verify tiny/edge dimensions across all 13 views never panic and height=1 keeps Row 0 title.
-    app.options.ui_theme = UiThemeId::Default;
-    app.options.read_only = false;
+    app.config.options.ui_theme = UiThemeId::Default;
+    app.config.options.read_only = false;
     for (kind, expected_tag) in all_views {
-        app.views.view_stack.clear();
-        app.views.view_stack.push(kind);
+        app.views.focus_only(kind);
         for (w, h) in [(1u16, 1u16), (10, 1), (40, 1), (10, 2), (39, 5)] {
-            app.renderer.borrow_mut().invalidate();
+            app.ui.renderer.borrow_mut().invalidate();
             let mut term = HeadlessTerminal::new(w, h);
             let mut bytes = Vec::new();
             render_active(&app, &mut bytes, w, h).unwrap();
@@ -682,15 +675,13 @@ fn test_all_13_views_across_all_14_themes_uniform_chrome_and_read_only_badge() {
 #[test]
 fn test_osc52_clipboard_yank_end_to_end_and_unchanged_frame_flush() {
     let mut app = AppState::default();
-    app.caps.supports_synchronized_output = true;
-    app.views.diff_view = Some(DiffView::new(build_sample_diff()));
-    app.views.view_stack.push(ViewKind::Diff);
+    app.config.caps.supports_synchronized_output = true;
+    app.views.open_diff(DiffView::new(build_sample_diff()));
 
     // Move cursor onto the file banner / hunk line with non-empty yank payload
     let expected = app
         .views
-        .diff_view
-        .as_ref()
+        .diff()
         .unwrap()
         .yank_text_at_cursor()
         .expect("cursor row should produce yankable text");
@@ -768,15 +759,16 @@ fn test_osc52_clipboard_yank_end_to_end_and_unchanged_frame_flush() {
         })
         .expect("locate huge line in DiffView");
     huge_view.set_cursor(target_idx, 25);
-    app.views.diff_view = Some(huge_view);
+    app.views.set_diff(huge_view);
 
     execute_action(&mut app, &Action::YankDiffText, 25);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .is_some_and(|m| m.starts_with("Copied (truncated to 64 KiB):")),
         "Oversized yank must note 64 KiB truncation in status_message, got: {:?}",
-        app.status_message
+        app.ui.status_message
     );
     let mut frame5 = Vec::new();
     render_active(&app, &mut frame5, 100, 25).unwrap();
@@ -801,8 +793,7 @@ fn test_grapheme_clusters_end_to_end_main_and_diff_incremental_equivalence() {
     let mut app = AppState::default();
     let mut main_view = MainView::new("main".to_string());
     main_view.append_commits(commits);
-    app.views.main_view = Some(main_view);
-    app.views.view_stack.push(ViewKind::Main);
+    app.views.open_main(main_view);
 
     let mut term_inc = HeadlessTerminal::new(width, height);
     let mut f1 = Vec::new();
@@ -827,7 +818,7 @@ fn test_grapheme_clusters_end_to_end_main_and_diff_incremental_equivalence() {
     render_active(&app, &mut f2, width, height).unwrap();
     term_inc.write_all(&f2).unwrap();
 
-    app.renderer.borrow_mut().invalidate();
+    app.ui.renderer.borrow_mut().invalidate();
     let mut term_cold = HeadlessTerminal::new(width, height);
     let mut f2_cold = Vec::new();
     render_active(&app, &mut f2_cold, width, height).unwrap();

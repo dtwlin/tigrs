@@ -98,34 +98,35 @@ fn test_untrusted_repo_local_core_editor_is_rejected() {
         "README.md",
         None,
     ));
-    app.views.status_view = Some(StatusView::new(report));
+    app.views.set_status(StatusView::new(report));
     app.push_view(ViewKind::Status);
     // Move cursor to the file row in StatusView (row 0 is header, row 1 is untracked section header, row 2 is README.md)
-    if let Some(ref mut sv) = app.views.status_view {
+    if let Some(sv) = app.views.status_mut() {
         sv.set_cursor(2, 24);
     }
 
     assert!(!app.is_read_only());
 
     // 3. When Read-Only mode is enabled (`read_only = true`), pressing 'e' is blocked before even spawning an editor
-    app.options.read_only = true;
+    app.config.options.read_only = true;
     app.sync_read_only_state();
     let _ = execute_action(&mut app, &Action::Edit, 24);
     assert!(
-        app.pending_editor.is_none(),
+        app.ui.pending_editor.is_none(),
         "Read-only mode must block Action::Edit"
     );
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(tigrs_ui::app::READ_ONLY_WARNING_MSG)
     );
 
     // 4. In default Update Mode (`read_only = false`), no repository is trusted for
     // repository-local `.git/config` `core.editor` (no allowlist)
-    app.options.read_only = false;
+    app.config.options.read_only = false;
     app.sync_read_only_state();
     let _ = execute_action(&mut app, &Action::Edit, 24);
     let inv = app
+        .ui
         .pending_editor
         .take()
         .expect("pending_editor should be populated in update mode");
@@ -430,9 +431,9 @@ fn test_git_metadata_boundary_and_symlink_escapes_rejected() {
         "evil_config",
         None,
     ));
-    app.views.status_view = Some(StatusView::new(report));
+    app.views.set_status(StatusView::new(report));
     app.push_view(ViewKind::Status);
-    if let Some(ref mut sv) = app.views.status_view {
+    if let Some(sv) = app.views.status_mut() {
         sv.set_cursor(2, 24);
     }
 

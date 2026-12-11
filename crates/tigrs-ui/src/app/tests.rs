@@ -2,7 +2,7 @@
 // Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
 use super::*;
-use crate::keymap::{Action, KeySequence, KeymapScope, RunFlags};
+use crate::keymap::{Action, KeySequence, KeymapScope, RunCommand, RunFlags};
 use crate::view::GrepMatch;
 use crossterm::event::{KeyEvent, MouseEvent, MouseEventKind};
 use gix::ObjectId;
@@ -118,13 +118,9 @@ fn test_diff() -> CommitDiff {
 }
 
 fn app_with(n: usize) -> AppState {
-    AppState {
-        views: ViewManager {
-            main_view: Some(view_with(n)),
-            ..Default::default()
-        },
-        ..Default::default()
-    }
+    let mut app = AppState::default();
+    app.views.set_main(view_with(n));
+    app
 }
 
 fn sample_status_report() -> tigrs_git::StatusReport {
@@ -164,32 +160,32 @@ fn test_navigation_keys_move_cursor() {
     let mut app = app_with(50);
     handle_event(&key(KeyCode::Char('j')), &mut app, 10);
     handle_event(&key(KeyCode::Char('j')), &mut app, 10);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 2);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
 
     handle_event(&key(KeyCode::Char('k')), &mut app, 10);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
 
     handle_event(&key(KeyCode::End), &mut app, 10);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 49);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 49);
 
     handle_event(&key(KeyCode::Home), &mut app, 10);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 }
 
 #[test]
 fn test_diff_view_stacked_navigation_and_pop() {
     let mut app = app_with(10);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
 
     // In DiffView, 'j' advances diff cursor
     handle_event(&key(KeyCode::Char('j')), &mut app, 10);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.diff().unwrap().cursor_index(), 1);
 
     // 'q' in stacked diff view returns to MainView without quitting
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 10);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.diff_view.is_none());
-    assert!(app.views.main_view.is_some());
+    assert!(app.views.diff().is_none());
+    assert!(app.views.main().is_some());
 
     // Now in MainView, 'q' quits
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 10);
@@ -198,13 +194,8 @@ fn test_diff_view_stacked_navigation_and_pop() {
 
 #[test]
 fn test_standalone_diff_view_quit() {
-    let mut app = AppState {
-        views: ViewManager {
-            diff_view: Some(DiffView::new(test_diff())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_diff(DiffView::new(test_diff()));
 
     // 'q' in standalone diff view exits directly
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 10);
@@ -214,40 +205,38 @@ fn test_standalone_diff_view_quit() {
 #[test]
 fn test_status_view_stacked_navigation_and_pop() {
     let mut app = app_with(10);
-    app.views.status_view = Some(StatusView::new(sample_status_report()));
+    app.views
+        .set_status(StatusView::new(sample_status_report()));
 
     // In StatusView, initial cursor is at 1 (first item: src/main.rs)
-    assert_eq!(app.views.status_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.status().unwrap().cursor_index(), 1);
 
     // 'j' moves cursor down, skipping empty row
     handle_event(&key(KeyCode::Char('j')), &mut app, 10);
-    assert_eq!(app.views.status_view.as_ref().unwrap().cursor_index(), 3);
+    assert_eq!(app.views.status().unwrap().cursor_index(), 3);
 
     // 's' in stacked StatusView toggles back to MainView
     let flow = handle_event(&key(KeyCode::Char('s')), &mut app, 10);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.status_view.is_none());
-    assert!(app.views.main_view.is_some());
+    assert!(app.views.status().is_none());
+    assert!(app.views.main().is_some());
 
     // Re-open status view
-    app.views.status_view = Some(StatusView::new(sample_status_report()));
+    app.views
+        .set_status(StatusView::new(sample_status_report()));
 
     // 'q' in stacked StatusView pops back to MainView
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 10);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.status_view.is_none());
-    assert!(app.views.main_view.is_some());
+    assert!(app.views.status().is_none());
+    assert!(app.views.main().is_some());
 }
 
 #[test]
 fn test_standalone_status_view_quit() {
-    let mut app = AppState {
-        views: ViewManager {
-            status_view: Some(StatusView::new(sample_status_report())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views
+        .set_status(StatusView::new(sample_status_report()));
 
     // 'q' in standalone status view exits directly
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 10);
@@ -256,22 +245,18 @@ fn test_standalone_status_view_quit() {
 
 #[test]
 fn test_status_view_to_diff_view_and_pop_back() {
-    let mut app = AppState {
-        views: ViewManager {
-            status_view: Some(StatusView::new(sample_status_report())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views
+        .set_status(StatusView::new(sample_status_report()));
 
     // Manually push a DiffView as if 'd' / Enter was pressed
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
 
     // 'q' in DiffView returns to StatusView without quitting
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 10);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.diff_view.is_none());
-    assert!(app.views.status_view.is_some());
+    assert!(app.views.diff().is_none());
+    assert!(app.views.status().is_some());
 
     // Now in StatusView, 'q' quits
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 10);
@@ -285,7 +270,7 @@ fn test_unhandled_key_is_ignored() {
         handle_event(&key(KeyCode::Char('z')), &mut app, 10),
         Flow::Continue
     );
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 }
 
 #[test]
@@ -297,7 +282,7 @@ fn test_key_release_is_ignored() {
         KeyEventKind::Release,
     ));
     handle_event(&release, &mut app, 10);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 }
 
 #[test]
@@ -330,46 +315,41 @@ fn test_status_view_file_staging_with_engine() {
     assert_eq!(report.unstaged.len(), 1);
     assert_eq!(report.staged.len(), 0);
 
-    let mut app = AppState {
-        views: ViewManager {
-            status_view: Some(StatusView::new(report)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_status(StatusView::new(report));
+    app.engine = Some(engine);
 
     // Cursor is on item 1 (foo.txt, unstaged)
     assert!(!app.is_read_only());
     // 1. When Read-Only mode is enabled, pressing 'u' is blocked and shows READ_ONLY_WARNING_MSG
-    app.options.read_only = true;
+    app.config.options.read_only = true;
     app.sync_read_only_state();
     handle_event(&key(KeyCode::Char('u')), &mut app, 10);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(crate::app::READ_ONLY_WARNING_MSG)
     );
-    let unchanged = app.views.status_view.as_ref().unwrap().report();
+    let unchanged = app.views.status().unwrap().report();
     assert_eq!(unchanged.staged.len(), 0);
     assert_eq!(unchanged.unstaged.len(), 1);
 
     // 2. Unlock Update Mode (`:set read-only = false`) and press 'u' to stage
-    app.options.read_only = false;
+    app.config.options.read_only = false;
     app.sync_read_only_state();
     handle_event(&key(KeyCode::Char('u')), &mut app, 10);
-    let updated = app.views.status_view.as_ref().unwrap().report();
+    let updated = app.views.status().unwrap().report();
     assert_eq!(updated.staged.len(), 1);
     assert_eq!(updated.unstaged.len(), 0);
 
     // Press 'u' again to unstage
     handle_event(&key(KeyCode::Char('u')), &mut app, 10);
-    let updated2 = app.views.status_view.as_ref().unwrap().report();
+    let updated2 = app.views.status().unwrap().report();
     assert_eq!(updated2.staged.len(), 0);
     assert_eq!(updated2.unstaged.len(), 1);
 
     // Press '!' to discard changes
     handle_event(&key(KeyCode::Char('!')), &mut app, 10);
-    let updated3 = app.views.status_view.as_ref().unwrap().report();
+    let updated3 = app.views.status().unwrap().report();
     assert!(updated3.is_empty());
 }
 
@@ -410,41 +390,29 @@ fn test_diff_view_hunk_and_line_staging_with_engine() {
     let report = engine.load_status(&token).unwrap();
     assert_eq!(report.unstaged.len(), 1);
 
-    let mut app = AppState {
-        views: ViewManager {
-            status_view: Some(StatusView::new(report)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_status(StatusView::new(report));
+    app.engine = Some(engine);
 
     // 1. Press Enter to open DiffView for multi.txt
     handle_event(&key(KeyCode::Enter), &mut app, 24);
-    assert!(app.views.diff_view.is_some());
+    assert!(app.views.diff().is_some());
 
     // 2. Jump to first hunk
     handle_event(&key(KeyCode::Char(')')), &mut app, 24);
-    assert!(
-        app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .selected_hunk()
-            .is_some()
-    );
+    assert!(app.views.diff().unwrap().selected_hunk().is_some());
 
     // 3a. When Read-Only mode is enabled, pressing 'u' is blocked and shows READ_ONLY_WARNING_MSG
-    app.options.read_only = true;
+    app.config.options.read_only = true;
     app.sync_read_only_state();
     handle_event(&key(KeyCode::Char('u')), &mut app, 24);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(crate::app::READ_ONLY_WARNING_MSG)
     );
 
     // 3b. Unlock Update Mode and press 'u' to stage hunk 1
-    app.options.read_only = false;
+    app.config.options.read_only = false;
     app.sync_read_only_state();
     handle_event(&key(KeyCode::Char('u')), &mut app, 24);
 
@@ -466,14 +434,14 @@ fn test_diff_view_hunk_and_line_staging_with_engine() {
 
     // Advance cursor until we land on the addition line (+line10_mod)
     for _ in 0..10 {
-        if let Some((_, hunk, l_idx)) = app.views.diff_view.as_ref().unwrap().selected_line()
+        if let Some((_, hunk, l_idx)) = app.views.diff().unwrap().selected_line()
             && hunk.lines[l_idx].kind == DiffLineKind::Add
         {
             break;
         }
         handle_event(&key(KeyCode::Char('j')), &mut app, 24);
     }
-    let sel = app.views.diff_view.as_ref().unwrap().selected_line();
+    let sel = app.views.diff().unwrap().selected_line();
     assert!(sel.is_some());
     assert_eq!(sel.unwrap().1.lines[sel.unwrap().2].kind, DiffLineKind::Add);
 
@@ -518,56 +486,51 @@ fn test_tree_and_blob_view_stacked_navigation_with_engine() {
     run(&["commit", "-m", "init"]);
 
     let engine = GitEngine::open(Some(p)).unwrap();
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.engine = Some(engine);
 
     // 1. Press 't' to open TreeView
     let flow = handle_event(&key(KeyCode::Char('t')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.tree_view.is_some());
-    assert_eq!(app.views.tree_view.as_ref().unwrap().current_path(), "");
+    assert!(app.views.tree().is_some());
+    assert_eq!(app.views.tree().unwrap().current_path(), "");
 
     // 2. Cursor is on first item: directory "src". Press Enter to descend.
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.tree_view.as_ref().unwrap().current_path(), "src");
+    assert_eq!(app.views.tree().unwrap().current_path(), "src");
 
     // Inside "src", rows are: [ParentDir, Entry(main.rs)]
     // Cursor is on 0 (ParentDir). Move down to main.rs
     handle_event(&key(KeyCode::Char('j')), &mut app, 24);
-    assert_eq!(app.views.tree_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app.views.tree().unwrap().cursor(), 1);
 
     // 3. Press Enter on main.rs to open BlobView
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.blob_view.is_some());
-    assert_eq!(app.views.blob_view.as_ref().unwrap().path(), "src/main.rs");
-    assert_eq!(app.views.blob_view.as_ref().unwrap().line_count(), 1);
+    assert!(app.views.blob().is_some());
+    assert_eq!(app.views.blob().unwrap().path(), "src/main.rs");
+    assert_eq!(app.views.blob().unwrap().line_count(), 1);
 
     // 4. Press 'q' in BlobView to pop back to TreeView ("src")
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.blob_view.is_none());
-    assert!(app.views.tree_view.is_some());
-    assert_eq!(app.views.tree_view.as_ref().unwrap().current_path(), "src");
+    assert!(app.views.blob().is_none());
+    assert!(app.views.tree().is_some());
+    assert_eq!(app.views.tree().unwrap().current_path(), "src");
 
     // 5. Press 'q' in TreeView ("src") to ascend to parent ("")
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.tree_view.is_some());
-    assert_eq!(app.views.tree_view.as_ref().unwrap().current_path(), "");
+    assert!(app.views.tree().is_some());
+    assert_eq!(app.views.tree().unwrap().current_path(), "");
 
     // 6. Press 'q' at root TreeView to pop back to MainView
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.tree_view.is_none());
-    assert!(app.views.main_view.is_some());
+    assert!(app.views.tree().is_none());
+    assert!(app.views.main().is_some());
 
     // 7. Press 'q' in MainView to quit
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
@@ -583,13 +546,8 @@ fn test_standalone_blame_view_quit() {
         is_binary: false,
         lines: Vec::new(),
     });
-    let mut app = AppState {
-        views: ViewManager {
-            blame_view: Some(view),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_blame(view);
 
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Quit);
@@ -663,24 +621,19 @@ fn test_blame_view_stacked_navigation_with_engine() {
         ObjectId::from_hex(String::from_utf8_lossy(&c2_hex.stdout).trim().as_bytes()).unwrap();
 
     let engine = GitEngine::open(Some(p)).unwrap();
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.engine = Some(engine);
 
     // 1. Open TreeView at root
     handle_event(&key(KeyCode::Char('t')), &mut app, 24);
-    assert!(app.views.tree_view.is_some());
+    assert!(app.views.tree().is_some());
 
     // 2. Press 'b' on test.txt
     let flow = handle_event(&key(KeyCode::Char('b')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.blame_view.is_some());
-    let bv = app.views.blame_view.as_ref().unwrap();
+    assert!(app.views.blame().is_some());
+    let bv = app.views.blame().unwrap();
     assert_eq!(bv.path(), "test.txt");
     assert_eq!(bv.line_count(), 3);
     assert_eq!(bv.commit_oid(), c2_oid);
@@ -690,44 +643,44 @@ fn test_blame_view_stacked_navigation_with_engine() {
 
     // 3. Move cursor down to Line 1 (from Commit 2)
     handle_event(&key(KeyCode::Char('j')), &mut app, 24);
-    let bv = app.views.blame_view.as_ref().unwrap();
+    let bv = app.views.blame().unwrap();
     assert_eq!(bv.cursor(), 1);
     assert_eq!(bv.selected_line().unwrap().commit_id, c2_oid);
 
     // 4. Press Enter: opens DiffView for Commit 2!
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.diff_view.is_some());
-    assert_eq!(app.views.diff_view.as_ref().unwrap().commit_id(), c2_oid);
+    assert!(app.views.diff().is_some());
+    assert_eq!(app.views.diff().unwrap().commit_id(), c2_oid);
 
     // 5. Press 'q' in DiffView: pops back to BlameView!
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.diff_view.is_none());
-    assert!(app.views.blame_view.is_some());
+    assert!(app.views.diff().is_none());
+    assert!(app.views.blame().is_some());
 
     // 6. Press ',' in BlameView on line from Commit 2: blames parent commit (Commit 1)!
     let flow = handle_event(&key(KeyCode::Char(',')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.blame_view.as_ref().unwrap().commit_oid(), c1_oid);
-    assert!(app.views.blame_view.as_ref().unwrap().has_history());
+    assert_eq!(app.views.blame().unwrap().commit_oid(), c1_oid);
+    assert!(app.views.blame().unwrap().has_history());
 
     // 7. Press Backspace in BlameView: restores history back to Commit 2!
     let flow = handle_event(&key(KeyCode::Backspace), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.blame_view.as_ref().unwrap().commit_oid(), c2_oid);
+    assert_eq!(app.views.blame().unwrap().commit_oid(), c2_oid);
 
     // 8. Press 'q' in BlameView: pops back to TreeView!
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.blame_view.is_none());
-    assert!(app.views.tree_view.is_some());
+    assert!(app.views.blame().is_none());
+    assert!(app.views.tree().is_some());
 
     // 9. Press 'q' in TreeView: pops back to MainView!
     let flow = handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.views.tree_view.is_none());
-    assert!(app.views.main_view.is_some());
+    assert!(app.views.tree().is_none());
+    assert!(app.views.main().is_some());
 }
 
 #[test]
@@ -735,88 +688,99 @@ fn test_app_multi_key_sequence_handling() {
     let mut app = app_with(50);
     // Bind vim-style 'gg' -> MoveFirstLine, 'G' -> MoveLastLine
     let generic = KeymapScope::Generic;
-    app.keymap
+    app.ui
+        .keymap
         .bind(generic, KeySequence::parse("g").unwrap(), Action::None);
-    app.keymap.bind(
+    app.ui.keymap.bind(
         generic,
         KeySequence::parse("gg").unwrap(),
         Action::MoveFirstLine,
     );
-    app.keymap.bind(
+    app.ui.keymap.bind(
         generic,
         KeySequence::parse("G").unwrap(),
         Action::MoveLastLine,
     );
-    app.keymap.bind(
+    app.ui.keymap.bind(
         KeymapScope::Main,
         KeySequence::parse("G").unwrap(),
         Action::MoveLastLine,
     );
 
     // Move to row 10
-    app.views.main_view.as_mut().unwrap().move_down(10, 20);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 10);
+    app.views.main_mut().unwrap().move_down(10, 20);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 10);
 
     // First 'g' is a prefix: pending keys should buffer 'g'
     let flow = handle_event(&key(KeyCode::Char('g')), &mut app, 20);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.pending_keys.len(), 1);
+    assert_eq!(app.ui.pending_keys.len(), 1);
     assert_eq!(app.pending_keys_str(), "g-");
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 10);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 10);
 
     // Second 'g' completes 'gg': executes MoveFirstLine and clears pending
     let flow = handle_event(&key(KeyCode::Char('g')), &mut app, 20);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.pending_keys.is_empty());
+    assert!(app.ui.pending_keys.is_empty());
     assert_eq!(app.pending_keys_str(), "");
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 
     // Test Esc cancels pending multi-key sequence without closing view
-    app.views.main_view.as_mut().unwrap().move_down(5, 20);
+    app.views.main_mut().unwrap().move_down(5, 20);
     handle_event(&key(KeyCode::Char('g')), &mut app, 20);
     assert_eq!(app.pending_keys_str(), "g-");
 
     let flow = handle_event(&key(KeyCode::Esc), &mut app, 20);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.pending_keys.is_empty());
+    assert!(app.ui.pending_keys.is_empty());
     assert_eq!(app.pending_keys_str(), "");
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 5);
-    assert!(app.views.main_view.is_some());
+    assert_eq!(app.views.main().unwrap().cursor_index(), 5);
+    assert!(app.views.main().is_some());
 
     // Test G executes MoveLastLine immediately
     let flow = handle_event(&key(KeyCode::Char('G')), &mut app, 20);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 49);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 49);
 
     // Test invalid continuation drops buffer gracefully
     handle_event(&key(KeyCode::Char('g')), &mut app, 20);
     assert_eq!(app.pending_keys_str(), "g-");
     handle_event(&key(KeyCode::Char('z')), &mut app, 20);
-    assert!(app.pending_keys.is_empty());
+    assert!(app.ui.pending_keys.is_empty());
 }
 
 #[test]
 fn test_app_prompt_line_jump() {
     let mut app = app_with(50);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 
     // 1. Press ':' to open Command prompt
     let flow = handle_event(&key(KeyCode::Char(':')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_some());
-    assert_eq!(app.prompt.as_ref().unwrap().kind, PromptKind::Command);
+    assert!(app.modal.is_some());
+    assert_eq!(
+        app.modal.as_ref().and_then(|m| m.as_prompt()).unwrap().kind,
+        PromptKind::Command
+    );
 
     // 2. Type "42"
     handle_event(&key(KeyCode::Char('4')), &mut app, 24);
     handle_event(&key(KeyCode::Char('2')), &mut app, 24);
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "42");
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .buffer,
+        "42"
+    );
 
     // 3. Press Enter to submit
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
     // Cursor jumps to 42 - 1 = 41
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 41);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 41);
 }
 
 #[test]
@@ -825,12 +789,12 @@ fn test_app_prompt_quit_and_cancel() {
 
     // Test cancel with Esc
     handle_event(&key(KeyCode::Char(':')), &mut app, 24);
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     handle_event(&key(KeyCode::Char('1')), &mut app, 24);
     let flow = handle_event(&key(KeyCode::Esc), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert!(app.modal.is_none());
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 
     // Test :q quits
     handle_event(&key(KeyCode::Char(':')), &mut app, 24);
@@ -845,16 +809,16 @@ fn test_app_prompt_shell_command() {
     assert!(!app.is_read_only());
 
     // 0. When Read-Only mode is enabled, `:!echo hello_tig` is blocked and shows READ_ONLY_WARNING_MSG
-    app.options.read_only = true;
+    app.config.options.read_only = true;
     handle_event(&key(KeyCode::Char(':')), &mut app, 24);
     for c in "!echo hello_tig".chars() {
         handle_event(&key(KeyCode::Char(c)), &mut app, 24);
     }
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.pending_handover.is_none());
+    assert!(app.ui.pending_handover.is_none());
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(crate::app::READ_ONLY_WARNING_MSG)
     );
 
@@ -873,9 +837,9 @@ fn test_app_prompt_shell_command() {
     }
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
     assert!(matches!(
-        app.pending_handover.take(),
+        app.ui.pending_handover.take(),
         Some((ref command, _)) if command == "echo hello_tig"
     ));
 
@@ -886,8 +850,8 @@ fn test_app_prompt_shell_command() {
     }
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
-    assert_eq!(app.status_message.as_deref(), Some("hello_tig"));
+    assert!(app.modal.is_none());
+    assert_eq!(app.ui.status_message.as_deref(), Some("hello_tig"));
 }
 
 #[test]
@@ -897,8 +861,11 @@ fn test_app_prompt_search_forward_and_backward() {
     // 1. Press '/' to open SearchForward prompt
     let flow = handle_event(&key(KeyCode::Char('/')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_some());
-    assert_eq!(app.prompt.as_ref().unwrap().kind, PromptKind::SearchForward);
+    assert!(app.modal.is_some());
+    assert_eq!(
+        app.modal.as_ref().and_then(|m| m.as_prompt()).unwrap().kind,
+        PromptKind::SearchForward
+    );
 
     // Search for "c7"
     for c in "c7".chars() {
@@ -906,15 +873,15 @@ fn test_app_prompt_search_forward_and_backward() {
     }
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 7);
+    assert!(app.modal.is_none());
+    assert_eq!(app.views.main().unwrap().cursor_index(), 7);
 
     // 2. Press '?' to open SearchBackward prompt
     let flow = handle_event(&key(KeyCode::Char('?')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     assert_eq!(
-        app.prompt.as_ref().unwrap().kind,
+        app.modal.as_ref().and_then(|m| m.as_prompt()).unwrap().kind,
         PromptKind::SearchBackward
     );
 
@@ -924,8 +891,8 @@ fn test_app_prompt_search_forward_and_backward() {
     }
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 3);
+    assert!(app.modal.is_none());
+    assert_eq!(app.views.main().unwrap().cursor_index(), 3);
 }
 
 #[test]
@@ -934,28 +901,32 @@ fn test_app_interactive_macro_and_confirmation() {
     assert!(!app.is_read_only());
 
     // 0. When Read-Only mode is enabled, Action::Run is blocked with READ_ONLY_WARNING_MSG
-    app.options.read_only = true;
+    app.config.options.read_only = true;
     let run_cmd = Arc::new(RunCommand {
         flags: RunFlags::ECHO,
         command: "echo %(prompt Enter greeting)".to_string(),
     });
     let flow = execute_action(&mut app, &Action::Run(Arc::clone(&run_cmd)), 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(crate::app::READ_ONLY_WARNING_MSG)
     );
 
     // Unlock Update Mode
-    app.options.read_only = false;
+    app.config.options.read_only = false;
 
     // 1. Action::Run with %(prompt <msg>) opens interactive prompt
     let flow = execute_action(&mut app, &Action::Run(run_cmd), 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     assert_eq!(
-        app.prompt.as_ref().unwrap().prompt_prefix(),
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .prompt_prefix(),
         "Enter greeting: "
     );
 
@@ -964,8 +935,8 @@ fn test_app_interactive_macro_and_confirmation() {
     }
     let flow = handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
-    assert_eq!(app.status_message.as_deref(), Some("hello_world"));
+    assert!(app.modal.is_none());
+    assert_eq!(app.ui.status_message.as_deref(), Some("hello_world"));
 
     // 2. Action::Run with confirm = true
     let run_cmd_confirm = Arc::new(RunCommand {
@@ -974,17 +945,21 @@ fn test_app_interactive_macro_and_confirmation() {
     });
     let flow = execute_action(&mut app, &Action::Run(run_cmd_confirm), 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     assert_eq!(
-        app.prompt.as_ref().unwrap().prompt_prefix(),
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_confirm())
+            .unwrap()
+            .message,
         "Run: echo confirmed_msg? [y/N]"
     );
 
     // Confirm with 'y'
     let flow = handle_event(&key(KeyCode::Char('y')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_none());
-    assert_eq!(app.status_message.as_deref(), Some("confirmed_msg"));
+    assert!(app.modal.is_none());
+    assert_eq!(app.ui.status_message.as_deref(), Some("confirmed_msg"));
 
     // Reject confirmation with 'n'
     let run_cmd_reject = Arc::new(RunCommand {
@@ -992,10 +967,10 @@ fn test_app_interactive_macro_and_confirmation() {
         command: "echo rejected_msg".to_string(),
     });
     execute_action(&mut app, &Action::Run(run_cmd_reject), 24);
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     handle_event(&key(KeyCode::Char('n')), &mut app, 24);
-    assert!(app.prompt.is_none());
-    assert_ne!(app.status_message.as_deref(), Some("rejected_msg"));
+    assert!(app.modal.is_none());
+    assert_ne!(app.ui.status_message.as_deref(), Some("rejected_msg"));
 }
 
 #[test]
@@ -1014,15 +989,36 @@ fn test_app_prompt_history_draft_restoration() {
     for c in "my_draft".chars() {
         handle_event(&key(KeyCode::Char(c)), &mut app, 24);
     }
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "my_draft");
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .buffer,
+        "my_draft"
+    );
 
     // Press Up: loads previous command "first_cmd"
     handle_event(&key(KeyCode::Up), &mut app, 24);
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "first_cmd");
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .buffer,
+        "first_cmd"
+    );
 
     // Press Down: restores draft "my_draft"
     handle_event(&key(KeyCode::Down), &mut app, 24);
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "my_draft");
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .buffer,
+        "my_draft"
+    );
 }
 
 #[test]
@@ -1032,51 +1028,54 @@ fn test_app_search_repeat_and_wrap() {
     // 1. Repeat search with 'n' before any search query is set
     handle_event(&key(KeyCode::Char('n')), &mut app, 24);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some("No previous search query")
     );
 
     // 2. Search for "c7"
     execute_search(&mut app, "c7", SearchDirection::Forward, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 7);
-    assert_eq!(app.status_message, None);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 7);
+    assert_eq!(app.ui.status_message, None);
 
     // 3. Press 'n' (FindNext) when only 1 match exists: wraps around to top
     handle_event(&key(KeyCode::Char('n')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 7);
-    assert_eq!(app.status_message.as_deref(), Some("Search wrapped to top"));
+    assert_eq!(app.views.main().unwrap().cursor_index(), 7);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some("Search wrapped to top")
+    );
 
     // 4. Press 'N' (FindPrev): searches backward, wraps around to bottom
     handle_event(&key(KeyCode::Char('N')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 7);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 7);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some("Search wrapped to bottom")
     );
 
     // 5. Search for "c" (matches every commit)
-    app.views.main_view.as_mut().unwrap().set_cursor(0, 24);
+    app.views.main_mut().unwrap().set_cursor(0, 24);
     execute_search(&mut app, "c", SearchDirection::Forward, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
 
     handle_event(&key(KeyCode::Char('n')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 2);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
 
     handle_event(&key(KeyCode::Char('n')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 3);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 3);
 
     // Reverse with 'N'
     handle_event(&key(KeyCode::Char('N')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 2);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
 }
 
 #[test]
 fn test_app_search_not_found() {
     let mut app = app_with(10);
     execute_search(&mut app, "nonexistent", SearchDirection::Forward, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some("Pattern not found: 'nonexistent'")
     );
 }
@@ -1085,18 +1084,13 @@ fn test_app_search_not_found() {
 fn test_app_search_in_diff_and_tree_view() {
     // Test search in DiffView
     let diff = test_diff();
-    let mut app = AppState {
-        views: ViewManager {
-            diff_view: Some(DiffView::new(diff)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_diff(DiffView::new(diff));
     app.push_view(ViewKind::Diff);
 
     // In test_diff, file path is "src/main.rs"
     execute_search(&mut app, "main.rs", SearchDirection::Forward, 24);
-    assert!(app.views.diff_view.as_ref().unwrap().cursor_index() > 0);
+    assert!(app.views.diff().unwrap().cursor_index() > 0);
 
     // Test search in TreeView
     let listing = tigrs_git::TreeListing {
@@ -1122,17 +1116,12 @@ fn test_app_search_in_diff_and_tree_view() {
             },
         ],
     };
-    let mut app_tree = AppState {
-        views: ViewManager {
-            tree_view: Some(TreeView::new(listing)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_tree = AppState::default();
+    app_tree.views.set_tree(TreeView::new(listing));
     app_tree.push_view(ViewKind::Tree);
 
     execute_search(&mut app_tree, "src", SearchDirection::Forward, 24);
-    assert_eq!(app_tree.views.tree_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_tree.views.tree().unwrap().cursor(), 1);
 }
 
 #[test]
@@ -1141,15 +1130,11 @@ fn test_app_option_menu_workflow() {
 
     // 1. Press 'o' in Main view -> opens context-aware on 3:History & Graph (item 0 = Revision Graph, item 4 = Date Format)
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
-    assert!(app.prompt.is_some());
-    if let Some(PromptState {
-        kind: PromptKind::OptionMenu(menu),
-        ..
-    }) = &app.prompt
-    {
+    assert!(app.modal.is_some());
+    if let Some(ModalState::OptionMenu(menu)) = &app.modal {
         assert_eq!(menu.category, Some(crate::options::OptionCategory::History));
     } else {
-        panic!("Expected OptionMenu prompt");
+        panic!("Expected OptionMenu modal");
     }
 
     // 2. Use inline '/' filter to jump directly to Date Format, press Enter to exit filter typing, then Enter to cycle in-place
@@ -1159,42 +1144,48 @@ fn test_app_option_menu_workflow() {
     }
     handle_event(&key(KeyCode::Enter), &mut app, 24); // exit filter input mode
     handle_event(&key(KeyCode::Enter), &mut app, 24); // cycle Date Format in-place (menu stays open!)
-    assert!(app.prompt.is_some());
-    assert_eq!(app.options.date_format, crate::options::DateFormat::Short);
-    assert_eq!(app.status_message.as_deref(), Some(":set date = short"));
+    assert!(app.modal.is_some());
+    assert_eq!(
+        app.config.options.date_format,
+        crate::options::DateFormat::Short
+    );
+    assert_eq!(app.ui.status_message.as_deref(), Some(":set date = short"));
 
     // 3. First Esc clears the active '/' filter; second Esc closes the menu
     handle_event(&key(KeyCode::Esc), &mut app, 24);
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     handle_event(&key(KeyCode::Esc), &mut app, 24);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
 
     // 4. Press 'o' and then press direct hotkey 'W' to toggle ignore-space in-place, then 'q' to close
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
     handle_event(&key(KeyCode::Char('W')), &mut app, 24);
-    assert!(app.prompt.is_some());
-    assert_eq!(app.options.ignore_space, crate::options::IgnoreSpace::All);
+    assert!(app.modal.is_some());
     assert_eq!(
-        app.status_message.as_deref(),
+        app.config.options.ignore_space,
+        crate::options::IgnoreSpace::All
+    );
+    assert_eq!(
+        app.ui.status_message.as_deref(),
         Some(":set ignore-space = all")
     );
     handle_event(&key(KeyCode::Char('q')), &mut app, 24);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
 
     // 5. Press 'o' and then press hotkey '|' to cycle vertical-split in-place, then 'o' to close
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
     handle_event(&key(KeyCode::Char('|')), &mut app, 24);
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     assert_eq!(
-        app.options.vertical_split,
+        app.config.options.vertical_split,
         crate::options::VerticalSplitMode::Horizontal
     );
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set vertical-split = horizontal")
     );
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
 }
 
 #[test]
@@ -1203,35 +1194,44 @@ fn test_app_direct_toggle_keys() {
 
     // Direct key '#' or '.' toggles line-number
     handle_event(&key(KeyCode::Char('#')), &mut app, 24);
-    assert!(app.options.line_number);
+    assert!(app.config.options.line_number);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set line-number = yes")
     );
 
     handle_event(&key(KeyCode::Char('.')), &mut app, 24);
-    assert!(!app.options.line_number);
-    assert_eq!(app.status_message.as_deref(), Some(":set line-number = no"));
+    assert!(!app.config.options.line_number);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(":set line-number = no")
+    );
 
     // Direct key 'D' cycles date
     handle_event(&key(KeyCode::Char('D')), &mut app, 24);
-    assert_eq!(app.options.date_format, crate::options::DateFormat::Short);
+    assert_eq!(
+        app.config.options.date_format,
+        crate::options::DateFormat::Short
+    );
 
     // Direct key 'A' cycles author
     handle_event(&key(KeyCode::Char('A')), &mut app, 24);
     assert_eq!(
-        app.options.author_format,
+        app.config.options.author_format,
         crate::options::AuthorFormat::Abbreviated
     );
 
     // Direct key 'X' toggles id
     handle_event(&key(KeyCode::Char('X')), &mut app, 24);
-    assert!(app.options.commit_id);
+    assert!(app.config.options.commit_id);
 
     // Direct key 'w' toggles word-diff (default is true)
     handle_event(&key(KeyCode::Char('w')), &mut app, 24);
-    assert!(!app.options.word_diff);
-    assert_eq!(app.status_message.as_deref(), Some(":set word-diff = no"));
+    assert!(!app.config.options.word_diff);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(":set word-diff = no")
+    );
 }
 
 #[test]
@@ -1241,16 +1241,19 @@ fn test_app_toggle_via_prompt_command() {
     // Run :toggle line-number
     let parsed = ParsedCommand::parse("toggle line-number");
     execute_parsed_command(&mut app, parsed, 24);
-    assert!(app.options.line_number);
+    assert!(app.config.options.line_number);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(":set line-number = yes")
     );
 
     // Run :toggle date
     let parsed = ParsedCommand::parse(":toggle date");
     execute_parsed_command(&mut app, parsed, 24);
-    assert_eq!(app.options.date_format, crate::options::DateFormat::Short);
+    assert_eq!(
+        app.config.options.date_format,
+        crate::options::DateFormat::Short
+    );
 }
 
 #[test]
@@ -1264,18 +1267,18 @@ fn test_view_rendering_with_options() {
     assert!(!rendered_default.contains("   1 "));
 
     // 2. Enable line numbers: MainView does NOT render row numbers (only source code / diff views do)
-    app.options.line_number = true;
+    app.config.options.line_number = true;
     buf.clear();
     render_active(&app, &mut buf, 80, 24).unwrap();
     let rendered_lineno = String::from_utf8_lossy(&buf);
     assert!(!rendered_lineno.contains("   1 "));
 
     // 3. Enable commit_id: renders short SHA
-    app.options.commit_id = true;
+    app.config.options.commit_id = true;
     buf.clear();
     render_active(&app, &mut buf, 80, 24).unwrap();
     let rendered_id = String::from_utf8_lossy(&buf);
-    let short_sha = app.views.main_view.as_ref().unwrap().commits()[0].short_id();
+    let short_sha = app.views.main().unwrap().commits()[0].short_id();
     assert!(rendered_id.contains(&short_sha));
 }
 
@@ -1283,9 +1286,9 @@ fn test_view_rendering_with_options() {
 fn test_split_view_vertical_rendering() {
     let mut app = app_with(5);
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+    app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
 
     let mut term = crate::headless::HeadlessTerminal::new(80, 24);
     render_active(&app, &mut term, 80, 24).unwrap();
@@ -1300,9 +1303,9 @@ fn test_split_view_vertical_rendering() {
 fn test_split_view_horizontal_rendering() {
     let mut app = app_with(5);
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+    app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
 
     let mut term = crate::headless::HeadlessTerminal::new(80, 24);
     render_active(&app, &mut term, 80, 24).unwrap();
@@ -1316,9 +1319,9 @@ fn test_split_view_horizontal_rendering() {
 fn test_split_view_tab_focus_switching() {
     let mut app = app_with(5);
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+    app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
 
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
     let (primary, secondary) = app.split_views().unwrap();
@@ -1340,22 +1343,25 @@ fn test_split_view_tab_focus_switching() {
 fn test_split_view_maximize_toggle() {
     let mut app = app_with(5);
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
 
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 
     handle_event(&key(KeyCode::Char('O')), &mut app, 24);
-    assert!(app.views.maximized);
-    assert_eq!(app.status_message.as_deref(), Some("View maximized"));
+    assert!(app.views.is_maximized());
+    assert_eq!(app.ui.status_message.as_deref(), Some("View maximized"));
 
     let mut term = crate::headless::HeadlessTerminal::new(80, 24);
     render_active(&app, &mut term, 80, 24).unwrap();
     term.assert_line_contains(0, "[diff]");
 
     handle_event(&key(KeyCode::Char('O')), &mut app, 24);
-    assert!(!app.views.maximized);
-    assert_eq!(app.status_message.as_deref(), Some("View split restored"));
+    assert!(!app.views.is_maximized());
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some("View split restored")
+    );
 
     term.clear();
     render_active(&app, &mut term, 80, 24).unwrap();
@@ -1393,16 +1399,11 @@ fn test_split_view_cursor_diff_sync() {
     let engine = GitEngine::open(Some(p)).unwrap();
     let head_id = engine.head_commit_id().unwrap();
 
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.engine = Some(engine);
 
-    if let (Some(main), Some(eng)) = (&mut app.views.main_view, &app.engine) {
+    if let (Some(main), Some(eng)) = (app.views.main_mut(), &app.engine) {
         let (_src, token) = CancellationToken::new();
         if let Ok(iter) = eng.stream_commits(Some(head_id), Some(10), token) {
             for batch in iter.flatten() {
@@ -1412,7 +1413,7 @@ fn test_split_view_cursor_diff_sync() {
         main.set_finished();
     }
 
-    let commits = app.views.main_view.as_ref().unwrap().commits().to_vec();
+    let commits = app.views.main().unwrap().commits().to_vec();
     assert_eq!(commits.len(), 2);
     let c2_id = commits[0].id;
     let c1_id = commits[1].id;
@@ -1425,34 +1426,25 @@ fn test_split_view_cursor_diff_sync() {
         .unwrap()
         .compute_commit_diff(c2_id)
         .unwrap();
-    app.views.diff_view = Some(DiffView::new(diff_data));
+    app.views.set_diff(DiffView::new(diff_data));
     app.push_view(ViewKind::Diff);
 
     // Tab focus to MainView
     handle_event(&key(KeyCode::Tab), &mut app, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(c2_id)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(c2_id));
 
     // Move cursor down in MainView -> moves to c1
     handle_event(&key(KeyCode::Down), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
     // Split diff should have automatically synchronized to c1!
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(c1_id)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(c1_id));
 
     // Move cursor up in MainView -> moves back to c2
     handle_event(&key(KeyCode::Up), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
     // Split diff should have automatically synchronized back to c2!
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(c2_id)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(c2_id));
 }
 
 #[test]
@@ -1487,30 +1479,19 @@ fn test_split_view_status_staging_sync() {
     let report = engine.load_status(&token).unwrap();
     assert_eq!(report.unstaged.len(), 2);
 
-    let mut app = AppState {
-        views: ViewManager {
-            status_view: Some(StatusView::new(report)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_status(StatusView::new(report));
+    app.engine = Some(engine);
 
-    let initial_item = app
-        .views
-        .status_view
-        .as_ref()
-        .unwrap()
-        .selected_item()
-        .unwrap()
-        .clone();
+    let initial_item = app.views.status().unwrap().selected_item().unwrap().clone();
     let initial_diff = app
         .engine
         .as_ref()
         .unwrap()
         .compute_status_item_diff(&initial_item)
         .unwrap();
-    app.views.diff_view = Some(DiffView::new_status(initial_diff, initial_item.clone()));
+    app.views
+        .set_diff(DiffView::new_status(initial_diff, initial_item.clone()));
 
     app.push_view(ViewKind::Status);
     app.push_view(ViewKind::Diff);
@@ -1521,41 +1502,24 @@ fn test_split_view_status_staging_sync() {
 
     // Move down to next file in StatusView
     handle_event(&key(KeyCode::Down), &mut app, 24);
-    let next_item = app
-        .views
-        .status_view
-        .as_ref()
-        .unwrap()
-        .selected_item()
-        .unwrap()
-        .clone();
+    let next_item = app.views.status().unwrap().selected_item().unwrap().clone();
     assert_ne!(initial_item.path, next_item.path);
 
     // Split diff should have automatically synchronized to next_item!
-    let diff_item = app
-        .views
-        .diff_view
-        .as_ref()
-        .and_then(DiffView::status_item)
-        .unwrap();
+    let diff_item = app.views.diff().and_then(DiffView::status_item).unwrap();
     assert_eq!(diff_item.path, next_item.path);
 }
 
 #[test]
 fn test_prompt_command_line_number_and_quit() {
-    let mut app = AppState {
-        views: ViewManager {
-            help_view: Some(HelpView::new()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_help(HelpView::new());
     app.push_view(ViewKind::Help);
 
     // Jump to line 5
     let flow = execute_parsed_command(&mut app, ParsedCommand::LineNumber(5), 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.help_view.as_ref().unwrap().cursor(), 4);
+    assert_eq!(app.views.help().unwrap().cursor(), 4);
 
     // Execute quit command :q
     let quit_cmd = ParsedCommand::parse(":q");
@@ -1565,18 +1529,13 @@ fn test_prompt_command_line_number_and_quit() {
 
 #[test]
 fn test_search_in_refs_and_help_view() {
-    let mut app = AppState {
-        views: ViewManager {
-            help_view: Some(HelpView::new()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_help(HelpView::new());
     app.push_view(ViewKind::Help);
 
     // Search for "view-diff"
     execute_search(&mut app, "view-diff", SearchDirection::Forward, 24);
-    let cursor_help = app.views.help_view.as_ref().unwrap().cursor();
+    let cursor_help = app.views.help().unwrap().cursor();
     assert!(cursor_help > 0);
 
     // Search in RefsView
@@ -1601,17 +1560,12 @@ fn test_search_in_refs_and_help_view() {
             author_time_secs: 1_700_001_000,
         },
     ];
-    let mut app_refs = AppState {
-        views: ViewManager {
-            refs_view: Some(RefsView::new(refs)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_refs = AppState::default();
+    app_refs.views.set_refs(RefsView::new(refs));
     app_refs.push_view(ViewKind::Refs);
 
     execute_search(&mut app_refs, "release", SearchDirection::Forward, 24);
-    assert_eq!(app_refs.views.refs_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_refs.views.refs().unwrap().cursor(), 1);
 }
 
 #[test]
@@ -1630,16 +1584,11 @@ fn test_search_in_all_remaining_views() {
         .into(),
         is_binary: false,
     };
-    let mut app_blob = AppState {
-        views: ViewManager {
-            blob_view: Some(BlobView::new(oid, blob)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_blob = AppState::default();
+    app_blob.views.set_blob(BlobView::new(oid, blob));
     app_blob.push_view(ViewKind::Blob);
     execute_search(&mut app_blob, "needle", SearchDirection::Forward, 24);
-    assert_eq!(app_blob.views.blob_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_blob.views.blob().unwrap().cursor(), 1);
 
     // 2. BlameView
     let blame_res = tigrs_git::BlameResult {
@@ -1675,16 +1624,11 @@ fn test_search_in_all_remaining_views() {
             },
         ],
     };
-    let mut app_blame = AppState {
-        views: ViewManager {
-            blame_view: Some(BlameView::from_result(blame_res)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_blame = AppState::default();
+    app_blame.views.set_blame(BlameView::from_result(blame_res));
     app_blame.push_view(ViewKind::Blame);
     execute_search(&mut app_blame, "BobTarget", SearchDirection::Forward, 24);
-    assert_eq!(app_blame.views.blame_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_blame.views.blame().unwrap().cursor(), 1);
 
     // 3. StatusView
     let status_report = tigrs_git::StatusReport {
@@ -1699,13 +1643,8 @@ fn test_search_in_all_remaining_views() {
         ],
         ..Default::default()
     };
-    let mut app_status = AppState {
-        views: ViewManager {
-            status_view: Some(StatusView::new(status_report)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_status = AppState::default();
+    app_status.views.set_status(StatusView::new(status_report));
     app_status.push_view(ViewKind::Status);
     execute_search(
         &mut app_status,
@@ -1713,15 +1652,7 @@ fn test_search_in_all_remaining_views() {
         SearchDirection::Forward,
         24,
     );
-    assert!(
-        app_status
-            .views
-            .status_view
-            .as_ref()
-            .unwrap()
-            .cursor_index()
-            > 0
-    );
+    assert!(app_status.views.status().unwrap().cursor_index() > 0);
 
     // 4. StashView
     let stashes = vec![
@@ -1738,16 +1669,11 @@ fn test_search_in_all_remaining_views() {
             time_secs: 200,
         },
     ];
-    let mut app_stash = AppState {
-        views: ViewManager {
-            stash_view: Some(StashView::new(stashes)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_stash = AppState::default();
+    app_stash.views.set_stash(StashView::new(stashes));
     app_stash.push_view(ViewKind::Stash);
     execute_search(&mut app_stash, "needle", SearchDirection::Forward, 24);
-    assert_eq!(app_stash.views.stash_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_stash.views.stash().unwrap().cursor(), 1);
 
     // 5. GrepView
     let grep_matches = vec![
@@ -1762,16 +1688,13 @@ fn test_search_in_all_remaining_views() {
             content: "found keyword here".to_string(),
         },
     ];
-    let mut app_grep = AppState {
-        views: ViewManager {
-            grep_view: Some(GrepView::new("keyword".to_string(), grep_matches)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_grep = AppState::default();
+    app_grep
+        .views
+        .set_grep(GrepView::new("keyword".to_string(), grep_matches));
     app_grep.push_view(ViewKind::Grep);
     execute_search(&mut app_grep, "found keyword", SearchDirection::Forward, 24);
-    assert_eq!(app_grep.views.grep_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_grep.views.grep().unwrap().cursor(), 1);
 
     // 6. ReflogView
     let reflog_entries = vec![
@@ -1792,13 +1715,10 @@ fn test_search_in_all_remaining_views() {
             message: "rebase target entry".to_string(),
         },
     ];
-    let mut app_reflog = AppState {
-        views: ViewManager {
-            reflog_view: Some(ReflogView::new("HEAD".to_string(), reflog_entries)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_reflog = AppState::default();
+    app_reflog
+        .views
+        .set_reflog(ReflogView::new("HEAD".to_string(), reflog_entries));
     app_reflog.push_view(ViewKind::Reflog);
     execute_search(
         &mut app_reflog,
@@ -1806,38 +1726,28 @@ fn test_search_in_all_remaining_views() {
         SearchDirection::Forward,
         24,
     );
-    assert_eq!(app_reflog.views.reflog_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_reflog.views.reflog().unwrap().cursor(), 1);
 
     // 7. PagerView
-    let mut app_pager = AppState {
-        views: ViewManager {
-            pager_view: Some(PagerView::new(
-                "log".to_string(),
-                vec!["line 0".to_string(), "target line in pager".to_string()],
-            )),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app_pager = AppState::default();
+    app_pager.views.set_pager(PagerView::new(
+        "log".to_string(),
+        vec!["line 0".to_string(), "target line in pager".to_string()],
+    ));
     app_pager.push_view(ViewKind::Pager);
     execute_search(&mut app_pager, "target line", SearchDirection::Forward, 24);
-    assert_eq!(app_pager.views.pager_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app_pager.views.pager().unwrap().cursor(), 1);
 }
 
 #[test]
 fn test_split_view_small_terminal_fallback() {
-    let mut app = AppState {
-        views: ViewManager {
-            help_view: Some(HelpView::new()),
-            pager_view: Some(PagerView::new(
-                "log".to_string(),
-                vec!["line 1".to_string()],
-            )),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+    let mut app = AppState::default();
+    app.views.set_help(HelpView::new());
+    app.views.set_pager(PagerView::new(
+        "log".to_string(),
+        vec!["line 1".to_string()],
+    ));
+    app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
     app.push_view(ViewKind::Help);
     app.push_view(ViewKind::Pager);
 
@@ -1894,31 +1804,20 @@ fn test_diff_view_parent_navigation() {
     let c1_id = commits[1].id;
 
     let diff_data = engine.compute_commit_diff(c2_id).unwrap();
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(main),
-            diff_view: Some(DiffView::new(diff_data)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.views.set_diff(DiffView::new(diff_data));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
 
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(c2_id)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(c2_id));
 
     // Press ',' (Action::Parent) to go to previous/parent commit
     handle_event(&key(KeyCode::Char(',')), &mut app, 24);
 
     // DiffView should now show the parent commit (c1)!
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(c1_id)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(c1_id));
 }
 
 /// Builds a repo with `count` commits plus a Main->Diff stack focused on the diff.
@@ -1962,15 +1861,10 @@ fn diff_over_log_app(count: usize) -> (tempfile::TempDir, AppState, Vec<tigrs_gi
     assert_eq!(ids.len(), count);
 
     let diff_data = engine.compute_commit_diff(ids[0]).unwrap();
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(main),
-            diff_view: Some(DiffView::new(diff_data)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.views.set_diff(DiffView::new(diff_data));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
 
@@ -1986,23 +1880,23 @@ fn test_diff_view_arrow_keys_scroll_diff_not_commits() {
     let (_tmp, mut app, ids) = diff_over_log_app(3);
 
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.diff().unwrap().cursor_index(), 0);
 
     // <Down> moves the diff cursor down and leaves the commit selection alone.
     handle_event(&key(KeyCode::Down), &mut app, 24);
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().cursor_index(),
+        app.views.diff().unwrap().cursor_index(),
         1,
         "<Down> must advance the diff cursor"
     );
     assert_eq!(
-        app.views.main_view.as_ref().unwrap().cursor_index(),
+        app.views.main().unwrap().cursor_index(),
         0,
         "<Down> must not jump to another commit"
     );
     assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
+        app.views.diff().map(DiffView::commit_id),
         Some(ids[0]),
         "<Down> must keep showing the same commit"
     );
@@ -2010,15 +1904,12 @@ fn test_diff_view_arrow_keys_scroll_diff_not_commits() {
     // <Up> is the exact inverse and actually moves.
     handle_event(&key(KeyCode::Up), &mut app, 24);
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().cursor_index(),
+        app.views.diff().unwrap().cursor_index(),
         0,
         "<Up> must move the diff cursor back"
     );
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(ids[0])
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(ids[0]));
 }
 
 /// `next`/`previous` steer the parent log view and are exact mirrors:
@@ -2030,46 +1921,31 @@ fn test_next_previous_step_parent_view_symmetrically() {
     assert_eq!(app.parent_view(), Some(ViewKind::Main));
 
     handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(ids[1])
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(ids[1]));
 
     handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 2);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(ids[2])
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(ids[2]));
 
     handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(ids[1])
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(ids[1]));
 
     handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(ids[0])
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(ids[0]));
 
     // Clamped at the top: `previous` is a no-op rather than wrapping.
     handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(ids[0])
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(ids[0]));
 
     // Ctrl-N / Ctrl-P are aliases with identical directions.
     handle_event(&ctrl_key('n'), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
     handle_event(&ctrl_key('p'), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 }
 
 /// With no parent (a root view), `next`/`previous` degrade to moving the
@@ -2082,10 +1958,10 @@ fn test_next_previous_without_parent_moves_own_cursor() {
     assert_eq!(app.parent_view(), None);
 
     handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
 
     handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 }
 
 #[test]
@@ -2096,7 +1972,7 @@ fn test_active_view_visible_height_calculation() {
 
     // Add DiffView and push both to stack for horizontal split
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
 
     // Terminal 80x24 with default split_view_height = 67%:
@@ -2117,19 +1993,19 @@ fn test_active_view_visible_height_calculation() {
     assert_eq!(app.active_view_visible_height(80, 25), 15);
 
     // Explicit 50% horizontal split restores 12/12 (and 12/13 on odd 25)
-    app.options.split_view_height = crate::options::SplitSize::Percent(50);
+    app.config.options.split_view_height = crate::options::SplitSize::Percent(50);
     assert_eq!(app.active_view_visible_height(80, 24), 10);
     assert_eq!(app.active_view_visible_height(80, 25), 11);
 
     // Vertical split: full vertical height minus header/status
-    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+    app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
     assert_eq!(app.active_view_visible_height(80, 24), 22);
-    app.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+    app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
 
     // Maximized view: full height minus header/status
-    app.views.maximized = true;
+    app.views.set_maximized(true);
     assert_eq!(app.active_view_visible_height(80, 24), 22);
-    app.views.maximized = false;
+    app.views.set_maximized(false);
 
     // Small terminal below split threshold: fallback to single view height
     assert_eq!(app.active_view_visible_height(15, 5), 3);
@@ -2139,7 +2015,7 @@ fn test_active_view_visible_height_calculation() {
 fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
     let mut app = app_with(50);
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
 
     // Switch focus to MainView in top pane
@@ -2147,7 +2023,7 @@ fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
     // In 80x24 terminal with default 67% horizontal split, top pane has 8 rows (6 visible content rows).
-    let main = app.views.main_view.as_ref().unwrap();
+    let main = app.views.main().unwrap();
     assert_eq!(main.cursor_index(), 0);
     assert_eq!(main.scroll_offset(), 0);
 
@@ -2155,13 +2031,13 @@ fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
     for _ in 0..5 {
         handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
     }
-    let main = app.views.main_view.as_ref().unwrap();
+    let main = app.views.main().unwrap();
     assert_eq!(main.cursor_index(), 5);
     assert_eq!(main.scroll_offset(), 0);
 
     // Stepping past the bottom row (6th move) MUST roll the view down (scroll_offset = 1)
     handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
-    let main = app.views.main_view.as_ref().unwrap();
+    let main = app.views.main().unwrap();
     assert_eq!(main.cursor_index(), 6);
     assert_eq!(
         main.scroll_offset(),
@@ -2173,7 +2049,7 @@ fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
     for _ in 0..5 {
         handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
     }
-    let main = app.views.main_view.as_ref().unwrap();
+    let main = app.views.main().unwrap();
     assert_eq!(main.cursor_index(), 11);
     assert_eq!(main.scroll_offset(), 6);
 
@@ -2181,7 +2057,7 @@ fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
     for _ in 0..11 {
         handle_event_with_dimensions(&key(KeyCode::Up), &mut app, 80, 24);
     }
-    let main = app.views.main_view.as_ref().unwrap();
+    let main = app.views.main().unwrap();
     assert_eq!(main.cursor_index(), 0);
     assert_eq!(main.scroll_offset(), 0);
 }
@@ -2190,100 +2066,96 @@ fn test_split_view_cursor_scrolls_down_at_pane_boundary() {
 fn test_scroll_actions_ctrl_e_and_ctrl_y() {
     let mut app = app_with(50);
     let visible = 10;
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 
     // Ctrl-E (ScrollLineDown): scrolls content down by 1 line
     handle_event(&ctrl_key('e'), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 1);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 1);
     // Cursor pulled along if it fell out of the viewport
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 1);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
 
     // Scroll down 4 more lines
     for _ in 0..4 {
         handle_event(&ctrl_key('e'), &mut app, visible);
     }
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 5);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 5);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 5);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 5);
 
     // Ctrl-Y (ScrollLineUp): scrolls content up by 1 line
     handle_event(&ctrl_key('y'), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 4);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 4);
 
     // Move cursor to bottom of viewport (offset 4, visible 10 -> cursor can be up to 13)
-    app.views
-        .main_view
-        .as_mut()
-        .unwrap()
-        .set_cursor(13, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 4);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 13);
+    app.views.main_mut().unwrap().set_cursor(13, visible);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 4);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 13);
 
     // ScrollLineUp pulls cursor up when it would exceed the new viewport
     handle_event(&ctrl_key('y'), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 3);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 12);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 3);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 12);
 }
 
 #[test]
 fn test_mouse_wheel_scrolling() {
     let mut app = app_with(50);
     let visible = 10;
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 
     // Mouse wheel scroll down: scrolls by 3 lines
     handle_event(&mouse_scroll_down(), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 3);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 3);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 3);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 3);
 
     // Mouse wheel scroll down again
     handle_event(&mouse_scroll_down(), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 6);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 6);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 6);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 6);
 
     // Mouse wheel scroll up: scrolls back by 3 lines
     handle_event(&mouse_scroll_up(), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 3);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 3);
 
     // Mouse wheel scroll up to top
     handle_event(&mouse_scroll_up(), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 }
 
 #[test]
 fn test_page_down_and_page_up_scrolling() {
     let mut app = app_with(50);
     let visible = 10;
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 
     // PageDown (MovePageDown): moves down by visible - 2 = 8 lines
     handle_event(&key(KeyCode::PageDown), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 8);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 8);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 
     // Second PageDown moves down to 16, rolling the view down (scroll_offset = 7)
     handle_event(&key(KeyCode::PageDown), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 16);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 7);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 16);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 7);
 
     // PageUp (MovePageUp): moves back up to 8
     handle_event(&key(KeyCode::PageUp), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 8);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 8);
 
     // Second PageUp moves back to 0 (scroll_offset = 0)
     handle_event(&key(KeyCode::PageUp), &mut app, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 
     // Action::ScrollPageDown scrolls viewport down by step (8)
     execute_action(&mut app, &Action::ScrollPageDown, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 8);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 8);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 8);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 8);
 
     // Action::ScrollPageUp scrolls viewport back up
     execute_action(&mut app, &Action::ScrollPageUp, visible);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 }
 
 /// Builds a diff with `lines` context lines so the diff pane has content to scroll.
@@ -2303,9 +2175,9 @@ fn tall_test_diff(lines: usize) -> CommitDiff {
 fn split_app(vertical: bool) -> AppState {
     let mut app = app_with(50);
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(tall_test_diff(400)));
+    app.views.set_diff(DiffView::new(tall_test_diff(400)));
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = if vertical {
+    app.config.options.vertical_split = if vertical {
         crate::options::VerticalSplitMode::Vertical
     } else {
         crate::options::VerticalSplitMode::Horizontal
@@ -2314,11 +2186,11 @@ fn split_app(vertical: bool) -> AppState {
 }
 
 fn main_offset(app: &AppState) -> usize {
-    app.views.main_view.as_ref().unwrap().scroll_offset()
+    app.views.main().unwrap().scroll_offset()
 }
 
 fn diff_offset(app: &AppState) -> usize {
-    app.views.diff_view.as_ref().unwrap().scroll_offset()
+    app.views.diff().unwrap().scroll_offset()
 }
 
 #[test]
@@ -2405,7 +2277,7 @@ fn test_view_layout_horizontal_split_geometry() {
 
     // Explicit 50% split_view_height gives 12/12 on 24 and 12/13 on 25.
     let mut half_app = split_app(false);
-    half_app.options.split_view_height = crate::options::SplitSize::Percent(50);
+    half_app.config.options.split_view_height = crate::options::SplitSize::Percent(50);
     let ViewLayout::Split {
         primary, secondary, ..
     } = half_app.view_layout(80, 25).expect("layout")
@@ -2431,16 +2303,16 @@ fn test_view_layout_single_maximized_and_below_threshold() {
     );
 
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Diff);
 
     // A maximized view never splits.
-    app.views.maximized = true;
+    app.views.set_maximized(true);
     assert!(matches!(
         app.view_layout(80, 24),
         Some(ViewLayout::Single(_))
     ));
-    app.views.maximized = false;
+    app.views.set_maximized(false);
 
     // Terminals below the split thresholds fall back to a single pane.
     assert!(matches!(
@@ -2451,7 +2323,7 @@ fn test_view_layout_single_maximized_and_below_threshold() {
         app.view_layout(80, 5),
         Some(ViewLayout::Single(_))
     ));
-    app.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+    app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
     assert!(matches!(
         app.view_layout(29, 24),
         Some(ViewLayout::Single(_))
@@ -2655,103 +2527,81 @@ fn test_show_changes_and_show_untracked_gate_rows() {
 
 #[test]
 fn test_toggling_show_changes_updates_main_view_rows() {
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        changes_report: Some(dirty_report()),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.tasks.changes_report = Some(dirty_report());
 
     assert!(app.apply_changes_rows());
-    assert_eq!(app.views.main_view.as_ref().unwrap().changes_len(), 3);
+    assert_eq!(app.views.main().unwrap().changes_len(), 3);
 
     // Toggling must take effect immediately, without another worktree scan.
     app.toggle_option("show-untracked");
-    assert_eq!(app.views.main_view.as_ref().unwrap().changes_len(), 2);
+    assert_eq!(app.views.main().unwrap().changes_len(), 2);
 
     app.toggle_option("show-changes");
-    assert_eq!(app.views.main_view.as_ref().unwrap().changes_len(), 0);
+    assert_eq!(app.views.main().unwrap().changes_len(), 0);
 
     app.toggle_option("show-changes");
     app.toggle_option("show-untracked");
-    assert_eq!(app.views.main_view.as_ref().unwrap().changes_len(), 3);
+    assert_eq!(app.views.main().unwrap().changes_len(), 3);
 }
 
 #[test]
 fn test_dispatch_nav_motion_comprehensive() {
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(view_with(50)),
-            view_stack: vec![ViewKind::Main],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.open_main(view_with(50));
 
     let h = 10;
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 
     // Down
     dispatch_nav_motion(&mut app, NavMotion::Down(3), h);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 3);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 3);
 
     // Up
     dispatch_nav_motion(&mut app, NavMotion::Up(1), h);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 2);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
 
     let page_step = h.saturating_sub(2).max(1);
 
     // PageDown
     dispatch_nav_motion(&mut app, NavMotion::PageDown, h);
-    assert_eq!(
-        app.views.main_view.as_ref().unwrap().cursor_index(),
-        2 + page_step
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2 + page_step);
 
     // PageUp
     dispatch_nav_motion(&mut app, NavMotion::PageUp, h);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 2);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
 
     // HalfPageDown
     dispatch_nav_motion(&mut app, NavMotion::HalfPageDown, h);
-    assert_eq!(
-        app.views.main_view.as_ref().unwrap().cursor_index(),
-        2 + h / 2
-    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2 + h / 2);
 
     // HalfPageUp
     dispatch_nav_motion(&mut app, NavMotion::HalfPageUp, h);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 2);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
 
     // LastLine
     dispatch_nav_motion(&mut app, NavMotion::LastLine, h);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 49);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 49);
 
     // FirstLine
     dispatch_nav_motion(&mut app, NavMotion::FirstLine, h);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
 
     // SetCursor
     dispatch_nav_motion(&mut app, NavMotion::SetCursor(25), h);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 25);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 25);
 
     // ScrollDown & ScrollUp
     dispatch_nav_motion(&mut app, NavMotion::ScrollDown(5), h);
-    assert!(app.views.main_view.as_ref().unwrap().scroll_offset() > 0);
+    assert!(app.views.main().unwrap().scroll_offset() > 0);
     dispatch_nav_motion(&mut app, NavMotion::ScrollUp(5), h);
 }
 
 #[test]
 fn test_render_active_synchronized_output() {
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
 
     // Without synchronized output
     let mut buf_plain = Vec::new();
@@ -2760,7 +2610,7 @@ fn test_render_active_synchronized_output() {
     assert!(!buf_plain.ends_with(b"\x1b[?2026l"));
 
     // With synchronized output enabled
-    app.caps.supports_synchronized_output = true;
+    app.config.caps.supports_synchronized_output = true;
     app.invalidate_screen();
     let mut buf_sync = Vec::new();
     render_active(&app, &mut buf_sync, 80, 24).unwrap();
@@ -2803,19 +2653,14 @@ fn test_split_view_async_debounced_diff_sync() {
     let engine = GitEngine::open(Some(p)).unwrap();
     let head_id = engine.head_commit_id().unwrap();
 
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        engine: Some(engine.clone()),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.engine = Some(engine.clone());
 
     let (diff_tx, diff_rx) = bounded::<DiffWorkerResponse>(16);
-    app.diff_task.tx = Some(diff_tx);
+    app.tasks.diff_task.tx = Some(diff_tx);
 
-    if let (Some(main), Some(eng)) = (&mut app.views.main_view, &app.engine) {
+    if let (Some(main), Some(eng)) = (app.views.main_mut(), &app.engine) {
         let (_src, token) = CancellationToken::new();
         if let Ok(iter) = eng.stream_commits(Some(head_id), Some(10), token) {
             for batch in iter.flatten() {
@@ -2825,30 +2670,31 @@ fn test_split_view_async_debounced_diff_sync() {
         main.set_finished();
     }
 
-    let commits = app.views.main_view.as_ref().unwrap().commits().to_vec();
+    let commits = app.views.main().unwrap().commits().to_vec();
     assert_eq!(commits.len(), 2);
     let c2_id = commits[0].id;
     let c1_id = commits[1].id;
 
     // Open diff view in split mode for c2 (head)
     let initial_diff = engine.compute_commit_diff(c2_id).unwrap();
-    app.views.diff_view = Some(DiffView::new(initial_diff));
+    app.views.set_diff(DiffView::new(initial_diff));
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
 
     // Move cursor down to c1
-    app.views.main_view.as_mut().unwrap().move_down(1, 24);
+    app.views.main_mut().unwrap().move_down(1, 24);
     sync_split_diff_if_open(&mut app);
 
     // Diff for c1 is not yet in LRU cache, so pending_diff_target is scheduled
-    assert!(app.pending_diff_target.is_some());
-    let (pending_oid, _deadline, req_id) = app.pending_diff_target.clone().unwrap();
+    assert!(app.tasks.pending_diff_target.is_some());
+    let (pending_oid, _deadline, req_id) = app.tasks.pending_diff_target.clone().unwrap();
     assert_eq!(pending_oid, c1_id);
-    assert_eq!(req_id, app.diff_task.active_request_id);
+    assert_eq!(req_id, app.tasks.diff_task.active_request_id);
 
     // Simulate worker thread completing the diff
     let diff_result = engine.compute_commit_diff(c1_id);
-    app.diff_task
+    app.tasks
+        .diff_task
         .tx
         .as_ref()
         .unwrap()
@@ -2858,8 +2704,8 @@ fn test_split_view_async_debounced_diff_sync() {
             request_id: req_id,
             is_prefetch: false,
             render_key: Some(crate::diff::DiffRenderKey::from_options(
-                &app.options,
-                app.caps.color_profile,
+                &app.config.options,
+                app.config.caps.color_profile,
             )),
             result: diff_result,
             precomputed_view: None,
@@ -2868,22 +2714,16 @@ fn test_split_view_async_debounced_diff_sync() {
 
     // Process response
     let resp = diff_rx.recv().unwrap();
-    assert_eq!(resp.request_id, app.diff_task.active_request_id);
-    app.views.diff_view = Some(DiffView::new(resp.result.unwrap()));
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(c1_id)
-    );
+    assert_eq!(resp.request_id, app.tasks.diff_task.active_request_id);
+    app.views.set_diff(DiffView::new(resp.result.unwrap()));
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(c1_id));
 
     // Now move cursor back up to c2: LRU cache hits immediately!
-    app.views.main_view.as_mut().unwrap().move_up(1, 24);
+    app.views.main_mut().unwrap().move_up(1, 24);
     sync_split_diff_if_open(&mut app);
     // Instant update from cache, no pending target!
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(c2_id)
-    );
-    assert!(app.pending_diff_target.is_none());
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(c2_id));
+    assert!(app.tasks.pending_diff_target.is_none());
 }
 
 #[test]
@@ -2977,17 +2817,11 @@ fn test_changes_diff_cache_and_cumulative_highlight_budget() {
 /// everything even though the view itself did not change.
 #[test]
 fn test_invalidate_screen_forces_full_repaint() {
-    let mut app = AppState {
-        views: ViewManager {
-            pager_view: Some(PagerView::new(
-                "pager".to_string(),
-                vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
-            )),
-            ..Default::default()
-        },
-        ..AppState::default()
-    };
-    app.ensure_view_stack();
+    let mut app = AppState::default();
+    app.views.set_pager(PagerView::new(
+        "pager".to_string(),
+        vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
+    ));
 
     let mut first = Vec::new();
     render_active(&app, &mut first, 40, 8).unwrap();
@@ -3015,41 +2849,35 @@ fn test_invalidate_screen_forces_full_repaint() {
 
 #[test]
 fn test_maximize_and_layout_actions_invalidate_screen() {
-    let mut app = AppState {
-        views: ViewManager {
-            pager_view: Some(PagerView::new(
-                "pager".to_string(),
-                vec!["alpha".to_string(), "beta".to_string()],
-            )),
-            help_view: Some(HelpView::new()),
-            ..Default::default()
-        },
-        ..AppState::default()
-    };
-    app.views.view_stack = vec![ViewKind::Pager, ViewKind::Help];
+    let mut app = AppState::default();
+    app.views.open_pager(PagerView::new(
+        "pager".to_string(),
+        vec!["alpha".to_string(), "beta".to_string()],
+    ));
+    app.views.open_help(HelpView::new());
     let mut out = Vec::new();
     render_active(&app, &mut out, 40, 8).unwrap();
-    assert!(app.renderer.borrow().has_valid_back_grid());
+    assert!(app.ui.renderer.borrow().has_valid_back_grid());
 
     // Maximize action must invalidate screen
     execute_action(&mut app, &Action::Maximize, 8);
-    assert!(!app.renderer.borrow().has_valid_back_grid());
+    assert!(!app.ui.renderer.borrow().has_valid_back_grid());
 
     // Re-render and test ToggleVerticalSplit
     render_active(&app, &mut out, 40, 8).unwrap();
-    assert!(app.renderer.borrow().has_valid_back_grid());
+    assert!(app.ui.renderer.borrow().has_valid_back_grid());
     execute_action(
         &mut app,
         &Action::ToggleOption(crate::options::OptionId::VerticalSplit),
         8,
     );
-    assert!(!app.renderer.borrow().has_valid_back_grid());
+    assert!(!app.ui.renderer.borrow().has_valid_back_grid());
 
     // Re-render and test ViewNext
     render_active(&app, &mut out, 40, 8).unwrap();
-    assert!(app.renderer.borrow().has_valid_back_grid());
+    assert!(app.ui.renderer.borrow().has_valid_back_grid());
     execute_action(&mut app, &Action::ViewNext, 8);
-    assert!(!app.renderer.borrow().has_valid_back_grid());
+    assert!(!app.ui.renderer.borrow().has_valid_back_grid());
 }
 
 #[test]
@@ -3093,17 +2921,12 @@ fn test_speculative_diff_prefetch_lifecycle() {
     let engine = GitEngine::open(Some(repo_path)).unwrap();
     let head_id = engine.head_commit_id().unwrap();
 
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        engine: Some(engine.clone()),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.engine = Some(engine.clone());
 
     // Populate commit in main view
-    if let (Some(main), Some(eng)) = (&mut app.views.main_view, &app.engine) {
+    if let (Some(main), Some(eng)) = (app.views.main_mut(), &app.engine) {
         let (_src, token) = CancellationToken::new();
         if let Ok(iter) = eng.stream_commits(Some(head_id), Some(10), token) {
             for batch in iter.flatten() {
@@ -3115,8 +2938,8 @@ fn test_speculative_diff_prefetch_lifecycle() {
 
     // In single-pane mode, schedule speculative prefetch on idle
     schedule_speculative_diff_prefetch_if_idle(&mut app);
-    assert!(app.pending_speculative_prefetch.is_some());
-    let (oid, _deadline) = app.pending_speculative_prefetch.unwrap();
+    assert!(app.tasks.pending_speculative_prefetch.is_some());
+    let (oid, _deadline) = app.tasks.pending_speculative_prefetch.unwrap();
     assert_eq!(oid, head_id);
 
     // Pre-compute the diff into engine's LRU cache
@@ -3124,25 +2947,20 @@ fn test_speculative_diff_prefetch_lifecycle() {
 
     // Now schedule again: since it's already in the cache, no prefetch should be scheduled!
     schedule_speculative_diff_prefetch_if_idle(&mut app);
-    assert!(app.pending_speculative_prefetch.is_none());
+    assert!(app.tasks.pending_speculative_prefetch.is_none());
 
     // Opening the diff view clears any pending prefetch
-    app.pending_speculative_prefetch = Some((head_id, Instant::now()));
+    app.tasks.pending_speculative_prefetch = Some((head_id, Instant::now()));
     open_diff_for_main_selection(&mut app);
-    assert!(app.pending_speculative_prefetch.is_none());
-    assert!(app.views.diff_view.is_some());
+    assert!(app.tasks.pending_speculative_prefetch.is_none());
+    assert!(app.views.diff().is_some());
 }
 
 #[test]
 fn test_render_active_debug_frame_stats() {
-    let app = AppState {
-        views: ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        debug_frame_stats: true,
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.config.debug_frame_stats = true;
     let mut buf = Vec::new();
     render_active(&app, &mut buf, 80, 24).unwrap();
     assert!(!buf.is_empty());
@@ -3166,7 +2984,7 @@ fn test_app_prompt_and_command_execution_comprehensive() {
 
     // 2. Echo command
     assert_eq!(run_cmd("echo test_echo_output", &mut app), Flow::Continue);
-    assert_eq!(app.status_message.as_deref(), Some("test_echo_output"));
+    assert_eq!(app.ui.status_message.as_deref(), Some("test_echo_output"));
 
     // 3. Unknown command
     assert_eq!(
@@ -3174,7 +2992,8 @@ fn test_app_prompt_and_command_execution_comprehensive() {
         Flow::Continue
     );
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_ref()
             .unwrap()
             .contains("Unknown command")
@@ -3182,17 +3001,29 @@ fn test_app_prompt_and_command_execution_comprehensive() {
 
     // 4. Line number jump: :5 jumps to 1-based line 5 (0-indexed row 4)
     assert_eq!(run_cmd("5", &mut app), Flow::Continue);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 4);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 4);
 
     // 5. Toggle options via prompt
     assert_eq!(
         run_cmd("toggle status-show-untracked-dirs", &mut app),
         Flow::Continue
     );
-    assert!(app.status_message.as_ref().unwrap().contains("untracked"));
+    assert!(
+        app.ui
+            .status_message
+            .as_ref()
+            .unwrap()
+            .contains("untracked")
+    );
 
     assert_eq!(run_cmd("toggle file-filter", &mut app), Flow::Continue);
-    assert!(app.status_message.as_ref().unwrap().contains("file-filter"));
+    assert!(
+        app.ui
+            .status_message
+            .as_ref()
+            .unwrap()
+            .contains("file-filter")
+    );
 
     // 6. Default is Update Mode (`!app.is_read_only()`). Enabling Read-Only mode (`:read-only`)
     //    blocks Action::Edit with READ_ONLY_WARNING_MSG; `:update-mode` unlocks it again.
@@ -3202,14 +3033,14 @@ fn test_app_prompt_and_command_execution_comprehensive() {
     let flow = execute_action(&mut app, &Action::Edit, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(crate::app::READ_ONLY_WARNING_MSG)
     );
     assert_eq!(run_cmd("update-mode", &mut app), Flow::Continue);
     assert!(!app.is_read_only());
     let flow = execute_action(&mut app, &Action::Edit, 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.status_message.as_deref(), Some("Nothing to edit"));
+    assert_eq!(app.ui.status_message.as_deref(), Some("Nothing to edit"));
 
     // 7. Background command execution
     let bg_run = Arc::new(RunCommand {
@@ -3219,7 +3050,7 @@ fn test_app_prompt_and_command_execution_comprehensive() {
     let flow = execute_action(&mut app, &Action::Run(bg_run), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some("Command started in background")
     );
 
@@ -3230,8 +3061,15 @@ fn test_app_prompt_and_command_execution_comprehensive() {
         command: "echo %(prompt)".to_string(),
     });
     execute_action(&mut app, &Action::Run(macro_no_label), 24);
-    assert!(app.prompt.is_some());
-    assert_eq!(app.prompt.as_ref().unwrap().prompt_prefix(), ": ");
+    assert!(app.modal.is_some());
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .prompt_prefix(),
+        ": "
+    );
     handle_event(&key(KeyCode::Esc), &mut app, 24);
 
     // - Label ending with colon: %(prompt Input:)
@@ -3240,8 +3078,15 @@ fn test_app_prompt_and_command_execution_comprehensive() {
         command: "echo %(prompt Input:)".to_string(),
     });
     execute_action(&mut app, &Action::Run(macro_colon), 24);
-    assert!(app.prompt.is_some());
-    assert_eq!(app.prompt.as_ref().unwrap().prompt_prefix(), "Input: ");
+    assert!(app.modal.is_some());
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .prompt_prefix(),
+        "Input: "
+    );
     handle_event(&key(KeyCode::Esc), &mut app, 24);
 }
 
@@ -3250,7 +3095,7 @@ fn test_app_actions_and_commands_exhaustive() {
     use crate::options::OptionId;
 
     let mut app = app_with(10);
-    app.options.read_only = false;
+    app.config.options.read_only = false;
     app.push_view(ViewKind::Main);
     let h = 24;
 
@@ -3282,7 +3127,7 @@ fn test_app_actions_and_commands_exhaustive() {
     ];
     for action in toggle_actions {
         assert_eq!(execute_action(&mut app, &action, h), Flow::Continue);
-        assert!(app.status_message.is_some());
+        assert!(app.ui.status_message.is_some());
     }
 
     // 2. Navigation actions
@@ -3381,8 +3226,8 @@ fn test_app_actions_and_commands_exhaustive() {
         ),
         Flow::Continue
     );
-    assert!(app.pending_handover.is_some());
-    app.pending_handover = None;
+    assert!(app.ui.pending_handover.is_some());
+    app.ui.pending_handover = None;
 
     assert_eq!(
         execute_parsed_command(
@@ -3395,7 +3240,7 @@ fn test_app_actions_and_commands_exhaustive() {
         ),
         Flow::Continue
     );
-    assert_eq!(app.status_message.as_deref(), Some("test_bg"));
+    assert_eq!(app.ui.status_message.as_deref(), Some("test_bg"));
     assert_eq!(
         execute_parsed_command(
             &mut app,
@@ -3424,7 +3269,8 @@ fn test_app_actions_and_commands_exhaustive() {
         Flow::Continue
     );
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_ref()
             .unwrap()
             .contains("Invalid command")
@@ -3438,7 +3284,7 @@ fn test_app_actions_and_commands_exhaustive() {
         execute_run_command(&mut app, &echo_cmd.command, &echo_cmd),
         Flow::Continue
     );
-    assert_eq!(app.status_message.as_deref(), Some("echo_output"));
+    assert_eq!(app.ui.status_message.as_deref(), Some("echo_output"));
 
     let fail_cmd = RunCommand {
         flags: RunFlags::ECHO,
@@ -3448,15 +3294,14 @@ fn test_app_actions_and_commands_exhaustive() {
         execute_run_command(&mut app, &fail_cmd.command, &fail_cmd),
         Flow::Continue
     );
-    assert!(app.status_message.as_ref().unwrap().contains("failed"));
+    assert!(app.ui.status_message.as_ref().unwrap().contains("failed"));
 }
 
 #[test]
 fn test_view_diff_full_window_and_enter_split_parity() {
     let (_tmp, mut app, _ids) = diff_over_log_app(2);
     // diff_over_log_app initializes with [Main, Diff]. Reset to just Main view.
-    app.views.view_stack = vec![ViewKind::Main];
-    app.views.maximized = false;
+    app.views.focus_only(ViewKind::Main);
     let h = 24;
     let w = 80;
 
@@ -3464,7 +3309,7 @@ fn test_view_diff_full_window_and_enter_split_parity() {
     let flow = execute_action(&mut app, &Action::Enter, h);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
     match app.view_layout(w, h as u16).expect("view layout") {
         ViewLayout::Split {
             primary,
@@ -3484,7 +3329,7 @@ fn test_view_diff_full_window_and_enter_split_parity() {
     let flow = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), h);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
     match app.view_layout(w, h as u16).expect("view layout") {
         ViewLayout::Single(pane) => {
             assert_eq!(pane.kind, ViewKind::Diff);
@@ -3495,18 +3340,18 @@ fn test_view_diff_full_window_and_enter_split_parity() {
     }
 
     // 3. Redundant 'd' (Action::OpenView(ViewKind::Diff)) when already in full-window Diff view: silent no-op
-    app.status_message = None;
+    app.ui.status_message = None;
     let flow = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), h);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
-    assert!(app.status_message.is_none());
+    assert!(app.views.is_maximized());
+    assert!(app.ui.status_message.is_none());
 
     // 4. Press 'm' (Action::OpenView(ViewKind::Main)): switches to Main view and maximizes it
     let flow = execute_action(&mut app, &Action::OpenView(ViewKind::Main), h);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
     match app.view_layout(w, h as u16).expect("view layout") {
         ViewLayout::Single(pane) => {
             assert_eq!(pane.kind, ViewKind::Main);
@@ -3520,7 +3365,7 @@ fn test_view_diff_full_window_and_enter_split_parity() {
     let flow = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), h);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
     match app.view_layout(w, h as u16).expect("view layout") {
         ViewLayout::Single(pane) => {
             assert_eq!(pane.kind, ViewKind::Diff);
@@ -3534,8 +3379,8 @@ fn test_view_diff_full_window_and_enter_split_parity() {
     let popped = app.pop_active_view();
     assert_eq!(popped, Some(ViewKind::Diff));
     assert_eq!(app.active_view(), Some(ViewKind::Main));
-    assert_eq!(app.views.view_stack.len(), 1);
-    assert!(!app.views.maximized);
+    assert_eq!(app.views.stack_len(), 1);
+    assert!(!app.views.is_maximized());
     match app.view_layout(w, h as u16).expect("view layout") {
         ViewLayout::Single(pane) => {
             assert_eq!(pane.kind, ViewKind::Main);
@@ -3552,8 +3397,7 @@ fn test_all_14_canonical_views_parity() {
     let h = 24;
 
     // Reset stack to Main view only
-    app.views.view_stack = vec![ViewKind::Main];
-    app.views.maximized = false;
+    app.views.focus_only(ViewKind::Main);
 
     // 1. 'l' (Action::OpenView(ViewKind::Log)) & 'm' (Action::OpenView(ViewKind::Main))
     assert_eq!(
@@ -3561,7 +3405,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Log));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
 
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Main), h),
@@ -3570,12 +3414,12 @@ fn test_all_14_canonical_views_parity() {
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
     // Test lazy initialization of MainView if None
-    app.views.main_view = None;
+    app.views.clear_view(ViewKind::Main);
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Main), h),
         Flow::Continue
     );
-    assert!(app.views.main_view.is_some());
+    assert!(app.views.main().is_some());
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
     // 2. 'd' (Action::OpenView(ViewKind::Diff))
@@ -3584,7 +3428,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
 
     // 3. 's' / 'S' (Action::OpenView(ViewKind::Status))
     assert_eq!(
@@ -3601,13 +3445,14 @@ fn test_all_14_canonical_views_parity() {
 
     // 4. 'c' (Action::ViewStage)
     // From normal commit diff (not status diff), 'c' reports no stage content
-    app.status_message = None;
+    app.ui.status_message = None;
     assert_eq!(
         execute_action(&mut app, &Action::ViewStage, h),
         Flow::Continue
     );
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_ref()
             .unwrap()
             .contains("No stage content")
@@ -3624,17 +3469,18 @@ fn test_all_14_canonical_views_parity() {
         .unwrap()
         .compute_status_item_diff(&status_item)
         .unwrap();
-    app.views.diff_view = Some(app.create_status_diff_view(dummy_diff, status_item));
+    app.views
+        .set_diff(app.create_status_diff_view(dummy_diff, status_item));
     // Pop status so we are in Diff view
     app.pop_active_view();
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
     // Now 'c' in Diff view with status diff maximizes it
-    app.views.maximized = false;
+    app.views.set_maximized(false);
     assert_eq!(
         execute_action(&mut app, &Action::ViewStage, h),
         Flow::Continue
     );
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
 
     // 5. 't' (Action::OpenView(ViewKind::Tree))
     assert_eq!(
@@ -3642,7 +3488,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Tree));
-    assert!(app.views.tree_view.is_some());
+    assert!(app.views.tree().is_some());
 
     // 6. 'f' (Action::OpenView(ViewKind::Blob))
     // From Tree view with file selected
@@ -3651,7 +3497,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Blob));
-    assert!(app.views.blob_view.is_some());
+    assert!(app.views.blob().is_some());
 
     // 7. 'b' (Action::OpenView(ViewKind::Blame))
     // From Blob view
@@ -3660,7 +3506,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Blame));
-    assert!(app.views.blame_view.is_some());
+    assert!(app.views.blame().is_some());
 
     // Test ViewTree from Blame view
     assert_eq!(
@@ -3675,7 +3521,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Refs));
-    assert!(app.views.refs_view.is_some());
+    assert!(app.views.refs().is_some());
     // Toggle back
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Refs), h),
@@ -3689,7 +3535,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Stash));
-    assert!(app.views.stash_view.is_some());
+    assert!(app.views.stash().is_some());
     // Toggle back
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Stash), h),
@@ -3703,7 +3549,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Reflog));
-    assert!(app.views.reflog_view.is_some());
+    assert!(app.views.reflog().is_some());
     // Toggle back
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Reflog), h),
@@ -3717,10 +3563,10 @@ fn test_all_14_canonical_views_parity() {
         execute_action(&mut app, &Action::OpenView(ViewKind::Grep), h),
         Flow::Continue
     );
-    assert!(app.prompt.is_some());
-    app.prompt = None;
+    assert!(app.modal.is_some());
+    app.modal = None;
     // Grep with existing grep_view
-    app.views.grep_view = Some(GrepView::new("v0".to_string(), vec![]));
+    app.views.set_grep(GrepView::new("v0".to_string(), vec![]));
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Grep), h),
         Flow::Continue
@@ -3731,20 +3577,21 @@ fn test_all_14_canonical_views_parity() {
         execute_action(&mut app, &Action::OpenView(ViewKind::Grep), h),
         Flow::Continue
     );
-    assert!(app.prompt.is_some());
-    app.prompt = None;
+    assert!(app.modal.is_some());
+    app.modal = None;
 
     // 12. 'p' (Action::OpenView(ViewKind::Pager))
-    app.views.pager_view = None;
+    app.views.clear_view(ViewKind::Pager);
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Pager), h),
         Flow::Continue
     );
-    assert_eq!(app.status_message.as_deref(), Some("No pager content"));
-    app.views.pager_view = Some(PagerView::new(
+    assert_eq!(app.ui.status_message.as_deref(), Some("No pager content"));
+    app.views.set_pager(PagerView::new(
         "Pager".to_string(),
         vec!["hello pager".to_string()],
     ));
+    app.views.hide_view(ViewKind::Pager);
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Pager), h),
         Flow::Continue
@@ -3763,7 +3610,7 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Help));
-    assert!(app.views.help_view.is_some());
+    assert!(app.views.help().is_some());
     // Toggle back
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Help), h),
@@ -3828,7 +3675,7 @@ fn test_all_toggle_actions_and_scroll_actions_coverage() {
 
     for action in &toggle_actions {
         assert_eq!(execute_action(&mut app, action, 24), Flow::Continue);
-        assert!(app.status_message.is_some());
+        assert!(app.ui.status_message.is_some());
     }
 
     // Hunk / File navigation actions in DiffView
@@ -3868,12 +3715,12 @@ fn test_all_toggle_actions_and_scroll_actions_coverage() {
         execute_action(&mut app, &Action::Maximize, 24),
         Flow::Continue
     );
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
     assert_eq!(
         execute_action(&mut app, &Action::Maximize, 24),
         Flow::Continue
     );
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 
     assert_eq!(
         execute_action(&mut app, &Action::ViewNext, 24),
@@ -3883,7 +3730,7 @@ fn test_all_toggle_actions_and_scroll_actions_coverage() {
         execute_action(&mut app, &Action::Options, 24),
         Flow::Continue
     );
-    assert!(app.prompt.is_some());
+    assert!(app.modal.is_some());
     assert_eq!(
         execute_action(&mut app, &Action::Prompt, 24),
         Flow::Continue
@@ -3935,16 +3782,16 @@ fn test_view_ref_view_mut_and_clear_view_all_13_kinds() {
     let mut log_view = LogView::new("main".to_string());
     log_view.append_commit_diff(&diff_data, None);
 
-    app.views.main_view = Some(MainView::new("main".to_string()));
-    app.views.diff_view = Some(DiffView::new(diff_data));
-    app.views.status_view = Some(StatusView::new(status_report));
-    app.views.tree_view = Some(TreeView::new(listing));
-    app.views.blob_view = Some(BlobView::new(head, blob));
-    app.views.blame_view = Some(BlameView::from_result(blame_res));
-    app.views.help_view = Some(HelpView::new());
-    app.views.refs_view = Some(RefsView::new(refs_list));
-    app.views.stash_view = Some(StashView::new(stashes));
-    app.views.grep_view = Some(GrepView::new(
+    app.views.set_main(MainView::new("main".to_string()));
+    app.views.set_diff(DiffView::new(diff_data));
+    app.views.set_status(StatusView::new(status_report));
+    app.views.set_tree(TreeView::new(listing));
+    app.views.set_blob(BlobView::new(head, blob));
+    app.views.set_blame(BlameView::from_result(blame_res));
+    app.views.set_help(HelpView::new());
+    app.views.set_refs(RefsView::new(refs_list));
+    app.views.set_stash(StashView::new(stashes));
+    app.views.set_grep(GrepView::new(
         "line".to_string(),
         vec![crate::view::GrepMatch {
             path: "file.txt".to_string(),
@@ -3952,9 +3799,10 @@ fn test_view_ref_view_mut_and_clear_view_all_13_kinds() {
             content: "line 1".to_string(),
         }],
     ));
-    app.views.reflog_view = Some(ReflogView::new("HEAD".to_string(), reflog_entries));
-    app.views.log_view = Some(log_view);
-    app.views.pager_view = Some(PagerView::new(
+    app.views
+        .set_reflog(ReflogView::new("HEAD".to_string(), reflog_entries));
+    app.views.set_log(log_view);
+    app.views.set_pager(PagerView::new(
         "pager".to_string(),
         vec!["pager line 1".to_string(), "pager line 2".to_string()],
     ));
@@ -3998,8 +3846,15 @@ fn test_view_ref_view_mut_and_clear_view_all_13_kinds() {
         let _ = vref.line_count();
         let _ = vref.selected_commit_id();
         let mut buf = Vec::new();
-        crate::canvas::render_view_to_writer(vref, &mut buf, 80, 24, &app.options, &app.caps)
-            .unwrap();
+        crate::canvas::render_view_to_writer(
+            vref,
+            &mut buf,
+            80,
+            24,
+            &app.config.options,
+            &app.config.caps,
+        )
+        .unwrap();
 
         // 2. ViewMut motions
         if let Some(vmut) = app.view_mut(kind) {
@@ -4082,32 +3937,28 @@ fn test_view_transitions_from_secondary_views_and_commands_coverage() {
     }
     main_view.set_finished();
 
-    let mut app = AppState {
-        views: ViewManager {
-            main_view: Some(main_view),
-            diff_view: Some(DiffView::new(diff_data)),
-            status_view: Some(StatusView::new(status_report)),
-            tree_view: Some(TreeView::new(listing)),
-            blob_view: Some(BlobView::new(head, blob)),
-            blame_view: Some(BlameView::from_result(blame_res)),
-            help_view: Some(HelpView::new()),
-            refs_view: Some(RefsView::new(refs_list)),
-            stash_view: Some(StashView::new(stashes)),
-            grep_view: Some(GrepView::new(
-                "line".to_string(),
-                vec![crate::view::GrepMatch {
-                    path: "sub/file.txt".to_string(),
-                    line_num: 1,
-                    content: "line 1".to_string(),
-                }],
-            )),
-            reflog_view: Some(ReflogView::new("HEAD".to_string(), reflog_entries)),
-            log_view: Some(log_view),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main_view);
+    app.views.set_diff(DiffView::new(diff_data));
+    app.views.set_status(StatusView::new(status_report));
+    app.views.set_tree(TreeView::new(listing));
+    app.views.set_blob(BlobView::new(head, blob));
+    app.views.set_blame(BlameView::from_result(blame_res));
+    app.views.set_help(HelpView::new());
+    app.views.set_refs(RefsView::new(refs_list));
+    app.views.set_stash(StashView::new(stashes));
+    app.views.set_grep(GrepView::new(
+        "line".to_string(),
+        vec![crate::view::GrepMatch {
+            path: "sub/file.txt".to_string(),
+            line_num: 1,
+            content: "line 1".to_string(),
+        }],
+    ));
+    app.views
+        .set_reflog(ReflogView::new("HEAD".to_string(), reflog_entries));
+    app.views.set_log(log_view);
+    app.engine = Some(engine);
 
     let secondary_views = [
         ViewKind::Tree,
@@ -4137,7 +3988,8 @@ fn test_view_transitions_from_secondary_views_and_commands_coverage() {
 
     for &view_kind in &secondary_views {
         for action in &actions_to_test {
-            app.views.view_stack = vec![ViewKind::Main, view_kind];
+            app.views.focus_only(ViewKind::Main);
+            app.push_view(view_kind);
             let flow = execute_action(&mut app, action, 24);
             assert_eq!(flow, Flow::Continue);
         }
@@ -4145,29 +3997,29 @@ fn test_view_transitions_from_secondary_views_and_commands_coverage() {
 
     // Test TreeView subdirectory navigation with Enter, Parent, Back, and ViewClose
     let sub_listing = app.engine.as_ref().unwrap().read_tree(head, "sub").unwrap();
-    app.views.tree_view = Some(TreeView::new(sub_listing.clone()));
-    app.views.view_stack = vec![ViewKind::Main, ViewKind::Tree];
+    app.views.focus_only(ViewKind::Main);
+    app.views.open_tree(TreeView::new(sub_listing.clone()));
     // Enter on ParentDir row (cursor 0)
     execute_action(&mut app, &Action::Enter, 24);
     // Re-open sub
-    app.views.tree_view = Some(TreeView::new(sub_listing.clone()));
-    app.views.view_stack = vec![ViewKind::Main, ViewKind::Tree];
+    app.views.focus_only(ViewKind::Main);
+    app.views.open_tree(TreeView::new(sub_listing.clone()));
     execute_action(&mut app, &Action::Parent, 24);
-    app.views.tree_view = Some(TreeView::new(sub_listing.clone()));
-    app.views.view_stack = vec![ViewKind::Main, ViewKind::Tree];
+    app.views.focus_only(ViewKind::Main);
+    app.views.open_tree(TreeView::new(sub_listing.clone()));
     execute_action(&mut app, &Action::Back, 24);
-    app.views.tree_view = Some(TreeView::new(sub_listing));
-    app.views.view_stack = vec![ViewKind::Main, ViewKind::Tree];
+    app.views.focus_only(ViewKind::Main);
+    app.views.open_tree(TreeView::new(sub_listing));
     execute_action(&mut app, &Action::ViewClose, 24);
 
     // Test ParsedCommand::Goto with valid commit OID and short prefix
-    app.views.view_stack = vec![ViewKind::Main];
+    app.views.focus_only(ViewKind::Main);
     let short_sha = &head.to_string()[..7];
-    app.status_message = None;
+    app.ui.status_message = None;
     execute_parsed_command(&mut app, ParsedCommand::Goto(head.to_string()), 24);
-    assert!(app.status_message.is_none());
+    assert!(app.ui.status_message.is_none());
     execute_parsed_command(&mut app, ParsedCommand::Goto(short_sha.to_string()), 24);
-    assert!(app.status_message.is_none());
+    assert!(app.ui.status_message.is_none());
 
     // Test ParsedCommand::Set with show-changes option
     execute_parsed_command(
@@ -4175,9 +4027,10 @@ fn test_view_transitions_from_secondary_views_and_commands_coverage() {
         ParsedCommand::parse(":set show-changes = yes"),
         24,
     );
-    assert!(app.options.show_changes);
+    assert!(app.config.options.show_changes);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap_or("")
             .contains(":set show-changes = yes")
@@ -4185,19 +4038,20 @@ fn test_view_transitions_from_secondary_views_and_commands_coverage() {
 
     execute_parsed_command(&mut app, ParsedCommand::parse(":toggle unknown-option"), 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap_or("")
             .contains("Unknown option")
     );
 
     // Test search in LogView and MainView with ChangesRows
-    app.views.view_stack = vec![ViewKind::Log];
+    app.views.focus_only(ViewKind::Log);
     execute_search(&mut app, "commit", SearchDirection::Forward, 24);
     execute_search(&mut app, "commit", SearchDirection::Backward, 24);
 
-    app.views.view_stack = vec![ViewKind::Main];
-    app.options.show_changes = true;
+    app.views.focus_only(ViewKind::Main);
+    app.config.options.show_changes = true;
     app.apply_changes_rows();
     execute_search(&mut app, "Unstaged", SearchDirection::Forward, 24);
     execute_search(&mut app, "commit", SearchDirection::Backward, 24);
@@ -4218,13 +4072,13 @@ fn test_half_page_navigation_in_tree_blob_and_blame_views() {
     };
 
     // 1. BlobView with 30 lines
-    app.views.blob_view = Some(BlobView::new(commit_id, blob.clone()));
-    app.views.view_stack = vec![ViewKind::Blob];
+    app.views.set_blob(BlobView::new(commit_id, blob.clone()));
+    app.views.focus_only(ViewKind::Blob);
     if let Some(v) = app.view_mut(ViewKind::Blob) {
         dispatch_motion(v, NavMotion::HalfPageDown, 20);
     }
     assert_eq!(
-        app.views.blob_view.as_ref().unwrap().cursor(),
+        app.views.blob().unwrap().cursor(),
         10,
         "HalfPageDown in BlobView with height=20 must advance 10 rows"
     );
@@ -4232,19 +4086,19 @@ fn test_half_page_navigation_in_tree_blob_and_blame_views() {
         dispatch_motion(v, NavMotion::HalfPageUp, 20);
     }
     assert_eq!(
-        app.views.blob_view.as_ref().unwrap().cursor(),
+        app.views.blob().unwrap().cursor(),
         0,
         "HalfPageUp in BlobView must return to row 0"
     );
 
     // 2. BlameView with 30 lines
-    app.views.blame_view = Some(BlameView::from_blob(commit_id, blob));
-    app.views.view_stack = vec![ViewKind::Blame];
+    app.views.set_blame(BlameView::from_blob(commit_id, blob));
+    app.views.focus_only(ViewKind::Blame);
     if let Some(v) = app.view_mut(ViewKind::Blame) {
         dispatch_motion(v, NavMotion::HalfPageDown, 20);
     }
     assert_eq!(
-        app.views.blame_view.as_ref().unwrap().cursor(),
+        app.views.blame().unwrap().cursor(),
         10,
         "HalfPageDown in BlameView with height=20 must advance 10 rows"
     );
@@ -4252,7 +4106,7 @@ fn test_half_page_navigation_in_tree_blob_and_blame_views() {
         dispatch_motion(v, NavMotion::HalfPageUp, 20);
     }
     assert_eq!(
-        app.views.blame_view.as_ref().unwrap().cursor(),
+        app.views.blame().unwrap().cursor(),
         0,
         "HalfPageUp in BlameView must return to row 0"
     );
@@ -4274,13 +4128,13 @@ fn test_half_page_navigation_in_tree_blob_and_blame_views() {
         parent_path: None,
         entries,
     };
-    app.views.tree_view = Some(TreeView::new(listing));
-    app.views.view_stack = vec![ViewKind::Tree];
+    app.views.set_tree(TreeView::new(listing));
+    app.views.focus_only(ViewKind::Tree);
     if let Some(v) = app.view_mut(ViewKind::Tree) {
         dispatch_motion(v, NavMotion::HalfPageDown, 20);
     }
     assert_eq!(
-        app.views.tree_view.as_ref().unwrap().cursor(),
+        app.views.tree().unwrap().cursor(),
         10,
         "HalfPageDown in TreeView with height=20 must advance 10 rows"
     );
@@ -4294,24 +4148,28 @@ fn test_option_effect_selective_refresh_and_active_macro_context() {
 
     // Verify OptionEffect classification
     let (_, eff_lineno) = app
+        .config
         .options
         .toggle_by_name_with_effect("line-number")
         .unwrap();
     assert_eq!(eff_lineno, OptionEffect::None);
 
     let (_, eff_changes) = app
+        .config
         .options
         .toggle_by_name_with_effect("show-changes")
         .unwrap();
     assert_eq!(eff_changes, OptionEffect::RefreshChanges);
 
     let (_, eff_syntax) = app
+        .config
         .options
         .toggle_by_name_with_effect("syntax-highlighting")
         .unwrap();
     assert_eq!(eff_syntax, OptionEffect::RefreshSyntax);
 
     let (_, eff_layout) = app
+        .config
         .options
         .set_by_name("diff-layout", "side-by-side")
         .unwrap();
@@ -4331,9 +4189,8 @@ fn test_option_effect_selective_refresh_and_active_macro_context() {
         untracked: vec![],
         unmerged: vec![],
     };
-    app.views.status_view = Some(StatusView::new(status_report));
-    // Status is top of stack while Diff is also open
-    app.views.view_stack = vec![ViewKind::Diff, ViewKind::Status];
+    app.views.focus_only(ViewKind::Diff);
+    app.views.open_status(StatusView::new(status_report));
     assert_eq!(app.active_view(), Some(ViewKind::Status));
 
     let ctx = app.macro_context();
@@ -4348,10 +4205,8 @@ fn test_option_effect_selective_refresh_and_active_macro_context() {
 #[test]
 fn test_view_ref_polymorphic_dispatch() {
     let help = HelpView::new();
-    let mut vm = ViewManager {
-        help_view: Some(help),
-        ..Default::default()
-    };
+    let mut vm = ViewManager::default();
+    vm.set_help(help);
     let vref = vm.view_ref(ViewKind::Help).unwrap();
     assert_eq!(vref.kind(), ViewKind::Help);
     assert!(vref.line_count() > 0);
@@ -4363,27 +4218,26 @@ fn test_view_ref_polymorphic_dispatch() {
 #[test]
 fn test_view_manager_and_app_state_split_borrowing() {
     let mut app = app_with(10);
-    app.views.view_stack = vec![ViewKind::Main];
+    app.views.focus_only(ViewKind::Main);
 
     let AppState {
         ref mut views,
-        ref mut options,
-        ref mut status_message,
+        ref mut config,
+        ref mut ui,
         ..
     } = app;
     assert!(views.has_view(ViewKind::Main));
     assert_eq!(views.active_view(), Some(ViewKind::Main));
 
     // Mutate views and context concurrently without borrow conflict
-    views.push_view(ViewKind::Help);
-    views.help_view = Some(HelpView::new());
-    options.line_number = true;
-    *status_message = Some("Testing split borrow".to_string());
+    views.open_help(HelpView::new());
+    config.options.line_number = true;
+    ui.status_message = Some("Testing split borrow".to_string());
 
     assert_eq!(views.active_view(), Some(ViewKind::Help));
     let popped = views.pop_active_view();
     assert_eq!(popped, Some(ViewKind::Help));
-    assert!(views.help_view.is_none());
+    assert!(views.help().is_none());
 }
 
 #[test]
@@ -4395,7 +4249,7 @@ fn test_phase2_terminal_renderer_double_buffer_swap_and_invalidate() {
 
     // After split rendering, back_grid should be valid
     {
-        let renderer = app.renderer.borrow();
+        let renderer = app.ui.renderer.borrow();
         assert!(renderer.has_valid_back_grid());
     }
 
@@ -4411,7 +4265,7 @@ fn test_phase2_terminal_renderer_double_buffer_swap_and_invalidate() {
     // Invalidating screen should force full repaint
     app.invalidate_screen();
     {
-        let renderer = app.renderer.borrow();
+        let renderer = app.ui.renderer.borrow();
         assert!(!renderer.has_valid_back_grid());
     }
     out.clear();
@@ -4487,40 +4341,28 @@ fn test_phase2_options_registry_and_option_id_exhaustive_consistency() {
 #[test]
 fn test_phase3_embedded_view_manager_disjoint_borrow() {
     let mut app = app_with(8);
-    app.views.view_stack = vec![ViewKind::Main];
+    app.views.focus_only(ViewKind::Main);
 
     let AppState {
         ref mut views,
-        ref mut options,
-        ref mut status_message,
+        ref mut config,
+        ref mut ui,
         ..
     } = app;
 
     assert!(views.has_view(ViewKind::Main));
     assert_eq!(views.active_view(), Some(ViewKind::Main));
 
-    views.help_view = Some(HelpView::new());
-    views.push_view(ViewKind::Help);
-    options.file_size = true;
-    *status_message = Some("Embedded ViewManager disjoint borrow test".to_string());
+    views.open_help(HelpView::new());
+    config.options.file_size = true;
+    ui.status_message = Some("Embedded ViewManager disjoint borrow test".to_string());
 
     assert_eq!(app.active_view(), Some(ViewKind::Help));
-    assert!(app.options.file_size);
+    assert!(app.config.options.file_size);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some("Embedded ViewManager disjoint borrow test")
     );
-}
-
-#[test]
-fn stackable_and_fallback_view_sets_are_disjoint() {
-    use super::{FALLBACK_VIEWS, STACKABLE_VIEWS};
-    for s in STACKABLE_VIEWS {
-        assert!(
-            !FALLBACK_VIEWS.contains(&s),
-            "ViewKind::{s:?} must not appear in both STACKABLE_VIEWS and FALLBACK_VIEWS"
-        );
-    }
 }
 
 #[test]
@@ -4569,21 +4411,17 @@ fn test_every_registry_option_round_trips_through_set_by_name() {
 fn test_log_view_open_at_deep_index_uses_placeholders() {
     let (_tmp, mut app, ids) = diff_over_log_app(15);
     let (log_tx, _log_rx) = bounded(16);
-    app.log_task.tx = Some(log_tx);
-    app.views.log_view = None;
+    app.tasks.log_task.tx = Some(log_tx);
+    app.views.clear_view(ViewKind::Log);
 
     // Move cursor to commit index 10 in MainView
-    if let Some(ref mut main) = app.views.main_view {
+    if let Some(main) = app.views.main_mut() {
         main.set_cursor(10, 24);
     }
-    app.views.view_stack = vec![ViewKind::Main];
+    app.views.focus_only(ViewKind::Main);
 
     let _ = crate::app::actions::view_switch::handle_view_log(&mut app, 24);
-    let log = app
-        .views
-        .log_view
-        .as_ref()
-        .expect("log_view must be created");
+    let log = app.views.log().expect("log_view must be created");
 
     // Verify selected commit in LogView matches target commit at index 10
     assert_eq!(log.selected_commit_id(), Some(ids[10]));
@@ -4611,31 +4449,21 @@ fn test_blame_back_preserves_history_when_cancelled() {
 
     let (_tmp, mut app, _ids) = diff_over_log_app(2);
     let (blame_tx, _blame_rx) = bounded(16);
-    app.blame_task.tx = Some(blame_tx);
-    app.views.blame_view = Some(blame);
-    app.views.view_stack = vec![ViewKind::Blame];
+    app.tasks.blame_task.tx = Some(blame_tx);
+    app.views.set_blame(blame);
+    app.views.focus_only(ViewKind::Blame);
 
     // Trigger handle_back — should spawn async worker and NOT pop history yet
     let _ = crate::app::actions::navigation::handle_back(&mut app, 24);
     assert!(
-        app.views
-            .blame_view
-            .as_ref()
-            .unwrap()
-            .peek_history()
-            .is_some(),
+        app.views.blame().unwrap().peek_history().is_some(),
         "Blame history must remain intact (peeked, not popped) while async blame is in flight"
     );
 
     // Cancel active blame task before worker finishes
     app.cancel_for_view(ViewKind::Blame);
     assert!(
-        app.views
-            .blame_view
-            .as_ref()
-            .unwrap()
-            .peek_history()
-            .is_some(),
+        app.views.blame().unwrap().peek_history().is_some(),
         "Blame history must still be intact after cancellation"
     );
 }
@@ -4643,10 +4471,11 @@ fn test_blame_back_preserves_history_when_cancelled() {
 #[test]
 fn test_closing_log_view_cancels_stream() {
     let mut app = app_with(5);
-    let (_, token, _) = app.log_task.begin_request();
+    let (_, token, _) = app.tasks.log_task.begin_request();
     assert!(!token.is_cancelled());
 
-    app.views.log_view = Some(crate::view::log_view::LogView::new("main".to_string()));
+    app.views
+        .set_log(crate::view::log_view::LogView::new("main".to_string()));
     app.push_view(ViewKind::Log);
     assert_eq!(app.active_view(), Some(ViewKind::Log));
 
@@ -4727,39 +4556,39 @@ fn test_options_panel_interactive_save_and_source_workflow() {
     let target_toml = dir.path().join("my_saved_config.toml");
 
     let mut app = AppState::default();
-    app.views.main_view = Some(MainView::new("main".to_string()));
+    app.views.set_main(MainView::new("main".to_string()));
     app.push_view(ViewKind::Main);
 
     // 1. Open Options & Config Panel via 'o'
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('o')), &mut app, 100, 30);
-    assert!(matches!(
-        app.prompt,
-        Some(PromptState {
-            kind: PromptKind::OptionMenu(_),
-            ..
-        })
-    ));
+    assert!(matches!(app.modal, Some(ModalState::OptionMenu(_))));
 
     // 2. Press '.' hotkey to toggle line-number in-place (panel stays open!)
-    assert!(!app.options.line_number);
+    assert!(!app.config.options.line_number);
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('.')), &mut app, 100, 30);
-    assert!(app.options.line_number);
+    assert!(app.config.options.line_number);
     assert!(
-        app.prompt.is_some(),
+        app.modal.is_some(),
         "Options panel must remain open after hotkey/Space toggle"
     );
 
     // 3. Press '3' for History & Graph tab, then 'D' to select and cycle Date Format forward, then '[' backward and ']' forward
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('3')), &mut app, 100, 30);
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('D')), &mut app, 100, 30);
-    assert_eq!(app.options.date_format, crate::options::DateFormat::Short);
+    assert_eq!(
+        app.config.options.date_format,
+        crate::options::DateFormat::Short
+    );
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('[')), &mut app, 100, 30);
     assert_eq!(
-        app.options.date_format,
+        app.config.options.date_format,
         crate::options::DateFormat::Relative
     );
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char(']')), &mut app, 100, 30);
-    assert_eq!(app.options.date_format, crate::options::DateFormat::Short);
+    assert_eq!(
+        app.config.options.date_format,
+        crate::options::DateFormat::Short
+    );
 
     // 4. Render the active screen with the Options Panel open and verify panel contents
     let mut render_buf = Vec::new();
@@ -4783,19 +4612,19 @@ fn test_options_panel_interactive_save_and_source_workflow() {
 
     // 6. Close panel with 'q', reset options with ':set line-number = no', then ':source <path>'
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('q')), &mut app, 100, 30);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
 
-    app.options.line_number = false;
-    app.options.date_format = crate::options::DateFormat::Relative;
+    app.config.options.line_number = false;
+    app.config.options.date_format = crate::options::DateFormat::Relative;
 
     let cmd = ParsedCommand::parse(&format!("source {}", target_toml.display()));
     let _ = execute_parsed_command(&mut app, cmd, 24);
     assert!(
-        app.options.line_number,
+        app.config.options.line_number,
         ":source must restore saved line_number = true"
     );
     assert_eq!(
-        app.options.date_format,
+        app.config.options.date_format,
         crate::options::DateFormat::Short,
         ":source must restore saved date = short"
     );
@@ -4805,10 +4634,10 @@ fn test_options_panel_interactive_save_and_source_workflow() {
 fn test_options_panel_navigation_and_toggle_damage_tracking_byte_budget() {
     let key_event = |code: KeyCode| Event::Key(KeyEvent::from(code));
     let mut app = AppState::default();
-    app.views.main_view = Some(MainView::new("main".to_string()));
+    app.views.set_main(MainView::new("main".to_string()));
     app.push_view(ViewKind::Main);
 
-    // Prime initial frame into app.renderer.back_grid
+    // Prime initial frame into app.ui.renderer.back_grid
     let mut buf = Vec::new();
     render_active(&app, &mut buf, 120, 40).unwrap();
 
@@ -4822,7 +4651,7 @@ fn test_options_panel_navigation_and_toggle_damage_tracking_byte_budget() {
     // should be emitted via ScreenGrid damage tracking (< 1,500 bytes, not full 11 KB drawer).
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('j')), &mut app, 120, 40);
     assert!(
-        app.renderer.borrow().has_valid_back_grid,
+        app.ui.renderer.borrow().has_valid_back_grid,
         "Options Panel navigation must not invalidate back_grid"
     );
     buf.clear();
@@ -4836,7 +4665,7 @@ fn test_options_panel_navigation_and_toggle_damage_tracking_byte_budget() {
     // Toggle option with Space: must not clear back_grid
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char(' ')), &mut app, 120, 40);
     assert!(
-        app.renderer.borrow().has_valid_back_grid,
+        app.ui.renderer.borrow().has_valid_back_grid,
         "Toggling an option in Options Panel must not trigger app.invalidate_screen()"
     );
 }
@@ -4871,17 +4700,17 @@ fn test_diff_document_cache_instant_relayout_and_toggle_roundtrip() {
     // First build populates DiffDocumentCache for Unified layout
     let view_unified = app.create_diff_view(std::sync::Arc::clone(&diff));
     let unified_doc_ptr = std::sync::Arc::as_ptr(view_unified.document_arc());
-    assert_eq!(app.diff_document_cache.borrow().len(), 1);
+    assert_eq!(app.tasks.diff_document_cache.borrow().len(), 1);
 
     // Toggle to SideBySide: populates second entry in DiffDocumentCache
-    app.options.diff_layout = crate::options::DiffLayout::SideBySide;
+    app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
     let view_sbs = app.create_diff_view(std::sync::Arc::clone(&diff));
     let sbs_doc_ptr = std::sync::Arc::as_ptr(view_sbs.document_arc());
     assert_ne!(unified_doc_ptr, sbs_doc_ptr);
-    assert_eq!(app.diff_document_cache.borrow().len(), 2);
+    assert_eq!(app.tasks.diff_document_cache.borrow().len(), 2);
 
     // Toggle back to Unified: must be an O(1) Arc pointer hit to the exact same DiffDocument!
-    app.options.diff_layout = crate::options::DiffLayout::Unified;
+    app.config.options.diff_layout = crate::options::DiffLayout::Unified;
     let view_unified_again = app.create_diff_view(std::sync::Arc::clone(&diff));
     assert_eq!(
         std::sync::Arc::as_ptr(view_unified_again.document_arc()),
@@ -4917,33 +4746,32 @@ fn test_status_split_diff_cache_and_submillisecond_command_polling() {
     let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
     let (_src, token) = CancellationToken::new();
     let report = engine.load_status(&token).unwrap();
-    app.views.status_view = Some(crate::view::status_view::StatusView::new(report));
+    app.views
+        .set_status(crate::view::status_view::StatusView::new(report));
     let head_diff = engine
         .compute_commit_diff(engine.head_commit_id().unwrap())
         .unwrap();
-    app.views.diff_view = Some(app.create_diff_view(head_diff));
+    app.views.set_diff(app.create_diff_view(head_diff));
     app.push_view(ViewKind::Status);
-    app.views.maximized = false;
+    app.views.set_maximized(false);
 
     // Select the unstaged file row in StatusView
     for _ in 0..5 {
         if app
             .views
-            .status_view
-            .as_ref()
+            .status()
             .and_then(|sv| sv.selected_item())
             .is_some()
         {
             break;
         }
-        if let Some(sv) = app.views.status_view.as_mut() {
+        if let Some(sv) = app.views.status_mut() {
             sv.move_down(1, 24);
         }
     }
     let selected = app
         .views
-        .status_view
-        .as_ref()
+        .status()
         .and_then(|sv| sv.selected_item())
         .expect("Should select a StatusItem")
         .clone();
@@ -4953,17 +4781,16 @@ fn test_status_split_diff_cache_and_submillisecond_command_polling() {
     let generation = app.engine.as_ref().unwrap().generation();
     let render_key = app.current_diff_render_key();
     assert!(
-        app.status_item_diff_cache
-            .contains_key(&(selected.clone(), generation, render_key)),
+        app.tasks
+            .status_item_diff_cache
+            .contains(&(selected.clone(), generation, render_key)),
         "sync_split_status_diff_if_open must cache StatusItem diff by (StatusItem, generation, render_key)"
     );
-    let first_doc_ptr =
-        std::sync::Arc::as_ptr(app.views.diff_view.as_ref().unwrap().document_arc());
+    let first_doc_ptr = std::sync::Arc::as_ptr(app.views.diff().unwrap().document_arc());
 
     // Second sync on same item & generation must reuse cached DiffView without spawning git diff
     crate::app::sync_split_status_diff_if_open(&mut app);
-    let second_doc_ptr =
-        std::sync::Arc::as_ptr(app.views.diff_view.as_ref().unwrap().document_arc());
+    let second_doc_ptr = std::sync::Arc::as_ptr(app.views.diff().unwrap().document_arc());
     assert_eq!(first_doc_ptr, second_doc_ptr);
 }
 
@@ -4994,7 +4821,8 @@ fn test_read_only_mode_default_badge_warnings_and_unlock() {
 
     let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
     assert!(!app.is_read_only());
-    app.views.main_view = Some(crate::view::MainView::new("main".to_string()));
+    app.views
+        .set_main(crate::view::MainView::new("main".to_string()));
     app.push_view(ViewKind::Main);
 
     // 0. By default (Update Mode), title bar does NOT display [RO] badge
@@ -5017,7 +4845,7 @@ fn test_read_only_mode_default_badge_warnings_and_unlock() {
     let inside_repo_cfg = p.join("inside_repo_config.toml");
     app.save_config_to_toml(Some(&inside_repo_cfg.to_string_lossy()), true);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(crate::app::READ_ONLY_WARNING_MSG)
     );
     assert!(
@@ -5085,15 +4913,14 @@ fn test_render_active_main_view_spotlight_selected_row_full_width_and_lazy_total
     // Start in StatusView with `main_view = None`, then switch to MainView via `Action::ViewMain`:
     // `handle_view_main` must initialize `total_commits` from `engine.fast_commit_count_estimate()`.
     let mut app = AppState::with_engine_and_config(Some(engine), None);
-    app.views.status_view = Some(crate::view::StatusView::new(
+    app.views.open_status(crate::view::StatusView::new(
         tigrs_git::StatusReport::default(),
     ));
-    app.push_view(ViewKind::Status);
-    assert!(app.views.main_view.is_none());
+    assert!(app.views.main().is_none());
 
     let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Main), 24);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
-    let mv = app.views.main_view.as_mut().expect("MainView created");
+    let mv = app.views.main_mut().expect("MainView created");
     assert_eq!(
         mv.total_commits(),
         Some(2),
@@ -5121,7 +4948,7 @@ fn test_render_active_main_view_spotlight_selected_row_full_width_and_lazy_total
     mv.set_finished();
 
     assert_eq!(
-        app.options.main_spotlight,
+        app.config.options.main_spotlight,
         tigrs_core::MainSpotlight::Author
     );
 
@@ -5137,8 +4964,8 @@ fn test_render_active_main_view_spotlight_selected_row_full_width_and_lazy_total
     }
 
     // 2. Dracula theme: selected row (row 1) must keep cursor_row.bg across all 80 columns.
-    app.options.ui_theme = tigrs_core::UiThemeId::Dracula;
-    let expected_bg = app.options.ui_palette().cursor_row.bg;
+    app.config.options.ui_theme = tigrs_core::UiThemeId::Dracula;
+    let expected_bg = app.config.options.ui_palette().cursor_row.bg;
     assert!(expected_bg.is_some());
     let mut term_dracula = crate::headless::HeadlessTerminal::new(80, 10);
     render_active(&app, &mut term_dracula, 80, 10).unwrap();
@@ -5154,11 +4981,11 @@ fn test_render_active_main_view_spotlight_selected_row_full_width_and_lazy_total
 #[test]
 fn test_async_worker_completion_handlers_and_epoch_rejection() {
     let mut app = AppState::default();
-    app.views.main_view = Some(MainView::new("main".to_string()));
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_main(MainView::new("main".to_string()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
-    app.diff_task.active_request_id = 5;
+    app.tasks.diff_task.active_request_id = 5;
 
     let c_oid = ObjectId::from_bytes_or_panic(&[0x42_u8; 20]);
     let mut updated_diff = test_diff();
@@ -5177,10 +5004,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
         precomputed_view: None,
     };
     assert!(!on_diff_result(&mut app, stale_resp));
-    assert_eq!(
-        app.views.diff_view.as_ref().unwrap().title(),
-        "Add important feature"
-    );
+    assert_eq!(app.views.diff().unwrap().title(), "Add important feature");
 
     // 2. Speculative prefetch (`is_prefetch = true`) populates cache without replacing active diff_view
     let pre_view = app.create_diff_view(Arc::clone(&updated_arc));
@@ -5195,16 +5019,14 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
     };
     assert!(!on_diff_result(&mut app, prefetch_resp));
     assert!(
-        app.diff_document_cache
+        app.tasks
+            .diff_document_cache
             .borrow_mut()
             .get(c_oid, &app.current_diff_render_key())
             .is_some(),
         "Prefetch must populate DiffDocumentCache"
     );
-    assert_eq!(
-        app.views.diff_view.as_ref().unwrap().title(),
-        "Add important feature"
-    );
+    assert_eq!(app.views.diff().unwrap().title(), "Add important feature");
 
     // 3. Matching request_id (5 == 5) updates active diff_view and returns true (needs_render)
     let valid_resp = DiffWorkerResponse {
@@ -5218,12 +5040,12 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
     };
     assert!(on_diff_result(&mut app, valid_resp));
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().title(),
+        app.views.diff().unwrap().title(),
         "Updated async commit diff"
     );
 
     // 4. on_blame_result: stale request_id rejected, valid Initial/Parent/Back applied
-    app.views.blame_view = Some(BlameView::from_blob(
+    app.views.open_blame(BlameView::from_blob(
         c_oid,
         tigrs_git::BlobContent {
             oid: c_oid,
@@ -5233,8 +5055,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
             lines: tigrs_core::LineBuffer::from(vec!["pub fn hello() {}".to_string()]),
         },
     ));
-    app.push_view(ViewKind::Blame);
-    app.blame_task.active_request_id = 9;
+    app.tasks.blame_task.active_request_id = 9;
 
     let blame_res = tigrs_git::BlameResult {
         commit_id: c_oid,
@@ -5265,7 +5086,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
             result: Ok(std::sync::Arc::clone(&blame_res)),
         }
     ));
-    assert!(app.views.blame_view.as_ref().unwrap().is_loading());
+    assert!(app.views.blame().unwrap().is_loading());
 
     assert!(on_blame_result(
         &mut app,
@@ -5277,8 +5098,8 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
             result: Ok(blame_res),
         }
     ));
-    assert!(!app.views.blame_view.as_ref().unwrap().is_loading());
-    assert_eq!(app.views.blame_view.as_ref().unwrap().line_count(), 1);
+    assert!(!app.views.blame().unwrap().is_loading());
+    assert_eq!(app.views.blame().unwrap().line_count(), 1);
 
     // 5. on_watcher_event arms debounce timer
     let mut debounce = Debounce::new(std::time::Duration::from_millis(50));
@@ -5317,7 +5138,7 @@ fn test_split_view_tree_and_grep_blob_sync_and_parent_stepping() {
     let head_id = engine.head_commit_id().unwrap();
     let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
     let listing = engine.read_tree(head_id, "").unwrap();
-    app.views.tree_view = Some(TreeView::new(listing));
+    app.views.set_tree(TreeView::new(listing));
     app.push_view(ViewKind::Tree);
 
     // 1. Press Enter on alpha.rs in TreeView: opens BlobView in split mode (Tree + Blob)
@@ -5328,22 +5149,22 @@ fn test_split_view_tree_and_grep_blob_sync_and_parent_stepping() {
         Some((ViewKind::Tree, ViewKind::Blob)),
         "Tree + Blob must form a dual split view"
     );
-    assert_eq!(app.views.blob_view.as_ref().unwrap().path(), "alpha.rs");
+    assert_eq!(app.views.blob().unwrap().path(), "alpha.rs");
 
     // 2. While focused in BlobView, press 'J' (Action::Next) to step TreeView down to beta.rs
     //    and verify BlobView automatically synchronizes to beta.rs!
     execute_action(&mut app, &Action::Next, 20);
-    assert_eq!(app.views.tree_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app.views.tree().unwrap().cursor(), 1);
     assert_eq!(
-        app.views.blob_view.as_ref().unwrap().path(),
+        app.views.blob().unwrap().path(),
         "beta.rs",
         "Stepping parent TreeView via Action::Next must synchronize split BlobView"
     );
 
     // 3. Press 'K' (Action::Previous) to step back to alpha.rs
     execute_action(&mut app, &Action::Previous, 20);
-    assert_eq!(app.views.tree_view.as_ref().unwrap().cursor(), 0);
-    assert_eq!(app.views.blob_view.as_ref().unwrap().path(), "alpha.rs");
+    assert_eq!(app.views.tree().unwrap().cursor(), 0);
+    assert_eq!(app.views.blob().unwrap().path(), "alpha.rs");
 
     // 4. Test GrepView + BlobView split sync
     app.pop_active_view(); // pop Blob
@@ -5360,18 +5181,18 @@ fn test_split_view_tree_and_grep_blob_sync_and_parent_stepping() {
             content: "fn beta() {}".to_string(),
         },
     ];
-    app.views.grep_view = Some(GrepView::new("fn".to_string(), matches));
+    app.views.set_grep(GrepView::new("fn".to_string(), matches));
     app.push_view(ViewKind::Grep);
     handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 120, 40);
     assert_eq!(
         app.views.split_views(),
         Some((ViewKind::Grep, ViewKind::Blob))
     );
-    assert_eq!(app.views.blob_view.as_ref().unwrap().path(), "alpha.rs");
+    assert_eq!(app.views.blob().unwrap().path(), "alpha.rs");
 
     execute_action(&mut app, &Action::Next, 20);
     assert_eq!(
-        app.views.blob_view.as_ref().unwrap().path(),
+        app.views.blob().unwrap().path(),
         "beta.rs",
         "Stepping parent GrepView via Action::Next must synchronize split BlobView"
     );
@@ -5414,21 +5235,14 @@ fn test_diff_view_revert_hunk_and_enter_opens_blob_and_action_wiring() {
     let (_src, token) = CancellationToken::new();
     let report = engine.load_status(&token).unwrap();
     let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
-    app.views.status_view = Some(StatusView::new(report));
+    app.views.set_status(StatusView::new(report));
     app.push_view(ViewKind::Status);
 
     // 1. Open DiffView from StatusView and jump to hunk 1
     handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
     handle_event(&key(KeyCode::Char(')')), &mut app, 24);
-    assert!(
-        app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .selected_hunk()
-            .is_some()
-    );
+    assert!(app.views.diff().unwrap().selected_hunk().is_some());
 
     // 2. Press '!' (Action::StatusRevert) inside DiffView to discard hunk 1 only
     handle_event(&key(KeyCode::Char('!')), &mut app, 24);
@@ -5447,8 +5261,7 @@ fn test_diff_view_revert_hunk_and_enter_opens_blob_and_action_wiring() {
     handle_event(&key(KeyCode::Char('j')), &mut app, 24);
     assert!(
         app.views
-            .diff_view
-            .as_ref()
+            .diff()
             .unwrap()
             .selected_file_and_lineno()
             .is_some()
@@ -5459,33 +5272,37 @@ fn test_diff_view_revert_hunk_and_enter_opens_blob_and_action_wiring() {
         Some(ViewKind::Blob),
         "Pressing Enter on a diff content row must open BlobView"
     );
-    assert_eq!(app.views.blob_view.as_ref().unwrap().path(), "multi.rs");
+    assert_eq!(app.views.blob().unwrap().path(), "multi.rs");
 
     // 4. Verify StageSplitChunk, StatusMerge, ToggleSortOrder, ToggleSortField set status messages
     execute_action(&mut app, &Action::StageSplitChunk, 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap_or("")
             .contains("split")
     );
     execute_action(&mut app, &Action::StatusMerge, 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap_or("")
             .contains("conflict")
     );
     execute_action(&mut app, &Action::ToggleSortOrder, 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap_or("")
             .contains("Sorting")
     );
     execute_action(&mut app, &Action::ToggleSortField, 24);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .unwrap_or("")
             .contains("Sorting")
@@ -5532,32 +5349,28 @@ fn test_diff_view_revert_on_header_does_not_discard_file_and_untracked_line_stag
     let (_src, token) = CancellationToken::new();
     let report = engine.load_status(&token).unwrap();
     let mut app = AppState::with_engine_and_config(Some(engine), None);
-    app.views.status_view = Some(StatusView::new(report));
+    app.views.set_status(StatusView::new(report));
     app.push_view(ViewKind::Status);
 
     // 1. Open DiffView for tracked.rs (cursor initially on file header row 0, not in a hunk)
     handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(
-        app.views
-            .diff_view
-            .as_ref()
-            .unwrap()
-            .selected_hunk()
-            .is_none()
-    );
+    assert!(app.views.diff().unwrap().selected_hunk().is_none());
 
     // Pressing '!' on a non-hunk header row must NOT discard the whole file!
     handle_event(&key(KeyCode::Char('!')), &mut app, 24);
-    assert_eq!(app.status_message.as_deref(), Some("No diff hunk selected"));
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some("No diff hunk selected")
+    );
     let still_modified = std::fs::read_to_string(p.join("tracked.rs")).unwrap();
     assert_eq!(still_modified, modified);
 
     // 2. Jump to hunk 1 in tracked.rs and expand hunk context with '+'
     handle_event(&key(KeyCode::Char(')')), &mut app, 24);
-    let lines_before_expand = app.views.diff_view.as_ref().unwrap().line_count();
+    let lines_before_expand = app.views.diff().unwrap().line_count();
     handle_event(&key(KeyCode::Char('+')), &mut app, 24);
-    let lines_after_expand = app.views.diff_view.as_ref().unwrap().line_count();
+    let lines_after_expand = app.views.diff().unwrap().line_count();
     assert!(
         lines_after_expand > lines_before_expand,
         "Expanding hunk context (+) on unstaged status diff must load worktree lines ({lines_before_expand} -> {lines_after_expand})"
@@ -5578,8 +5391,7 @@ fn test_diff_view_revert_on_header_does_not_discard_file_and_untracked_line_stag
     for _ in 0..10 {
         if app
             .views
-            .status_view
-            .as_ref()
+            .status()
             .and_then(|s| s.selected_item())
             .is_some_and(|i| i.path == "new_untracked.rs")
         {
@@ -5589,8 +5401,7 @@ fn test_diff_view_revert_on_header_does_not_discard_file_and_untracked_line_stag
     }
     assert_eq!(
         app.views
-            .status_view
-            .as_ref()
+            .status()
             .and_then(|s| s.selected_item())
             .map(|i| (i.section, i.path.as_str())),
         Some((tigrs_git::StatusSection::Untracked, "new_untracked.rs"))
@@ -5608,8 +5419,7 @@ fn test_diff_view_revert_on_header_does_not_discard_file_and_untracked_line_stag
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
     assert_eq!(
         app.views
-            .diff_view
-            .as_ref()
+            .diff()
             .and_then(|d| d.status_item())
             .map(|i| i.section),
         Some(tigrs_git::StatusSection::Unstaged)
@@ -5624,10 +5434,7 @@ fn test_diff_view_revert_on_header_does_not_discard_file_and_untracked_line_stag
         Some(ViewKind::Blob),
         "Pressing Enter on untracked/unstaged diff line must open worktree BlobView"
     );
-    assert_eq!(
-        app.views.blob_view.as_ref().unwrap().path(),
-        "new_untracked.rs"
-    );
+    assert_eq!(app.views.blob().unwrap().path(), "new_untracked.rs");
 }
 
 #[test]
@@ -5639,7 +5446,7 @@ fn test_run_flags_exit_defers_quit_until_pending_handover_runs() {
     };
     let flow = crate::app::commands::execute_run_command(&mut app, "echo done", &cmd);
     assert!(
-        app.pending_handover.is_some(),
+        app.ui.pending_handover.is_some(),
         "foreground command must queue pending_handover"
     );
     assert_eq!(
@@ -5663,14 +5470,14 @@ fn test_on_diff_result_rejects_stale_render_key_and_stale_worktree_generation() 
     assert!(st.success());
     let engine = GitEngine::open(Some(dir.path())).expect("open engine");
     let mut app = AppState::with_engine_and_config(Some(engine), None);
-    app.views.main_view = Some(MainView::new("main".to_string()));
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.views.set_main(MainView::new("main".to_string()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
-    app.diff_task.active_request_id = 11;
+    app.tasks.diff_task.active_request_id = 11;
 
     // 1. Stale render_key: precomputed_view built for Unified must NOT overwrite SideBySide options
-    app.options.diff_layout = tigrs_core::DiffLayout::Unified;
+    app.config.options.diff_layout = tigrs_core::DiffLayout::Unified;
     let old_key = app.current_diff_render_key();
     let c_oid = ObjectId::from_bytes_or_panic(&[0x55_u8; 20]);
     let mut diff_obj = test_diff();
@@ -5687,7 +5494,7 @@ fn test_on_diff_result_rejects_stale_render_key_and_stale_worktree_generation() 
     );
 
     // User switches to SideBySide while worker was in-flight
-    app.options.diff_layout = tigrs_core::DiffLayout::SideBySide;
+    app.config.options.diff_layout = tigrs_core::DiffLayout::SideBySide;
     let resp = DiffWorkerResponse {
         target: DiffRequestTarget::Commit(c_oid),
         render_key: Some(old_key),
@@ -5700,8 +5507,7 @@ fn test_on_diff_result_rejects_stale_render_key_and_stale_worktree_generation() 
     assert!(on_diff_result(&mut app, resp));
     assert!(
         app.views
-            .diff_view
-            .as_ref()
+            .diff()
             .unwrap()
             .document_arc()
             .rows
@@ -5734,10 +5540,7 @@ fn test_on_diff_result_rejects_stale_render_key_and_stale_worktree_generation() 
         !on_diff_result(&mut app, stale_gen_resp),
         "on_diff_result must reject worktree diff responses from a stale engine generation"
     );
-    assert_ne!(
-        app.views.diff_view.as_ref().unwrap().title(),
-        "STALE_WORKTREE_DIFF"
-    );
+    assert_ne!(app.views.diff().unwrap().title(), "STALE_WORKTREE_DIFF");
 }
 
 #[test]
@@ -5755,15 +5558,15 @@ fn test_refresh_diff_view_and_debounce_rearm_cancel_in_flight_diff_worker() {
     let engine = GitEngine::open(Some(dir.path())).expect("open engine");
     let mut app = AppState::with_engine_and_config(Some(engine), None);
     let (tx, _rx) = crossbeam_channel::bounded(4);
-    app.diff_task.tx = Some(tx);
-    app.views.main_view = Some(MainView::new("main".to_string()));
-    app.views.diff_view = Some(DiffView::new(test_diff()));
+    app.tasks.diff_task.tx = Some(tx);
+    app.views.set_main(MainView::new("main".to_string()));
+    app.views.set_diff(DiffView::new(test_diff()));
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
 
     // 1. Option change (`refresh_diff_view`) must cancel any in-flight diff & prefetch worker
-    let in_flight_diff = app.diff_task.reset_cancel();
-    let in_flight_prefetch = app.cancels.reset_prefetch();
+    let in_flight_diff = app.tasks.diff_task.reset_cancel();
+    let in_flight_prefetch = app.tasks.cancels.reset_prefetch();
     app.refresh_diff_view();
     assert!(
         in_flight_diff.is_cancelled(),
@@ -5776,7 +5579,7 @@ fn test_refresh_diff_view_and_debounce_rearm_cancel_in_flight_diff_worker() {
 
     // 2. Re-arming debounce when selecting a new commit must cancel any in-flight diff worker
     let c1 = ObjectId::from_bytes_or_panic(&[0x11_u8; 20]);
-    let in_flight_before_rearm = app.diff_task.reset_cancel();
+    let in_flight_before_rearm = app.tasks.diff_task.reset_cancel();
     dispatch::request_commit_diff(&mut app, c1);
     assert!(
         in_flight_before_rearm.is_cancelled(),
@@ -5889,7 +5692,7 @@ fn test_create_diff_view_honors_diff_collapse_generated_false() {
     };
 
     let mut app = AppState::with_engine_and_config(None, None);
-    app.options.diff_collapse_generated = false;
+    app.config.options.diff_collapse_generated = false;
     let view = app.create_diff_view(diff);
     assert!(
         !view.is_file_folded(1) && !view.has_custom_fold_or_hunk_state(),
@@ -5921,7 +5724,7 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
 
     // 1. With syntax_highlighting = true, on_blame_result must highlight ONCE (not twice).
     let mut app = AppState::with_engine_and_config(None, None);
-    app.options.syntax_highlighting = true;
+    app.config.options.syntax_highlighting = true;
     let blame = BlameView::from_result(tigrs_git::BlameResult {
         commit_id: oid,
         path: "src/main.rs".to_string(),
@@ -5929,8 +5732,8 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
         lines: vec![],
     });
     blame.reset_highlight_pass_count();
-    app.views.blame_view = Some(blame);
-    app.blame_task.active_request_id = 1;
+    app.views.set_blame(blame);
+    app.tasks.blame_task.active_request_id = 1;
     assert!(on_blame_result(
         &mut app,
         BlameWorkerResponse {
@@ -5942,23 +5745,15 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
         },
     ));
     assert_eq!(
-        app.views
-            .blame_view
-            .as_ref()
-            .unwrap()
-            .highlight_pass_count(),
+        app.views.blame().unwrap().highlight_pass_count(),
         1,
         "on_blame_result must highlight blame lines exactly once, not redundantly twice"
     );
 
     // 2. With syntax_highlighting = false, on_blame_result must perform 0 highlighting passes.
-    app.options.syntax_highlighting = false;
-    app.views
-        .blame_view
-        .as_ref()
-        .unwrap()
-        .reset_highlight_pass_count();
-    app.blame_task.active_request_id = 2;
+    app.config.options.syntax_highlighting = false;
+    app.views.blame().unwrap().reset_highlight_pass_count();
+    app.tasks.blame_task.active_request_id = 2;
     assert!(on_blame_result(
         &mut app,
         BlameWorkerResponse {
@@ -5970,11 +5765,7 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
         },
     ));
     assert_eq!(
-        app.views
-            .blame_view
-            .as_ref()
-            .unwrap()
-            .highlight_pass_count(),
+        app.views.blame().unwrap().highlight_pass_count(),
         0,
         "on_blame_result must perform 0 highlighting passes when syntax_highlighting=false"
     );
@@ -5995,12 +5786,12 @@ fn test_reset_all_preserves_cli_read_only_override_and_capabilities() {
 
     let engine = GitEngine::open(Some(dir.path())).expect("open engine");
     let mut app = AppState::with_engine_and_config(Some(engine), None);
-    app.caps = crate::TerminalCapabilities {
+    app.config.caps = crate::TerminalCapabilities {
         supports_unicode_box: false,
         ..Default::default()
     };
-    app.cli_read_only_override = Some(true);
-    app.options.read_only = true;
+    app.config.cli_read_only_override = Some(true);
+    app.config.options.read_only = true;
     app.sync_read_only_state();
     assert!(app.is_read_only());
     assert!(app.engine.as_ref().unwrap().is_read_only());
@@ -6015,7 +5806,7 @@ fn test_reset_all_preserves_cli_read_only_override_and_capabilities() {
         "GitEngine read-only flag must remain locked after ResetAll"
     );
     assert_eq!(
-        app.options.line_graphics,
+        app.config.options.line_graphics,
         crate::options::LineGraphics::Ascii,
         "ResetAll must re-apply terminal capability clamps"
     );
@@ -6097,63 +5888,63 @@ fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and
     };
 
     let mut app = AppState::with_engine_and_config(None, None);
-    app.options.diff_collapse_generated = true;
+    app.config.options.diff_collapse_generated = true;
     let dv = app.create_diff_view(diff.clone());
     assert!(dv.is_file_folded(1), "gen.pb.rs should start folded");
     assert!(!dv.has_custom_fold_or_hunk_state());
-    app.views.diff_view = Some(dv);
+    app.views.set_diff(dv);
     app.push_view(ViewKind::Diff);
 
     // 1. Toggling diff_collapse_generated true -> false must unfold gen.pb.rs.
-    app.options.diff_collapse_generated = false;
+    app.config.options.diff_collapse_generated = false;
     app.refresh_diff_view();
     assert!(
-        !app.views.diff_view.as_ref().unwrap().is_file_folded(1),
+        !app.views.diff().unwrap().is_file_folded(1),
         "toggling diff_collapse_generated false must unfold generated file"
     );
 
     // 2. Toggle back true -> folds again; then manually unfold (`zR`), then toggle an
     //    unrelated option (`word_diff`) -> manual unfold must NOT be undone!
-    app.options.diff_collapse_generated = true;
+    app.config.options.diff_collapse_generated = true;
     app.refresh_diff_view();
-    assert!(app.views.diff_view.as_ref().unwrap().is_file_folded(1));
-    let opts = app.options.clone();
+    assert!(app.views.diff().unwrap().is_file_folded(1));
+    let opts = app.config.options.clone();
     app.views
-        .diff_view
-        .as_mut()
+        .diff_mut()
         .unwrap()
         .unfold_all_files(&opts, None, 20);
-    assert!(!app.views.diff_view.as_ref().unwrap().is_file_folded(1));
-    app.options.word_diff = !app.options.word_diff;
+    assert!(!app.views.diff().unwrap().is_file_folded(1));
+    app.config.options.word_diff = !app.config.options.word_diff;
     app.refresh_diff_view();
     assert!(
-        !app.views.diff_view.as_ref().unwrap().is_file_folded(1),
+        !app.views.diff().unwrap().is_file_folded(1),
         "unrelated diff option toggle must preserve user's manual unfold"
     );
 
     // 3. Armed pending_diff_target must have its req_id updated by refresh_diff_view()
     //    AND changes_warmup_cancel must be cancelled.
-    let warmup_tok = app.cancels.reset_changes_warmup();
-    let old_req = app.diff_task.active_request_id;
-    app.pending_diff_target = Some((
+    let warmup_tok = app.tasks.cancels.reset_changes_warmup();
+    let old_req = app.tasks.diff_task.active_request_id;
+    app.tasks.pending_diff_target = Some((
         DiffRequestTarget::Commit(sha1),
         std::time::Instant::now() + std::time::Duration::from_secs(1),
         old_req,
     ));
     app.refresh_diff_view();
     assert!(warmup_tok.is_cancelled());
-    let (_, _, updated_req) = app.pending_diff_target.as_ref().unwrap();
+    let (_, _, updated_req) = app.tasks.pending_diff_target.as_ref().unwrap();
     assert_eq!(
-        *updated_req, app.diff_task.active_request_id,
+        *updated_req, app.tasks.diff_task.active_request_id,
         "refresh_diff_view must update pending_diff_target req_id to match active_request_id"
     );
 
     // 4. on_diff_result must NOT insert a Changes response with a stale render_key into changes_diff_cache.
     let stale_opts = ViewOptions {
-        word_diff: !app.options.word_diff,
-        ..app.options.clone()
+        word_diff: !app.config.options.word_diff,
+        ..app.config.options.clone()
     };
-    let stale_key = crate::diff::DiffRenderKey::from_options(&stale_opts, app.caps.color_profile);
+    let stale_key =
+        crate::diff::DiffRenderKey::from_options(&stale_opts, app.config.caps.color_profile);
     let stale_view = DiffView::new_with_options(diff.clone(), &stale_opts, None);
     let _ = on_diff_result(
         &mut app,
@@ -6168,8 +5959,9 @@ fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and
         },
     );
     assert!(
-        !app.changes_diff_cache
-            .contains_key(&(crate::view::ChangesKind::Unstaged, 0)),
+        !app.tasks
+            .changes_diff_cache
+            .contains(&(crate::view::ChangesKind::Unstaged, 0)),
         "stale render_key Changes response must never poison changes_diff_cache"
     );
 }
@@ -6204,8 +5996,7 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
 
     let main_before: Vec<&str> = app
         .views
-        .main_view
-        .as_ref()
+        .main()
         .unwrap()
         .commits()
         .iter()
@@ -6221,8 +6012,7 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
     );
     let main_after: Vec<&str> = app
         .views
-        .main_view
-        .as_ref()
+        .main()
         .unwrap()
         .commits()
         .iter()
@@ -6232,10 +6022,9 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
 
     // Verify reachability and push-status flags survive clear_for_reload() + Reverse order!
     let head_oid = app.engine.as_ref().unwrap().head_commit_id().unwrap();
-    let first_oid = app.views.main_view.as_ref().unwrap().commits()[0].id;
+    let first_oid = app.views.main().unwrap().commits()[0].id;
     app.views
-        .main_view
-        .as_mut()
+        .main_mut()
         .unwrap()
         .set_head_and_upstream(Some(head_oid), Some(first_oid));
     let _ = execute_parsed_command(
@@ -6243,7 +6032,7 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         ParsedCommand::parse("set commit-order = topo"),
         24,
     );
-    let topo_main = app.views.main_view.as_ref().unwrap();
+    let topo_main = app.views.main().unwrap();
     assert_ne!(
         topo_main.highlight_meta(0).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
         0,
@@ -6260,7 +6049,7 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         ParsedCommand::parse("set commit-order = reverse"),
         24,
     );
-    let rev_main = app.views.main_view.as_ref().unwrap();
+    let rev_main = app.views.main().unwrap();
     assert_ne!(
         rev_main.highlight_meta(0).unwrap().flags
             & crate::view::main_view::FLAG_REACHABLE_FROM_HEAD,
@@ -6277,7 +6066,7 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
     // preserve LogView on the stack, preserve its title, and update its order.
     let mut log_app = AppState::with_engine_and_config(app.engine.clone(), None);
     let log = crate::view::LogView::new("HEAD~1..HEAD");
-    log_app.views.log_view = Some(log);
+    log_app.views.set_log(log);
     log_app.push_view(ViewKind::Log);
     let diff = log_app
         .engine
@@ -6285,10 +6074,7 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         .unwrap()
         .compute_commit_diff(head_oid)
         .unwrap();
-    log_app.views.diff_view = Some(log_app.create_diff_view(diff));
-    log_app.views.split_base = Some(ViewKind::Log);
-    log_app.push_view(ViewKind::Diff);
-    log_app.views.maximized = false;
+    log_app.open_diff_view(log_app.create_diff_view(diff), false);
 
     let _ = execute_parsed_command(
         &mut log_app,
@@ -6296,26 +6082,21 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         24,
     );
     assert!(
-        log_app.views.log_view.is_some(),
+        log_app.views.log().is_some(),
         "split primary LogView must never be dropped when DiffView is focused"
     );
     assert_eq!(
-        log_app.views.log_view.as_ref().unwrap().branch_name(),
+        log_app.views.log().unwrap().branch_name(),
         "HEAD~1..HEAD",
         "reloaded LogView must preserve its title"
     );
     assert_eq!(
-        log_app
-            .views
-            .log_view
-            .as_ref()
-            .unwrap()
-            .selected_commit_id(),
+        log_app.views.log().unwrap().selected_commit_id(),
         Some(first_oid),
         "reloaded LogView in reverse order must start at first_commit"
     );
     assert_eq!(
-        log_app.views.diff_view.as_ref().unwrap().commit_id(),
+        log_app.views.diff().unwrap().commit_id(),
         first_oid,
         "split DiffView paired with LogView must sync to LogView's new selected commit"
     );
@@ -6323,17 +6104,12 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
     // MenuAction::ResetAll must reload history back to default order and re-sync split DiffView.
     log_app.apply_menu_action(crate::options::MenuAction::ResetAll);
     assert_eq!(
-        log_app
-            .views
-            .log_view
-            .as_ref()
-            .unwrap()
-            .selected_commit_id(),
+        log_app.views.log().unwrap().selected_commit_id(),
         Some(head_oid),
         "MenuAction::ResetAll must reload LogView back to default commit-order"
     );
     assert_eq!(
-        log_app.views.diff_view.as_ref().unwrap().commit_id(),
+        log_app.views.diff().unwrap().commit_id(),
         head_oid,
         "split DiffView paired with LogView must re-sync to HEAD after ResetAll"
     );
@@ -6357,11 +6133,11 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         .unwrap();
     let mut status_view = crate::view::StatusView::new(report);
     status_view.set_cursor(0, 24);
-    app.views.status_view = Some(status_view);
-    app.views.diff_view = Some(app.create_status_diff_view(status_diff, status_item.clone()));
-    app.views.view_stack = vec![ViewKind::Main, ViewKind::Status, ViewKind::Diff];
-    app.views.split_base = Some(ViewKind::Status);
-    app.views.maximized = false;
+    app.views.open_status(status_view);
+    app.open_diff_view(
+        app.create_status_diff_view(status_diff, status_item.clone()),
+        false,
+    );
 
     let _ = execute_parsed_command(
         &mut app,
@@ -6369,7 +6145,7 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         24,
     );
     assert_eq!(
-        app.views.diff_view.as_ref().and_then(|d| d.status_item()),
+        app.views.diff().and_then(|d| d.status_item()),
         Some(&status_item),
         "background MainView reload must never clobber an active (Status, Diff) split"
     );
@@ -6402,27 +6178,28 @@ fn test_piped_mode_external_command_applies_untrusted_repo_env() {
     };
     let flow = commands::execute_run_command(&mut app, &run.command, &run);
     assert_eq!(flow, Flow::Continue);
-    let msg = app.status_message.as_deref().unwrap_or("");
+    let msg = app.ui.status_message.as_deref().unwrap_or("");
     assert!(
         msg.starts_with("1:") && msg[2..].parse::<usize>().is_ok_and(|n| n > 0),
         "RunFlags::ECHO in piped mode must execute with hardened Git env, got: {msg:?}"
     );
 
-    // Round 10 P3-2: PromptKind::Confirm must strip terminal control chars from expanded command.
+    // Round 10 P3-2: ModalState::Confirm must strip terminal control chars from expanded command.
     let mut confirm_app = AppState::default();
     let confirm_cmd = Arc::new(crate::keymap::RunCommand {
         flags: crate::keymap::RunFlags::CONFIRM,
         command: "echo \x1b]52;c;ZXZpbA==\x07ok".to_string(),
     });
     let _ = actions::prompt::handle_run_command_action(&mut confirm_app, &confirm_cmd);
-    match confirm_app.prompt.as_ref().map(|p| &p.kind) {
-        Some(PromptKind::Confirm { message, .. }) => {
+    match &confirm_app.modal {
+        Some(ModalState::Confirm(confirm)) => {
             assert!(
-                !message.contains('\x1b') && !message.contains('\x07'),
-                "Confirm prompt message must strip control chars: {message:?}"
+                !confirm.message.contains('\x1b') && !confirm.message.contains('\x07'),
+                "Confirm prompt message must strip control chars: {:?}",
+                confirm.message
             );
         }
-        other => panic!("Expected PromptKind::Confirm, got: {other:?}"),
+        other => panic!("Expected ModalState::Confirm, got: {other:?}"),
     }
 }
 
@@ -6432,11 +6209,11 @@ fn test_phase5a_split_view_height_width_and_auto_orientation() {
 
     let mut app = app_with(50);
     app.push_view(ViewKind::Main);
-    app.views.diff_view = Some(DiffView::new(tall_test_diff(200)));
+    app.views.set_diff(DiffView::new(tall_test_diff(200)));
     app.push_view(ViewKind::Diff);
 
     // 1. VerticalSplitMode::Auto chooses horizontal below 160 cols and vertical at >= 160 cols.
-    app.options.vertical_split = VerticalSplitMode::Auto;
+    app.config.options.vertical_split = VerticalSplitMode::Auto;
     let narrow = app.view_layout(120, 24).expect("narrow layout");
     match narrow {
         ViewLayout::Split {
@@ -6467,8 +6244,8 @@ fn test_phase5a_split_view_height_width_and_auto_orientation() {
     }
 
     // 2. Explicit split_view_height (Cells and clamping).
-    app.options.vertical_split = VerticalSplitMode::Horizontal;
-    app.options.split_view_height = SplitSize::Cells(10);
+    app.config.options.vertical_split = VerticalSplitMode::Horizontal;
+    app.config.options.split_view_height = SplitSize::Cells(10);
     match app.view_layout(80, 24).expect("cells height") {
         ViewLayout::Split {
             primary, secondary, ..
@@ -6480,7 +6257,7 @@ fn test_phase5a_split_view_height_width_and_auto_orientation() {
     }
 
     // Extreme values clamp so both panes retain at least HSPLIT_MIN_PANE_HEIGHT (3).
-    app.options.split_view_height = SplitSize::Cells(999);
+    app.config.options.split_view_height = SplitSize::Cells(999);
     match app.view_layout(80, 24).expect("clamped high") {
         ViewLayout::Split {
             primary, secondary, ..
@@ -6490,7 +6267,7 @@ fn test_phase5a_split_view_height_width_and_auto_orientation() {
         }
         ViewLayout::Single(_) => panic!("expected split"),
     }
-    app.options.split_view_height = SplitSize::Cells(1);
+    app.config.options.split_view_height = SplitSize::Cells(1);
     match app.view_layout(80, 24).expect("clamped low") {
         ViewLayout::Split {
             primary, secondary, ..
@@ -6502,8 +6279,8 @@ fn test_phase5a_split_view_height_width_and_auto_orientation() {
     }
 
     // 3. Explicit split_view_width (Percent, Cells, and clamping).
-    app.options.vertical_split = VerticalSplitMode::Vertical;
-    app.options.split_view_width = SplitSize::Cells(30);
+    app.config.options.vertical_split = VerticalSplitMode::Vertical;
+    app.config.options.split_view_width = SplitSize::Cells(30);
     match app.view_layout(100, 24).expect("cells width") {
         ViewLayout::Split {
             primary, secondary, ..
@@ -6515,7 +6292,7 @@ fn test_phase5a_split_view_height_width_and_auto_orientation() {
         ViewLayout::Single(_) => panic!("expected split"),
     }
 
-    app.options.split_view_width = SplitSize::Cells(500);
+    app.config.options.split_view_width = SplitSize::Cells(500);
     match app.view_layout(100, 24).expect("clamped width") {
         ViewLayout::Split {
             primary, secondary, ..
@@ -6532,7 +6309,7 @@ fn test_phase5a_ignore_case_and_wrap_search_runtime_behavior() {
     use crate::options::IgnoreCaseMode;
 
     let mut app = AppState::default();
-    app.views.pager_view = Some(PagerView::new(
+    app.views.open_pager(PagerView::new(
         "search".to_string(),
         vec![
             "alpha line".to_string(),
@@ -6541,50 +6318,52 @@ fn test_phase5a_ignore_case_and_wrap_search_runtime_behavior() {
             "omega line".to_string(),
         ],
     ));
-    app.push_view(ViewKind::Pager);
 
     // 1. IgnoreCaseMode::No (default): case-sensitive
-    assert_eq!(app.options.ignore_case, IgnoreCaseMode::No);
+    assert_eq!(app.config.options.ignore_case, IgnoreCaseMode::No);
     execute_search(&mut app, "upper_needle", SearchDirection::Forward, 10);
-    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 0);
+    assert_eq!(app.views.pager().unwrap().cursor(), 0);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .is_some_and(|s| s.contains("Pattern not found"))
     );
 
     // 2. IgnoreCaseMode::Yes: case-insensitive (including via FindNext after `:set`)
     let _ = execute_parsed_command(&mut app, ParsedCommand::parse(":set ignore-case = yes"), 10);
-    assert_eq!(app.options.ignore_case, IgnoreCaseMode::Yes);
+    assert_eq!(app.config.options.ignore_case, IgnoreCaseMode::Yes);
     handle_event(&key(KeyCode::Char('n')), &mut app, 10);
-    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app.views.pager().unwrap().cursor(), 1);
 
     // 3. IgnoreCaseMode::SmartCase: lowercase matches uppercase, uppercase is case-sensitive
-    app.views.pager_view.as_mut().unwrap().set_cursor(0, 10);
-    app.options.ignore_case = IgnoreCaseMode::SmartCase;
+    app.views.pager_mut().unwrap().set_cursor(0, 10);
+    app.config.options.ignore_case = IgnoreCaseMode::SmartCase;
     execute_search(&mut app, "needle", SearchDirection::Forward, 10);
-    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 1);
-    app.views.pager_view.as_mut().unwrap().set_cursor(0, 10);
+    assert_eq!(app.views.pager().unwrap().cursor(), 1);
+    app.views.pager_mut().unwrap().set_cursor(0, 10);
     execute_search(&mut app, "LOWER_NEEDLE", SearchDirection::Forward, 10);
-    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 0);
+    assert_eq!(app.views.pager().unwrap().cursor(), 0);
 
     // 4. wrap_search = false stops at bottom/top without wrapping
-    app.options.ignore_case = IgnoreCaseMode::Yes;
-    app.options.wrap_search = false;
-    app.views.pager_view.as_mut().unwrap().set_cursor(2, 10);
+    app.config.options.ignore_case = IgnoreCaseMode::Yes;
+    app.config.options.wrap_search = false;
+    app.views.pager_mut().unwrap().set_cursor(2, 10);
     execute_search(&mut app, "upper_needle", SearchDirection::Forward, 10);
-    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 2);
+    assert_eq!(app.views.pager().unwrap().cursor(), 2);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .is_some_and(|s| s.contains("Search hit BOTTOM without match"))
     );
 
-    app.views.pager_view.as_mut().unwrap().set_cursor(0, 10);
+    app.views.pager_mut().unwrap().set_cursor(0, 10);
     execute_search(&mut app, "omega", SearchDirection::Backward, 10);
-    assert_eq!(app.views.pager_view.as_ref().unwrap().cursor(), 0);
+    assert_eq!(app.views.pager().unwrap().cursor(), 0);
     assert!(
-        app.status_message
+        app.ui
+            .status_message
             .as_deref()
             .is_some_and(|s| s.contains("Search hit TOP without match"))
     );
@@ -6596,8 +6375,8 @@ fn test_phase5a_history_persistence_respects_read_only_and_history_size() {
     let hist_path = dir.path().join("tigrs").join("history");
 
     let mut app = app_with(5);
-    app.history = HistoryManager::with_path(hist_path.clone(), 500);
-    app.options.read_only = false;
+    app.ui.history = HistoryManager::with_path(hist_path.clone(), 500);
+    app.config.options.read_only = false;
 
     // Submit two commands in Update Mode -> persisted to disk
     for cmd in [":set line-number = yes", ":set date = iso"] {
@@ -6612,7 +6391,7 @@ fn test_phase5a_history_persistence_respects_read_only_and_history_size() {
     assert!(content.contains("set date = iso"), "{content:?}");
 
     // Enable read-only mode: new prompt submission must NOT write to disk
-    app.options.read_only = true;
+    app.config.options.read_only = true;
     handle_event(&key(KeyCode::Char(':')), &mut app, 24);
     for ch in "echo ro_secret".chars() {
         handle_event(&key(KeyCode::Char(ch)), &mut app, 24);
@@ -6626,9 +6405,9 @@ fn test_phase5a_history_persistence_respects_read_only_and_history_size() {
     );
 
     // Unlock and shrink history-size = 2 -> trims oldest entry on save
-    app.options.read_only = false;
+    app.config.options.read_only = false;
     let _ = execute_parsed_command(&mut app, ParsedCommand::parse(":set history-size = 2"), 24);
-    app.history_dirty = true;
+    app.ui.history_dirty = true;
     app.save_history_if_writable();
     let trimmed = std::fs::read_to_string(&hist_path).unwrap();
     assert_eq!(trimmed.lines().count(), 2, "trimmed history: {trimmed:?}");
@@ -6665,11 +6444,11 @@ fn test_phase5a_horizontal_scroll_across_views_and_steps() {
         is_binary: false,
     };
     let mut app = AppState::default();
-    app.options.horizontal_scroll = HorizontalScrollStep::Percent(25);
-    app.views.blob_view = Some(BlobView::new(oid, blob));
+    app.config.options.horizontal_scroll = HorizontalScrollStep::Percent(25);
+    app.views.set_blob(BlobView::new(oid, blob));
     app.push_view(ViewKind::Blob);
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
-    assert_eq!(app.views.blob_view.as_ref().unwrap().col_offset(), 20);
+    assert_eq!(app.views.blob().unwrap().col_offset(), 20);
     let mut term = crate::headless::HeadlessTerminal::new(30, 5);
     render_active(&app, &mut term, 30, 5).unwrap();
     let blob_row = term.line_text(1);
@@ -6678,17 +6457,16 @@ fn test_phase5a_horizontal_scroll_across_views_and_steps() {
         "BlobView must pan horizontally by col_offset=20, got: {blob_row:?}"
     );
     handle_event_with_dimensions(&key(KeyCode::Char('|')), &mut app, 80, 10);
-    assert_eq!(app.views.blob_view.as_ref().unwrap().col_offset(), 0);
+    assert_eq!(app.views.blob().unwrap().col_offset(), 0);
 
     // 2. PagerView with fixed Columns(10)
-    app.options.horizontal_scroll = HorizontalScrollStep::Columns(10);
-    app.views.pager_view = Some(PagerView::new(
+    app.config.options.horizontal_scroll = HorizontalScrollStep::Columns(10);
+    app.views.open_pager(PagerView::new(
         "wide".to_string(),
         vec![long_line.to_string()],
     ));
-    app.push_view(ViewKind::Pager);
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
-    assert_eq!(app.views.pager_view.as_ref().unwrap().col_offset(), 10);
+    assert_eq!(app.views.pager().unwrap().col_offset(), 10);
     let mut term_p = crate::headless::HeadlessTerminal::new(30, 5);
     render_active(&app, &mut term_p, 30, 5).unwrap();
     let pager_row = term_p.line_text(1);
@@ -6698,7 +6476,7 @@ fn test_phase5a_horizontal_scroll_across_views_and_steps() {
     );
 
     // 3. GrepView with fixed Columns(10)
-    app.views.grep_view = Some(GrepView::new(
+    app.views.open_grep(GrepView::new(
         "TAIL".to_string(),
         vec![GrepMatch {
             path: "a.rs".to_string(),
@@ -6706,9 +6484,8 @@ fn test_phase5a_horizontal_scroll_across_views_and_steps() {
             content: long_line.to_string(),
         }],
     ));
-    app.push_view(ViewKind::Grep);
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
-    assert_eq!(app.views.grep_view.as_ref().unwrap().col_offset(), 10);
+    assert_eq!(app.views.grep().unwrap().col_offset(), 10);
     let mut term_g = crate::headless::HeadlessTerminal::new(30, 5);
     render_active(&app, &mut term_g, 30, 5).unwrap();
     let grep_row = term_g.line_text(1);
@@ -6736,10 +6513,323 @@ fn test_phase5a_horizontal_scroll_across_views_and_steps() {
             source_line_number: 1,
         }],
     };
-    app.views.blame_view = Some(BlameView::from_result(blame_res));
+    app.views.set_blame(BlameView::from_result(blame_res));
     app.push_view(ViewKind::Blame);
     handle_event_with_dimensions(&key(KeyCode::Right), &mut app, 80, 10);
-    assert_eq!(app.views.blame_view.as_ref().unwrap().col_offset(), 10);
+    assert_eq!(app.views.blame().unwrap().col_offset(), 10);
     handle_event_with_dimensions(&key(KeyCode::Left), &mut app, 80, 10);
-    assert_eq!(app.views.blame_view.as_ref().unwrap().col_offset(), 0);
+    assert_eq!(app.views.blame().unwrap().col_offset(), 0);
+}
+
+#[test]
+fn test_phase5b_keymap_scope_stage_dispatch_and_custom_stage_binding() {
+    let mut app = AppState::default();
+    let commit_diff = test_diff();
+
+    // 1. Commit diff resolves to KeymapScope::Diff (not Stage).
+    app.views.open_diff(DiffView::new(commit_diff.clone()));
+    assert_eq!(app.active_keymap_scope(), KeymapScope::Diff);
+
+    // Register a Stage-only custom binding (`;` -> `:echo stage_only_hit`),
+    // verifying `;` is otherwise unbound in Diff/Generic scope.
+    assert_eq!(
+        app.ui
+            .keymap
+            .lookup(KeymapScope::Diff, &[crate::keymap::Key::from_char(';')]),
+        crate::keymap::KeymapLookupResult::NoMatch
+    );
+    app.ui
+        .keymap
+        .bind_str("stage", ";", ":echo stage_only_hit")
+        .expect("bind stage ;");
+
+    // In commit Diff, pressing `\` (StageSplitChunk) or `;` does not fire Stage bindings.
+    app.ui.status_message = None;
+    handle_event(&key(KeyCode::Char('\\')), &mut app, 24);
+    assert!(app.ui.status_message.is_none());
+    handle_event(&key(KeyCode::Char(';')), &mut app, 24);
+    assert!(app.ui.status_message.is_none());
+
+    // 2. Status-item diff resolves to KeymapScope::Stage.
+    let status_item = tigrs_git::StatusItem::new('M', StatusSection::Unstaged, "src/main.rs", None);
+    app.views
+        .open_diff(app.create_status_diff_view(commit_diff, status_item));
+    assert_eq!(app.active_keymap_scope(), KeymapScope::Stage);
+
+    // Stage-only built-in `\` fires StageSplitChunk.
+    handle_event(&key(KeyCode::Char('\\')), &mut app, 24);
+    assert!(
+        app.ui
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("split")),
+        "expected StageSplitChunk message in Stage scope, got {:?}",
+        app.ui.status_message
+    );
+
+    // Custom Stage-only binding `;` fires in Stage scope.
+    handle_event(&key(KeyCode::Char(';')), &mut app, 24);
+    assert_eq!(app.ui.status_message.as_deref(), Some("stage_only_hit"));
+}
+
+#[test]
+fn test_phase5b_ambiguous_keymap_timeout_and_trailing_replay() {
+    let mut app = app_with(20);
+    // Create an explicit ambiguous prefix in Main: `g` -> MoveDown, `gx` -> MoveLastLine.
+    app.ui
+        .keymap
+        .bind_str("main", "g", "move-down")
+        .expect("bind g");
+    app.ui
+        .keymap
+        .bind_str("main", "gx", "move-last-line")
+        .expect("bind gx");
+
+    // 1. Longer chord `gx` resolves immediately to MoveLastLine without executing `g`.
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    handle_event(&key(KeyCode::Char('g')), &mut app, 24);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert!(app.ui.pending_ambiguous.is_some());
+    handle_event(&key(KeyCode::Char('x')), &mut app, 24);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 19);
+    assert!(app.ui.pending_ambiguous.is_none());
+    assert!(app.ui.pending_keys.is_empty());
+
+    // 2. Timeout (~250ms) executes the shorter matched action `g` (MoveDown).
+    app.views.main_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Char('g')), &mut app, 24);
+    let deadline = app.ui.pending_ambiguous.as_ref().unwrap().deadline;
+    assert_eq!(
+        flush_pending_ambiguous(
+            &mut app,
+            deadline.checked_sub(Duration::from_millis(10)).unwrap(),
+            24
+        ),
+        None
+    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(
+        flush_pending_ambiguous(&mut app, deadline + Duration::from_millis(1), 24),
+        Some(Flow::Continue)
+    );
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+    assert!(app.ui.pending_ambiguous.is_none());
+    assert!(app.ui.pending_keys.is_empty());
+
+    // 3. Divergent trailing key (`g` then `j`) executes `g` (MoveDown) AND replays `j` (MoveDown).
+    app.views.main_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Char('g')), &mut app, 24);
+    handle_event(&key(KeyCode::Char('j')), &mut app, 24);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 2);
+    assert!(app.ui.pending_ambiguous.is_none());
+    assert!(app.ui.pending_keys.is_empty());
+
+    // 4. Esc cancels pending ambiguous chord without firing anything.
+    app.views.main_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Char('g')), &mut app, 24);
+    assert!(app.ui.pending_ambiguous.is_some());
+    handle_event(&key(KeyCode::Esc), &mut app, 24);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert!(app.ui.pending_ambiguous.is_none());
+    assert!(app.ui.pending_keys.is_empty());
+}
+
+#[test]
+fn test_phase5b_async_grep_refresh_and_view_main_workers() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let run = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Alice Developer"]);
+    run(&["config", "user.email", "alice@example.com"]);
+    std::fs::write(p.join("hello.rs"), "pub fn phase5b_needle() {}\n").unwrap();
+    run(&["add", "hello.rs"]);
+    run(&["commit", "-m", "initial commit"]);
+
+    let engine = GitEngine::open(Some(p)).unwrap();
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    let (grep_tx, grep_rx) = bounded::<GrepWorkerResponse>(4);
+    let (refresh_tx, refresh_rx) = bounded::<RefreshWorkerResponse>(4);
+    app.tasks.grep_task.tx = Some(grep_tx);
+    app.tasks.refresh_task.tx = Some(refresh_tx);
+    app.tasks.async_history_reload = true;
+
+    // 1. handle_view_main in async_history_reload mode opens MainView immediately and defers walk.
+    let _ = crate::app::actions::view_switch::handle_view_main(&mut app);
+    assert_eq!(app.active_view(), Some(ViewKind::Main));
+    assert!(app.tasks.pending_history_reload);
+
+    // 2. Async `:grep` spawns on ComputePool, ignores stale responses, and opens GrepView on current.
+    let _ = execute_parsed_command(
+        &mut app,
+        ParsedCommand::Grep("phase5b_needle".to_string()),
+        24,
+    );
+    assert!(
+        app.ui
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Searching")),
+        "async grep should set searching indicator, got {:?}",
+        app.ui.status_message
+    );
+    let grep_resp = grep_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("async grep response");
+    // Stale epoch must be rejected
+    let stale_grep = GrepWorkerResponse {
+        pattern: grep_resp.pattern.clone(),
+        request_id: grep_resp.request_id.wrapping_sub(1),
+        result: Ok(Vec::new()),
+    };
+    assert!(!on_grep_result(&mut app, stale_grep));
+    assert_ne!(app.active_view(), Some(ViewKind::Grep));
+
+    // Current epoch opens GrepView with matches
+    assert!(on_grep_result(&mut app, grep_resp));
+    assert_eq!(app.active_view(), Some(ViewKind::Grep));
+    assert_eq!(app.views.grep().unwrap().line_count(), 1);
+
+    // 3. Async `Action::Refresh` spawns on ComputePool and validates request_id.
+    app.views.open_refs(RefsView::new(Vec::new()));
+    let _ = execute_action(&mut app, &Action::Refresh, 24);
+    let refresh_resp = refresh_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("async refresh response");
+    let stale_refresh = RefreshWorkerResponse {
+        request_id: refresh_resp.request_id.wrapping_sub(1),
+        payload: RefreshWorkerPayload::Refs(Ok(Vec::new())),
+    };
+    assert!(!on_refresh_result(&mut app, stale_refresh));
+    assert!(on_refresh_result(&mut app, refresh_resp));
+    assert_eq!(app.ui.status_message.as_deref(), Some("Refreshed"));
+    assert!(
+        app.views.refs().unwrap().line_count() >= 1,
+        "RefsView must be populated by async refresh"
+    );
+}
+
+#[test]
+fn test_phase5b_bounded_lru_caches_and_dedicated_prefetch_channel() {
+    let mut app = AppState::default();
+    let sample_diff = Arc::new(test_diff());
+    let sample_view = DiffView::new(test_diff());
+
+    // 1. changes_diff_cache evicts beyond CHANGES_DIFF_CACHE_CAPACITY (16)
+    for generation in 0..(CHANGES_DIFF_CACHE_CAPACITY as u64 + 8) {
+        app.tasks.changes_diff_cache.put(
+            (ChangesKind::Unstaged, generation),
+            (Arc::clone(&sample_diff), sample_view.clone()),
+        );
+    }
+    assert_eq!(
+        app.tasks.changes_diff_cache.len(),
+        CHANGES_DIFF_CACHE_CAPACITY
+    );
+    assert!(
+        !app.tasks
+            .changes_diff_cache
+            .contains(&(ChangesKind::Unstaged, 0)),
+        "oldest entry must be evicted"
+    );
+
+    // 2. status_item_diff_cache evicts beyond STATUS_ITEM_DIFF_CACHE_CAPACITY (64)
+    let rkey = app.current_diff_render_key();
+    for i in 0..(STATUS_ITEM_DIFF_CACHE_CAPACITY + 10) {
+        let item =
+            tigrs_git::StatusItem::new('M', StatusSection::Unstaged, format!("file_{i}.rs"), None);
+        app.tasks
+            .status_item_diff_cache
+            .put((item, 1, rkey.clone()), sample_view.clone());
+    }
+    assert_eq!(
+        app.tasks.status_item_diff_cache.len(),
+        STATUS_ITEM_DIFF_CACHE_CAPACITY
+    );
+
+    // 3. Dedicated prefetch_tx receives warmup responses, never foreground diff_task.tx
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let run = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Alice Developer"]);
+    run(&["config", "user.email", "alice@example.com"]);
+    std::fs::write(p.join("a.txt"), "base\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "init"]);
+    std::fs::write(p.join("a.txt"), "modified\n").unwrap();
+
+    let engine = GitEngine::open(Some(p)).unwrap();
+    let (_s, tok) = CancellationToken::new();
+    let report = engine.load_status(&tok).unwrap();
+
+    let mut warmup_app = AppState::with_engine_and_config(Some(engine), None);
+    let (diff_tx, diff_rx) = bounded::<DiffWorkerResponse>(8);
+    let (prefetch_tx, prefetch_rx) = bounded::<DiffWorkerResponse>(8);
+    warmup_app.tasks.diff_task.tx = Some(diff_tx);
+    warmup_app.tasks.prefetch_tx = Some(prefetch_tx);
+
+    let _ = on_changes_result(&mut warmup_app, report, 80, 24);
+    let prefetched = prefetch_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("changes warmup must arrive on dedicated prefetch_rx");
+    assert!(prefetched.is_prefetch);
+    assert!(
+        diff_rx.try_recv().is_err(),
+        "foreground diff_rx must remain completely isolated from speculative warmup"
+    );
+}
+
+#[test]
+fn test_phase5b_help_view_reflects_live_keymap_and_source_reload() {
+    let mut app = app_with(5);
+    app.ui
+        .keymap
+        .bind_str("generic", "Q", "quit")
+        .expect("bind Q -> quit");
+    app.ui
+        .keymap
+        .bind_str("generic", "Z", ":echo custom_z")
+        .expect("bind Z -> custom");
+
+    let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Help), 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Help));
+    let mut term = crate::headless::HeadlessTerminal::new(100, 60);
+    render_active(&app, &mut term, 100, 60).unwrap();
+    let screen = term.screen_text();
+    assert!(
+        screen.contains('Q'),
+        "HelpView must dynamically render rebound key 'Q':\n{screen}"
+    );
+    let has_custom = app
+        .views
+        .help()
+        .unwrap()
+        .rows()
+        .iter()
+        .any(|r| matches!(r, crate::view::HelpRow::Binding { key, description, .. } if key == "Z" && description.contains("custom_z")));
+    assert!(
+        has_custom,
+        "HelpView::from_keymap must list custom Action::Run bindings"
+    );
 }

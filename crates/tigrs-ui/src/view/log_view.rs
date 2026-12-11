@@ -883,6 +883,18 @@ impl super::View for LogView {
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
         self.selected_commit_id()
     }
+
+    fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
+        let (path, commit_id) = self.selected_file()?;
+        Some(super::SelectedFileTarget::File {
+            path: path.to_string(),
+            commit_id: Some(commit_id),
+            blob_oid: None,
+            line: None,
+            is_submodule: false,
+            is_deleted: false,
+        })
+    }
 }
 
 #[cfg(test)]

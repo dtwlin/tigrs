@@ -61,18 +61,11 @@ impl CujSession {
         let (_status_cancel, status_token) = CancellationToken::new();
         let changes_report = engine.load_status(&status_token).ok();
 
-        let mut app = AppState {
-            views: tigrs_ui::app::ViewManager {
-                main_view: Some(main),
-                view_stack: vec![ViewKind::Main],
-                maximized: true,
-                ..Default::default()
-            },
-            engine: Some(engine),
-            changes_report,
-            last_terminal_size: Some((width, height)),
-            ..Default::default()
-        };
+        let mut app = AppState::default();
+        app.views.open_main(main);
+        app.engine = Some(engine);
+        app.tasks.changes_report = changes_report;
+        app.ui.last_terminal_size = Some((width, height));
         app.apply_changes_rows();
 
         let mut term = HeadlessTerminal::new(width, height);
@@ -312,14 +305,14 @@ fn cuj_1_history_navigation_split_diff_and_search() {
     session.press("j j Enter");
     assert_eq!(session.active_view(), Some(ViewKind::Diff));
     assert!(
-        !session.app.views.maximized,
+        !session.app.views.is_maximized(),
         "Enter from MainView should open split view"
     );
 
     // Press 'O' (Maximize) so the full diff hunk is visible on screen
     session.press("O");
     assert!(
-        session.app.views.maximized,
+        session.app.views.is_maximized(),
         "'O' should maximize the diff view"
     );
     session.assert_screen_contains("Hello v2 with features");
@@ -327,7 +320,12 @@ fn cuj_1_history_navigation_split_diff_and_search() {
     // 3. Search inside DiffView for 'v2' via '/v2' prompt
     session.prompt("/v2");
     assert_eq!(
-        session.app.active_search.as_ref().map(|s| s.pattern.raw()),
+        session
+            .app
+            .ui
+            .active_search
+            .as_ref()
+            .map(|s| s.pattern.raw()),
         Some("v2")
     );
 
@@ -339,7 +337,7 @@ fn cuj_1_history_navigation_split_diff_and_search() {
     // And toggle back via prompt ':set diff-layout = unified'
     session.prompt(":set diff-layout = unified");
     assert_eq!(
-        session.app.options.diff_layout,
+        session.app.config.options.diff_layout,
         tigrs_ui::DiffLayout::Unified
     );
 
@@ -370,8 +368,7 @@ fn cuj_2_status_view_interactive_staging_and_unstaging() {
         if session
             .app
             .views
-            .status_view
-            .as_ref()
+            .status()
             .and_then(|s| s.selected_item())
             .map(|item| item.path.as_str())
             == Some("Makefile")
@@ -409,8 +406,7 @@ fn cuj_2_status_view_interactive_staging_and_unstaging() {
         if session
             .app
             .views
-            .status_view
-            .as_ref()
+            .status()
             .and_then(|s| s.selected_item())
             .map(|item| item.path.as_str())
             == Some("Makefile")
@@ -457,7 +453,7 @@ fn cuj_3_code_archeology_tree_blob_blame_and_parent_navigation() {
     // 2. Navigate with 'j' to 'src' directory and press Enter
     for _ in 0..10 {
         let is_src = matches!(
-            session.app.views.tree_view.as_ref().and_then(|t| t.selected_row()),
+            session.app.views.tree().and_then(|t| t.selected_row()),
             Some(TreeRow::Entry(e)) if e.name == "src"
         );
         if is_src {
@@ -471,7 +467,7 @@ fn cuj_3_code_archeology_tree_blob_blame_and_parent_navigation() {
     // 3. Navigate with 'j' to 'main.c' and press Enter to open BlobView
     for _ in 0..10 {
         let is_main_c = matches!(
-            session.app.views.tree_view.as_ref().and_then(|t| t.selected_row()),
+            session.app.views.tree().and_then(|t| t.selected_row()),
             Some(TreeRow::Entry(e)) if e.name == "main.c"
         );
         if is_main_c {
@@ -541,22 +537,22 @@ fn cuj_4_log_refs_stash_and_options_menu() {
     session.assert_screen_contains("WIP: experimental clang flags");
 
     // 4. Press 'o' to open the interactive Options menu prompt and 'Esc' to close it
-    let initial_lineno = session.app.options.line_number;
+    let initial_lineno = session.app.config.options.line_number;
     session.press("o");
     assert!(
-        session.app.prompt.is_some(),
+        session.app.modal.is_some(),
         "Pressing 'o' should open the interactive options menu prompt"
     );
     session.press("Esc");
     assert!(
-        session.app.prompt.is_none(),
+        session.app.modal.is_none(),
         "Pressing 'Esc' should dismiss the options menu prompt"
     );
 
     // Press '#' shortcut key to toggle line numbers
     session.press("#");
     assert_ne!(
-        session.app.options.line_number, initial_lineno,
+        session.app.config.options.line_number, initial_lineno,
         "Pressing '#' should toggle line_number"
     );
 }
@@ -569,13 +565,13 @@ fn cuj_5_split_pane_parent_stepping_and_focus_cycling_stress_walk() {
     // 1. Move down to commit 2 ("Add v2 greeting feature") and open split DiffView
     session.press("j j Enter");
     assert_eq!(session.active_view(), Some(ViewKind::Diff));
-    assert!(!session.app.views.maximized);
+    assert!(!session.app.views.is_maximized());
 
-    let commit_v2_id = session.app.views.diff_view.as_ref().unwrap().commit_id();
+    let commit_v2_id = session.app.views.diff().unwrap().commit_id();
 
     // 2. While focused inside DiffView, press 'J' (Action::Next) to step parent MainView down to Commit 1
     session.press("J");
-    let commit_v1_id = session.app.views.diff_view.as_ref().unwrap().commit_id();
+    let commit_v1_id = session.app.views.diff().unwrap().commit_id();
     assert_ne!(
         commit_v2_id, commit_v1_id,
         "Pressing 'J' inside child DiffView should advance parent MainView cursor and sync DiffView"
@@ -584,7 +580,7 @@ fn cuj_5_split_pane_parent_stepping_and_focus_cycling_stress_walk() {
     // 3. Press 'K' (Action::Previous) to step back up to Commit 2
     session.press("K");
     assert_eq!(
-        session.app.views.diff_view.as_ref().unwrap().commit_id(),
+        session.app.views.diff().unwrap().commit_id(),
         commit_v2_id,
         "Pressing 'K' should step back to Commit 2"
     );
@@ -630,8 +626,7 @@ fn cuj_6_granular_hunk_and_single_line_staging_and_reverting_walk() {
         if session
             .app
             .views
-            .status_view
-            .as_ref()
+            .status()
             .and_then(|s| s.selected_item())
             .map(|item| item.path.as_str())
             == Some("src/main.c")
@@ -647,12 +642,7 @@ fn cuj_6_granular_hunk_and_single_line_staging_and_reverting_walk() {
     // 2. Jump to first hunk with '@' and move cursor onto an added line ('+    printf("Extra line 1\n");')
     session.press("@");
     for _ in 0..15 {
-        if let Some((_, hunk, idx)) = session
-            .app
-            .views
-            .diff_view
-            .as_ref()
-            .and_then(|d| d.selected_line())
+        if let Some((_, hunk, idx)) = session.app.views.diff().and_then(|d| d.selected_line())
             && hunk
                 .lines
                 .get(idx)
@@ -728,7 +718,7 @@ fn cuj_7_deep_view_stack_crisscross_and_unwind_stress_walk() {
     // Navigate to 'Makefile' in TreeView and press Enter to open BlobView
     for _ in 0..10 {
         let is_makefile = matches!(
-            session.app.views.tree_view.as_ref().and_then(|t| t.selected_row()),
+            session.app.views.tree().and_then(|t| t.selected_row()),
             Some(tigrs_ui::TreeRow::Entry(e)) if e.name == "Makefile"
         );
         if is_makefile {
@@ -789,7 +779,7 @@ fn cuj_8_grep_search_to_blob_blame_and_editor_invocation_walk() {
 
     // 1. User presses 'g' to open the ':grep ' prompt and searches for "printf"
     session.press("g");
-    assert!(session.app.prompt.is_some(), "'g' should open grep prompt");
+    assert!(session.app.modal.is_some(), "'g' should open grep prompt");
     session.prompt("printf");
 
     // 2. Verify we land in GrepView with matches displayed
@@ -811,6 +801,7 @@ fn cuj_8_grep_search_to_blob_blame_and_editor_invocation_walk() {
     session.press("e");
     let editor_req = session
         .app
+        .ui
         .pending_editor
         .as_ref()
         .expect("Pressing 'e' in BlobView should populate pending_editor handover");
@@ -864,7 +855,7 @@ fn cuj_9_multi_parent_commit_history_and_deep_blame_stack_walk() {
     session.press("t");
     for _ in 0..10 {
         if matches!(
-            session.app.views.tree_view.as_ref().and_then(|t| t.selected_row()),
+            session.app.views.tree().and_then(|t| t.selected_row()),
             Some(tigrs_ui::TreeRow::Entry(e)) if e.name == "src"
         ) {
             break;
@@ -874,7 +865,7 @@ fn cuj_9_multi_parent_commit_history_and_deep_blame_stack_walk() {
     session.press("Enter");
     for _ in 0..10 {
         if matches!(
-            session.app.views.tree_view.as_ref().and_then(|t| t.selected_row()),
+            session.app.views.tree().and_then(|t| t.selected_row()),
             Some(tigrs_ui::TreeRow::Entry(e)) if e.name == "main.c"
         ) {
             break;
@@ -915,7 +906,7 @@ fn cuj_10_rapid_toggle_and_viewport_resize_stress_walk() {
     // 'W' (ignore-space), 'X' (id), '$' (title-overflow), 'v' (layout), 'S' (syntax), 'T' (theme)
     session.press("# D A ~ w W X $ v S T");
     assert_eq!(
-        session.app.options.diff_layout,
+        session.app.config.options.diff_layout,
         tigrs_ui::DiffLayout::SideBySide
     );
 

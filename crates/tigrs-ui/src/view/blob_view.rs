@@ -401,6 +401,17 @@ impl super::View for BlobView {
         Some(self.commit_oid())
     }
 
+    fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
+        Some(super::SelectedFileTarget::File {
+            path: self.path().to_string(),
+            commit_id: Some(self.commit_oid()),
+            blob_oid: Some(self.blob_oid()),
+            line: Some((self.cursor() + 1) as u32),
+            is_submodule: false,
+            is_deleted: false,
+        })
+    }
+
     fn has_content(&self) -> bool {
         self.line_count() > 0 || self.is_binary()
     }

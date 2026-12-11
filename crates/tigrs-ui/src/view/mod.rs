@@ -34,6 +34,31 @@ pub use stash_view::StashView;
 pub use status_view::{StatusRow, StatusView};
 pub use tree_view::{TreeRow, TreeView};
 
+/// File target currently selected under the cursor in a view.
+///
+/// Used polymorphically by `$EDITOR` handover, `ViewBlob`, and `ViewBlame` so
+/// each view reports its own selection semantics once.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SelectedFileTarget {
+    /// A concrete repository file path (optionally pinned to a commit, blob OID, or 1-based line).
+    File {
+        /// Repository-root-relative path.
+        path: String,
+        /// Associated commit ID when the view is pinned to a specific commit (`None` for worktree/`HEAD`).
+        commit_id: Option<tigrs_git::ObjectId>,
+        /// Direct blob or subproject OID when known (for example in [`TreeView`] or [`BlobView`]).
+        blob_oid: Option<tigrs_git::ObjectId>,
+        /// 1-based line number under the cursor, if meaningful for the view.
+        line: Option<u32>,
+        /// Whether this entry is a Git submodule (`TreeEntryKind::Commit`).
+        is_submodule: bool,
+        /// Whether this entry represents a deleted file (`status == 'D'` or `/dev/null`).
+        is_deleted: bool,
+    },
+    /// The selected entry is a directory or parent-directory link rather than a file.
+    NotAFile,
+}
+
 /// Common polymorphic interface for all list- and document-based TUI views.
 ///
 /// Implementors only supply the four required accessors plus [`View::render`];
@@ -141,6 +166,11 @@ pub trait View {
 
     /// Returns the commit ID currently selected under the cursor, if applicable.
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
+        None
+    }
+
+    /// Returns the file target currently selected under the cursor, if applicable.
+    fn selected_file_target(&self) -> Option<SelectedFileTarget> {
         None
     }
 

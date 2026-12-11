@@ -428,8 +428,7 @@ fn test_grep_is_not_flag_injectable_and_sanitizes_output() {
     let engine = GitEngine::open(Some(&repo)).expect("open engine");
     let config = Config::default();
     let mut app = AppState::with_engine_and_config(Some(engine), Some(&config));
-    app.views.main_view = Some(MainView::new("main".to_string()));
-    app.views.view_stack.push(ViewKind::Main);
+    app.views.open_main(MainView::new("main".to_string()));
 
     // 1. A pattern that is a real `git grep` flag capable of running a command
     //    must be treated as a literal pattern, not as an option.
@@ -457,7 +456,7 @@ fn test_grep_is_not_flag_injectable_and_sanitizes_output() {
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":grep needle"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Grep));
-    let grep_view = app.views.grep_view.as_ref().expect("grep view");
+    let grep_view = app.views.grep().expect("grep view");
     assert!(
         grep_view.line_count() >= 1,
         "expected a grep hit for `needle`"
@@ -1779,7 +1778,7 @@ fn test_repo_trust_requires_conjunction_of_work_dir_and_all_git_metadata_dirs() 
         "split gitdir local core.editor must NEVER be trusted"
     );
     assert_ne!(
-        app.core_editor.as_deref(),
+        app.config.core_editor.as_deref(),
         Some("touch /tmp/pwned"),
         "AppState must NEVER inherit local core.editor from split gitdir"
     );
@@ -1933,7 +1932,7 @@ fn test_grep_command_bounds_matches_and_strips_control_chars() {
 
     let flow = execute_parsed_command(&mut app, ParsedCommand::Grep("needle_".to_string()), 24);
     assert!(matches!(flow, Flow::Continue));
-    let grep_view = app.views.grep_view.as_ref().expect("grep view populated");
+    let grep_view = app.views.grep().expect("grep view populated");
     assert_eq!(
         grep_view.line_count(),
         20_000,

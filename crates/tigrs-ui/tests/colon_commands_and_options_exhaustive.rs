@@ -292,13 +292,12 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     main_view.append_commits(commits.clone());
     let cfg = Config::default();
     let mut app = AppState::with_engine_and_config(Some(engine), Some(&cfg));
-    app.views.main_view = Some(main_view);
-    app.views.view_stack.push(ViewKind::Main);
+    app.views.open_main(main_view);
 
     // 1. Line number jump `:2` -> cursor at index 1
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":2"), 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app.views.main().unwrap().cursor(), 1);
 
     // 2. `:goto` by short SHA of oldest commit (index 2)
     let oldest_sha = commits[2].id.to_string();
@@ -309,12 +308,12 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
         24,
     );
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor(), 2);
+    assert_eq!(app.views.main().unwrap().cursor(), 2);
 
     // 3. `:goto` by revision `HEAD~1` (index 1)
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":goto HEAD~1"), 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app.views.main().unwrap().cursor(), 1);
 
     // 4a. Default is Update Mode (`!app.is_read_only()`); when Read-Only mode is enabled (`:read-only`),
     //     `:+echo sqe_subshell_ok` is blocked with READ_ONLY_WARNING_MSG
@@ -324,7 +323,7 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":+echo sqe_subshell_ok"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(tigrs_ui::app::READ_ONLY_WARNING_MSG)
     );
 
@@ -333,7 +332,7 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":+echo sqe_subshell_ok"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some("sqe_subshell_ok"),
         "Subshell output should be captured into status_message"
     );
@@ -342,11 +341,7 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":grep needle_beta"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Grep));
-    let grep_view = app
-        .views
-        .grep_view
-        .as_ref()
-        .expect("grep_view should be populated");
+    let grep_view = app.views.grep().expect("grep_view should be populated");
     assert!(
         grep_view.line_count() >= 1,
         "Expected at least 1 grep match for needle_beta"
@@ -361,7 +356,7 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":/Initial commit"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
-        app.views.main_view.as_ref().unwrap().cursor(),
+        app.views.main().unwrap().cursor(),
         2,
         "Forward search should jump to commit matching 'Initial commit'"
     );
@@ -369,7 +364,7 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":?Modify alpha"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
-        app.views.main_view.as_ref().unwrap().cursor(),
+        app.views.main().unwrap().cursor(),
         0,
         "Backward search should jump back to commit matching 'Modify alpha'"
     );
@@ -377,7 +372,7 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     // 8. `:set diff-context = 7` updates ViewOptions and status message
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":set diff-context = 7"), 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.options.diff_context, 7);
+    assert_eq!(app.config.options.diff_context, 7);
 }
 
 #[test]
@@ -391,8 +386,7 @@ fn test_live_app_macro_context_and_shell_injection_immunity() {
     main_view.append_commits(commits);
     let cfg = Config::default();
     let mut app = AppState::with_engine_and_config(Some(engine), Some(&cfg));
-    app.views.main_view = Some(main_view);
-    app.views.view_stack.push(ViewKind::Main);
+    app.views.open_main(main_view);
 
     let ctx = app.macro_context();
     assert_eq!(ctx.commit.as_deref(), Some(head_sha.as_str()));

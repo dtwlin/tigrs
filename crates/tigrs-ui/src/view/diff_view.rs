@@ -1461,6 +1461,69 @@ impl super::View for DiffView {
         self.scroll_first_col();
     }
 
+    fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
+        let cid = self.commit_id();
+        if self.status_item().is_some()
+            || cid.is_null()
+            || cid == tigrs_git::ObjectId::empty_tree(cid.kind())
+        {
+            None
+        } else {
+            Some(cid)
+        }
+    }
+
+    fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
+        let commit_id = self.selected_commit_id();
+        if let Some((file, hunk, line_idx)) = self.selected_line() {
+            let is_deleted =
+                file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+            return Some(super::SelectedFileTarget::File {
+                path: file.path.clone(),
+                commit_id,
+                blob_oid: None,
+                line: Some(crate::editor::hunk_new_lineno(hunk, line_idx)),
+                is_submodule: false,
+                is_deleted,
+            });
+        }
+        if let Some((file, hunk)) = self.selected_hunk() {
+            let is_deleted =
+                file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+            return Some(super::SelectedFileTarget::File {
+                path: file.path.clone(),
+                commit_id,
+                blob_oid: None,
+                line: Some(hunk.new_start),
+                is_submodule: false,
+                is_deleted,
+            });
+        }
+        if let Some(file) = self.current_file_diff() {
+            let is_deleted =
+                file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+            return Some(super::SelectedFileTarget::File {
+                path: file.path.clone(),
+                commit_id,
+                blob_oid: None,
+                line: None,
+                is_submodule: false,
+                is_deleted,
+            });
+        }
+        if let Some(path) = self.current_file() {
+            return Some(super::SelectedFileTarget::File {
+                path: path.to_string(),
+                commit_id,
+                blob_oid: None,
+                line: None,
+                is_submodule: false,
+                is_deleted: path == "/dev/null",
+            });
+        }
+        None
+    }
+
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         if let Some((file, lineno)) = self.selected_file_and_lineno() {
             ctx.file = Some(file.path.clone());

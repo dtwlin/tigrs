@@ -5,10 +5,9 @@
 
 use super::actions::execute_action;
 use super::dispatch::{NavMotion, dispatch_nav_motion, sync_split_views_after_motion};
-use super::layout::ViewKind;
 use super::{AppState, Flow};
 use crate::keymap::{RunCommand, RunFlags};
-use crate::prompt::{ParsedCommand, PromptKind, PromptState};
+use crate::prompt::{ModalState, ParsedCommand, PromptKind};
 use crate::search::{ActiveSearch, SearchDirection, SearchPattern, SearchResult};
 use std::sync::Arc;
 use tigrs_core::macro_ctx::MacroContext;
@@ -32,36 +31,63 @@ pub fn execute_parsed_command(
         ParsedCommand::Goto(target) => {
             if let Some(ref engine) = app.engine
                 && let Ok(oid) = engine.resolve_revision(&target)
-                && let Some(ref mut main) = app.views.main_view
+                && let Some(main) = app.views.main_mut()
                 && let Some(row) = main.row_for_commit_id(&oid)
             {
                 main.set_cursor(row, visible_height);
                 return Flow::Continue;
             }
             // Fallback: zero-allocation nibble prefix match on commit ID in MainView
-            if let Some(ref mut main) = app.views.main_view
+            if let Some(main) = app.views.main_mut()
                 && let Some(row) = main.find_row_by_hex_prefix(&target)
             {
                 main.set_cursor(row, visible_height);
                 return Flow::Continue;
             }
-            app.status_message = Some(format!("Cannot resolve revision: '{target}'"));
+            app.ui.status_message = Some(format!("Cannot resolve revision: '{target}'"));
             Flow::Continue
         }
 
         ParsedCommand::Grep(pattern) => {
-            let work_dir = app.engine.as_ref().map(tigrs_git::GitEngine::work_dir);
-            match run_git_grep(&pattern, work_dir) {
+            let work_dir = app.engine.as_ref().map(|e| e.work_dir().to_path_buf());
+            if app.tasks.grep_task.has_sender() {
+                if let (req_id, token, Some(worker_tx)) = app.tasks.grep_task.begin_request() {
+                    let clean_pat = tigrs_core::strip_control_chars(&pattern).into_owned();
+                    app.ui.status_message = Some(format!("Searching for '{clean_pat}'..."));
+                    let pat = pattern;
+                    tigrs_core::global_compute_pool().spawn(move || {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        let res = run_git_grep(&pat, work_dir.as_deref());
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        let _ = tigrs_core::send_or_yield(
+                            &worker_tx,
+                            crate::app::GrepWorkerResponse {
+                                pattern: pat,
+                                request_id: req_id,
+                                result: res,
+                            },
+                            &token,
+                        );
+                    });
+                }
+                return Flow::Continue;
+            }
+
+            match run_git_grep(&pattern, work_dir.as_deref()) {
                 Ok(matches) => {
                     let count = matches.len();
                     let gv = crate::view::GrepView::new(pattern.clone(), matches);
-                    app.views.grep_view = Some(gv);
-                    app.push_view(ViewKind::Grep);
-                    app.status_message =
+                    app.views.open_grep(gv);
+                    app.invalidate_screen();
+                    app.ui.status_message =
                         Some(format!("Found {count} grep matches for '{pattern}'"));
                 }
                 Err(err) => {
-                    app.status_message = Some(format!("Grep failed: {err}"));
+                    app.ui.status_message = Some(format!("Grep failed: {err}"));
                 }
             }
             Flow::Continue
@@ -91,16 +117,16 @@ pub fn execute_parsed_command(
         }
 
         ParsedCommand::Set { variable, value } => {
-            match app.options.set_by_name(&variable, &value) {
+            match app.config.options.set_by_name(&variable, &value) {
                 Ok((msg, effect)) => {
                     app.sync_read_only_state();
                     app.sync_history_size();
                     app.invalidate_screen();
-                    app.status_message = Some(msg);
+                    app.ui.status_message = Some(msg);
                     app.apply_option_effect(effect);
                 }
                 Err(err) => {
-                    app.status_message = Some(err);
+                    app.ui.status_message = Some(err);
                 }
             }
             Flow::Continue
@@ -127,7 +153,7 @@ pub fn execute_parsed_command(
         }
 
         ParsedCommand::Echo(msg) | ParsedCommand::Unknown(msg) => {
-            app.status_message = Some(msg);
+            app.ui.status_message = Some(msg);
             Flow::Continue
         }
     }
@@ -170,7 +196,7 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
     }
 
     if let Err(err) = tigrs_core::verify_shell_safety(command_line) {
-        app.status_message = Some(format!("Invalid command: {err}"));
+        app.ui.status_message = Some(format!("Invalid command: {err}"));
         return Flow::Continue;
     }
 
@@ -181,7 +207,7 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         if let Err(err) = harden_external_command(app, &mut child_cmd) {
-            app.status_message = Some(format!("Command blocked: {err}"));
+            app.ui.status_message = Some(format!("Command blocked: {err}"));
             return Flow::Continue;
         }
         match child_cmd.spawn() {
@@ -189,17 +215,17 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                app.status_message = Some("Command started in background".to_string());
+                app.ui.status_message = Some("Command started in background".to_string());
             }
             Err(err) => {
-                app.status_message = Some(format!("Failed to start command: {err}"));
+                app.ui.status_message = Some(format!("Failed to start command: {err}"));
             }
         }
     } else if cmd.flags.contains(RunFlags::ECHO) {
         let mut child_cmd = build_shell_command(command_line);
         child_cmd.stdin(std::process::Stdio::null());
         if let Err(err) = harden_external_command(app, &mut child_cmd) {
-            app.status_message = Some(format!("Command blocked: {err}"));
+            app.ui.status_message = Some(format!("Command blocked: {err}"));
             return Flow::Continue;
         }
         let output = child_cmd.output();
@@ -208,24 +234,24 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     let msg = stdout.lines().next().unwrap_or("Done");
-                    app.status_message = Some(tigrs_core::strip_control_chars(msg).into_owned());
+                    app.ui.status_message = Some(tigrs_core::strip_control_chars(msg).into_owned());
                 } else {
                     let err = String::from_utf8_lossy(&out.stderr);
                     let msg = err.lines().next().unwrap_or("Command failed");
-                    app.status_message = Some(tigrs_core::strip_control_chars(msg).into_owned());
+                    app.ui.status_message = Some(tigrs_core::strip_control_chars(msg).into_owned());
                 }
             }
             Err(e) => {
-                app.status_message = Some(format!("Failed to execute command: {e}"));
+                app.ui.status_message = Some(format!("Failed to execute command: {e}"));
             }
         }
     } else {
         // Foreground execution requiring TTY handover; defer RunFlags::EXIT until
         // after `process_ui_event` runs the handover command.
-        app.pending_handover = Some((command_line.to_string(), cmd.clone()));
+        app.ui.pending_handover = Some((command_line.to_string(), cmd.clone()));
     }
 
-    if cmd.flags.contains(RunFlags::EXIT) && app.pending_handover.is_none() {
+    if cmd.flags.contains(RunFlags::EXIT) && app.ui.pending_handover.is_none() {
         Flow::Quit
     } else {
         Flow::Continue
@@ -255,8 +281,11 @@ pub fn execute_search(
         return;
     }
 
-    let pattern = SearchPattern::new(trimmed, search_case_sensitive(app.options.ignore_case));
-    app.active_search = Some(ActiveSearch {
+    let pattern = SearchPattern::new(
+        trimmed,
+        search_case_sensitive(app.config.options.ignore_case),
+    );
+    app.ui.active_search = Some(ActiveSearch {
         pattern: pattern.clone(),
         direction,
     });
@@ -274,7 +303,7 @@ pub fn execute_search_with_pattern(
     visible_height: usize,
 ) {
     let (_search_source, search_cancel) = tigrs_core::cancel::CancellationToken::new();
-    let wrap_search = app.options.wrap_search;
+    let wrap_search = app.config.options.wrap_search;
     let result = if let Some(kind) = app.active_view() {
         let search_res = if let Some(view) = app.view_ref(kind) {
             let total = view.line_count().min(MAX_SEARCH_SCAN_ITEMS);
@@ -303,18 +332,18 @@ pub fn execute_search_with_pattern(
 
     match result {
         SearchResult::Found { wrapped: true, .. } => {
-            app.status_message = Some(if direction.is_forward() {
+            app.ui.status_message = Some(if direction.is_forward() {
                 "Search wrapped to top".to_string()
             } else {
                 "Search wrapped to bottom".to_string()
             });
         }
         SearchResult::Found { wrapped: false, .. } => {
-            app.status_message = None;
+            app.ui.status_message = None;
         }
         SearchResult::NotFound => {
             let clean_pat = tigrs_core::strip_control_chars(pattern.raw());
-            app.status_message = Some(if wrap_search {
+            app.ui.status_message = Some(if wrap_search {
                 format!("Pattern not found: '{clean_pat}'")
             } else if direction.is_forward() {
                 format!("Search hit BOTTOM without match for '{clean_pat}'")
@@ -323,7 +352,7 @@ pub fn execute_search_with_pattern(
             });
         }
         SearchResult::Cancelled => {
-            app.status_message = Some("Search cancelled".to_string());
+            app.ui.status_message = Some("Search cancelled".to_string());
         }
     }
 
@@ -345,7 +374,7 @@ pub(crate) fn handle_interactive_macro_submit(
 
     if answers.len() < labels.len() {
         let next_label = tigrs_core::strip_control_chars(&labels[answers.len()]);
-        app.prompt = Some(PromptState::new(PromptKind::InteractiveMacro {
+        app.modal = Some(ModalState::prompt(PromptKind::InteractiveMacro {
             label: if next_label.is_empty() {
                 ": ".to_string()
             } else if next_label.ends_with(':') {
@@ -370,18 +399,18 @@ pub(crate) fn handle_interactive_macro_submit(
                 };
                 let cmd = run_cmd.unwrap_or(&default_cmd);
                 if cmd.flags.contains(RunFlags::CONFIRM) {
-                    app.prompt = Some(PromptState::new(PromptKind::Confirm {
-                        message: format!("Run: {safe_expanded}? [y/N]"),
-                        expanded_command: expanded,
-                        run_command: Arc::new(cmd.clone()),
-                    }));
+                    app.modal = Some(ModalState::confirm(
+                        format!("Run: {safe_expanded}? [y/N]"),
+                        expanded,
+                        Arc::new(cmd.clone()),
+                    ));
                     Flow::Continue
                 } else {
                     execute_run_command(app, &expanded, cmd)
                 }
             }
             Err(e) => {
-                app.status_message =
+                app.ui.status_message =
                     Some(tigrs_core::strip_control_chars(&e.to_string()).into_owned());
                 Flow::Continue
             }
@@ -396,7 +425,8 @@ mod tests {
     #[test]
     fn test_execute_parsed_command_core_variants() {
         let mut app = AppState::default();
-        app.views.view_stack.push(ViewKind::Main);
+        app.views
+            .set_main(crate::view::MainView::new("main".to_string()));
 
         // Empty command continues cleanly
         assert_eq!(
@@ -413,7 +443,7 @@ mod tests {
             ),
             Flow::Continue
         );
-        assert_eq!(app.status_message.as_deref(), Some("Hello Linux SQE"));
+        assert_eq!(app.ui.status_message.as_deref(), Some("Hello Linux SQE"));
 
         // Goto unknown revision sets error message
         assert_eq!(
@@ -421,20 +451,21 @@ mod tests {
             Flow::Continue
         );
         assert!(
-            app.status_message
+            app.ui
+                .status_message
                 .as_deref()
                 .unwrap()
                 .contains("Cannot resolve revision")
         );
 
         // Toggle option via ParsedCommand::parse
-        let orig_ln = app.options.line_number;
+        let orig_ln = app.config.options.line_number;
         execute_parsed_command(&mut app, ParsedCommand::parse("toggle line-number"), 20);
-        assert_eq!(app.options.line_number, !orig_ln);
+        assert_eq!(app.config.options.line_number, !orig_ln);
 
         // Set option via ParsedCommand::parse
         execute_parsed_command(&mut app, ParsedCommand::parse("set tab-size = 4"), 20);
-        assert_eq!(app.options.tab_size, 4);
+        assert_eq!(app.config.options.tab_size, 4);
 
         // Quit command returns Flow::Quit
         assert_eq!(

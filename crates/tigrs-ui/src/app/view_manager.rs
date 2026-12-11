@@ -2,30 +2,19 @@
 // Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
 //! View navigation stack, split-window pairing, and polymorphic `View` lookup (`ViewManager`).
+//!
+//! All view slots and stack metadata are private so every mutation enforces the
+//! core invariants by construction:
+//! - Every [`ViewKind`] present in [`ViewManager::stack`] corresponds to a live view instance.
+//! - [`ViewManager::stack`] contains no duplicates and its top entry is [`ViewManager::active_view`].
+//! - `split_base` and `maximized` are reconciled automatically whenever views are pushed,
+//!   hidden, popped, or cleared.
 
 use super::layout::ViewKind;
 use crate::view::{
     BlameView, BlobView, DiffView, GrepView, HelpView, LogView, MainView, PagerView, ReflogView,
     RefsView, StashView, StatusView, TreeView, View,
 };
-
-pub(crate) const STACKABLE_VIEWS: [ViewKind; 6] = [
-    ViewKind::Status,
-    ViewKind::Tree,
-    ViewKind::Blob,
-    ViewKind::Blame,
-    ViewKind::Diff,
-    ViewKind::Log,
-];
-
-pub(crate) const FALLBACK_VIEWS: [ViewKind; 6] = [
-    ViewKind::Help,
-    ViewKind::Refs,
-    ViewKind::Stash,
-    ViewKind::Grep,
-    ViewKind::Reflog,
-    ViewKind::Pager,
-];
 
 /// Unsizes a concrete view reference to `&dyn View`.
 #[inline]
@@ -42,41 +31,136 @@ fn as_view_mut<V: View>(view: &mut V) -> &mut dyn View {
 /// Owned manager for all 13 canonical views, view navigation stack, and split-window layout flags.
 #[derive(Default)]
 pub struct ViewManager {
-    /// Commit graph and revision history (`main`) view instance.
-    pub main_view: Option<MainView>,
-    /// Commit and working-tree patch (`diff`) view instance.
-    pub diff_view: Option<DiffView>,
-    /// Working-tree file staging (`status`) view instance.
-    pub status_view: Option<StatusView>,
-    /// Repository directory browser (`tree`) view instance.
-    pub tree_view: Option<TreeView>,
-    /// File content viewer (`blob`) view instance.
-    pub blob_view: Option<BlobView>,
-    /// Line authorship annotation (`blame`) view instance.
-    pub blame_view: Option<BlameView>,
-    /// Keybinding and command reference (`help`) view instance.
-    pub help_view: Option<HelpView>,
-    /// Branches, tags, and stashes (`refs`) view instance.
-    pub refs_view: Option<RefsView>,
-    /// Git stash stack (`stash`) view instance.
-    pub stash_view: Option<StashView>,
-    /// Repository regex search (`grep`) view instance.
-    pub grep_view: Option<GrepView>,
-    /// Reference transaction history (`reflog`) view instance.
-    pub reflog_view: Option<ReflogView>,
-    /// Detailed commit log with diffstats (`log`) view instance.
-    pub log_view: Option<LogView>,
-    /// Raw stdin / command output (`pager`) view instance.
-    pub pager_view: Option<PagerView>,
-    /// Ordered navigation stack of open views (top is focused).
-    pub view_stack: Vec<ViewKind>,
-    /// Primary pane view anchored when a secondary split pane is open.
-    pub split_base: Option<ViewKind>,
-    /// Whether the active pane is temporarily maximized (`O`) over a split layout.
-    pub maximized: bool,
+    main_view: Option<MainView>,
+    diff_view: Option<DiffView>,
+    status_view: Option<StatusView>,
+    tree_view: Option<TreeView>,
+    blob_view: Option<BlobView>,
+    blame_view: Option<BlameView>,
+    help_view: Option<HelpView>,
+    refs_view: Option<RefsView>,
+    stash_view: Option<StashView>,
+    grep_view: Option<GrepView>,
+    reflog_view: Option<ReflogView>,
+    log_view: Option<LogView>,
+    pager_view: Option<PagerView>,
+    view_stack: Vec<ViewKind>,
+    split_base: Option<ViewKind>,
+    maximized: bool,
+}
+
+macro_rules! view_slot_accessors {
+    ($(
+        $(#[$doc:meta])*
+        $get:ident, $get_mut:ident, $set:ident, $open:ident => $field:ident : $ty:ty, $kind:expr
+    );* $(;)?) => {
+        $(
+            /// Returns an immutable reference to this view slot, if instantiated.
+            #[inline]
+            #[must_use]
+            pub fn $get(&self) -> Option<&$ty> {
+                self.$field.as_ref()
+            }
+
+            /// Returns a mutable reference to this view slot, if instantiated.
+            #[inline]
+            #[must_use]
+            pub fn $get_mut(&mut self) -> Option<&mut $ty> {
+                self.$field.as_mut()
+            }
+
+            /// Installs or replaces this view slot.
+            ///
+            /// If the view is already present on the navigation stack its stack order
+            /// is preserved; otherwise it is pushed onto the stack to maintain the
+            /// stack invariant.
+            pub fn $set(&mut self, view: $ty) {
+                self.$field = Some(view);
+                if !self.view_stack.contains(&$kind) {
+                    self.push_view($kind);
+                }
+            }
+
+            /// Installs or replaces this view slot and focuses it at the top of the stack.
+            pub fn $open(&mut self, view: $ty) {
+                self.$field = Some(view);
+                self.push_view($kind);
+            }
+        )*
+    };
 }
 
 impl ViewManager {
+    view_slot_accessors! {
+        main, main_mut, set_main, open_main => main_view: MainView, ViewKind::Main;
+        diff, diff_mut, set_diff, open_diff => diff_view: DiffView, ViewKind::Diff;
+        status, status_mut, set_status, open_status => status_view: StatusView, ViewKind::Status;
+        tree, tree_mut, set_tree, open_tree => tree_view: TreeView, ViewKind::Tree;
+        blob, blob_mut, set_blob, open_blob => blob_view: BlobView, ViewKind::Blob;
+        blame, blame_mut, set_blame, open_blame => blame_view: BlameView, ViewKind::Blame;
+        help, help_mut, set_help, open_help => help_view: HelpView, ViewKind::Help;
+        refs, refs_mut, set_refs, open_refs => refs_view: RefsView, ViewKind::Refs;
+        stash, stash_mut, set_stash, open_stash => stash_view: StashView, ViewKind::Stash;
+        grep, grep_mut, set_grep, open_grep => grep_view: GrepView, ViewKind::Grep;
+        reflog, reflog_mut, set_reflog, open_reflog => reflog_view: ReflogView, ViewKind::Reflog;
+        log, log_mut, set_log, open_log => log_view: LogView, ViewKind::Log;
+        pager, pager_mut, set_pager, open_pager => pager_view: PagerView, ViewKind::Pager;
+    }
+
+    /// Returns the ordered navigation stack of live views (top is focused).
+    #[inline]
+    #[must_use]
+    pub fn stack(&self) -> &[ViewKind] {
+        &self.view_stack
+    }
+
+    /// Returns the number of views currently on the navigation stack.
+    #[inline]
+    #[must_use]
+    pub fn stack_len(&self) -> usize {
+        self.view_stack.len()
+    }
+
+    /// Returns `true` if `kind` is currently present on the navigation stack.
+    #[inline]
+    #[must_use]
+    pub fn stack_contains(&self, kind: ViewKind) -> bool {
+        self.view_stack.contains(&kind)
+    }
+
+    /// Returns the primary view anchored for split-window layouts, if any.
+    #[inline]
+    #[must_use]
+    pub const fn split_base(&self) -> Option<ViewKind> {
+        self.split_base
+    }
+
+    /// Returns `true` when the active pane is temporarily maximized over a split layout.
+    #[inline]
+    #[must_use]
+    pub const fn is_maximized(&self) -> bool {
+        self.maximized
+    }
+
+    /// Sets whether the active view is maximized over a split layout.
+    ///
+    /// Maximization is automatically cleared whenever fewer than two views are on the stack.
+    pub fn set_maximized(&mut self, maximized: bool) {
+        self.maximized = maximized && self.view_stack.len() >= 2;
+    }
+
+    /// Toggles maximized mode when at least two views are on the stack, returning
+    /// `Some(new_state)` or `None` if no split layout is available.
+    pub fn toggle_maximized(&mut self) -> Option<bool> {
+        if self.view_stack.len() >= 2 {
+            self.maximized = !self.maximized;
+            Some(self.maximized)
+        } else {
+            self.maximized = false;
+            None
+        }
+    }
+
     /// Returns whether the view of `kind` is currently instantiated.
     #[must_use]
     pub fn has_view(&self, kind: ViewKind) -> bool {
@@ -123,7 +207,8 @@ impl ViewManager {
         }
     }
 
-    /// Clears the active view instance of `kind`.
+    /// Clears the active view instance of `kind`, removes it from the stack, and
+    /// reconciles split/maximized invariants.
     pub fn clear_view(&mut self, kind: ViewKind) {
         match kind {
             ViewKind::Main => self.main_view = None,
@@ -140,29 +225,33 @@ impl ViewManager {
             ViewKind::Log => self.log_view = None,
             ViewKind::Pager => self.pager_view = None,
         }
+        self.view_stack.retain(|&v| v != kind);
+        self.reconcile_split_state();
+    }
+
+    /// Removes `kind` from the active navigation stack while keeping its cached view
+    /// slot intact (used by `ViewPager` to hide and later re-open piped output).
+    pub fn hide_view(&mut self, kind: ViewKind) {
+        if self.view_stack.len() > 1 {
+            self.view_stack.retain(|&v| v != kind);
+            self.reconcile_split_state();
+        }
     }
 
     /// Returns the currently active view at the top of the stack.
+    #[inline]
     #[must_use]
     pub fn active_view(&self) -> Option<ViewKind> {
-        self.view_stack
-            .iter()
-            .rev()
-            .copied()
-            .find(|&kind| self.has_view(kind))
-            .or_else(|| ViewKind::ALL.into_iter().find(|&kind| self.has_view(kind)))
+        self.view_stack.last().copied()
     }
 
     /// Returns the *parent* of the active view: the view it was opened from.
     #[must_use]
     pub fn parent_view(&self) -> Option<ViewKind> {
-        let active = self.active_view()?;
-        let active_pos = self.view_stack.iter().rposition(|&kind| kind == active)?;
-        self.view_stack[..active_pos]
-            .iter()
-            .rev()
-            .copied()
-            .find(|&kind| kind != active && self.has_view(kind))
+        if self.view_stack.len() < 2 {
+            return None;
+        }
+        Some(self.view_stack[self.view_stack.len() - 2])
     }
 
     /// Returns the (primary, secondary) views for dual split-window display, if split view is possible.
@@ -192,35 +281,13 @@ impl ViewManager {
         Some((primary, secondary))
     }
 
-    /// Ensures the view stack accurately reflects any directly initialized views.
-    pub fn ensure_view_stack(&mut self) {
-        let mut present = [false; 13];
-        for kind in ViewKind::ALL {
-            present[kind as usize] = self.has_view(kind);
-        }
-        self.view_stack.retain(|&kind| present[kind as usize]);
-
-        if self.has_view(ViewKind::Main) && !self.view_stack.contains(&ViewKind::Main) {
-            self.view_stack.insert(0, ViewKind::Main);
-        }
-        for kind in STACKABLE_VIEWS {
-            if self.has_view(kind) && !self.view_stack.contains(&kind) {
-                self.view_stack.push(kind);
-            }
-        }
-        if self.view_stack.is_empty() {
-            for kind in FALLBACK_VIEWS {
-                if self.has_view(kind) {
-                    self.view_stack.push(kind);
-                    break;
-                }
-            }
-        }
-    }
-
-    /// Pushes a view kind onto the stack.
+    /// Pushes an instantiated `kind` to the top of the navigation stack.
+    ///
+    /// No-ops if `kind` is not currently instantiated, preserving the stack invariant.
     pub fn push_view(&mut self, kind: ViewKind) {
-        self.ensure_view_stack();
+        if !self.has_view(kind) {
+            return;
+        }
         if matches!(kind, ViewKind::Diff | ViewKind::Pager | ViewKind::Blob)
             && let Some(current) = self
                 .view_stack
@@ -240,13 +307,50 @@ impl ViewManager {
         self.view_stack.push(kind);
     }
 
-    /// Pops the active view from the stack and clears its field.
-    pub fn pop_active_view(&mut self) -> Option<ViewKind> {
-        self.ensure_view_stack();
-        let popped = self.view_stack.pop();
-        if let Some(p) = popped {
-            self.clear_view(p);
+    /// Replaces the navigation stack with `[kind]` (if instantiated) and resets split state.
+    pub fn focus_only(&mut self, kind: ViewKind) {
+        if !self.has_view(kind) {
+            return;
         }
+        self.view_stack.clear();
+        self.view_stack.push(kind);
+        self.split_base = None;
+        self.maximized = false;
+    }
+
+    /// Pops the active view from the stack, clears its slot, and reconciles split state.
+    pub fn pop_active_view(&mut self) -> Option<ViewKind> {
+        let popped = self.view_stack.pop()?;
+        self.clear_view(popped);
+        Some(popped)
+    }
+
+    /// Cycles active pane focus across the visible split panes or rotates the view stack.
+    ///
+    /// Returns `true` if focus changed.
+    pub fn cycle_next(&mut self) -> bool {
+        if !self.maximized
+            && let Some((primary, secondary)) = self.split_views()
+        {
+            let next = if self.active_view() == Some(primary) {
+                secondary
+            } else {
+                primary
+            };
+            self.view_stack.retain(|&v| v != next);
+            self.view_stack.push(next);
+            return true;
+        }
+        if self.view_stack.len() > 1 {
+            let first = self.view_stack.remove(0);
+            self.view_stack.push(first);
+            return true;
+        }
+        false
+    }
+
+    /// Reconciles `split_base` and `maximized` after stack removals or slot clears.
+    fn reconcile_split_state(&mut self) {
         if self.view_stack.len() < 2 || self.split_views().is_none() {
             self.split_base = None;
         }
@@ -257,7 +361,6 @@ impl ViewManager {
         if self.view_stack.len() < 2 || !has_split_secondary {
             self.maximized = false;
         }
-        popped
     }
 }
 
@@ -270,25 +373,48 @@ mod tests {
     #[test]
     fn test_view_stack_push_pop_parent_and_split_base_invariants() {
         let mut app = AppState::default();
-        app.views.main_view = Some(MainView::new("main".to_string()));
-        app.push_view(ViewKind::Main);
+        app.views.set_main(MainView::new("main".to_string()));
         assert_eq!(app.active_view(), Some(ViewKind::Main));
         assert_eq!(app.parent_view(), None);
 
-        // Pushing Pager (or Diff) over Main records Main as split_base and resolves Main as parent_view
-        app.views.pager_view = Some(PagerView::new("Pager".to_string(), Vec::new()));
-        app.push_view(ViewKind::Pager);
+        // Opening Pager (or Diff) over Main records Main as split_base and resolves Main as parent_view
+        app.views
+            .open_pager(PagerView::new("Pager".to_string(), Vec::new()));
         assert_eq!(app.active_view(), Some(ViewKind::Pager));
         assert_eq!(app.parent_view(), Some(ViewKind::Main));
-        assert_eq!(app.views.split_base, Some(ViewKind::Main));
+        assert_eq!(app.views.split_base(), Some(ViewKind::Main));
 
         // Re-pushing an existing view deduplicates it and moves it to the top of the stack
         app.push_view(ViewKind::Main);
-        assert_eq!(app.views.view_stack, vec![ViewKind::Pager, ViewKind::Main]);
+        assert_eq!(app.views.stack(), &[ViewKind::Pager, ViewKind::Main]);
 
         // Popping active view restores previous view and clears split_base when < 2 views remain
         assert_eq!(app.pop_active_view(), Some(ViewKind::Main));
         assert_eq!(app.active_view(), Some(ViewKind::Pager));
-        assert_eq!(app.views.split_base, None);
+        assert_eq!(app.views.split_base(), None);
+        assert!(!app.views.is_maximized());
+    }
+
+    #[test]
+    fn test_view_manager_enforces_invariants_without_ensure_view_stack() {
+        let mut vm = ViewManager::default();
+        // Pushing an uninstantiated view is a safe no-op
+        vm.push_view(ViewKind::Diff);
+        assert!(vm.stack().is_empty());
+        assert_eq!(vm.active_view(), None);
+
+        // Installing a view immediately populates the stack
+        vm.set_main(MainView::new("main".to_string()));
+        assert_eq!(vm.stack(), &[ViewKind::Main]);
+
+        // Clearing a view removes it from the stack and resets split/maximized flags
+        vm.open_pager(PagerView::new("Pager".to_string(), Vec::new()));
+        vm.set_maximized(true);
+        assert!(vm.is_maximized());
+        vm.clear_view(ViewKind::Pager);
+        assert_eq!(vm.stack(), &[ViewKind::Main]);
+        assert!(!vm.is_maximized());
+        assert_eq!(vm.split_base(), None);
+        assert!(!vm.has_view(ViewKind::Pager));
     }
 }

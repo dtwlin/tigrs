@@ -6,16 +6,16 @@
 use crate::app::{AppState, Flow};
 use crate::keymap::Action;
 use crate::options::MenuAction;
-use crate::prompt::PromptState;
+use crate::prompt::ModalState;
 
 /// Handles option toggles and settings menu actions.
 /// Returns `Some(Flow)` if `action` was recognized as an options action, or `None` otherwise.
 pub fn handle_options_action(app: &mut AppState, action: &Action) -> Option<Flow> {
     match action {
         Action::Options => {
-            app.prompt = Some(PromptState::new_option_menu_for_view_with_config(
+            app.modal = Some(ModalState::option_menu_for_view_with_config(
                 app.active_view(),
-                app.config_file_path.clone(),
+                app.config.config_file_path.clone(),
             ));
             Some(Flow::Continue)
         }

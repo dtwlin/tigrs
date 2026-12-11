@@ -14,7 +14,7 @@ use std::sync::Arc;
 use tigrs_core::history::HistoryManager;
 use unicode_width::UnicodeWidthStr;
 
-/// The category of prompt currently active.
+/// The category of text-entry prompt currently active.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptKind {
     /// Command line prompt (`:`).
@@ -34,17 +34,432 @@ pub enum PromptKind {
         /// `RunCommand` descriptor if triggered by keybinding.
         run_command: Option<Arc<RunCommand>>,
     },
-    /// Confirmation prompt (e.g. `"Run: git reset --hard? [y/N]"`).
-    Confirm {
-        /// Prompt question.
-        message: String,
-        /// Command to execute if confirmed.
-        expanded_command: String,
-        /// `RunCommand` descriptor.
-        run_command: Arc<RunCommand>,
-    },
-    /// Interactive option toggle menu (`o`).
+}
+
+/// Yes/No confirmation modal prompt (e.g. `"Run: git reset --hard? [y/N]"`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmState {
+    /// Prompt question displayed in the bottom status bar.
+    pub message: String,
+    /// Expanded command string to execute if confirmed.
+    pub expanded_command: String,
+    /// `RunCommand` descriptor controlling execution flags.
+    pub run_command: Arc<RunCommand>,
+}
+
+impl ConfirmState {
+    /// Creates a new confirmation modal state.
+    #[must_use]
+    pub fn new(message: String, expanded_command: String, run_command: Arc<RunCommand>) -> Self {
+        Self {
+            message,
+            expanded_command,
+            run_command,
+        }
+    }
+
+    /// Processes a keyboard event in confirmation mode (only plain `y`/`Y`/`n`/`N`/`Enter`/`Esc`/`Ctrl-C`).
+    #[must_use]
+    pub fn handle_key(&self, key: &KeyEvent) -> PromptResult {
+        let no_ctrl_alt = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        match key.code {
+            KeyCode::Char('y' | 'Y') if no_ctrl_alt => PromptResult::Confirm(true),
+            KeyCode::Char('n' | 'N') if no_ctrl_alt => PromptResult::Confirm(false),
+            KeyCode::Enter | KeyCode::Esc => PromptResult::Confirm(false),
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                PromptResult::Confirm(false)
+            }
+            _ => PromptResult::None,
+        }
+    }
+
+    /// Formats the confirmation prompt line padded/truncated to `width` display columns.
+    #[must_use]
+    pub fn render_line(&self, width: usize) -> (String, usize) {
+        let clean = tigrs_core::ansi::strip_control_chars(&self.message);
+        let msg_w = UnicodeWidthStr::width(clean.as_ref());
+        if width <= msg_w {
+            return (
+                tigrs_core::ansi::truncate_display_width(clean.as_ref(), width).to_string(),
+                0,
+            );
+        }
+        let mut line = clean.into_owned();
+        line.push_str(&" ".repeat(width - msg_w));
+        (line, msg_w.min(width.saturating_sub(1)))
+    }
+}
+
+/// Top-level modal UI overlay intercepting keyboard input above all views.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ModalState {
+    /// Single-line text-entry prompt (`:`, `/`, `?`, `%(prompt)`).
+    Prompt(PromptState),
+    /// Interactive Options & Configuration drawer (`o`).
     OptionMenu(crate::options::OptionMenuState),
+    /// Yes/No confirmation bar (`?` flag on user commands).
+    Confirm(ConfirmState),
+}
+
+impl ModalState {
+    /// Creates a new empty text-entry prompt modal.
+    #[must_use]
+    pub fn prompt(kind: PromptKind) -> Self {
+        Self::Prompt(PromptState::new(kind))
+    }
+
+    /// Creates a text-entry prompt modal pre-populated with `initial` text.
+    #[must_use]
+    pub fn prompt_with_initial_text(kind: PromptKind, initial: &str) -> Self {
+        Self::Prompt(PromptState::with_initial_text(kind, initial))
+    }
+
+    /// Creates an interactive option menu modal initialized on the `All` tab.
+    #[must_use]
+    pub fn option_menu() -> Self {
+        Self::OptionMenu(crate::options::OptionMenuState::new())
+    }
+
+    /// Creates a context-aware option menu modal pre-selected on the tab matching `view`.
+    #[must_use]
+    pub fn option_menu_for_view(view: Option<crate::app::layout::ViewKind>) -> Self {
+        Self::option_menu_for_view_with_config(view, None)
+    }
+
+    /// Creates a context-aware option menu modal pre-selected on the tab matching `view`
+    /// and pre-configured with `config_file_path` for Save-As (`P`).
+    #[must_use]
+    pub fn option_menu_for_view_with_config(
+        view: Option<crate::app::layout::ViewKind>,
+        config_file_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self::OptionMenu(crate::options::OptionMenuState::for_view_with_config(
+            view,
+            config_file_path,
+        ))
+    }
+
+    /// Creates a Yes/No confirmation modal.
+    #[must_use]
+    pub fn confirm(
+        message: String,
+        expanded_command: String,
+        run_command: Arc<RunCommand>,
+    ) -> Self {
+        Self::Confirm(ConfirmState::new(message, expanded_command, run_command))
+    }
+
+    /// Returns a reference to the inner [`PromptState`] when this modal is a text-entry prompt.
+    #[must_use]
+    pub fn as_prompt(&self) -> Option<&PromptState> {
+        match self {
+            Self::Prompt(p) => Some(p),
+            Self::OptionMenu(_) | Self::Confirm(_) => None,
+        }
+    }
+
+    /// Returns a mutable reference to the inner [`PromptState`] when this modal is a text-entry prompt.
+    #[must_use]
+    pub fn as_prompt_mut(&mut self) -> Option<&mut PromptState> {
+        match self {
+            Self::Prompt(p) => Some(p),
+            Self::OptionMenu(_) | Self::Confirm(_) => None,
+        }
+    }
+
+    /// Returns a reference to the inner [`OptionMenuState`](crate::options::OptionMenuState) when active.
+    #[must_use]
+    pub fn as_option_menu(&self) -> Option<&crate::options::OptionMenuState> {
+        match self {
+            Self::OptionMenu(m) => Some(m),
+            Self::Prompt(_) | Self::Confirm(_) => None,
+        }
+    }
+
+    /// Returns a mutable reference to the inner [`OptionMenuState`](crate::options::OptionMenuState) when active.
+    #[must_use]
+    pub fn as_option_menu_mut(&mut self) -> Option<&mut crate::options::OptionMenuState> {
+        match self {
+            Self::OptionMenu(m) => Some(m),
+            Self::Prompt(_) | Self::Confirm(_) => None,
+        }
+    }
+
+    /// Returns a reference to the inner [`ConfirmState`] when active.
+    #[must_use]
+    pub fn as_confirm(&self) -> Option<&ConfirmState> {
+        match self {
+            Self::Confirm(c) => Some(c),
+            Self::Prompt(_) | Self::OptionMenu(_) => None,
+        }
+    }
+
+    /// Processes an incoming keyboard event for the active modal variant.
+    pub fn handle_key(&mut self, key: &KeyEvent, history: &mut HistoryManager) -> PromptResult {
+        match self {
+            Self::Prompt(p) => p.handle_key(key, history),
+            Self::OptionMenu(menu) => handle_option_menu_key(menu, key),
+            Self::Confirm(confirm) => confirm.handle_key(key),
+        }
+    }
+
+    /// Formats a single-line representation `(text, cursor_x)` for compact bottom-bar rendering.
+    #[must_use]
+    pub fn render_line(&self, width: usize) -> (String, usize) {
+        match self {
+            Self::Prompt(p) => p.render_line(width),
+            Self::OptionMenu(menu) => {
+                let rendered = menu.render_line(width);
+                let len = UnicodeWidthStr::width(rendered.as_str());
+                (rendered, len.min(width.saturating_sub(1)))
+            }
+            Self::Confirm(confirm) => confirm.render_line(width),
+        }
+    }
+}
+
+/// Processes a keyboard event inside the interactive Options & Config Panel.
+fn handle_option_menu_key(
+    menu: &mut crate::options::OptionMenuState,
+    key: &KeyEvent,
+) -> PromptResult {
+    if let Some(ref mut path_buf) = menu.save_as_input {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            menu.save_as_input = None;
+            return PromptResult::None;
+        }
+        if key.code == KeyCode::Enter {
+            let trimmed = path_buf.trim().to_string();
+            menu.save_as_input = None;
+            return PromptResult::SaveConfig {
+                path: if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed)
+                },
+                minimal: menu.minimal_save,
+            };
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                path_buf.pop();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                path_buf.clear();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                path_buf.push(c);
+            }
+            _ => {}
+        }
+        return PromptResult::None;
+    }
+
+    if menu.filter_active {
+        if key.code == KeyCode::Esc
+            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            menu.filter_query.clear();
+            menu.filter_active = false;
+            menu.sync_selection_to_visible();
+            return PromptResult::None;
+        }
+        if key.code == KeyCode::Enter {
+            menu.filter_active = false;
+            return PromptResult::None;
+        }
+        if key.code == KeyCode::Up {
+            menu.filter_active = false;
+            menu.prev();
+            return PromptResult::None;
+        }
+        if key.code == KeyCode::Down {
+            menu.filter_active = false;
+            menu.next();
+            return PromptResult::None;
+        }
+        match key.code {
+            KeyCode::Backspace => {
+                if menu.filter_query.pop().is_none() {
+                    menu.filter_active = false;
+                }
+                menu.sync_selection_to_visible();
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                menu.filter_query.clear();
+                menu.sync_selection_to_visible();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && !c.is_control() =>
+            {
+                menu.filter_query.push(c);
+                menu.sync_selection_to_visible();
+            }
+            _ => {}
+        }
+        return PromptResult::None;
+    }
+
+    if key.code == KeyCode::Esc {
+        if !menu.filter_query.is_empty() {
+            menu.filter_query.clear();
+            menu.sync_selection_to_visible();
+            return PromptResult::None;
+        }
+        return PromptResult::Cancel;
+    }
+    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return PromptResult::Cancel;
+    }
+    if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        return PromptResult::SaveConfig {
+            path: None,
+            minimal: menu.minimal_save,
+        };
+    }
+    if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        menu.page_up(5);
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        menu.page_down(5);
+        return PromptResult::None;
+    }
+    if key
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        && matches!(key.code, KeyCode::Char(_))
+    {
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::Char('q') || key.code == KeyCode::Char('o') {
+        return PromptResult::Cancel;
+    }
+    if key.code == KeyCode::Enter || key.code == KeyCode::Right {
+        if menu.visible_indices().is_empty() {
+            return PromptResult::None;
+        }
+        return PromptResult::OptionChanged(menu.current_item().action);
+    }
+    if key.code == KeyCode::Left || key.code == KeyCode::Backspace {
+        if menu.visible_indices().is_empty() {
+            return PromptResult::None;
+        }
+        return PromptResult::OptionChanged(menu.current_prev_action());
+    }
+    if key.code == KeyCode::Up || key.code == KeyCode::Char('k') {
+        menu.prev();
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::Down || key.code == KeyCode::Char('j') {
+        menu.next();
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::Home {
+        menu.first();
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::End {
+        menu.last();
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::PageUp {
+        menu.page_up(5);
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::PageDown {
+        menu.page_down(5);
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::Tab {
+        menu.next_category_tab();
+        return PromptResult::None;
+    }
+    if key.code == KeyCode::BackTab {
+        menu.prev_category_tab();
+        return PromptResult::None;
+    }
+    if let KeyCode::Char(c) = key.code {
+        match c {
+            ' ' | 'l' | ']' => {
+                if menu.visible_indices().is_empty() {
+                    return PromptResult::None;
+                }
+                return PromptResult::OptionChanged(menu.current_item().action);
+            }
+            'h' | '[' => {
+                if menu.visible_indices().is_empty() {
+                    return PromptResult::None;
+                }
+                return PromptResult::OptionChanged(menu.current_prev_action());
+            }
+            'g' => {
+                menu.first();
+                return PromptResult::None;
+            }
+            'G' => {
+                menu.last();
+                return PromptResult::None;
+            }
+            '/' => {
+                menu.filter_active = true;
+                return PromptResult::None;
+            }
+            '1'..='5' => {
+                menu.set_category_tab(c as u8 - b'0');
+                return PromptResult::None;
+            }
+            'r' => {
+                if let Some(act) = menu.current_reset_action() {
+                    return PromptResult::OptionChanged(act);
+                }
+                return PromptResult::None;
+            }
+            'R' => {
+                return PromptResult::OptionChanged(MenuAction::ResetAll);
+            }
+            'M' => {
+                menu.minimal_save = !menu.minimal_save;
+                return PromptResult::None;
+            }
+            'p' => {
+                return PromptResult::SaveConfig {
+                    path: None,
+                    minimal: menu.minimal_save,
+                };
+            }
+            'P' => {
+                let initial = menu
+                    .config_file_path
+                    .clone()
+                    .or_else(tigrs_core::Config::default_config_path)
+                    .map_or_else(
+                        || "~/.config/tigrs/config.toml".to_string(),
+                        |p| p.display().to_string(),
+                    );
+                menu.save_as_input = Some(initial);
+                return PromptResult::None;
+            }
+            _ => {}
+        }
+        if let Some(idx) = crate::options::OptionMenuState::find_hotkey(c) {
+            menu.select_by_index(idx);
+            return PromptResult::OptionChanged(menu.current_item().action);
+        }
+    }
+    PromptResult::None
 }
 
 /// The result of processing a key event in prompt mode.
@@ -388,41 +803,6 @@ impl PromptState {
                     label.as_str()
                 }
             }
-            PromptKind::Confirm { message, .. } => message.as_str(),
-            PromptKind::OptionMenu(_) => "",
-        }
-    }
-
-    /// Creates an interactive option menu prompt initialized in the `All` view.
-    #[must_use]
-    pub fn new_option_menu() -> Self {
-        Self {
-            kind: PromptKind::OptionMenu(crate::options::OptionMenuState::new()),
-            buffer: String::new(),
-            cursor: 0,
-        }
-    }
-
-    /// Creates a context-aware interactive option menu prompt pre-selected on the category tab matching `view`.
-    #[must_use]
-    pub fn new_option_menu_for_view(view: Option<crate::app::layout::ViewKind>) -> Self {
-        Self::new_option_menu_for_view_with_config(view, None)
-    }
-
-    /// Creates a context-aware interactive option menu prompt pre-selected on the category tab matching `view`
-    /// and pre-configured with the active `config_file_path` for Save-As (`P`).
-    #[must_use]
-    pub fn new_option_menu_for_view_with_config(
-        view: Option<crate::app::layout::ViewKind>,
-        config_file_path: Option<std::path::PathBuf>,
-    ) -> Self {
-        Self {
-            kind: PromptKind::OptionMenu(crate::options::OptionMenuState::for_view_with_config(
-                view,
-                config_file_path,
-            )),
-            buffer: String::new(),
-            cursor: 0,
         }
     }
 
@@ -524,263 +904,6 @@ impl PromptState {
 
     /// Processes an incoming keyboard event, updating prompt state or returning a result.
     pub fn handle_key(&mut self, key: &KeyEvent, history: &mut HistoryManager) -> PromptResult {
-        // Handle option menu prompt separately
-        if let PromptKind::OptionMenu(ref mut menu) = self.kind {
-            if let Some(ref mut path_buf) = menu.save_as_input {
-                if key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL))
-                {
-                    menu.save_as_input = None;
-                    return PromptResult::None;
-                }
-                if key.code == KeyCode::Enter {
-                    let trimmed = path_buf.trim().to_string();
-                    menu.save_as_input = None;
-                    return PromptResult::SaveConfig {
-                        path: if trimmed.is_empty() {
-                            None
-                        } else {
-                            Some(trimmed)
-                        },
-                        minimal: menu.minimal_save,
-                    };
-                }
-                match key.code {
-                    KeyCode::Backspace => {
-                        path_buf.pop();
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        path_buf.clear();
-                    }
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                            && !c.is_control() =>
-                    {
-                        path_buf.push(c);
-                    }
-                    _ => {}
-                }
-                return PromptResult::None;
-            }
-
-            if menu.filter_active {
-                if key.code == KeyCode::Esc
-                    || (key.code == KeyCode::Char('c')
-                        && key.modifiers.contains(KeyModifiers::CONTROL))
-                {
-                    menu.filter_query.clear();
-                    menu.filter_active = false;
-                    menu.sync_selection_to_visible();
-                    return PromptResult::None;
-                }
-                if key.code == KeyCode::Enter {
-                    menu.filter_active = false;
-                    return PromptResult::None;
-                }
-                if key.code == KeyCode::Up {
-                    menu.filter_active = false;
-                    menu.prev();
-                    return PromptResult::None;
-                }
-                if key.code == KeyCode::Down {
-                    menu.filter_active = false;
-                    menu.next();
-                    return PromptResult::None;
-                }
-                match key.code {
-                    KeyCode::Backspace => {
-                        if menu.filter_query.pop().is_none() {
-                            menu.filter_active = false;
-                        }
-                        menu.sync_selection_to_visible();
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        menu.filter_query.clear();
-                        menu.sync_selection_to_visible();
-                    }
-                    KeyCode::Char(c)
-                        if !key
-                            .modifiers
-                            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                            && !c.is_control() =>
-                    {
-                        menu.filter_query.push(c);
-                        menu.sync_selection_to_visible();
-                    }
-                    _ => {}
-                }
-                return PromptResult::None;
-            }
-
-            if key.code == KeyCode::Esc {
-                if !menu.filter_query.is_empty() {
-                    menu.filter_query.clear();
-                    menu.sync_selection_to_visible();
-                    return PromptResult::None;
-                }
-                return PromptResult::Cancel;
-            }
-            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                return PromptResult::Cancel;
-            }
-            if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                return PromptResult::SaveConfig {
-                    path: None,
-                    minimal: menu.minimal_save,
-                };
-            }
-            if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                menu.page_up(5);
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                menu.page_down(5);
-                return PromptResult::None;
-            }
-            if key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                && matches!(key.code, KeyCode::Char(_))
-            {
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::Char('q') || key.code == KeyCode::Char('o') {
-                return PromptResult::Cancel;
-            }
-            if key.code == KeyCode::Enter || key.code == KeyCode::Right {
-                if menu.visible_indices().is_empty() {
-                    return PromptResult::None;
-                }
-                return PromptResult::OptionChanged(menu.current_item().action);
-            }
-            if key.code == KeyCode::Left || key.code == KeyCode::Backspace {
-                if menu.visible_indices().is_empty() {
-                    return PromptResult::None;
-                }
-                return PromptResult::OptionChanged(menu.current_prev_action());
-            }
-            if key.code == KeyCode::Up || key.code == KeyCode::Char('k') {
-                menu.prev();
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::Down || key.code == KeyCode::Char('j') {
-                menu.next();
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::Home {
-                menu.first();
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::End {
-                menu.last();
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::PageUp {
-                menu.page_up(5);
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::PageDown {
-                menu.page_down(5);
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::Tab {
-                menu.next_category_tab();
-                return PromptResult::None;
-            }
-            if key.code == KeyCode::BackTab {
-                menu.prev_category_tab();
-                return PromptResult::None;
-            }
-            if let KeyCode::Char(c) = key.code {
-                match c {
-                    ' ' | 'l' | ']' => {
-                        if menu.visible_indices().is_empty() {
-                            return PromptResult::None;
-                        }
-                        return PromptResult::OptionChanged(menu.current_item().action);
-                    }
-                    'h' | '[' => {
-                        if menu.visible_indices().is_empty() {
-                            return PromptResult::None;
-                        }
-                        return PromptResult::OptionChanged(menu.current_prev_action());
-                    }
-                    'g' => {
-                        menu.first();
-                        return PromptResult::None;
-                    }
-                    'G' => {
-                        menu.last();
-                        return PromptResult::None;
-                    }
-                    '/' => {
-                        menu.filter_active = true;
-                        return PromptResult::None;
-                    }
-                    '1'..='5' => {
-                        menu.set_category_tab(c as u8 - b'0');
-                        return PromptResult::None;
-                    }
-                    'r' => {
-                        if let Some(act) = menu.current_reset_action() {
-                            return PromptResult::OptionChanged(act);
-                        }
-                        return PromptResult::None;
-                    }
-                    'R' => {
-                        return PromptResult::OptionChanged(MenuAction::ResetAll);
-                    }
-                    'M' => {
-                        menu.minimal_save = !menu.minimal_save;
-                        return PromptResult::None;
-                    }
-                    'p' => {
-                        return PromptResult::SaveConfig {
-                            path: None,
-                            minimal: menu.minimal_save,
-                        };
-                    }
-                    'P' => {
-                        let initial = menu
-                            .config_file_path
-                            .clone()
-                            .or_else(tigrs_core::Config::default_config_path)
-                            .map_or_else(
-                                || "~/.config/tigrs/config.toml".to_string(),
-                                |p| p.display().to_string(),
-                            );
-                        menu.save_as_input = Some(initial);
-                        return PromptResult::None;
-                    }
-                    _ => {}
-                }
-                if let Some(idx) = crate::options::OptionMenuState::find_hotkey(c) {
-                    menu.select_by_index(idx);
-                    return PromptResult::OptionChanged(menu.current_item().action);
-                }
-            }
-            return PromptResult::None;
-        }
-
-        // Handle confirmation prompts separately: only Y/N/Enter/Esc (never Ctrl/Alt chords)
-        if matches!(self.kind, PromptKind::Confirm { .. }) {
-            let no_ctrl_alt = !key
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
-            return match key.code {
-                KeyCode::Char('y' | 'Y') if no_ctrl_alt => PromptResult::Confirm(true),
-                KeyCode::Char('n' | 'N') if no_ctrl_alt => PromptResult::Confirm(false),
-                KeyCode::Enter | KeyCode::Esc => PromptResult::Confirm(false),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    PromptResult::Confirm(false)
-                }
-                _ => PromptResult::None,
-            };
-        }
-
         // Cancel on Esc or Ctrl-C
         if key.code == KeyCode::Esc
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
@@ -874,12 +997,6 @@ impl PromptState {
     /// Returns a tuple `(rendered_text, screen_cursor_x)` where `screen_cursor_x`
     /// is the 0-based column index where the terminal cursor should be placed.
     pub fn render_line(&self, width: usize) -> (String, usize) {
-        if let PromptKind::OptionMenu(ref menu) = self.kind {
-            let rendered = menu.render_line(width);
-            let len = UnicodeWidthStr::width(rendered.as_str());
-            return (rendered, len.min(width.saturating_sub(1)));
-        }
-
         let prefix_cow = tigrs_core::ansi::strip_control_chars(self.prompt_prefix());
         let prefix = prefix_cow.as_ref();
         let prefix_width = UnicodeWidthStr::width(prefix);
@@ -1072,90 +1189,90 @@ mod tests {
 
     #[test]
     fn test_prompt_confirmation() {
-        let mut prompt = PromptState::new(PromptKind::Confirm {
-            message: "Reset? [y/N]".to_string(),
-            expanded_command: "git reset".to_string(),
-            run_command: Arc::new(RunCommand {
+        let mut modal = ModalState::confirm(
+            "Reset? [y/N]".to_string(),
+            "git reset".to_string(),
+            Arc::new(RunCommand {
                 flags: RunFlags::default(),
                 command: "git reset".to_string(),
             }),
-        });
+        );
         let mut hist = HistoryManager::new(10);
 
-        let res = prompt.handle_key(&key(KeyCode::Char('y')), &mut hist);
+        let res = modal.handle_key(&key(KeyCode::Char('y')), &mut hist);
         assert_eq!(res, PromptResult::Confirm(true));
 
-        let res = prompt.handle_key(&key(KeyCode::Char('n')), &mut hist);
+        let res = modal.handle_key(&key(KeyCode::Char('n')), &mut hist);
         assert_eq!(res, PromptResult::Confirm(false));
     }
 
     #[test]
     fn test_prompt_option_menu_interactions() {
-        let mut prompt = PromptState::new_option_menu();
+        let mut modal = ModalState::option_menu();
         let mut hist = HistoryManager::new(10);
 
         // Starts on item 0: UI color theme [t]
         assert!(
-            prompt
+            modal
                 .render_line(40)
                 .0
                 .contains("Toggle option UI color theme [t]")
         );
 
         // Press Down to move to syntax theme [H]
-        let res = prompt.handle_key(&key(KeyCode::Down), &mut hist);
+        let res = modal.handle_key(&key(KeyCode::Down), &mut hist);
         assert_eq!(res, PromptResult::None);
         assert!(
-            prompt
+            modal
                 .render_line(40)
                 .0
                 .contains("Toggle option syntax theme [H]")
         );
 
         // Press Enter to cycle/toggle in-place (menu stays open!)
-        let res = prompt.handle_key(&key(KeyCode::Enter), &mut hist);
+        let res = modal.handle_key(&key(KeyCode::Enter), &mut hist);
         assert_eq!(
             res,
             PromptResult::OptionChanged(MenuAction::Toggle(OptionId::SyntaxTheme))
         );
 
         // Test direct hotkey selection: press 'W' toggles ignore-space in-place
-        let mut prompt2 = PromptState::new_option_menu();
-        let res = prompt2.handle_key(&key(KeyCode::Char('W')), &mut hist);
+        let mut modal2 = ModalState::option_menu();
+        let res = modal2.handle_key(&key(KeyCode::Char('W')), &mut hist);
         assert_eq!(
             res,
             PromptResult::OptionChanged(MenuAction::Toggle(OptionId::IgnoreSpace))
         );
 
         // Test inline '/' search filter and Esc clearing filter before cancelling
-        let mut prompt3 = PromptState::new_option_menu();
+        let mut modal3 = ModalState::option_menu();
         assert_eq!(
-            prompt3.handle_key(&key(KeyCode::Char('/')), &mut hist),
+            modal3.handle_key(&key(KeyCode::Char('/')), &mut hist),
             PromptResult::None
         );
         for ch in "date".chars() {
             assert_eq!(
-                prompt3.handle_key(&key(KeyCode::Char(ch)), &mut hist),
+                modal3.handle_key(&key(KeyCode::Char(ch)), &mut hist),
                 PromptResult::None
             );
         }
         // Enter exits filter typing while keeping selection on Date
         assert_eq!(
-            prompt3.handle_key(&key(KeyCode::Enter), &mut hist),
+            modal3.handle_key(&key(KeyCode::Enter), &mut hist),
             PromptResult::None
         );
         // Pressing Enter again toggles Date in-place
         assert_eq!(
-            prompt3.handle_key(&key(KeyCode::Enter), &mut hist),
+            modal3.handle_key(&key(KeyCode::Enter), &mut hist),
             PromptResult::OptionChanged(MenuAction::Toggle(OptionId::Date))
         );
         // First Esc clears the filter query without closing the menu
         assert_eq!(
-            prompt3.handle_key(&key(KeyCode::Esc), &mut hist),
+            modal3.handle_key(&key(KeyCode::Esc), &mut hist),
             PromptResult::None
         );
         // Second Esc cancels and closes the menu
-        let res = prompt3.handle_key(&key(KeyCode::Esc), &mut hist);
+        let res = modal3.handle_key(&key(KeyCode::Esc), &mut hist);
         assert_eq!(res, PromptResult::Cancel);
     }
 
@@ -1253,8 +1370,6 @@ mod tests {
         assert_eq!(backward_prompt.prompt_prefix(), "?");
         let prompt_cmd = PromptState::new(PromptKind::Command);
         assert_eq!(prompt_cmd.prompt_prefix(), ":");
-        let prompt_opt = PromptState::new_option_menu();
-        assert_eq!(prompt_opt.prompt_prefix(), "");
 
         // 3. Narrow terminal rendering (width < prefix)
         let (narrow_rendered, narrow_col) = prompt_cmd.render_line(0);
@@ -1280,26 +1395,26 @@ mod tests {
         assert_eq!(prompt.cursor, 5);
 
         // 5. Option menu with Up arrow (menu.prev())
-        let mut opt_prompt = PromptState::new_option_menu();
-        let _ = opt_prompt.handle_key(&key(KeyCode::Down), &mut hist);
-        let _ = opt_prompt.handle_key(&key(KeyCode::Up), &mut hist);
+        let mut opt_modal = ModalState::option_menu();
+        let _ = opt_modal.handle_key(&key(KeyCode::Down), &mut hist);
+        let _ = opt_modal.handle_key(&key(KeyCode::Up), &mut hist);
         assert!(
-            opt_prompt
+            opt_modal
                 .render_line(40)
                 .0
                 .contains("Toggle option UI color theme [t]")
         );
 
         // 6. Confirmation with Ctrl-c
-        let mut confirm_prompt = PromptState::new(PromptKind::Confirm {
-            message: "Sure? [y/N]".to_string(),
-            expanded_command: "cmd".to_string(),
-            run_command: Arc::new(RunCommand {
+        let mut confirm_modal = ModalState::confirm(
+            "Sure? [y/N]".to_string(),
+            "cmd".to_string(),
+            Arc::new(RunCommand {
                 flags: RunFlags::default(),
                 command: "cmd".to_string(),
             }),
-        });
-        let res = confirm_prompt.handle_key(&ctrl_key('c'), &mut hist);
+        );
+        let res = confirm_modal.handle_key(&ctrl_key('c'), &mut hist);
         assert_eq!(res, PromptResult::Confirm(false));
     }
 
@@ -1338,17 +1453,16 @@ mod tests {
 
     #[test]
     fn test_option_menu_cross_tab_hotkey_switches_tab() {
-        let mut prompt =
-            PromptState::new_option_menu_for_view(Some(crate::app::layout::ViewKind::Diff));
+        let mut modal = ModalState::option_menu_for_view(Some(crate::app::layout::ViewKind::Diff));
         let mut hist = HistoryManager::new(10);
 
         // Start on Diff tab; press 'D' (Date, which lives on History tab).
-        let res = prompt.handle_key(&key(KeyCode::Char('D')), &mut hist);
+        let res = modal.handle_key(&key(KeyCode::Char('D')), &mut hist);
         assert_eq!(
             res,
             PromptResult::OptionChanged(MenuAction::Toggle(crate::options::OptionId::Date))
         );
-        if let PromptKind::OptionMenu(ref menu) = prompt.kind {
+        if let ModalState::OptionMenu(ref menu) = modal {
             assert_eq!(menu.category, Some(crate::options::OptionCategory::History));
             assert!(
                 menu.visible_indices().contains(&menu.selected),
@@ -1362,14 +1476,14 @@ mod tests {
     #[test]
     fn test_option_menu_save_as_uses_active_config_file_path() {
         let custom_path = std::path::PathBuf::from("/tmp/custom-tigrs-config.toml");
-        let mut prompt = PromptState::new_option_menu_for_view_with_config(
+        let mut modal = ModalState::option_menu_for_view_with_config(
             Some(crate::app::layout::ViewKind::Main),
             Some(custom_path),
         );
         let mut hist = HistoryManager::new(10);
 
-        let _ = prompt.handle_key(&key(KeyCode::Char('P')), &mut hist);
-        if let PromptKind::OptionMenu(ref menu) = prompt.kind {
+        let _ = modal.handle_key(&key(KeyCode::Char('P')), &mut hist);
+        if let ModalState::OptionMenu(ref menu) = modal {
             assert_eq!(
                 menu.save_as_input.as_deref(),
                 Some("/tmp/custom-tigrs-config.toml")
@@ -1385,23 +1499,23 @@ mod tests {
             flags: crate::keymap::RunFlags::CONFIRM,
             command: "echo hi".to_string(),
         };
-        let mut prompt = PromptState::new(PromptKind::Confirm {
-            message: "Run?".to_string(),
-            expanded_command: "echo hi".to_string(),
-            run_command: std::sync::Arc::new(cmd),
-        });
+        let mut modal = ModalState::confirm(
+            "Run?".to_string(),
+            "echo hi".to_string(),
+            std::sync::Arc::new(cmd),
+        );
         let mut hist = HistoryManager::new(10);
 
         let ctrl_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL);
         let alt_y = KeyEvent::new(KeyCode::Char('y'), KeyModifiers::ALT);
         let ctrl_n = KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL);
-        assert_eq!(prompt.handle_key(&ctrl_y, &mut hist), PromptResult::None);
-        assert_eq!(prompt.handle_key(&alt_y, &mut hist), PromptResult::None);
-        assert_eq!(prompt.handle_key(&ctrl_n, &mut hist), PromptResult::None);
+        assert_eq!(modal.handle_key(&ctrl_y, &mut hist), PromptResult::None);
+        assert_eq!(modal.handle_key(&alt_y, &mut hist), PromptResult::None);
+        assert_eq!(modal.handle_key(&ctrl_n, &mut hist), PromptResult::None);
 
         let plain_y = key(KeyCode::Char('y'));
         assert_eq!(
-            prompt.handle_key(&plain_y, &mut hist),
+            modal.handle_key(&plain_y, &mut hist),
             PromptResult::Confirm(true)
         );
     }

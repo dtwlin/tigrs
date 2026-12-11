@@ -425,6 +425,21 @@ impl super::View for TreeView {
         Some(self.commit_oid())
     }
 
+    fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
+        match self.selected_row()? {
+            TreeRow::ParentDir => Some(super::SelectedFileTarget::NotAFile),
+            TreeRow::Entry(entry) if entry.is_dir() => Some(super::SelectedFileTarget::NotAFile),
+            TreeRow::Entry(entry) => Some(super::SelectedFileTarget::File {
+                path: entry.path.clone(),
+                commit_id: Some(self.commit_oid()),
+                blob_oid: Some(entry.oid),
+                line: None,
+                is_submodule: entry.kind == tigrs_git::TreeEntryKind::Commit,
+                is_deleted: false,
+            }),
+        }
+    }
+
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         if let Some(path) = self.selected_row().and_then(|r| r.path()) {
             ctx.file = Some(path.to_string());

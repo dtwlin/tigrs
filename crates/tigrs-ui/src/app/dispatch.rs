@@ -26,22 +26,23 @@ pub fn open_blame(
     };
 
     if let Some(cached) = engine.get_cached_blame(commit_id, path) {
-        let mut bv = BlameView::from_result_with_options(cached, &app.options);
+        let mut bv = BlameView::from_result_with_options(cached, &app.config.options);
         bv.set_cursor(cursor, visible_height);
-        app.views.blame_view = Some(bv);
-        app.push_view(ViewKind::Blame);
+        app.views.open_blame(bv);
+        app.invalidate_screen();
         return;
     }
 
-    if app.blame_task.has_sender() {
+    if app.tasks.blame_task.has_sender() {
         match engine.read_blob_at_commit_path(commit_id, path) {
             Ok(blob) => {
-                let mut bv = BlameView::from_blob_with_options(commit_id, &blob, &app.options);
+                let mut bv =
+                    BlameView::from_blob_with_options(commit_id, &blob, &app.config.options);
                 bv.set_cursor(cursor, visible_height);
-                app.views.blame_view = Some(bv);
-                app.push_view(ViewKind::Blame);
+                app.views.open_blame(bv);
+                app.invalidate_screen();
 
-                if let (req_id, token, Some(tx)) = app.blame_task.begin_request() {
+                if let (req_id, token, Some(tx)) = app.tasks.blame_task.begin_request() {
                     let eng = engine.clone();
                     let p = path.to_string();
                     tigrs_core::global_compute_pool().spawn(move || {
@@ -68,7 +69,7 @@ pub fn open_blame(
                 return;
             }
             Err(err) => {
-                app.status_message = Some(format!("Failed to read file: {err}"));
+                app.ui.status_message = Some(format!("Failed to read file: {err}"));
                 return;
             }
         }
@@ -76,13 +77,13 @@ pub fn open_blame(
 
     match engine.blame_file(commit_id, path) {
         Ok(res) => {
-            let mut bv = BlameView::from_result_with_options(res, &app.options);
+            let mut bv = BlameView::from_result_with_options(res, &app.config.options);
             bv.set_cursor(cursor, visible_height);
-            app.views.blame_view = Some(bv);
-            app.push_view(ViewKind::Blame);
+            app.views.open_blame(bv);
+            app.invalidate_screen();
         }
         Err(err) => {
-            app.status_message = Some(format!("Blame failed: {err}"));
+            app.ui.status_message = Some(format!("Blame failed: {err}"));
         }
     }
 }
@@ -97,10 +98,10 @@ pub fn compute_changes_diff(
 ) -> Option<std::sync::Arc<tigrs_git::CommitDiff>> {
     let engine = app.engine.as_ref()?;
     let generation = engine.generation();
-    if let Some((cached_diff, _)) = app.changes_diff_cache.get(&(kind, generation)) {
+    if let Some((cached_diff, _)) = app.tasks.changes_diff_cache.peek(&(kind, generation)) {
         return Some(std::sync::Arc::clone(cached_diff));
     }
-    let report = app.changes_report.as_ref()?;
+    let report = app.tasks.changes_report.as_ref()?;
 
     let (section, items) = match kind {
         ChangesKind::Untracked => (
@@ -124,13 +125,14 @@ pub fn compute_changes_diff(
 /// or computes and caches it on miss.
 pub fn get_or_create_changes_diff_view(app: &mut AppState, kind: ChangesKind) -> Option<DiffView> {
     let generation = app.engine.as_ref()?.generation();
-    if let Some((_, cached_view)) = app.changes_diff_cache.get(&(kind, generation)) {
+    if let Some((_, cached_view)) = app.tasks.changes_diff_cache.get(&(kind, generation)) {
         return Some(cached_view.clone());
     }
     let diff_data = compute_changes_diff(app, kind)?;
     let view = app.create_diff_view(std::sync::Arc::clone(&diff_data));
-    app.changes_diff_cache
-        .insert((kind, generation), (diff_data, view.clone()));
+    app.tasks
+        .changes_diff_cache
+        .put((kind, generation), (diff_data, view.clone()));
     Some(view)
 }
 
@@ -139,12 +141,7 @@ pub fn get_or_create_changes_diff_view(app: &mut AppState, kind: ChangesKind) ->
 /// Exactly one element is `Copy` when a row is selected. Returning plain values
 /// (rather than a borrowed `MainRow`) lets callers mutate `app` afterwards.
 pub fn main_selection(app: &AppState) -> (Option<ChangesKind>, Option<tigrs_git::ObjectId>) {
-    match app
-        .views
-        .main_view
-        .as_ref()
-        .and_then(MainView::selected_row)
-    {
+    match app.views.main().and_then(MainView::selected_row) {
         Some(MainRow::Changes(change)) => (Some(change.kind), None),
         Some(MainRow::Commit(commit)) => (None, Some(commit.id)),
         None => (None, None),
@@ -176,30 +173,30 @@ pub fn request_changes_diff(app: &mut AppState, kind: ChangesKind) {
     };
     let generation = engine.generation();
 
-    if app.views.diff_view.as_ref().map(DiffView::title) == Some(kind.title()) {
-        app.pending_diff_target = None;
-        app.diff_task.cancel_in_flight();
+    if app.views.diff().map(DiffView::title) == Some(kind.title()) {
+        app.tasks.pending_diff_target = None;
+        app.tasks.diff_task.cancel_in_flight();
         return;
     }
 
-    if let Some((_, cached_view)) = app.changes_diff_cache.get(&(kind, generation)) {
-        app.pending_diff_target = None;
-        app.diff_task.cancel_in_flight();
-        app.views.diff_view = Some(cached_view.clone());
+    if let Some((_, cached_view)) = app.tasks.changes_diff_cache.get(&(kind, generation)) {
+        app.tasks.pending_diff_target = None;
+        app.tasks.diff_task.cancel_in_flight();
+        app.views.set_diff(cached_view.clone());
         return;
     }
 
-    if app.diff_task.has_sender() {
-        app.diff_task.cancel_in_flight();
-        let req_id = app.diff_task.active_request_id;
+    if app.tasks.diff_task.has_sender() {
+        app.tasks.diff_task.cancel_in_flight();
+        let req_id = app.tasks.diff_task.active_request_id;
         let deadline = Instant::now() + DIFF_DEBOUNCE_INTERVAL;
-        app.pending_diff_target = Some((DiffRequestTarget::Changes(kind), deadline, req_id));
+        app.tasks.pending_diff_target = Some((DiffRequestTarget::Changes(kind), deadline, req_id));
         return;
     }
 
-    app.pending_diff_target = None;
+    app.tasks.pending_diff_target = None;
     if let Some(view) = get_or_create_changes_diff_view(app, kind) {
-        app.views.diff_view = Some(view);
+        app.views.set_diff(view);
     }
 }
 
@@ -209,40 +206,43 @@ pub fn request_changes_diff(app: &mut AppState, kind: ChangesKind) {
 /// zero-copy hit (`< 20 µs`), debounced background computation, and finally a synchronous
 /// compute when no worker channel is wired up (tests, piped mode).
 pub fn request_commit_diff(app: &mut AppState, commit_id: tigrs_git::ObjectId) {
-    let Some(engine) = &app.engine else {
+    let Some(engine) = app.engine.clone() else {
         return;
     };
 
-    if app.views.diff_view.as_ref().map(DiffView::commit_id) == Some(commit_id) {
-        app.pending_diff_target = None;
-        app.diff_task.cancel_in_flight();
+    if app.views.diff().map(DiffView::commit_id) == Some(commit_id) {
+        app.tasks.pending_diff_target = None;
+        app.tasks.diff_task.cancel_in_flight();
         return;
     }
 
     // Fast path: instant zero-copy lookup from LRU cache (`Arc<CommitDiff>` + `DiffDocumentCache`)
     if let Some(cached) = engine.get_cached_diff(&commit_id) {
-        app.pending_diff_target = None;
-        app.diff_task.cancel_in_flight();
-        app.views.diff_view = Some(app.create_diff_view(cached));
+        app.tasks.pending_diff_target = None;
+        app.tasks.diff_task.cancel_in_flight();
+        let view = app.create_diff_view(cached);
+        app.views.set_diff(view);
         return;
     }
 
     // Debounced async path when diff_task channel is active
-    if app.diff_task.has_sender() {
-        app.diff_task.cancel_in_flight();
-        let req_id = app.diff_task.active_request_id;
+    if app.tasks.diff_task.has_sender() {
+        app.tasks.diff_task.cancel_in_flight();
+        let req_id = app.tasks.diff_task.active_request_id;
         let deadline = Instant::now() + DIFF_DEBOUNCE_INTERVAL;
-        app.pending_diff_target = Some((DiffRequestTarget::Commit(commit_id), deadline, req_id));
+        app.tasks.pending_diff_target =
+            Some((DiffRequestTarget::Commit(commit_id), deadline, req_id));
         return;
     }
 
-    app.pending_diff_target = None;
+    app.tasks.pending_diff_target = None;
     match engine.compute_commit_diff(commit_id) {
         Ok(diff_data) => {
-            app.views.diff_view = Some(app.create_diff_view(diff_data));
+            let view = app.create_diff_view(diff_data);
+            app.views.set_diff(view);
         }
         Err(err) => {
-            app.status_message = Some(format!("Failed to compute diff: {err}"));
+            app.ui.status_message = Some(format!("Failed to compute diff: {err}"));
         }
     }
 }
@@ -257,29 +257,27 @@ pub fn open_diff_for_main_selection(app: &mut AppState) {
 /// to full-window (matching upstream Tig's `REQ_VIEW_DIFF` / `'d'` key) or
 /// maintaining/opening a dual split view (matching `REQ_ENTER` / `<Enter>`).
 pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool) {
-    app.pending_speculative_prefetch = None;
-    app.pending_diff_target = None;
-    app.diff_task.cancel_in_flight();
+    app.tasks.pending_speculative_prefetch = None;
+    app.tasks.pending_diff_target = None;
+    app.tasks.diff_task.cancel_in_flight();
     let (changes_kind, commit_id) = main_selection(app);
 
     if let Some(kind) = changes_kind {
-        if app.views.diff_view.as_ref().map(DiffView::title) == Some(kind.title()) {
+        if app.views.diff().map(DiffView::title) == Some(kind.title()) {
             app.push_view(ViewKind::Diff);
-            app.views.maximized = maximize;
+            app.views.set_maximized(maximize);
             return;
         }
         if let Some(view) = get_or_create_changes_diff_view(app, kind) {
-            app.views.diff_view = Some(view);
-            app.push_view(ViewKind::Diff);
-            app.views.maximized = maximize;
+            app.open_diff_view(view, maximize);
         }
         return;
     }
 
-    if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-        if app.views.diff_view.as_ref().map(DiffView::commit_id) == Some(commit_id) {
+    if let (Some(commit_id), Some(engine)) = (commit_id, app.engine.clone()) {
+        if app.views.diff().map(DiffView::commit_id) == Some(commit_id) {
             app.push_view(ViewKind::Diff);
-            app.views.maximized = maximize;
+            app.views.set_maximized(maximize);
             return;
         }
         let diff = match engine.get_cached_diff(&commit_id) {
@@ -288,12 +286,11 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
         };
         match diff {
             Ok(diff_data) => {
-                app.views.diff_view = Some(app.create_diff_view(diff_data));
-                app.push_view(ViewKind::Diff);
-                app.views.maximized = maximize;
+                let view = app.create_diff_view(diff_data);
+                app.open_diff_view(view, maximize);
             }
             Err(err) => {
-                app.status_message = Some(format!("Failed to compute diff: {err}"));
+                app.ui.status_message = Some(format!("Failed to compute diff: {err}"));
             }
         }
     }
@@ -301,7 +298,7 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
 
 /// Synchronizes the split `DiffView` pane with the current `MainView` selection if open.
 pub fn sync_split_diff_if_open(app: &mut AppState) {
-    if !app.views.view_stack.contains(&ViewKind::Diff) || app.views.diff_view.is_none() {
+    if !app.views.stack_contains(ViewKind::Diff) || app.views.diff().is_none() {
         return;
     }
     refresh_diff_for_main_selection(app);
@@ -313,75 +310,66 @@ pub fn get_or_create_status_item_diff_view(
     app: &mut AppState,
     item: tigrs_git::StatusItem,
 ) -> Option<DiffView> {
-    let engine = app.engine.as_ref()?;
+    let engine = app.engine.clone()?;
     let generation = engine.generation();
     let render_key = app.current_diff_render_key();
     let cache_key = (item.clone(), generation, render_key);
-    if let Some(cached_view) = app.status_item_diff_cache.get(&cache_key) {
+    if let Some(cached_view) = app.tasks.status_item_diff_cache.get(&cache_key) {
         return Some(cached_view.clone());
     }
     let diff_data = engine.compute_status_item_diff(&item).ok()?;
     let view = app.create_status_diff_view(diff_data, item);
-    app.status_item_diff_cache.insert(cache_key, view.clone());
+    app.tasks
+        .status_item_diff_cache
+        .put(cache_key, view.clone());
     Some(view)
 }
 
 /// Synchronizes the split `DiffView` pane with the current `StatusView` item selection if open,
 /// consulting `status_item_diff_cache` first and offloading cold misses to `diff_task`.
 pub fn sync_split_status_diff_if_open(app: &mut AppState) {
-    if !app.views.view_stack.contains(&ViewKind::Diff) || app.views.diff_view.is_none() {
+    if !app.views.stack_contains(ViewKind::Diff) || app.views.diff().is_none() {
         return;
     }
-    let Some(item) = app
-        .views
-        .status_view
-        .as_ref()
-        .and_then(|s| s.selected_item().cloned())
-    else {
-        if app
-            .views
-            .status_view
-            .as_ref()
-            .is_some_and(|s| s.report().is_empty())
-        {
-            app.pending_diff_target = None;
-            app.diff_task.cancel_in_flight();
-            app.views.diff_view = None;
-            if app.active_view() == Some(ViewKind::Status) {
-                app.views.view_stack.retain(|&v| v != ViewKind::Diff);
-            }
+    let Some(item) = app.views.status().and_then(|s| s.selected_item().cloned()) else {
+        if app.views.status().is_some_and(|s| s.report().is_empty()) {
+            app.tasks.pending_diff_target = None;
+            app.tasks.diff_task.cancel_in_flight();
+            app.views.clear_view(ViewKind::Diff);
         }
         return;
     };
     let Some(engine) = &app.engine else {
         return;
     };
-    if app.views.diff_view.as_ref().and_then(DiffView::status_item) == Some(&item) {
-        app.pending_diff_target = None;
-        app.diff_task.cancel_in_flight();
+    if app.views.diff().and_then(DiffView::status_item) == Some(&item) {
+        app.tasks.pending_diff_target = None;
+        app.tasks.diff_task.cancel_in_flight();
         return;
     }
     let generation = engine.generation();
     let render_key = app.current_diff_render_key();
     if let Some(cached_view) =
-        app.status_item_diff_cache
+        app.tasks
+            .status_item_diff_cache
             .get(&(item.clone(), generation, render_key))
     {
-        app.pending_diff_target = None;
-        app.diff_task.cancel_in_flight();
-        app.views.diff_view = Some(cached_view.clone());
+        app.tasks.pending_diff_target = None;
+        app.tasks.diff_task.cancel_in_flight();
+        app.views.set_diff(cached_view.clone());
         return;
     }
-    if app.diff_task.has_sender() {
-        app.diff_task.cancel_in_flight();
-        let req_id = app.diff_task.active_request_id;
+    if app.tasks.diff_task.has_sender() {
+        app.tasks.diff_task.cancel_in_flight();
+        let req_id = app.tasks.diff_task.active_request_id;
         let deadline = Instant::now() + DIFF_DEBOUNCE_INTERVAL;
-        app.pending_diff_target = Some((DiffRequestTarget::StatusItem(item), deadline, req_id));
+        app.tasks.pending_diff_target =
+            Some((DiffRequestTarget::StatusItem(item), deadline, req_id));
         return;
     }
-    app.pending_diff_target = None;
+    app.tasks.pending_diff_target = None;
     if let Some(view) = get_or_create_status_item_diff_view(app, item) {
-        app.views.diff_view = Some(view);
+        app.views.set_diff(view);
     }
 }
 
@@ -400,7 +388,7 @@ pub fn selected_commit_for_view(app: &AppState, kind: ViewKind) -> Option<tigrs_
 
 /// Synchronizes the split `DiffView` pane with `kind`'s selected commit if open.
 pub fn sync_split_commit_diff_if_open(app: &mut AppState, kind: ViewKind) {
-    if !app.views.view_stack.contains(&ViewKind::Diff) || app.views.diff_view.is_none() {
+    if !app.views.stack_contains(ViewKind::Diff) || app.views.diff().is_none() {
         return;
     }
     if let Some(commit_id) = selected_commit_for_view(app, kind) {
@@ -555,14 +543,11 @@ pub fn sync_split_views_after_scroll(app: &mut AppState, kind: ViewKind) {
 
 /// Synchronizes the split `BlobView` pane with `TreeView`'s selected file entry if open.
 pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
-    if !app.views.view_stack.contains(&ViewKind::Blob) || app.views.blob_view.is_none() {
+    if !app.views.stack_contains(ViewKind::Blob) || app.views.blob().is_none() {
         return;
     }
-    let Some((entry_kind, entry_oid, entry_path, commit_id)) = app
-        .views
-        .tree_view
-        .as_ref()
-        .and_then(|t| match t.selected_row()? {
+    let Some((entry_kind, entry_oid, entry_path, commit_id)) =
+        app.views.tree().and_then(|t| match t.selected_row()? {
             crate::view::TreeRow::Entry(e) if !e.is_dir() => {
                 Some((e.kind, e.oid, e.path.clone(), t.commit_oid()))
             }
@@ -571,7 +556,7 @@ pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
     else {
         return;
     };
-    if app.views.blob_view.as_ref().is_some_and(|bv| {
+    if app.views.blob().is_some_and(|bv| {
         bv.commit_oid() == commit_id && bv.blob_oid() == entry_oid && bv.path() == entry_path
     }) {
         return;
@@ -591,23 +576,22 @@ pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
         engine.read_blob(entry_oid, &entry_path)
     };
     if let Ok(blob) = blob_res {
-        app.views.blob_view = Some(crate::view::BlobView::new_with_options(
+        app.views.set_blob(crate::view::BlobView::new_with_options(
             commit_id,
             blob,
-            &app.options,
+            &app.config.options,
         ));
     }
 }
 
 /// Synchronizes the split `BlobView` pane with `GrepView`'s selected match if open.
 pub fn sync_split_grep_blob_if_open(app: &mut AppState) {
-    if !app.views.view_stack.contains(&ViewKind::Blob) || app.views.blob_view.is_none() {
+    if !app.views.stack_contains(ViewKind::Blob) || app.views.blob().is_none() {
         return;
     }
     let Some((path, line_num)) = app
         .views
-        .grep_view
-        .as_ref()
+        .grep()
         .and_then(|g| g.selected_match().map(|m| (m.path.clone(), m.line_num)))
     else {
         return;
@@ -619,7 +603,7 @@ pub fn sync_split_grep_blob_if_open(app: &mut AppState) {
         return;
     };
     let visible = app.visible_height_for(ViewKind::Blob, 24);
-    if let Some(ref mut bv) = app.views.blob_view
+    if let Some(bv) = app.views.blob_mut()
         && bv.commit_oid() == head_id
         && bv.path() == path
     {
@@ -627,32 +611,32 @@ pub fn sync_split_grep_blob_if_open(app: &mut AppState) {
         return;
     }
     if let Ok(blob) = engine.read_blob_at_commit_path(head_id, &path) {
-        let mut bv = crate::view::BlobView::new_with_options(head_id, blob, &app.options);
+        let mut bv = crate::view::BlobView::new_with_options(head_id, blob, &app.config.options);
         bv.set_cursor(line_num.saturating_sub(1), visible);
-        app.views.blob_view = Some(bv);
+        app.views.set_blob(bv);
     }
 }
 
 /// Schedules a speculative background commit diff calculation when user idles on a commit.
 pub fn schedule_speculative_diff_prefetch_if_idle(app: &mut AppState) {
-    app.cancels.cancel_prefetch();
+    app.tasks.cancels.cancel_prefetch();
     let (changes_kind, commit_id) = main_selection(app);
     if changes_kind.is_some() {
-        app.pending_speculative_prefetch = None;
+        app.tasks.pending_speculative_prefetch = None;
         return;
     }
     if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-        let radius = crate::options::UiMemoryBudget::for_profile(app.options.memory_profile)
+        let radius = crate::options::UiMemoryBudget::for_profile(app.config.options.memory_profile)
             .prefetch_window_radius;
         if radius == 0 {
-            app.pending_speculative_prefetch = None;
+            app.tasks.pending_speculative_prefetch = None;
             return;
         }
         // Check the selected commit first, then ±1..=radius neighbors in main_view.
         let mut candidate_oid = None;
         if engine.get_cached_diff(&commit_id).is_none() {
             candidate_oid = Some(commit_id);
-        } else if let Some(ref main) = app.views.main_view {
+        } else if let Some(main) = app.views.main() {
             let commits = main.commits();
             if let Some(center) = main.commit_index_for_id(&commit_id) {
                 for dist in 1..=radius {
@@ -674,12 +658,12 @@ pub fn schedule_speculative_diff_prefetch_if_idle(app: &mut AppState) {
         }
         if let Some(target_oid) = candidate_oid {
             let deadline = Instant::now() + SPECULATIVE_PREFETCH_INTERVAL;
-            app.pending_speculative_prefetch = Some((target_oid, deadline));
+            app.tasks.pending_speculative_prefetch = Some((target_oid, deadline));
         } else {
-            app.pending_speculative_prefetch = None;
+            app.tasks.pending_speculative_prefetch = None;
         }
     } else {
-        app.pending_speculative_prefetch = None;
+        app.tasks.pending_speculative_prefetch = None;
     }
 }
 
@@ -703,7 +687,7 @@ mod tests {
 
         let mut main = MainView::new("main".to_string());
         main.set_cursor(0, 24);
-        app.views.main_view = Some(main);
+        app.views.set_main(main);
 
         assert!(app.view_ref(ViewKind::Main).is_some());
         assert!(app.has_view(ViewKind::Main));
@@ -718,7 +702,7 @@ mod tests {
         assert_eq!(view_cursor_index(&app, ViewKind::Main), Some(0));
 
         app.clear_view(ViewKind::Main);
-        assert!(app.views.main_view.is_none());
+        assert!(app.views.main().is_none());
         assert!(!app.has_view(ViewKind::Main));
     }
 }

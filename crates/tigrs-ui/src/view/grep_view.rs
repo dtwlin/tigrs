@@ -264,6 +264,18 @@ impl super::View for GrepView {
     fn scroll_first_col(&mut self) {
         self.scroll_first_col();
     }
+
+    fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
+        let m = self.selected_match()?;
+        Some(super::SelectedFileTarget::File {
+            path: m.path.clone(),
+            commit_id: None,
+            blob_oid: None,
+            line: Some(m.line_num as u32),
+            is_submodule: false,
+            is_deleted: false,
+        })
+    }
 }
 
 #[cfg(test)]

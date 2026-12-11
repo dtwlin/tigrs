@@ -48,9 +48,128 @@ impl Default for HelpView {
 }
 
 impl HelpView {
-    /// Creates a new help view populated with canonical tigrs keybindings.
-    #[allow(clippy::too_many_lines)]
+    /// Creates a new help view populated from the default Tig keymap.
     pub fn new() -> Self {
+        Self::from_keymap(&crate::keymap::KeymapEngine::default())
+    }
+
+    /// Creates a help view whose key shortcut column is derived dynamically from `keymap`.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_keymap(keymap: &crate::keymap::KeymapEngine) -> Self {
+        use crate::app::layout::ViewKind;
+        use crate::canvas::display_width_graphemes;
+        use crate::keymap::{Action, Key, KeySequence, KeymapScope};
+        use crate::options::OptionId;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        const MAX_KEY_W: usize = KEY_COL_WIDTH - 2;
+        const MAX_ACT_W: usize = ACTION_COL_WIDTH - 2;
+
+        let format_compact_key = |k: Key| -> String {
+            let has_ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+            let has_alt = k.modifiers.contains(KeyModifiers::ALT);
+            let has_shift = k.modifiers.contains(KeyModifiers::SHIFT);
+            if has_ctrl || has_alt || has_shift {
+                let mut out = String::from("<");
+                if has_ctrl {
+                    out.push_str("C-");
+                }
+                if has_alt {
+                    out.push_str("M-");
+                }
+                if has_shift {
+                    out.push_str("S-");
+                }
+                match k.code {
+                    KeyCode::Char(c) => out.push(c.to_ascii_lowercase()),
+                    KeyCode::PageDown => out.push_str("PgDn"),
+                    KeyCode::PageUp => out.push_str("PgUp"),
+                    _ => {
+                        let full = Key::from_code(k.code).to_string();
+                        out.push_str(full.trim_start_matches('<').trim_end_matches('>'));
+                    }
+                }
+                out.push('>');
+                out
+            } else {
+                match k.code {
+                    KeyCode::PageDown => "<PgDn>".to_string(),
+                    KeyCode::PageUp => "<PgUp>".to_string(),
+                    KeyCode::Char('<') => "<".to_string(),
+                    KeyCode::Char('#') => "#".to_string(),
+                    _ => k.to_string(),
+                }
+            }
+        };
+
+        let format_seq = |seq: &KeySequence| -> String {
+            let mut s = String::new();
+            for &k in seq.as_slice() {
+                s.push_str(&format_compact_key(k));
+            }
+            s
+        };
+
+        let join_keys = |seqs: &[KeySequence], sep: &str, max_w: usize| -> String {
+            if seqs.is_empty() {
+                return "(unbound)".to_string();
+            }
+            let mut out = String::new();
+            for seq in seqs {
+                let tok = format_seq(seq);
+                if out.is_empty() {
+                    if display_width_graphemes(&tok) <= max_w {
+                        out.push_str(&tok);
+                    } else {
+                        out.push_str(tigrs_core::ansi::truncate_display_width(&tok, max_w));
+                        break;
+                    }
+                } else {
+                    let cand_w = display_width_graphemes(&out)
+                        + display_width_graphemes(sep)
+                        + display_width_graphemes(&tok);
+                    if cand_w <= max_w {
+                        out.push_str(sep);
+                        out.push_str(&tok);
+                    }
+                }
+            }
+            out
+        };
+
+        let keys_for = |scope: KeymapScope, action: Action| -> String {
+            let seqs = keymap.keys_for_action_in_scope(scope, &action);
+            join_keys(&seqs, ", ", MAX_KEY_W)
+        };
+
+        let pair_keys = |scope: KeymapScope, a: Action, b: Action| -> String {
+            let a_seqs = keymap.keys_for_action_in_scope(scope, &a);
+            let b_seqs = keymap.keys_for_action_in_scope(scope, &b);
+            let a_str = a_seqs.first().map_or_else(|| "—".to_string(), format_seq);
+            let b_str = b_seqs.first().map_or_else(|| "—".to_string(), format_seq);
+            let combined = format!("{a_str} / {b_str}");
+            if display_width_graphemes(&combined) <= MAX_KEY_W {
+                combined
+            } else {
+                tigrs_core::ansi::truncate_display_width(&combined, MAX_KEY_W).to_string()
+            }
+        };
+
+        let triple_keys = |scope: KeymapScope, a: Action, b: Action, c: Action| -> String {
+            let pick = |act: Action| {
+                keymap
+                    .keys_for_action_in_scope(scope, &act)
+                    .first()
+                    .map_or_else(|| "—".to_string(), format_seq)
+            };
+            let combined = format!("{} / {} / {}", pick(a), pick(b), pick(c));
+            if display_width_graphemes(&combined) <= MAX_KEY_W {
+                combined
+            } else {
+                tigrs_core::ansi::truncate_display_width(&combined, MAX_KEY_W).to_string()
+            }
+        };
+
         let mut rows = Vec::new();
 
         let add_section = |rows: &mut Vec<HelpRow>, title: &str| {
@@ -62,8 +181,8 @@ impl HelpView {
 
         let add_binding = |rows: &mut Vec<HelpRow>, key: &str, action: &str, desc: &str| {
             rows.push(HelpRow::Binding {
-                key: key.to_string(),
-                action: action.to_string(),
+                key: tigrs_core::ansi::truncate_display_width(key, MAX_KEY_W).to_string(),
+                action: tigrs_core::ansi::truncate_display_width(action, MAX_ACT_W).to_string(),
                 description: desc.to_string(),
             });
         };
@@ -78,9 +197,10 @@ impl HelpView {
             &format!("tigrs {}", tigrs_core::APP_VERSION),
             "Fast, memory-safe Git TUI in pure Rust (/ to search, q to close)",
         );
+        let ver_key = keys_for(KeymapScope::Generic, Action::ShowVersion);
         add_binding(
             &mut rows,
-            "v, --version",
+            &format!("{ver_key}, --version"),
             ":version",
             "Show application version (v key, CLI flag, or :version prompt)",
         );
@@ -88,97 +208,97 @@ impl HelpView {
         add_section(&mut rows, "View Switching");
         add_binding(
             &mut rows,
-            "m",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Main)),
             "view-main",
             "Open commit history graph and split diff pane",
         );
         add_binding(
             &mut rows,
-            "d",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Diff)),
             "view-diff",
             "Open full commit or worktree diff view",
         );
         add_binding(
             &mut rows,
-            "l",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Log)),
             "view-log",
             "Open commit log view with full messages and diffstats",
         );
         add_binding(
             &mut rows,
-            "L",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Reflog)),
             "view-reflog",
             "Open Git reflog history view for HEAD or branch",
         );
         add_binding(
             &mut rows,
-            "t",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Tree)),
             "view-tree",
             "Browse repository directory tree at selected commit",
         );
         add_binding(
             &mut rows,
-            "f",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Blob)),
             "view-blob",
             "Open syntax-highlighted file blob content view",
         );
         add_binding(
             &mut rows,
-            "b",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Blame)),
             "view-blame",
             "Annotate file lines with originating commit and author",
         );
         add_binding(
             &mut rows,
-            "r",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Refs)),
             "view-refs",
             "Browse local branches, remote-tracking refs, and tags",
         );
         add_binding(
             &mut rows,
-            "s, S",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Status)),
             "view-status",
             "Inspect working tree status; stage, unstage, or discard",
         );
         add_binding(
             &mut rows,
-            "c",
+            &keys_for(KeymapScope::Generic, Action::ViewStage),
             "view-stage",
             "Open interactive patch staging view for files and hunks",
         );
         add_binding(
             &mut rows,
-            "y",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Stash)),
             "view-stash",
             "Browse and inspect saved Git stash entries",
         );
         add_binding(
             &mut rows,
-            "g",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Grep)),
             "view-grep",
             "Search tracked repository files with regex or text",
         );
         add_binding(
             &mut rows,
-            "p",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Pager)),
             "view-pager",
             "Open scrollable text pager view",
         );
         add_binding(
             &mut rows,
-            "h, ?",
+            &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Help)),
             "view-help",
             "Toggle this interactive keybinding reference panel",
         );
         add_binding(
             &mut rows,
-            "q, <Esc>",
+            &keys_for(KeymapScope::Generic, Action::ViewClose),
             "view-close",
             "Close active view (or exit if on the last open view)",
         );
         add_binding(
             &mut rows,
-            "Q, <C-c>",
+            &keys_for(KeymapScope::Generic, Action::Quit),
             "quit",
             "Quit tigrs immediately from any open view",
         );
@@ -186,85 +306,93 @@ impl HelpView {
         add_section(&mut rows, "Navigation");
         add_binding(
             &mut rows,
-            "j, <Down>",
+            &keys_for(KeymapScope::Generic, Action::MoveDown),
             "move-down",
             "Move selection cursor down one row",
         );
         add_binding(
             &mut rows,
-            "k, <Up>",
+            &keys_for(KeymapScope::Generic, Action::MoveUp),
             "move-up",
             "Move selection cursor up one row",
         );
         add_binding(
             &mut rows,
-            "J / K",
+            &pair_keys(KeymapScope::Generic, Action::Next, Action::Previous),
             "next / previous",
             "Step to next or previous commit while keeping split diff open",
         );
         add_binding(
             &mut rows,
-            "<C-d> / <C-u>",
+            &pair_keys(
+                KeymapScope::Generic,
+                Action::MoveHalfPageDown,
+                Action::MoveHalfPageUp,
+            ),
             "half-page-down",
-            "Scroll viewport down (<C-d>) or up (<C-u>) by half a page",
+            "Scroll viewport down or up by half a page",
         );
         add_binding(
             &mut rows,
-            "<PgDn>, <Space>",
+            &keys_for(KeymapScope::Generic, Action::MovePageDown),
             "page-down",
             "Scroll down by one full page",
         );
         add_binding(
             &mut rows,
-            "<PgUp>, -",
+            &keys_for(KeymapScope::Generic, Action::MovePageUp),
             "page-up",
             "Scroll up by one full page",
         );
         add_binding(
             &mut rows,
-            "g, <Home>",
+            &keys_for(KeymapScope::Generic, Action::MoveFirstLine),
             "scroll-top",
             "Jump to the first line of the active view (:0)",
         );
         add_binding(
             &mut rows,
-            "G, <End>",
+            &keys_for(KeymapScope::Generic, Action::MoveLastLine),
             "scroll-bottom",
             "Jump to the last line of the active view",
         );
         add_binding(
             &mut rows,
-            "H",
+            &keys_for(KeymapScope::Main, Action::GotoHead),
             "goto-head",
             "Jump cursor directly to the HEAD commit in Main view",
         );
         add_binding(
             &mut rows,
-            "<Enter>",
+            &keys_for(KeymapScope::Generic, Action::Enter),
             "enter",
             "Open selected commit diff, directory, blob, or fold section",
         );
         add_binding(
             &mut rows,
-            "<Tab>",
+            &keys_for(KeymapScope::Generic, Action::ViewNext),
             "view-next",
             "Switch focus between primary and secondary split panes",
         );
         add_binding(
             &mut rows,
-            "<, <Backspace>",
+            &keys_for(KeymapScope::Generic, Action::Back),
             "back / parent",
             "Navigate to parent directory (Tree) or parent commit (Blame)",
         );
         add_binding(
             &mut rows,
-            "<Left> / <Right>",
+            &pair_keys(
+                KeymapScope::Generic,
+                Action::ScrollLeft,
+                Action::ScrollRight,
+            ),
             "scroll-left / right",
             "Pan horizontally across wide lines and side-by-side diffs",
         );
         add_binding(
             &mut rows,
-            "|, 0",
+            &keys_for(KeymapScope::Diff, Action::ScrollFirstCol),
             "scroll-first-col",
             "Reset horizontal pan back to the first column",
         );
@@ -272,117 +400,149 @@ impl HelpView {
         add_section(&mut rows, "Diff & Code Review");
         add_binding(
             &mut rows,
-            "v",
+            &keys_for(
+                KeymapScope::Diff,
+                Action::ToggleOption(OptionId::DiffLayout),
+            ),
             "toggle-diff-layout",
             "Switch between Unified and Side-by-Side diff layout",
         );
         add_binding(
             &mut rows,
-            "w / W",
+            &pair_keys(
+                KeymapScope::Diff,
+                Action::ToggleOption(OptionId::WordDiff),
+                Action::ToggleOption(OptionId::IgnoreSpace),
+            ),
             "toggle-word-diff",
-            "Toggle inline word diff (w) or ignore-whitespace mode (W)",
+            "Toggle inline word diff or ignore-whitespace mode",
         );
         add_binding(
             &mut rows,
-            "S",
+            &keys_for(
+                KeymapScope::Diff,
+                Action::ToggleOption(OptionId::SyntaxHighlighting),
+            ),
             "toggle-syntax",
             "Toggle code syntax highlighting in Diff, Blob, and Blame",
         );
         add_binding(
             &mut rows,
-            "T",
+            &keys_for(
+                KeymapScope::Diff,
+                Action::ToggleOption(OptionId::SyntaxTheme),
+            ),
             "cycle-syntax-theme",
             "Cycle through code syntax highlighting color themes",
         );
         add_binding(
             &mut rows,
-            "M",
+            &keys_for(
+                KeymapScope::Diff,
+                Action::ToggleOption(OptionId::ColorMoved),
+            ),
             ":toggle color-moved",
             "Toggle moved-block detection and coloring (--color-moved)",
         );
         add_binding(
             &mut rows,
-            "za, <Enter>",
+            &keys_for(KeymapScope::Diff, Action::ToggleFileFold),
             "toggle-fold",
             "Fold/unfold file section, jump from diffstat, or expand @@ hunk",
         );
         add_binding(
             &mut rows,
-            "zM / zR",
+            &pair_keys(
+                KeymapScope::Diff,
+                Action::FoldAllFiles,
+                Action::UnfoldAllFiles,
+            ),
             "fold-all / unfold",
-            "Collapse (zM) or expand (zR) all file sections in diff",
+            "Collapse or expand all file sections in diff",
         );
         add_binding(
             &mut rows,
-            "} / {, zn / zp",
+            &pair_keys(KeymapScope::Diff, Action::NextFile, Action::PrevFile),
             "next-file / prev",
-            "Jump to next (} / zn) or previous ({ / zp) file section",
+            "Jump to next or previous file section",
         );
         add_binding(
             &mut rows,
-            ") / (, @, zj/zk",
+            &pair_keys(KeymapScope::Diff, Action::NextHunk, Action::PrevHunk),
             "next-hunk / prev",
-            "Jump to next () / @ / zj) or previous (( / zk) diff hunk",
+            "Jump to next or previous diff hunk",
         );
         add_binding(
             &mut rows,
-            "+, = / _",
+            &pair_keys(
+                KeymapScope::Diff,
+                Action::ExpandHunkContext,
+                Action::ShrinkHunkContext,
+            ),
             "expand / shrink",
-            "Expand (+/=) or shrink (_) context around current hunk (+/-10)",
+            "Expand or shrink context around current hunk (+/-10)",
         );
         add_binding(
             &mut rows,
-            "] / [",
+            &pair_keys(
+                KeymapScope::Diff,
+                Action::ToggleDiffContext(1),
+                Action::ToggleDiffContext(-1),
+            ),
             "toggle-diff-context",
-            "Increase (]) or decrease ([) global diff context lines",
+            "Increase or decrease global diff context lines",
         );
         add_binding(
             &mut rows,
-            "zW",
+            &keys_for(KeymapScope::Diff, Action::ToggleOption(OptionId::WrapLines)),
             ":toggle wrap-lines",
             "Toggle soft line wrapping for long diff lines",
         );
         add_binding(
             &mut rows,
-            "i",
+            &keys_for(KeymapScope::Diff, Action::ToggleDiffFileDetails),
             "file-details",
             "Toggle expanded file mode and object OID metadata header",
         );
         add_binding(
             &mut rows,
-            "y",
+            &keys_for(KeymapScope::Diff, Action::YankDiffText),
             "yank-diff",
-            "Copy current diff line, hunk, or commit SHA to clipboard",
+            "Copy current diff line, hunk, or commit SHA to clipboard (OSC 52)",
         );
 
         add_section(&mut rows, "Status & Staging");
         add_binding(
             &mut rows,
-            "u",
+            &keys_for(KeymapScope::Stage, Action::StatusUpdate),
             "status-update",
             "Stage or unstage selected file (Status) or diff hunk (Stage)",
         );
         add_binding(
             &mut rows,
-            "1",
+            &keys_for(KeymapScope::Stage, Action::StageUpdateLine),
             "stage-single-line",
             "Stage or unstage the single diff line under the cursor",
         );
         add_binding(
             &mut rows,
-            "2 / \\",
+            &pair_keys(
+                KeymapScope::Stage,
+                Action::StageUpdatePart,
+                Action::StageSplitChunk,
+            ),
             "stage-part / split",
-            "Stage contiguous change chunk (2) or split current hunk (\\)",
+            "Stage contiguous change chunk or split current hunk",
         );
         add_binding(
             &mut rows,
-            "!",
+            &keys_for(KeymapScope::Stage, Action::StatusRevert),
             "status-revert",
             "Discard unstaged working-tree changes in file or hunk",
         );
         add_binding(
             &mut rows,
-            "e",
+            &keys_for(KeymapScope::Generic, Action::Edit),
             "edit",
             "Open selected file at cursor line in external $EDITOR",
         );
@@ -390,67 +550,93 @@ impl HelpView {
         add_section(&mut rows, "Options & Configuration");
         add_binding(
             &mut rows,
-            "o",
+            &keys_for(KeymapScope::Generic, Action::Options),
             "options",
             "Open interactive Options & Config drawer (Space/←/→, / search, p save)",
         );
         add_binding(
             &mut rows,
-            "O",
+            &keys_for(KeymapScope::Generic, Action::Maximize),
             "maximize",
             "Maximize or restore the focused split view pane",
         );
         add_binding(
             &mut rows,
-            "#, .",
+            &keys_for(
+                KeymapScope::Generic,
+                Action::ToggleOption(OptionId::LineNumber),
+            ),
             "toggle-line-number",
             "Toggle line numbers in the active view",
         );
         add_binding(
             &mut rows,
-            "D / A / X",
+            &triple_keys(
+                KeymapScope::Main,
+                Action::ToggleOption(OptionId::Date),
+                Action::ToggleOption(OptionId::Author),
+                Action::ToggleOption(OptionId::Id),
+            ),
             "toggle-columns",
-            "Cycle Date format (D), Author format (A), or Commit SHA column (X)",
+            "Cycle Date format, Author format, or Commit SHA column",
         );
         add_binding(
             &mut rows,
-            "G / F",
+            &pair_keys(
+                KeymapScope::Main,
+                Action::ToggleOption(OptionId::CommitTitleGraph),
+                Action::ToggleOption(OptionId::CommitTitleRefs),
+            ),
             "toggle-graph / refs",
-            "Toggle revision graph (G) or branch/tag badges (F) in Main view",
+            "Toggle revision graph or branch/tag badges in Main view",
         );
         add_binding(
             &mut rows,
-            "I / i",
+            &pair_keys(
+                KeymapScope::Generic,
+                Action::ToggleSortOrder,
+                Action::ToggleSortField,
+            ),
             "toggle-sort",
-            "Toggle ascending/descending sort order (I) or sort field (i)",
+            "Toggle ascending/descending sort order or sort field",
         );
         add_binding(
             &mut rows,
-            "*, &",
+            &keys_for(
+                KeymapScope::Main,
+                Action::ToggleOption(OptionId::MainSpotlight),
+            ),
             "toggle-spotlight",
             "Highlight commits by the selected commit's author in Main view",
         );
         add_binding(
             &mut rows,
-            "% / ^",
+            &pair_keys(
+                KeymapScope::Generic,
+                Action::ToggleOption(OptionId::FileFilter),
+                Action::ToggleOption(OptionId::RevFilter),
+            ),
             "toggle-filters",
-            "Toggle pathspec file filter (%) or revision range filter (^)",
+            "Toggle pathspec file filter or revision range filter",
         );
         add_binding(
             &mut rows,
-            "~",
+            &keys_for(
+                KeymapScope::Generic,
+                Action::ToggleOption(OptionId::LineGraphics),
+            ),
             "toggle-graphics",
             "Cycle between UTF-8 box-drawing and ASCII line graphics",
         );
         add_binding(
             &mut rows,
-            "R, <F5>",
+            &keys_for(KeymapScope::Generic, Action::Refresh),
             "refresh",
             "Reload and re-index repository state",
         );
         add_binding(
             &mut rows,
-            "z",
+            &keys_for(KeymapScope::Generic, Action::StopLoading),
             "stop-loading",
             "Stop active background commit or diff loading task",
         );
@@ -458,27 +644,27 @@ impl HelpView {
         add_section(&mut rows, "Search");
         add_binding(
             &mut rows,
-            "/",
+            &keys_for(KeymapScope::Generic, Action::Search),
             "search",
             "Search forward for regex or substring in active view",
         );
         add_binding(
             &mut rows,
-            "?",
+            &keys_for(KeymapScope::Generic, Action::SearchBack),
             "search-back",
             "Search backward for regex or substring in active view",
         );
         add_binding(
             &mut rows,
-            "n / N",
+            &pair_keys(KeymapScope::Generic, Action::FindNext, Action::FindPrev),
             "find-next / prev",
-            "Jump to next (n) or previous (N) search match",
+            "Jump to next or previous search match",
         );
 
         add_section(&mut rows, "Prompt & Colon Commands");
         add_binding(
             &mut rows,
-            ":",
+            &keys_for(KeymapScope::Generic, Action::Prompt),
             "prompt",
             "Open command prompt (supports Tab completion and ↑/↓ history)",
         );
@@ -513,10 +699,35 @@ impl HelpView {
             "Run external shell command with %(commit)/%(file) expansion",
         );
 
+        // Append any custom user-defined external/internal Run bindings from config.toml.
+        let custom_runs: Vec<_> = keymap
+            .all_bindings()
+            .into_iter()
+            .filter_map(|(scope, seq, action)| match action {
+                Action::Run(cmd) => Some((scope, seq, cmd)),
+                _ => None,
+            })
+            .collect();
+        if !custom_runs.is_empty() {
+            add_section(&mut rows, "Custom Keybindings");
+            for (scope, seq, cmd) in custom_runs {
+                let key_str = format_seq(&seq);
+                let act_str = format!("[{}]", scope.as_str());
+                add_binding(&mut rows, &key_str, &act_str, &cmd.command);
+            }
+        }
+
         Self {
             rows,
             nav: ViewportCursor::new(),
         }
+    }
+
+    /// Returns all help rows in display order.
+    #[inline]
+    #[must_use]
+    pub fn rows(&self) -> &[HelpRow] {
+        &self.rows
     }
 
     /// Total number of rows in the help view.
@@ -936,5 +1147,37 @@ mod tests {
         // Zero visible height should not panic
         view.scroll_line_down(1, 0);
         view.scroll_line_up(1, 0);
+    }
+
+    #[test]
+    fn test_help_view_from_keymap_reflects_custom_rebindings() {
+        let mut km = crate::keymap::KeymapEngine::default();
+        km.bind_str("diff", "v", "none").unwrap();
+        km.bind_str("diff", "V", "toggle-diff-layout").unwrap();
+        km.bind_str("main", "<C-S-g>", "!git gc").unwrap();
+
+        let view = HelpView::from_keymap(&km);
+        let has_rebound_layout = view.rows.iter().any(|r| {
+            matches!(
+                r,
+                HelpRow::Binding { key, action, .. }
+                    if action == "toggle-diff-layout" && key == "V"
+            )
+        });
+        assert!(
+            has_rebound_layout,
+            "HelpView::from_keymap must show rebound diff-layout key 'V'"
+        );
+        let has_custom_run = view.rows.iter().any(|r| {
+            matches!(
+                r,
+                HelpRow::Binding { key, action, description }
+                    if key == "<C-S-g>" && action == "[main]" && description == "git gc"
+            )
+        });
+        assert!(
+            has_custom_run,
+            "HelpView::from_keymap must list custom Run bindings"
+        );
     }
 }

@@ -619,6 +619,18 @@ impl super::View for StatusView {
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
         None
     }
+
+    fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
+        let item = self.selected_item()?;
+        Some(super::SelectedFileTarget::File {
+            path: item.path.clone(),
+            commit_id: None,
+            blob_oid: None,
+            line: None,
+            is_submodule: false,
+            is_deleted: item.status_code == 'D',
+        })
+    }
 }
 
 #[cfg(test)]

@@ -13,10 +13,10 @@
 //! time-to-first-frame. Blocking on all sources at once removes that coupling
 //! and still leaves the process at 0% CPU while idle.
 
-use crate::keymap::{Key, KeymapEngine, KeymapLookupResult, KeymapScope, RunCommand, RunFlags};
+use crate::keymap::{Key, KeymapEngine, KeymapLookupResult, KeymapScope, RunFlags};
 use crate::options::ViewOptions;
-use crate::prompt::{ParsedCommand, PromptKind, PromptResult, PromptState};
-use crate::search::{ActiveSearch, SearchDirection};
+use crate::prompt::{ModalState, ParsedCommand, PromptKind, PromptResult};
+use crate::search::SearchDirection;
 use crate::signal::{SignalCoordinator, UiSignal};
 use crate::tty::TtyController;
 use crate::view::{
@@ -54,7 +54,9 @@ pub mod commands;
 pub mod dispatch;
 pub mod layout;
 pub mod render;
+pub mod session_config;
 pub mod tasks;
+pub mod ui_session;
 pub mod view_manager;
 
 #[cfg(test)]
@@ -66,171 +68,92 @@ pub use commands::*;
 pub use dispatch::*;
 pub use layout::*;
 pub use render::*;
+pub use session_config::*;
 pub use tasks::*;
+pub use ui_session::*;
 pub use view_manager::*;
 
-/// Application state holding active views and Git engine.
+/// Application state holding active views, Git engine, modal overlays, session configuration,
+/// background task coordination, and transient UI session state.
 #[derive(Default)]
-#[allow(clippy::struct_excessive_bools)]
 pub struct AppState {
     /// Owned manager for all 13 canonical views, view navigation stack, and split-window layout flags.
     pub views: ViewManager,
     /// Git engine for resolving commit diffs and status.
     pub engine: Option<GitEngine>,
-    /// Keymap engine managing keybindings.
-    pub keymap: KeymapEngine,
-    /// Pending key sequence currently being typed.
-    pub pending_keys: Vec<Key>,
-    /// Active prompt line state machine, if a prompt is open.
-    pub prompt: Option<PromptState>,
-    /// Persistent command and search history manager.
-    pub history: HistoryManager,
-    /// Whether in-memory history has unsaved additions since the last load/save.
-    #[doc(hidden)]
-    pub history_dirty: bool,
-    /// Last status message displayed on the status bar.
-    pub status_message: Option<String>,
-    /// Active search state containing query pattern and direction.
-    pub active_search: Option<ActiveSearch>,
-    /// Display options and configuration toggles.
-    pub options: ViewOptions,
-    /// Negotiated terminal capabilities.
-    pub caps: crate::term_cap::TerminalCapabilities,
-    /// Pending external command requiring terminal handover execution.
-    pub pending_handover: Option<(String, RunCommand)>,
-    /// Async task slot for background blame computations.
-    pub blame_task: AsyncTaskSlot<BlameWorkerResponse>,
-    /// Async task slot for background commit diff computations.
-    pub diff_task: AsyncTaskSlot<DiffWorkerResponse>,
-    /// Async task slot for background log diffstat streaming.
-    pub log_task: AsyncTaskSlot<LogWorkerResponse>,
-    /// Active cancellation sources per background task category.
-    pub cancels: ActiveTaskCancels,
-    /// Pending commit or section diff target awaiting debounce expiry: (`target`, deadline, `request_id`).
-    pub pending_diff_target: Option<(DiffRequestTarget, Instant, u64)>,
-    /// Most recent worktree status scan, used to build the main view's
-    /// uncommitted-changes rows.
-    ///
-    /// Cached so that toggling `show-changes` or `show-untracked` can rebuild
-    /// the rows without paying for another scan.
-    pub changes_report: Option<tigrs_git::StatusReport>,
-    /// Generation-scoped cache of computed uncommitted section diffs and their `DiffView`s.
-    pub changes_diff_cache:
-        std::collections::HashMap<(ChangesKind, u64), (Arc<tigrs_git::CommitDiff>, DiffView)>,
-    /// Generation-scoped cache of computed per-file `StatusItem` `DiffView`s for instant `StatusView` navigation.
-    pub status_item_diff_cache: std::collections::HashMap<
-        (tigrs_git::StatusItem, u64, crate::diff::DiffRenderKey),
-        DiffView,
-    >,
-    /// Bounded LRU cache of laid-out `Arc<DiffDocument>`s keyed by `(ObjectId, DiffRenderKey)`.
-    pub diff_document_cache: std::cell::RefCell<crate::diff::DiffDocumentCache>,
-    /// Stateful double-buffered terminal renderer (eliminating per-frame grid allocations).
-    pub renderer: std::cell::RefCell<TerminalRenderer>,
-    /// Infallible atomic screen-invalidation flag that guarantees full-screen repaint
-    /// even if `invalidate_screen()` is called while `renderer` is borrowed.
-    pub screen_dirty: std::sync::atomic::AtomicBool,
-    /// Whether debug frame statistics are logged.
-    pub debug_frame_stats: bool,
-    /// Pending speculative diff prefetch target awaiting idle debounce expiry: (`commit_id`, deadline).
-    pub pending_speculative_prefetch: Option<(tigrs_git::ObjectId, Instant)>,
-    /// Last terminal size observed by the event loop, used to resolve the pane
-    /// geometry (and therefore the scroll height) of views other than the active one.
-    pub last_terminal_size: Option<(u16, u16)>,
-    /// Pending external editor invocation requiring terminal handover execution.
-    pub pending_editor: Option<crate::editor::EditorInvocation>,
-    /// Session-scoped runtime override that disables line numbers if an editor fails.
-    pub editor_line_number_disabled: bool,
-    /// Value of `core.editor` cached from git config at startup.
-    pub core_editor: Option<String>,
-    /// Snapshot of `ViewOptions` as last loaded or saved to `config.toml` (for `●` unsaved indicators).
-    pub saved_options_baseline: ViewOptions,
-    /// Active target `config.toml` path for saving configuration (`None` falls back to `Config::default_config_path()`).
-    pub config_file_path: Option<std::path::PathBuf>,
-    /// Deserialized `Config` retaining `[keybindings]`, `[colors]`, and custom user sections across saves.
-    pub loaded_config: tigrs_core::Config,
-    /// When `true` (while draining queued input bursts in the event loop), `OptionEffect::RefreshDiff`
-    /// and `OptionEffect::RefreshSyntax` set pending flags instead of rebuilding synchronously on every keystroke.
-    pub defer_view_refresh: bool,
-    /// Coalesced flag indicating `refresh_diff_view()` must be executed before rendering or non-option actions.
-    pub pending_diff_refresh: bool,
-    /// Coalesced flag indicating `blob_view` / `blame_view` syntax highlighting must be refreshed.
-    pub pending_syntax_refresh: bool,
-    /// Pending `Ctrl-Z` / `suspend` action requiring job-control stop on the UI thread.
-    pub pending_suspend: bool,
-    /// Explicit CLI `--read-only` / `--update-mode` override preserved across `:source`.
-    pub cli_read_only_override: Option<bool>,
-    /// Active revwalk specification (range, exclusions, pathspecs) preserved when reloading
-    /// commit history on runtime `commit-order` changes.
-    pub active_revwalk_spec: Option<tigrs_git::RevwalkSpec>,
-    /// Coalesced flag indicating commit history views (`MainView`, `LogView`) must reload.
-    pub pending_history_reload: bool,
-    /// True inside [`run_app_with_state`], where history reloads stream asynchronously.
-    pub async_history_reload: bool,
-    /// Cancellation handle for any in-flight history reload worker spawned by the event loop.
-    pub history_reload_cancel: Option<CancellationSource>,
-    /// Queued UTF-8 clipboard payload awaiting emission as a bounded OSC 52 sequence
-    /// (`\x1b]52;c;<base64>\x07`) on the next renderer flush.
-    pub pending_clipboard_yank: std::cell::RefCell<Option<String>>,
+    /// Active top-level modal overlay (text prompt, Options drawer, or confirmation bar).
+    pub modal: Option<ModalState>,
+    /// Session-scoped display options, terminal capabilities, config persistence, and editor settings.
+    pub config: SessionConfig,
+    /// Background worker slots, cancellation tokens, debounced targets, and bounded diff caches.
+    pub tasks: TaskCoordinator,
+    /// Transient interactive UI session state (keymap, history, status bar, renderer, handovers).
+    pub ui: UiSession,
 }
 
 /// Status bar warning displayed when the user attempts a repository-modifying action in Read-Only Mode.
 pub const READ_ONLY_WARNING_MSG: &str = "Read-only mode: repository modifications are disabled. Run ':set read-only = false' (or ':update-mode') to enable updates.";
 
 impl AppState {
-    /// Returns `true` when the application is currently in Read-Only Mode (`options.read_only == true`).
+    /// Returns `true` when the application is currently in Read-Only Mode (`config.options.read_only == true`).
     #[inline]
     #[must_use]
     pub fn is_read_only(&self) -> bool {
-        self.options.read_only
+        self.config.options.read_only
     }
 
-    /// Synchronizes the `GitEngine` atomic `read_only` flag with `self.options.read_only`.
+    /// Synchronizes the `GitEngine` atomic `read_only` flag with `self.config.options.read_only`.
     pub fn sync_read_only_state(&mut self) {
         if let Some(ref eng) = self.engine {
-            eng.set_read_only(self.options.read_only);
+            eng.set_read_only(self.config.options.read_only);
         }
     }
 
-    /// Synchronizes [`Self::history`]'s maximum entry limit with `self.options.history_size`.
+    /// Synchronizes [`UiSession::history`]'s maximum entry limit with `self.config.options.history_size`.
     pub fn sync_history_size(&mut self) {
-        self.history.set_max_entries(self.options.history_size);
+        self.ui
+            .history
+            .set_max_entries(self.config.options.history_size);
     }
 
-    /// Binds [`Self::history`] to its persistent path (`$TIGRS_HISTORY` / `$XDG_DATA_HOME/tigrs/history`
+    /// Binds [`UiSession::history`] to its persistent path (`$TIGRS_HISTORY` / `$XDG_DATA_HOME/tigrs/history`
     /// / `$HOME/.local/share/tigrs/history`) if not already bound, and loads existing entries.
     pub fn init_persistent_history(&mut self) {
-        if self.history.path().is_none()
+        if self.ui.history.path().is_none()
             && let Some(path) = HistoryManager::default_history_path()
         {
-            self.history = HistoryManager::with_path(path, self.options.history_size);
+            self.ui.history = HistoryManager::with_path(path, self.config.options.history_size);
         } else {
-            self.history.set_max_entries(self.options.history_size);
+            self.ui
+                .history
+                .set_max_entries(self.config.options.history_size);
         }
-        let _ = self.history.load();
-        self.history_dirty = false;
+        let _ = self.ui.history.load();
+        self.ui.history_dirty = false;
     }
 
     /// Persists command/search history to disk if modified and repository is NOT in read-only mode.
     pub fn save_history_if_writable(&mut self) {
-        if self.history_dirty && !self.is_read_only() && self.options.history_size > 0 {
-            if let Err(err) = self.history.save() {
-                self.status_message = Some(format!("Failed to save history: {err}"));
+        if self.ui.history_dirty && !self.is_read_only() && self.config.options.history_size > 0 {
+            if let Err(err) = self.ui.history.save() {
+                self.ui.status_message = Some(format!("Failed to save history: {err}"));
             } else {
-                self.history_dirty = false;
+                self.ui.history_dirty = false;
             }
         }
     }
 
-    /// Computes the horizontal scroll step (in columns) for `kind` from `options.horizontal_scroll`
+    /// Computes the horizontal scroll step (in columns) for `kind` from `config.options.horizontal_scroll`
     /// and the pane's current width (falling back to 80 columns when terminal dimensions are unknown).
     #[must_use]
     pub fn horizontal_scroll_step(&self, kind: ViewKind) -> usize {
         let pane_w = self
+            .ui
             .last_terminal_size
             .and_then(|(w, h)| self.view_layout(w, h))
             .and_then(|layout| layout.pane_for(kind))
             .map_or(80usize, |p| usize::from(p.width));
-        match self.options.horizontal_scroll {
+        match self.config.options.horizontal_scroll {
             crate::options::HorizontalScrollStep::Columns(cols) => usize::from(cols).max(1),
             crate::options::HorizontalScrollStep::Percent(pct) => {
                 (pane_w.saturating_mul(usize::from(pct)) / 100).max(1)
@@ -242,12 +165,48 @@ impl AppState {
     /// on the status bar, invalidates the screen, and returns `true` (indicating the action must be blocked).
     pub fn check_read_only_blocked(&mut self, _action_desc: &str) -> bool {
         if self.is_read_only() {
-            self.status_message = Some(READ_ONLY_WARNING_MSG.to_string());
+            self.ui.status_message = Some(READ_ONLY_WARNING_MSG.to_string());
             self.invalidate_screen();
             true
         } else {
             false
         }
+    }
+
+    /// Returns the effective [`KeymapScope`] for the currently focused view.
+    ///
+    /// When [`ViewKind::Diff`] is displaying a working-tree staging diff (`status_item().is_some()`),
+    /// resolves to [`KeymapScope::Stage`] so stage-specific bindings (`2`, `\`, and user `[keybindings.stage]`
+    /// overrides) take effect automatically.
+    #[must_use]
+    pub fn active_keymap_scope(&self) -> KeymapScope {
+        match self.active_view() {
+            Some(ViewKind::Diff)
+                if self.views.diff().is_some_and(|d| d.status_item().is_some()) =>
+            {
+                KeymapScope::Stage
+            }
+            Some(kind) => KeymapScope::from(kind),
+            None => KeymapScope::Generic,
+        }
+    }
+
+    /// Opens `diff_view`, cancels speculative prefetch, applies `maximized`, and invalidates the screen.
+    pub fn open_diff_view(&mut self, diff_view: DiffView, maximized: bool) {
+        self.tasks.pending_speculative_prefetch = None;
+        self.tasks.cancels.cancel_prefetch();
+        self.views.open_diff(diff_view);
+        self.views.set_maximized(maximized);
+        self.invalidate_screen();
+    }
+
+    /// Opens `blob_view`, cancels speculative prefetch, applies `maximized`, and invalidates the screen.
+    pub fn open_blob_view(&mut self, blob_view: BlobView, maximized: bool) {
+        self.tasks.pending_speculative_prefetch = None;
+        self.tasks.cancels.cancel_prefetch();
+        self.views.open_blob(blob_view);
+        self.views.set_maximized(maximized);
+        self.invalidate_screen();
     }
 
     /// Returns `true` if `candidate` resolves inside the active repository's working tree or `.git` metadata directory,
@@ -298,12 +257,6 @@ impl AppState {
         self.views.split_views()
     }
 
-    /// Drops stack entries whose views are gone and seeds an empty stack.
-    #[inline]
-    pub fn ensure_view_stack(&mut self) {
-        self.views.ensure_view_stack();
-    }
-
     /// Returns the active view of `kind` as a polymorphic trait object.
     #[inline]
     #[must_use]
@@ -318,10 +271,13 @@ impl AppState {
         self.views.view_mut(kind)
     }
 
-    /// Synchronizes cache capacities in `GitEngine` and `DiffDocumentCache` with `options.memory_profile`.
+    /// Synchronizes cache capacities in `GitEngine` and `DiffDocumentCache` with `config.options.memory_profile`.
     pub fn sync_memory_profile(&mut self) {
-        let profile = self.options.memory_profile;
-        self.diff_document_cache.borrow_mut().reconfigure(profile);
+        let profile = self.config.options.memory_profile;
+        self.tasks
+            .diff_document_cache
+            .borrow_mut()
+            .reconfigure(profile);
         if let Some(ref mut eng) = self.engine {
             eng.set_memory_profile(profile);
         }
@@ -337,30 +293,30 @@ impl AppState {
                 self.apply_changes_rows();
             }
             OptionEffect::RefreshDiff => {
-                if self.defer_view_refresh {
-                    self.pending_diff_refresh = true;
+                if self.ui.defer_view_refresh {
+                    self.ui.pending_diff_refresh = true;
                 } else {
                     self.refresh_diff_view();
                 }
             }
             OptionEffect::RefreshSyntax => {
                 self.invalidate_screen();
-                if self.defer_view_refresh {
-                    self.pending_diff_refresh = true;
-                    self.pending_syntax_refresh = true;
+                if self.ui.defer_view_refresh {
+                    self.ui.pending_diff_refresh = true;
+                    self.ui.pending_syntax_refresh = true;
                 } else {
                     self.refresh_diff_view();
-                    if let Some(ref mut blob) = self.views.blob_view {
-                        blob.refresh_highlighting(&self.options);
+                    if let Some(blob) = self.views.blob_mut() {
+                        blob.refresh_highlighting(&self.config.options);
                     }
-                    if let Some(ref mut blame) = self.views.blame_view {
-                        blame.refresh_highlighting(&self.options);
+                    if let Some(blame) = self.views.blame_mut() {
+                        blame.refresh_highlighting(&self.config.options);
                     }
                 }
             }
             OptionEffect::ReloadHistory => {
-                if self.defer_view_refresh || self.async_history_reload {
-                    self.pending_history_reload = true;
+                if self.ui.defer_view_refresh || self.tasks.async_history_reload {
+                    self.tasks.pending_history_reload = true;
                 } else {
                     self.reload_history_sync();
                 }
@@ -380,7 +336,7 @@ impl AppState {
     /// Returns `true` when `kind` is live on the view stack or pinned as the split base pane.
     #[must_use]
     pub fn is_view_on_stack(&self, kind: ViewKind) -> bool {
-        self.views.view_stack.contains(&kind) || self.views.split_base == Some(kind)
+        self.views.stack_contains(kind) || self.views.split_base() == Some(kind)
     }
 
     /// Cancels in-flight history-bound diff and speculative prefetch tasks before resetting history views.
@@ -389,33 +345,33 @@ impl AppState {
             self.split_views(),
             Some((ViewKind::Main | ViewKind::Log, ViewKind::Diff))
         ) {
-            self.pending_diff_target = None;
-            self.diff_task.cancel_in_flight();
+            self.tasks.pending_diff_target = None;
+            self.tasks.diff_task.cancel_in_flight();
         }
-        self.pending_speculative_prefetch = None;
-        self.cancels.cancel_prefetch();
+        self.tasks.pending_speculative_prefetch = None;
+        self.tasks.cancels.cancel_prefetch();
     }
 
     /// Synchronously reloads open history views (`MainView`, `LogView`) using the current
-    /// [`ViewOptions::commit_order`] and [`Self::active_revwalk_spec`].
+    /// [`ViewOptions::commit_order`] and [`SessionConfig::active_revwalk_spec`].
     pub fn reload_history_sync(&mut self) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        let mut spec = self.active_revwalk_spec.clone().unwrap_or_default();
-        spec.order = self.options.commit_order;
+        let mut spec = self.config.active_revwalk_spec.clone().unwrap_or_default();
+        spec.order = self.config.options.commit_order;
         let resolved_spec = match engine.resolve_spec_tips(spec) {
             Ok(resolved) => resolved,
             Err(err) => {
-                self.status_message = Some(format!("History reload failed: {err}"));
+                self.ui.status_message = Some(format!("History reload failed: {err}"));
                 return;
             }
         };
 
         self.cancel_in_flight_diff_and_prefetch();
-        self.log_task.cancel_in_flight();
+        self.tasks.log_task.cancel_in_flight();
 
-        if let Some(ref mut main) = self.views.main_view {
+        if let Some(main) = self.views.main_mut() {
             main.clear_for_reload();
             let (_src, token) = CancellationToken::new();
             if let Ok(iter) = engine.stream_commits_spec(resolved_spec.clone(), Some(100), token) {
@@ -426,12 +382,11 @@ impl AppState {
             main.set_finished();
         }
 
-        if self.views.log_view.is_some() {
+        if self.views.log().is_some() {
             if self.is_view_on_stack(ViewKind::Log) {
                 self.rebuild_log_view_from_order(&engine, &resolved_spec);
             } else {
-                self.views.log_view = None;
-                self.ensure_view_stack();
+                self.views.clear_view(ViewKind::Log);
             }
         }
 
@@ -445,7 +400,7 @@ impl AppState {
     }
 
     /// Rebuilds the live `LogView` using `resolved_spec`, streaming asynchronously through
-    /// `self.log_task` when background workers are enabled and preserving the view's title.
+    /// `self.tasks.log_task` when background workers are enabled and preserving the view's title.
     pub(crate) fn rebuild_log_view_from_order(
         &mut self,
         engine: &GitEngine,
@@ -453,9 +408,9 @@ impl AppState {
     ) {
         const MAX_LOG_VIEW_WINDOW: usize = 4096;
 
-        self.log_task.cancel_in_flight();
+        self.tasks.log_task.cancel_in_flight();
 
-        let branch = self.views.log_view.as_ref().map_or_else(
+        let branch = self.views.log().map_or_else(
             || {
                 engine
                     .current_branch()
@@ -464,15 +419,14 @@ impl AppState {
             |l| l.branch_name().to_string(),
         );
 
-        if self.log_task.has_sender() {
+        if self.tasks.log_task.has_sender() {
             let cached_refs = self
                 .views
-                .main_view
-                .as_ref()
+                .main()
                 .map(MainView::ref_names_by_commit)
                 .filter(|m| !m.is_empty());
-            self.views.log_view = Some(LogView::new(branch));
-            if let (req_id, token, Some(worker_tx)) = self.log_task.begin_request() {
+            self.views.set_log(LogView::new(branch));
+            if let (req_id, token, Some(worker_tx)) = self.tasks.log_task.begin_request() {
                 let eng = engine.clone();
                 let spec = resolved_spec.clone();
                 tigrs_core::global_compute_pool().spawn(move || {
@@ -542,7 +496,7 @@ impl AppState {
 
         // Synchronous path (used in headless unit tests without background worker channels).
         let mut log = LogView::new(branch);
-        let commit_ids: Vec<tigrs_git::ObjectId> = if let Some(ref main) = self.views.main_view
+        let commit_ids: Vec<tigrs_git::ObjectId> = if let Some(main) = self.views.main()
             && main.commit_count() > 0
         {
             main.commits()
@@ -567,7 +521,7 @@ impl AppState {
         };
 
         let refs_by_commit: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
-            if let Some(ref main) = self.views.main_view
+            if let Some(main) = self.views.main()
                 && !main.ref_names_by_commit().is_empty()
             {
                 main.ref_names_by_commit()
@@ -589,26 +543,28 @@ impl AppState {
                 log.append_commit_placeholder(cid, ref_names);
             }
         }
-        self.views.log_view = Some(log);
+        self.views.set_log(log);
     }
 
     /// Flushes any coalesced `RefreshDiff` or `RefreshSyntax` side effects accumulated
     /// during an input drain batch (`]` / `[` key-repeat bursts).
     pub fn flush_deferred_view_refresh(&mut self) {
-        let do_diff = std::mem::take(&mut self.pending_diff_refresh);
-        let do_syntax = std::mem::take(&mut self.pending_syntax_refresh);
+        let do_diff = std::mem::take(&mut self.ui.pending_diff_refresh);
+        let do_syntax = std::mem::take(&mut self.ui.pending_syntax_refresh);
         if do_diff {
             self.refresh_diff_view();
         }
         if do_syntax {
-            if let Some(ref mut blob) = self.views.blob_view {
-                blob.refresh_highlighting(&self.options);
+            if let Some(blob) = self.views.blob_mut() {
+                blob.refresh_highlighting(&self.config.options);
             }
-            if let Some(ref mut blame) = self.views.blame_view {
-                blame.refresh_highlighting(&self.options);
+            if let Some(blame) = self.views.blame_mut() {
+                blame.refresh_highlighting(&self.config.options);
             }
         }
-        if !self.async_history_reload && std::mem::take(&mut self.pending_history_reload) {
+        if !self.tasks.async_history_reload
+            && std::mem::take(&mut self.tasks.pending_history_reload)
+        {
             self.reload_history_sync();
         }
     }
@@ -618,15 +574,17 @@ impl AppState {
     pub fn apply_menu_action(&mut self, action: crate::options::MenuAction) {
         use crate::options::{MenuAction, OptionEffect};
 
-        let prev_order = self.options.commit_order;
-        let (msg, effect) = self.options.apply_menu_action(action);
+        let prev_order = self.config.options.commit_order;
+        let (msg, effect) = self.config.options.apply_menu_action(action);
         if matches!(action, MenuAction::ResetAll) {
-            self.options = std::mem::take(&mut self.options).with_capabilities(&self.caps);
-            if let Some(ro_override) = self.cli_read_only_override {
-                self.options.read_only = ro_override;
+            self.config.options =
+                std::mem::take(&mut self.config.options).with_capabilities(&self.config.caps);
+            if let Some(ro_override) = self.config.cli_read_only_override {
+                self.config.options.read_only = ro_override;
             }
         }
         self.sync_read_only_state();
+        self.sync_history_size();
         if matches!(action, MenuAction::ResetAll) {
             self.apply_changes_rows();
         }
@@ -638,9 +596,9 @@ impl AppState {
         {
             self.invalidate_screen();
         }
-        self.status_message = Some(msg);
+        self.ui.status_message = Some(msg);
         self.apply_option_effect(effect);
-        if self.options.commit_order != prev_order && effect != OptionEffect::ReloadHistory {
+        if self.config.options.commit_order != prev_order && effect != OptionEffect::ReloadHistory {
             self.apply_option_effect(OptionEffect::ReloadHistory);
         }
     }
@@ -653,40 +611,44 @@ impl AppState {
         {
             Some(tigrs_core::config::expand_tilde(raw_p.trim()))
         } else {
-            self.config_file_path
+            self.config
+                .config_file_path
                 .clone()
                 .or_else(tigrs_core::Config::default_config_path)
         };
 
         let Some(target_path) = resolved_path else {
-            self.status_message = Some(
+            self.ui.status_message = Some(
                 "Failed to save config: no target path specified and $HOME is unset".to_string(),
             );
             return;
         };
 
         if self.is_read_only() && self.is_path_inside_repo(&target_path) {
-            self.status_message = Some(READ_ONLY_WARNING_MSG.to_string());
+            self.ui.status_message = Some(READ_ONLY_WARNING_MSG.to_string());
             self.invalidate_screen();
             return;
         }
 
-        self.options.write_into_config(&mut self.loaded_config);
-        match self
-            .loaded_config
-            .save_to_path(&tigrs_core::Config::default(), &target_path, minimal)
-        {
+        self.config
+            .options
+            .write_into_config(&mut self.config.loaded_config);
+        match self.config.loaded_config.save_to_path(
+            &tigrs_core::Config::default(),
+            &target_path,
+            minimal,
+        ) {
             Ok(count) => {
-                self.saved_options_baseline = self.options.clone();
-                self.config_file_path = Some(target_path.clone());
+                self.config.saved_options_baseline = self.config.options.clone();
+                self.config.config_file_path = Some(target_path.clone());
                 let mode_str = if minimal { "modified" } else { "total" };
-                self.status_message = Some(format!(
+                self.ui.status_message = Some(format!(
                     "Saved {count} {mode_str} option(s) to {}",
                     target_path.display()
                 ));
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to save config: {err}"));
+                self.ui.status_message = Some(format!("Failed to save config: {err}"));
             }
         }
     }
@@ -698,47 +660,50 @@ impl AppState {
             Ok(cfg) => {
                 let mut new_opts = ViewOptions::default();
                 new_opts.apply_config(&cfg);
-                new_opts = new_opts.with_capabilities(&self.caps);
-                if let Some(ro_override) = self.cli_read_only_override {
+                new_opts = new_opts.with_capabilities(&self.config.caps);
+                if let Some(ro_override) = self.config.cli_read_only_override {
                     new_opts.read_only = ro_override;
                 }
-                let _ = self.keymap.apply_config(&cfg.keybindings);
-                let prev_order = self.options.commit_order;
-                self.options = new_opts.clone();
-                self.saved_options_baseline = new_opts;
-                self.loaded_config = cfg;
-                self.config_file_path = Some(target_path.clone());
+                let _ = self.ui.keymap.apply_config(&cfg.keybindings);
+                if self.views.help().is_some() {
+                    self.views.set_help(HelpView::from_keymap(&self.ui.keymap));
+                }
+                let prev_order = self.config.options.commit_order;
+                self.config.options = new_opts.clone();
+                self.config.saved_options_baseline = new_opts;
+                self.config.loaded_config = cfg;
+                self.config.config_file_path = Some(target_path.clone());
                 self.sync_read_only_state();
                 self.sync_history_size();
                 self.invalidate_screen();
                 self.apply_changes_rows();
-                self.status_message = Some(format!(
+                self.ui.status_message = Some(format!(
                     "Sourced configuration from {}",
                     target_path.display()
                 ));
                 self.apply_option_effect(crate::options::OptionEffect::RefreshSyntax);
-                if self.options.commit_order != prev_order {
+                if self.config.options.commit_order != prev_order {
                     self.apply_option_effect(crate::options::OptionEffect::ReloadHistory);
                 }
             }
             Err(err) => {
-                self.status_message = Some(format!("Failed to source config: {err}"));
+                self.ui.status_message = Some(format!("Failed to source config: {err}"));
             }
         }
     }
 
     /// Toggles an option by name and sets the status message, refreshing only affected views.
     pub fn toggle_option(&mut self, name: &str) {
-        match self.options.toggle_by_name_with_effect(name) {
+        match self.config.options.toggle_by_name_with_effect(name) {
             Ok((msg, effect)) => {
                 self.sync_read_only_state();
                 self.sync_history_size();
                 self.invalidate_screen();
-                self.status_message = Some(msg);
+                self.ui.status_message = Some(msg);
                 self.apply_option_effect(effect);
             }
             Err(err) => {
-                self.status_message = Some(err);
+                self.ui.status_message = Some(err);
             }
         }
     }
@@ -748,12 +713,8 @@ impl AppState {
         &self,
         f: impl FnOnce(Option<&dyn Fn(tigrs_git::ObjectId) -> Option<Arc<[Arc<str>]>>>) -> R,
     ) -> R {
-        let fallback_path = self
-            .views
-            .diff_view
-            .as_ref()
-            .and_then(DiffView::worktree_fallback_path);
-        self.with_worktree_fallback_blob_provider(fallback_path.as_deref(), f)
+        let fallback_path = self.views.diff().and_then(DiffView::worktree_fallback_path);
+        with_engine_blob_provider(self.engine.as_ref(), fallback_path.as_deref(), f)
     }
 
     /// Invokes `f` with a repository blob line provider closure for `status_item` if `self.engine` is present.
@@ -768,29 +729,17 @@ impl AppState {
             | tigrs_git::StatusSection::Unmerged => Some(item.path.as_str()),
             tigrs_git::StatusSection::Staged => None,
         });
-        self.with_worktree_fallback_blob_provider(worktree_fallback_path, f)
+        with_engine_blob_provider(self.engine.as_ref(), worktree_fallback_path, f)
     }
 
-    pub(crate) fn with_worktree_fallback_blob_provider<R>(
-        &self,
-        worktree_fallback_path: Option<&str>,
-        f: impl FnOnce(Option<&dyn Fn(tigrs_git::ObjectId) -> Option<Arc<[Arc<str>]>>>) -> R,
-    ) -> R {
-        if let Some(ref engine) = self.engine {
-            let provider = |oid: tigrs_git::ObjectId| -> Option<Arc<[Arc<str>]>> {
-                resolve_blob_lines_with_worktree_fallback(engine, worktree_fallback_path, oid)
-            };
-            f(Some(&provider))
-        } else {
-            f(None)
-        }
-    }
-
-    /// Returns the active [`crate::diff::DiffRenderKey`] for `self.options` and `self.caps`.
+    /// Returns the active [`crate::diff::DiffRenderKey`] for `self.config.options` and `self.config.caps`.
     #[inline]
     #[must_use]
     pub fn current_diff_render_key(&self) -> crate::diff::DiffRenderKey {
-        crate::diff::DiffRenderKey::from_options(&self.options, self.caps.color_profile)
+        crate::diff::DiffRenderKey::from_options(
+            &self.config.options,
+            self.config.caps.color_profile,
+        )
     }
 
     /// Creates a new `DiffView` using current options, consulting `diff_document_cache` first
@@ -806,6 +755,7 @@ impl AppState {
 
         if cacheable_commit
             && let Some((cached_doc, is_ext)) = self
+                .tasks
                 .diff_document_cache
                 .borrow_mut()
                 .get(commit_id, &render_key)
@@ -815,17 +765,17 @@ impl AppState {
                 cached_doc,
                 None,
                 is_ext,
-                &self.options,
+                &self.config.options,
             );
         }
 
         let (doc, is_ext) = self.with_blob_provider(|provider| {
-            DiffView::build_documents(&diff_arc, &self.options, &self.caps, provider)
+            DiffView::build_documents(&diff_arc, &self.config.options, &self.config.caps, provider)
         });
         let doc_arc = Arc::new(doc);
 
         if cacheable_commit {
-            self.diff_document_cache.borrow_mut().insert(
+            self.tasks.diff_document_cache.borrow_mut().insert(
                 commit_id,
                 render_key,
                 Arc::clone(&doc_arc),
@@ -833,7 +783,7 @@ impl AppState {
             );
         }
 
-        DiffView::from_arc_and_document(diff_arc, doc_arc, None, is_ext, &self.options)
+        DiffView::from_arc_and_document(diff_arc, doc_arc, None, is_ext, &self.config.options)
     }
 
     /// Creates a new status `DiffView` using current options and repository blob provider.
@@ -844,39 +794,50 @@ impl AppState {
     ) -> DiffView {
         let diff_arc: Arc<tigrs_git::CommitDiff> = diff.into();
         let (doc, is_ext) = self.with_status_blob_provider(Some(&item), |provider| {
-            DiffView::build_documents(&diff_arc, &self.options, &self.caps, provider)
+            DiffView::build_documents(&diff_arc, &self.config.options, &self.config.caps, provider)
         });
-        DiffView::from_arc_and_document(diff_arc, Arc::new(doc), Some(item), is_ext, &self.options)
+        DiffView::from_arc_and_document(
+            diff_arc,
+            Arc::new(doc),
+            Some(item),
+            is_ext,
+            &self.config.options,
+        )
     }
 
     /// Rebuilds the structured diff document in the current diff view (if any)
     /// using updated view options (e.g. diff-presentation, diff-layout, diff-context),
     /// reusing `diff_document_cache` in `< 20 µs` when toggling back to a previously rendered key.
     pub fn refresh_diff_view(&mut self) {
-        self.changes_diff_cache.clear();
-        self.diff_task.cancel_in_flight();
-        self.cancels.cancel_prefetch();
-        self.cancels.changes_warmup_cancel.cancel();
-        if let Some((_, _, ref mut req_id)) = self.pending_diff_target {
-            *req_id = self.diff_task.active_request_id;
+        self.tasks.changes_diff_cache.clear();
+        self.tasks.diff_task.cancel_in_flight();
+        self.tasks.cancels.cancel_prefetch();
+        self.tasks.cancels.changes_warmup_cancel.cancel();
+        if let Some((_, _, ref mut req_id)) = self.tasks.pending_diff_target {
+            *req_id = self.tasks.diff_task.active_request_id;
         }
-        if let Some(mut diff_view) = self.views.diff_view.take() {
+        let render_key = self.current_diff_render_key();
+        if let Some(diff_view) = self.views.diff_mut() {
             let fallback_path = diff_view.worktree_fallback_path();
-            if diff_view.last_collapse_generated() != self.options.diff_collapse_generated {
-                diff_view.sync_default_folds(&self.options);
+            if diff_view.last_collapse_generated() != self.config.options.diff_collapse_generated {
+                diff_view.sync_default_folds(&self.config.options);
             }
             if diff_view.has_custom_fold_or_hunk_state() {
-                let options = self.options.clone();
-                let caps = self.caps.clone();
-                self.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-                    diff_view.refresh_with_caps(&options, &caps, provider);
-                });
-                self.views.diff_view = Some(diff_view);
+                with_engine_blob_provider(
+                    self.engine.as_ref(),
+                    fallback_path.as_deref(),
+                    |provider| {
+                        diff_view.refresh_with_caps(
+                            &self.config.options,
+                            &self.config.caps,
+                            provider,
+                        );
+                    },
+                );
                 return;
             }
 
             let commit_id = diff_view.commit_id();
-            let render_key = self.current_diff_render_key();
             let is_commit_diff = diff_view.status_item().is_none()
                 && !diff_view.diff_arc().is_shallow
                 && !commit_id.is_null()
@@ -884,33 +845,40 @@ impl AppState {
 
             if is_commit_diff
                 && let Some((cached_doc, is_ext)) = self
+                    .tasks
                     .diff_document_cache
                     .borrow_mut()
                     .get(commit_id, &render_key)
             {
-                diff_view.sync_default_folds(&self.options);
+                diff_view.sync_default_folds(&self.config.options);
                 diff_view.refresh_with_document(cached_doc, is_ext);
-                self.views.diff_view = Some(diff_view);
                 return;
             }
 
             let diff_arc = Arc::clone(diff_view.diff_arc());
-            let (new_doc, is_ext) =
-                self.with_worktree_fallback_blob_provider(fallback_path.as_deref(), |provider| {
-                    DiffView::build_documents(&diff_arc, &self.options, &self.caps, provider)
-                });
+            let (new_doc, is_ext) = with_engine_blob_provider(
+                self.engine.as_ref(),
+                fallback_path.as_deref(),
+                |provider| {
+                    DiffView::build_documents(
+                        &diff_arc,
+                        &self.config.options,
+                        &self.config.caps,
+                        provider,
+                    )
+                },
+            );
             let doc_arc = Arc::new(new_doc);
             if is_commit_diff {
-                self.diff_document_cache.borrow_mut().insert(
+                self.tasks.diff_document_cache.borrow_mut().insert(
                     commit_id,
                     render_key,
                     Arc::clone(&doc_arc),
                     is_ext,
                 );
             }
-            diff_view.sync_default_folds(&self.options);
+            diff_view.sync_default_folds(&self.config.options);
             diff_view.refresh_with_document(doc_arc, is_ext);
-            self.views.diff_view = Some(diff_view);
         }
     }
 
@@ -920,13 +888,14 @@ impl AppState {
     /// Returns `true` if the displayed rows actually changed.
     pub fn apply_changes_rows(&mut self) -> bool {
         let rows = self
+            .tasks
             .changes_report
             .as_ref()
             .map_or_else(Vec::new, |report| {
-                changes_rows_from_status(report, &self.options)
+                changes_rows_from_status(report, &self.config.options)
             });
 
-        let Some(ref mut main) = self.views.main_view else {
+        let Some(main) = self.views.main_mut() else {
             return false;
         };
         if main.changes() == rows.as_slice() {
@@ -938,41 +907,26 @@ impl AppState {
 
     /// Pushes a view kind onto the stack.
     pub fn push_view(&mut self, kind: ViewKind) {
-        self.pending_speculative_prefetch = None;
-        self.cancels.cancel_prefetch();
+        self.tasks.pending_speculative_prefetch = None;
+        self.tasks.cancels.cancel_prefetch();
         self.views.push_view(kind);
         self.invalidate_screen();
     }
 
     /// Cancels background tasks associated with a specific view kind when closed.
     pub fn cancel_for_view(&mut self, kind: ViewKind) {
-        match kind {
-            ViewKind::Diff => {
-                self.pending_diff_target = None;
-                self.diff_task.cancel_in_flight();
-            }
-            ViewKind::Blame => self.blame_task.cancel_in_flight(),
-            ViewKind::Log => self.log_task.cancel_in_flight(),
-            _ => {}
-        }
-        self.cancels.cancel_for_view(kind);
+        self.tasks.cancel_for_view(kind);
     }
 
     /// Cancels all active background tasks across all slots and cancel sources.
     pub fn cancel_all(&mut self) {
-        self.diff_task.cancel_in_flight();
-        self.blame_task.cancel_in_flight();
-        self.log_task.cancel_in_flight();
-        if let Some(ref src) = self.history_reload_cancel {
-            src.cancel();
-        }
-        self.cancels.cancel_all();
+        self.tasks.cancel_all();
     }
 
     /// Pops the active view from the stack and clears its field.
     pub fn pop_active_view(&mut self) -> Option<ViewKind> {
-        self.pending_speculative_prefetch = None;
-        self.cancels.cancel_prefetch();
+        self.tasks.pending_speculative_prefetch = None;
+        self.tasks.cancels.cancel_prefetch();
         let popped = self.views.pop_active_view();
         if let Some(p) = popped {
             self.cancel_for_view(p);
@@ -990,11 +944,11 @@ impl AppState {
     pub fn view_layout(&self, width: u16, height: u16) -> Option<ViewLayout> {
         let active = self.active_view()?;
 
-        if !self.views.maximized
-            && self.views.view_stack.len() >= 2
+        if !self.views.is_maximized()
+            && self.views.stack_len() >= 2
             && let Some((primary, secondary)) = self.split_views()
         {
-            let vertical = match self.options.vertical_split {
+            let vertical = match self.config.options.vertical_split {
                 crate::options::VerticalSplitMode::Vertical => true,
                 crate::options::VerticalSplitMode::Horizontal => false,
                 crate::options::VerticalSplitMode::Auto => width >= VSPLIT_AUTO_MIN_WIDTH,
@@ -1010,7 +964,7 @@ impl AppState {
                     let avail_w = width.saturating_sub(1);
                     let right_w = compute_split_secondary(
                         avail_w,
-                        self.options.split_view_width,
+                        self.config.options.split_view_width,
                         VSPLIT_MIN_PANE_WIDTH,
                     );
                     let left_w = avail_w.saturating_sub(right_w);
@@ -1033,7 +987,7 @@ impl AppState {
                 } else {
                     let bottom_h = compute_split_secondary(
                         height,
-                        self.options.split_view_height,
+                        self.config.options.split_view_height,
                         HSPLIT_MIN_PANE_HEIGHT,
                     );
                     let top_h = height.saturating_sub(bottom_h);
@@ -1072,18 +1026,11 @@ impl AppState {
     }
 
     /// Discards the damage-tracking cache so the next paint emits every row.
-    ///
-    /// Rendering only writes rows that differ from the previously painted
-    /// frame. That is valid exactly as long as the physical screen still shows
-    /// that frame. Whenever the alternate screen buffer is re-entered — after
-    /// an editor or external command handover, or a `SIGTSTP`/`SIGCONT`
-    /// cycle — the screen comes back *blank* while the cache still describes
-    /// the old frame, so an unchanged view would be diffed down to zero bytes
-    /// and the user would be left looking at an empty terminal.
     pub fn invalidate_screen(&self) {
-        self.screen_dirty
+        self.ui
+            .screen_dirty
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        if let Ok(mut renderer) = self.renderer.try_borrow_mut() {
+        if let Ok(mut renderer) = self.ui.renderer.try_borrow_mut() {
             renderer.invalidate();
         }
     }
@@ -1113,15 +1060,6 @@ impl AppState {
     }
 
     /// Returns the *parent* of the active view: the view it was opened from.
-    ///
-    /// This is upstream Tig's `view->parent` link. The view stack is maintained
-    /// in open order by [`Self::push_view`], so the parent is simply the
-    /// nearest live entry beneath the active one. It is what `next` / `previous`
-    /// steer, so that pressing `J` in a diff opened from the log advances the
-    /// *log* selection rather than scrolling the diff body.
-    ///
-    /// Returns `None` for a root view, which correctly makes `next` / `previous`
-    /// fall back to moving the active view's own cursor.
     #[must_use]
     pub fn parent_view(&self) -> Option<ViewKind> {
         self.views.parent_view()
@@ -1129,14 +1067,10 @@ impl AppState {
 
     /// Returns the visible content height of `kind`'s pane, falling back to
     /// `fallback` when the view is not on screen or the terminal size is unknown.
-    ///
-    /// Cursor motions must be scroll-adjusted against the height of the pane
-    /// that actually owns the cursor. Using the active pane's height for a
-    /// *parent* pane desynchronizes scrolling in split layouts, where the two
-    /// panes have different heights.
     #[must_use]
     pub fn visible_height_for(&self, kind: ViewKind, fallback: usize) -> usize {
-        self.last_terminal_size
+        self.ui
+            .last_terminal_size
             .and_then(|(width, height)| self.view_layout(width, height))
             .and_then(|layout| layout.pane_for(kind))
             .map_or(fallback, |pane| pane.visible_height())
@@ -1144,11 +1078,11 @@ impl AppState {
 
     /// Returns the formatted pending key sequence (e.g. "g-") or empty string.
     pub fn pending_keys_str(&self) -> String {
-        if self.pending_keys.is_empty() {
+        if self.ui.pending_keys.is_empty() {
             String::new()
         } else {
             let mut s = String::new();
-            for k in &self.pending_keys {
+            for k in &self.ui.pending_keys {
                 s.push_str(&k.to_string());
             }
             s.push('-');
@@ -1168,13 +1102,13 @@ impl AppState {
             .and_then(View::selected_commit_id)
         {
             ctx.commit = Some(id.to_string());
-        } else if let Some(ref diff) = self.views.diff_view {
+        } else if let Some(diff) = self.views.diff() {
             ctx.commit = Some(diff.commit_id().to_string());
-        } else if let Some(ref main) = self.views.main_view {
+        } else if let Some(main) = self.views.main() {
             if let Some(c) = main.selected_commit() {
                 ctx.commit = Some(c.id.to_string());
             }
-        } else if let Some(ref blame) = self.views.blame_view
+        } else if let Some(blame) = self.views.blame()
             && let Some(l) = blame.selected_line()
         {
             ctx.commit = Some(l.commit_id.to_string());
@@ -1196,7 +1130,7 @@ impl AppState {
         }
 
         // 2. Blob
-        if let Some(ref blob) = self.views.blob_view {
+        if let Some(blob) = self.views.blob() {
             ctx.blob = Some(blob.blob_oid().to_string());
         }
 
@@ -1279,18 +1213,45 @@ impl AppState {
         );
         let history = HistoryManager::new(options.history_size);
         Self {
+            views: ViewManager::default(),
             engine,
-            keymap,
-            history,
-            status_message,
-            options,
-            diff_document_cache,
-            saved_options_baseline,
-            config_file_path,
-            loaded_config,
-            cli_read_only_override,
-            ..Default::default()
+            modal: None,
+            config: SessionConfig {
+                options,
+                saved_options_baseline,
+                config_file_path,
+                loaded_config,
+                cli_read_only_override,
+                ..SessionConfig::default()
+            },
+            tasks: TaskCoordinator {
+                diff_document_cache,
+                ..TaskCoordinator::default()
+            },
+            ui: UiSession {
+                keymap,
+                history,
+                status_message,
+                ..UiSession::default()
+            },
         }
+    }
+}
+
+/// Invokes `f` with a repository blob line provider closure when `engine` is present,
+/// allowing callers to hold `&mut app.views` across the callback via split struct borrows.
+pub(crate) fn with_engine_blob_provider<R>(
+    engine: Option<&GitEngine>,
+    worktree_fallback_path: Option<&str>,
+    f: impl FnOnce(Option<&dyn Fn(tigrs_git::ObjectId) -> Option<Arc<[Arc<str>]>>>) -> R,
+) -> R {
+    if let Some(engine) = engine {
+        let provider = |oid: tigrs_git::ObjectId| -> Option<Arc<[Arc<str>]>> {
+            resolve_blob_lines_with_worktree_fallback(engine, worktree_fallback_path, oid)
+        };
+        f(Some(&provider))
+    } else {
+        f(None)
     }
 }
 
@@ -1373,9 +1334,9 @@ pub fn run_app_with_spec(
     initial_walk_cancel: Option<CancellationSource>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.active_revwalk_spec = active_spec;
-    app.history_reload_cancel = initial_walk_cancel;
-    app.views.main_view = Some(main_view);
+    app.config.active_revwalk_spec = active_spec;
+    app.tasks.history_reload_cancel = initial_walk_cancel;
+    app.views.open_main(main_view);
     run_app_with_state(app, commit_rx, cancel_source)
 }
 
@@ -1387,9 +1348,9 @@ pub fn run_diff_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.caps = crate::term_cap::TerminalCapabilities::detect();
-    app.options = app.options.with_capabilities(&app.caps);
-    app.views.diff_view = Some(diff_view);
+    app.config.caps = crate::term_cap::TerminalCapabilities::detect();
+    app.config.options = app.config.options.with_capabilities(&app.config.caps);
+    app.views.open_diff(diff_view);
     app.refresh_diff_view();
     run_standalone_view(app, cancel_source)
 }
@@ -1402,7 +1363,7 @@ pub fn run_status_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.status_view = Some(status_view);
+    app.views.open_status(status_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1414,7 +1375,7 @@ pub fn run_tree_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.tree_view = Some(tree_view);
+    app.views.open_tree(tree_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1426,7 +1387,7 @@ pub fn run_blob_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.blob_view = Some(blob_view);
+    app.views.open_blob(blob_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1438,7 +1399,7 @@ pub fn run_blame_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.blame_view = Some(blame_view);
+    app.views.open_blame(blame_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1450,7 +1411,7 @@ pub fn run_refs_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.refs_view = Some(refs_view);
+    app.views.open_refs(refs_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1462,7 +1423,7 @@ pub fn run_stash_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.stash_view = Some(stash_view);
+    app.views.open_stash(stash_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1474,7 +1435,7 @@ pub fn run_reflog_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.reflog_view = Some(reflog_view);
+    app.views.open_reflog(reflog_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1498,8 +1459,8 @@ pub fn run_log_app_with_spec(
     active_spec: Option<tigrs_git::RevwalkSpec>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.active_revwalk_spec = active_spec;
-    app.views.log_view = Some(log_view);
+    app.config.active_revwalk_spec = active_spec;
+    app.views.open_log(log_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1511,7 +1472,7 @@ pub fn run_grep_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.grep_view = Some(grep_view);
+    app.views.open_grep(grep_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1523,7 +1484,7 @@ pub fn run_help_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.help_view = Some(help_view);
+    app.views.open_help(help_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1535,7 +1496,7 @@ pub fn run_pager_app(
     config: Option<&tigrs_core::Config>,
 ) -> Result<()> {
     let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.pager_view = Some(pager_view);
+    app.views.open_pager(pager_view);
     run_standalone_view(app, cancel_source)
 }
 
@@ -1547,8 +1508,7 @@ struct TerminalContext<'a> {
     signals: &'a SignalCoordinator,
 }
 
-fn process_ui_event(
-    event: &crossterm::event::Event,
+fn apply_post_action_side_effects(
     app: &mut AppState,
     term: &mut TerminalContext<'_>,
     cancel_source: &CancellationSource,
@@ -1558,45 +1518,36 @@ fn process_ui_event(
     let tty = &mut *term.tty;
     let input_reader = term.input_reader;
     let signals = term.signals;
-    match handle_event_with_dimensions(event, app, *width, *height) {
-        Flow::Quit => {
-            cancel_source.cancel();
-            return Flow::Quit;
-        }
-        Flow::Continue => *needs_render = true,
+
+    if app.config.options.mouse != tty.is_mouse_enabled() {
+        let _ = tty.set_mouse_capture(app.config.options.mouse);
     }
 
-    if app.options.mouse != tty.is_mouse_enabled() {
-        let _ = tty.set_mouse_capture(app.options.mouse);
-    }
-
-    if app.pending_suspend {
-        app.pending_suspend = false;
+    if app.ui.pending_suspend {
+        app.ui.pending_suspend = false;
         if let Err(err) = tty.suspend_for_job_control(input_reader) {
-            app.status_message = Some(format!("Suspend failed: {err}"));
+            app.ui.status_message = Some(format!("Suspend failed: {err}"));
         }
         after_handover(tty, signals, (width, height));
         app.invalidate_screen();
         *needs_render = true;
     }
 
-    if let Some((cmd_line, run_cmd)) = app.pending_handover.take() {
+    if let Some((cmd_line, run_cmd)) = app.ui.pending_handover.take() {
         let mut shell_cmd = commands::build_shell_command(&cmd_line);
         if let Err(err) = commands::harden_external_command(app, &mut shell_cmd) {
-            app.status_message = Some(format!("Command blocked: {err}"));
+            app.ui.status_message = Some(format!("Command blocked: {err}"));
             return Flow::Continue;
         }
         let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
             Ok(g) => g,
             Err(err) => {
-                app.status_message = Some(format!("Handover error: {err}"));
+                app.ui.status_message = Some(format!("Handover error: {err}"));
                 return Flow::Continue;
             }
         };
         let res = guard.execute_command(shell_cmd);
         if res.is_ok() && run_cmd.flags.contains(RunFlags::EXIT) {
-            // Disarm before dropping so we don't flash back into the alt-screen
-            // or run a synchronous status scan right before exiting.
             guard.disarm();
             drop(guard);
             cancel_source.cancel();
@@ -1616,40 +1567,36 @@ fn process_ui_event(
             }
         }
         if let Some(report) = status_report {
-            let old_cursor = app
-                .views
-                .status_view
-                .as_ref()
-                .map_or(0, StatusView::cursor_index);
+            let old_cursor = app.views.status().map_or(0, StatusView::cursor_index);
             let visible = app.active_view_visible_height(*width, *height);
             let mut new_status = StatusView::new(report);
             new_status.set_cursor(old_cursor, visible);
-            app.views.status_view = Some(new_status);
+            app.views.set_status(new_status);
         }
         *needs_render = true;
 
         match res {
             Ok(status) => {
                 if !status.success() {
-                    app.status_message = Some(format!("Command exited with {status}"));
+                    app.ui.status_message = Some(format!("Command exited with {status}"));
                 }
             }
             Err(err) => {
-                app.status_message = Some(format!("Command error: {err}"));
+                app.ui.status_message = Some(format!("Command error: {err}"));
             }
         }
     }
 
-    if let Some(inv) = app.pending_editor.take() {
+    if let Some(inv) = app.ui.pending_editor.take() {
         if tty.is_piped() {
-            app.status_message = Some("Cannot open editor in piped mode".to_string());
+            app.ui.status_message = Some("Cannot open editor in piped mode".to_string());
             return Flow::Continue;
         }
 
         let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
             Ok(g) => g,
             Err(err) => {
-                app.status_message = Some(format!("Handover error: {err}"));
+                app.ui.status_message = Some(format!("Handover error: {err}"));
                 return Flow::Continue;
             }
         };
@@ -1659,7 +1606,7 @@ fn process_ui_event(
             let _ = guard.reclaim();
             drop(guard);
             after_handover(tty, signals, (width, height));
-            app.status_message = Some(format!("Editor blocked: {err}"));
+            app.ui.status_message = Some(format!("Editor blocked: {err}"));
             *needs_render = true;
             return Flow::Continue;
         }
@@ -1676,22 +1623,41 @@ fn process_ui_event(
             Ok(status) => {
                 if !status.success() {
                     if inv.used_line_number {
-                        app.editor_line_number_disabled = true;
-                        app.status_message = Some(
+                        app.config.editor_line_number_disabled = true;
+                        app.ui.status_message = Some(
                             "Editor failed; line numbers disabled for this session (set editor-line-number = no to persist)".to_string(),
                         );
                     } else {
-                        app.status_message = Some(format!("Editor exited with {status}"));
+                        app.ui.status_message = Some(format!("Editor exited with {status}"));
                     }
                 }
             }
             Err(err) => {
-                app.status_message = Some(format!("Editor error: {err}"));
+                app.ui.status_message = Some(format!("Editor error: {err}"));
             }
         }
     }
 
     Flow::Continue
+}
+
+fn process_ui_event(
+    event: &crossterm::event::Event,
+    app: &mut AppState,
+    term: &mut TerminalContext<'_>,
+    cancel_source: &CancellationSource,
+    (width, height): (&mut u16, &mut u16),
+    needs_render: &mut bool,
+) -> Flow {
+    match handle_event_with_dimensions(event, app, *width, *height) {
+        Flow::Quit => {
+            cancel_source.cancel();
+            return Flow::Quit;
+        }
+        Flow::Continue => *needs_render = true,
+    }
+
+    apply_post_action_side_effects(app, term, cancel_source, (width, height), needs_render)
 }
 
 /// Re-synchronises the UI with the terminal after an interactive child process
@@ -1725,71 +1691,57 @@ fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
             if let Some(ref eng) = app.engine {
                 let (_src, token) = CancellationToken::new();
                 if let Ok(report) = eng.load_status(&token) {
-                    let old_cursor = app
-                        .views
-                        .status_view
-                        .as_ref()
-                        .map_or(0, StatusView::cursor_index);
+                    let old_cursor = app.views.status().map_or(0, StatusView::cursor_index);
                     let mut new_status = StatusView::new(report);
                     new_status.set_cursor(old_cursor, visible);
-                    app.views.status_view = Some(new_status);
+                    app.views.set_status(new_status);
                 }
             }
         }
         Some(ViewKind::Diff) => {
-            if let Some(ref eng) = app.engine {
-                let status_item = app
-                    .views
-                    .diff_view
-                    .as_ref()
-                    .and_then(|d| d.status_item().cloned());
+            if let Some(eng) = app.engine.clone() {
+                let status_item = app.views.diff().and_then(|d| d.status_item().cloned());
                 if let Some(item) = status_item
                     && let Ok(diff_data) = eng.compute_status_item_diff(&item)
                 {
-                    let old_cursor = app
-                        .views
-                        .diff_view
-                        .as_ref()
-                        .map_or(0, DiffView::cursor_index);
+                    let old_cursor = app.views.diff().map_or(0, DiffView::cursor_index);
                     let mut new_diff = app.create_status_diff_view(diff_data, item);
                     new_diff.set_cursor(old_cursor, visible);
-                    app.views.diff_view = Some(new_diff);
+                    app.views.set_diff(new_diff);
                 }
             }
         }
         Some(ViewKind::Blame) => {
             let blame_info = app
                 .views
-                .blame_view
-                .as_ref()
+                .blame()
                 .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor()));
             if let (Some((commit_id, path, cursor)), Some(eng)) = (blame_info, &app.engine)
                 && let Ok(res) = eng.blame_file(commit_id, &path)
             {
-                let mut bv = BlameView::from_result_with_options(res, &app.options);
+                let mut bv = BlameView::from_result_with_options(res, &app.config.options);
                 bv.set_cursor(cursor, visible);
-                app.views.blame_view = Some(bv);
+                app.views.set_blame(bv);
             }
         }
         Some(ViewKind::Blob) => {
             let blob_info = app
                 .views
-                .blob_view
-                .as_ref()
+                .blob()
                 .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor()));
             if let (Some((commit_oid, path, cursor)), Some(eng)) = (blob_info, &app.engine)
                 && let Ok(blob) = eng.read_blob_at_commit_path(commit_oid, &path)
             {
-                let mut bv = BlobView::new_with_options(commit_oid, blob, &app.options);
+                let mut bv = BlobView::new_with_options(commit_oid, blob, &app.config.options);
                 bv.set_cursor(cursor, visible);
-                app.views.blob_view = Some(bv);
+                app.views.set_blob(bv);
             }
         }
         _ => {}
     }
 
     if app.active_view() != Some(ViewKind::Status)
-        && let Some(ref mut status) = app.views.status_view
+        && let Some(status) = app.views.status_mut()
         && let Some(ref eng) = app.engine
     {
         let (_src, token) = CancellationToken::new();
@@ -1866,28 +1818,27 @@ pub fn run_app_with_state(
     commit_rx: &Receiver<Vec<CommitSummary>>,
     cancel_source: &CancellationSource,
 ) -> Result<()> {
-    let mut tty = TtyController::enter_with_options(app.options.mouse)?;
+    let mut tty = TtyController::enter_with_options(app.config.options.mouse)?;
     let signals = SignalCoordinator::new()?;
     let input_reader = crate::tty::InputReader::spawn();
     let input_rx = input_reader.receiver();
     let (mut width, mut height) = tty.size()?;
 
-    app.caps = crate::term_cap::TerminalCapabilities::detect();
-    app.options = app.options.with_capabilities(&app.caps);
+    app.config.caps = crate::term_cap::TerminalCapabilities::detect();
+    app.config.options = app.config.options.with_capabilities(&app.config.caps);
     app.init_persistent_history();
-    app.async_history_reload = true;
-    app.ensure_view_stack();
+    app.tasks.async_history_reload = true;
 
-    if app.core_editor.is_none()
+    if app.config.core_editor.is_none()
         && let Some(ref eng) = app.engine
     {
-        app.core_editor = eng.core_editor(false);
+        app.config.core_editor = eng.core_editor(false);
     }
 
     // Populate ref badges on main view asynchronously after first paint so time-to-first-frame is never blocked
     let (refs_tx, refs_rx) = bounded::<Vec<tigrs_git::RefEntry>>(1);
 
-    let mut is_streaming = app.views.main_view.is_some();
+    let mut is_streaming = app.views.main().is_some();
     let mut active_commit_rx = commit_rx.clone();
     let mut pending_split_sync_after_reload = false;
     let mut needs_render = true;
@@ -1899,18 +1850,28 @@ pub fn run_app_with_state(
     let mut painted_generation = 0u64;
     let mut last_render = Instant::now();
     let (blame_tx, blame_rx) = bounded::<BlameWorkerResponse>(16);
-    app.blame_task.tx = Some(blame_tx.clone());
+    app.tasks.blame_task.tx = Some(blame_tx);
 
     let (diff_tx, diff_rx) = bounded::<DiffWorkerResponse>(16);
-    app.diff_task.tx = Some(diff_tx.clone());
+    app.tasks.diff_task.tx = Some(diff_tx);
+
+    let (prefetch_tx, prefetch_rx) = bounded::<DiffWorkerResponse>(16);
+    app.tasks.prefetch_tx = Some(prefetch_tx);
 
     let (log_tx, log_rx) = bounded::<LogWorkerResponse>(16);
-    app.log_task.tx = Some(log_tx.clone());
+    app.tasks.log_task.tx = Some(log_tx);
+
+    let (grep_tx, grep_rx) = bounded::<GrepWorkerResponse>(4);
+    app.tasks.grep_task.tx = Some(grep_tx);
+
+    let (refresh_tx, refresh_rx) = bounded::<RefreshWorkerResponse>(4);
+    app.tasks.refresh_task.tx = Some(refresh_tx);
 
     // Capacity of one: filesystem event bursts collapse into a single pending
     // scan result instead of queueing up stale ones.
     let (changes_tx, changes_rx) = bounded::<tigrs_git::StatusReport>(1);
     let mut post_paint_init_done = false;
+    let mut main_refs_loaded = false;
     let mut watcher_debounce = Debounce::new(WATCHER_DEBOUNCE_INTERVAL);
     let mut last_input_at: Option<Instant> = None;
     let never_commit_rx = crossbeam_channel::never::<Vec<CommitSummary>>();
@@ -1921,14 +1882,14 @@ pub fn run_app_with_state(
     let (never_watcher_tx, never_watcher_rx) = bounded::<tigrs_git::RepoChangeEvent>(0);
     let _ = never_watcher_tx;
 
-    if let Some(ref b) = app.views.blame_view
+    if let Some(b) = app.views.blame()
         && b.is_loading()
         && let Some(engine) = &app.engine
     {
         let cid = b.commit_oid();
         let path = b.path().to_string();
         let eng = engine.clone();
-        if let (req_id, token, Some(tx)) = app.blame_task.begin_request() {
+        if let (req_id, token, Some(tx)) = app.tasks.blame_task.begin_request() {
             tigrs_core::global_compute_pool().spawn(move || {
                 if token.is_cancelled() {
                     return;
@@ -1960,7 +1921,7 @@ pub fn run_app_with_state(
         // Drain any pending input events with highest priority before rendering or waiting,
         // coalescing repeated diff/syntax rebuilds (e.g., holding `]` or `[`) into a single
         // rebuild per frame and capping the batch so continuous key-repeat bursts never starve rendering.
-        app.defer_view_refresh = true;
+        app.ui.defer_view_refresh = true;
         let mut drained_events = 0usize;
         while drained_events < 32
             && let Ok(event) = input_rx.try_recv()
@@ -1981,34 +1942,60 @@ pub fn run_app_with_state(
                 &mut needs_render,
             ) == Flow::Quit
             {
-                app.defer_view_refresh = false;
+                app.ui.defer_view_refresh = false;
                 break;
             }
         }
-        if !app.defer_view_refresh {
+        if !app.ui.defer_view_refresh {
             break Ok(());
         }
-        app.defer_view_refresh = false;
+        app.ui.defer_view_refresh = false;
         app.flush_deferred_view_refresh();
 
-        if std::mem::take(&mut app.pending_history_reload)
+        // Flush any expired ambiguous keymap prefix (~250ms timeout) before rendering/sleeping.
+        {
+            let visible = app.active_view_visible_height(width, height);
+            if let Some(flow) = flush_pending_ambiguous(&mut app, Instant::now(), visible) {
+                if flow == Flow::Quit {
+                    cancel_source.cancel();
+                    break Ok(());
+                }
+                needs_render = true;
+                if apply_post_action_side_effects(
+                    &mut app,
+                    &mut TerminalContext {
+                        tty: &mut tty,
+                        input_reader: &input_reader,
+                        signals: &signals,
+                    },
+                    cancel_source,
+                    (&mut width, &mut height),
+                    &mut needs_render,
+                ) == Flow::Quit
+                {
+                    break Ok(());
+                }
+            }
+        }
+
+        if std::mem::take(&mut app.tasks.pending_history_reload)
             && let Some(engine) = app.engine.clone()
         {
-            let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
-            spec.order = app.options.commit_order;
+            let mut spec = app.config.active_revwalk_spec.clone().unwrap_or_default();
+            spec.order = app.config.options.commit_order;
             match engine.resolve_spec_tips(spec) {
                 Ok(resolved_spec) => {
-                    if let Some(ref prev_cancel) = app.history_reload_cancel {
+                    if let Some(ref prev_cancel) = app.tasks.history_reload_cancel {
                         prev_cancel.cancel();
                     }
                     app.cancel_in_flight_diff_and_prefetch();
-                    app.log_task.cancel_in_flight();
+                    app.tasks.log_task.cancel_in_flight();
 
-                    if let Some(ref mut main) = app.views.main_view {
+                    if let Some(main) = app.views.main_mut() {
                         main.clear_for_reload();
                         pending_split_sync_after_reload = true;
                         let (reload_cancel_src, reload_token) = CancellationToken::new();
-                        app.history_reload_cancel = Some(reload_cancel_src);
+                        app.tasks.history_reload_cancel = Some(reload_cancel_src);
                         let (tx, rx) = bounded::<Vec<CommitSummary>>(64);
                         active_commit_rx = rx;
                         is_streaming = true;
@@ -2029,34 +2016,41 @@ pub fn run_app_with_state(
                                 }
                             }
                         });
+                        if !main_refs_loaded {
+                            main_refs_loaded = true;
+                            let eng_refs = engine.clone();
+                            let rtx = refs_tx.clone();
+                            tigrs_core::global_compute_pool().spawn(move || {
+                                if let Ok(refs) = eng_refs.list_refs() {
+                                    let _ = rtx.send(refs);
+                                }
+                            });
+                            let token = app.tasks.cancels.reset_status();
+                            spawn_changes_scan(&engine, &changes_tx, token);
+                        }
                     }
-                    if app.views.log_view.is_some() {
+                    if app.views.log().is_some() {
                         if app.is_view_on_stack(ViewKind::Log) {
                             app.rebuild_log_view_from_order(&engine, &resolved_spec);
                         } else {
-                            app.views.log_view = None;
-                            app.ensure_view_stack();
+                            app.views.clear_view(ViewKind::Log);
                         }
                     }
                     needs_render = true;
                 }
                 Err(err) => {
-                    app.status_message = Some(format!("History reload failed: {err}"));
+                    app.ui.status_message = Some(format!("History reload failed: {err}"));
                     needs_render = true;
                 }
             }
         }
 
         if let Some(panic_msg) = tigrs_core::global_compute_pool().take_last_panic() {
-            app.status_message = Some(format!("Internal worker error: {panic_msg}"));
+            app.ui.status_message = Some(format!("Internal worker error: {panic_msg}"));
             needs_render = true;
         }
 
         // ---- Render phase -------------------------------------------------
-        // A child process (editor, `!` command) or a SIGTSTP/SIGCONT cycle
-        // leaves and re-enters the alternate screen, which comes back blank.
-        // Drop the damage-tracking cache first, otherwise an unchanged view
-        // diffs down to zero bytes and the user is left with a blank screen.
         if tty.screen_generation() != painted_generation {
             painted_generation = tty.screen_generation();
             app.invalidate_screen();
@@ -2118,7 +2112,8 @@ pub fn run_app_with_state(
             post_paint_init_done = true;
             if let Some(ref eng) = app.engine {
                 watcher = eng.start_watcher().ok();
-                if app.views.main_view.is_some() {
+                if app.views.main().is_some() && !main_refs_loaded {
+                    main_refs_loaded = true;
                     let eng_refs = eng.clone();
                     let tx = refs_tx.clone();
                     tigrs_core::global_compute_pool().spawn(move || {
@@ -2126,7 +2121,7 @@ pub fn run_app_with_state(
                             let _ = tx.send(refs);
                         }
                     });
-                    let token = app.cancels.reset_status();
+                    let token = app.tasks.cancels.reset_status();
                     spawn_changes_scan(eng, &changes_tx, token);
                 }
             }
@@ -2144,15 +2139,18 @@ pub fn run_app_with_state(
             IDLE_WAIT
         };
 
+        if let Some(ref amb) = app.ui.pending_ambiguous {
+            let remaining = amb.deadline.saturating_duration_since(Instant::now());
+            wait = wait.min(remaining);
+        }
+
         // During an active key-repeat burst (< 60ms since last input event), defer background
         // revwalk batch absorption, ref badge updates, and initial worktree status row insertion
-        // as long as MainView already has plenty of commits loaded ahead of the cursor. This
-        // eliminates mid-scroll layout shifts, full-screen repaints, and batch-ingestion pauses.
+        // as long as MainView already has plenty of commits loaded ahead of the cursor.
         let input_burst_quiet_window = Duration::from_millis(60);
         let has_scroll_headroom = app
             .views
-            .main_view
-            .as_ref()
+            .main()
             .is_some_and(|m| m.commit_count() > m.cursor_index().saturating_add(64));
         let input_burst_active = has_scroll_headroom
             && if let Some(t) = last_input_at {
@@ -2183,35 +2181,37 @@ pub fn run_app_with_state(
         };
 
         // Dispatch debounced commit or working-tree diff computation if the debounce timer has expired
-        if let Some((target, deadline, req_id)) = app.pending_diff_target.clone() {
+        if let Some((target, deadline, req_id)) = app.tasks.pending_diff_target.clone() {
             let now = Instant::now();
             if now >= deadline {
-                app.pending_diff_target = None;
-                if let (Some(engine), Some(tx)) = (&app.engine, &app.diff_task.tx) {
+                app.tasks.pending_diff_target = None;
+                if let (Some(engine), Some(tx)) = (&app.engine, &app.tasks.diff_task.tx) {
                     let eng = engine.clone();
                     let worker_tx = tx.clone();
-                    let opts = app.options.clone();
-                    let caps = app.caps.clone();
+                    let opts = app.config.options.clone();
+                    let caps = app.config.caps.clone();
                     let render_key = app.current_diff_render_key();
                     let generation = engine.generation();
                     let changes_items = match &target {
-                        DiffRequestTarget::Changes(kind) => app.changes_report.as_ref().map(|r| {
-                            let (sec, slice) = match kind {
-                                ChangesKind::Untracked => {
-                                    (tigrs_git::StatusSection::Untracked, r.untracked.clone())
-                                }
-                                ChangesKind::Unstaged => {
-                                    (tigrs_git::StatusSection::Unstaged, r.unstaged.clone())
-                                }
-                                ChangesKind::Staged => {
-                                    (tigrs_git::StatusSection::Staged, r.staged.clone())
-                                }
-                            };
-                            (*kind, sec, slice)
-                        }),
+                        DiffRequestTarget::Changes(kind) => {
+                            app.tasks.changes_report.as_ref().map(|r| {
+                                let (sec, slice) = match kind {
+                                    ChangesKind::Untracked => {
+                                        (tigrs_git::StatusSection::Untracked, r.untracked.clone())
+                                    }
+                                    ChangesKind::Unstaged => {
+                                        (tigrs_git::StatusSection::Unstaged, r.unstaged.clone())
+                                    }
+                                    ChangesKind::Staged => {
+                                        (tigrs_git::StatusSection::Staged, r.staged.clone())
+                                    }
+                                };
+                                (*kind, sec, slice)
+                            })
+                        }
                         DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => None,
                     };
-                    let token = app.diff_task.reset_cancel();
+                    let token = app.tasks.diff_task.reset_cancel();
                     tigrs_core::global_compute_pool().spawn(move || {
                         if token.is_cancelled() {
                             return;
@@ -2294,29 +2294,29 @@ pub fn run_app_with_state(
         let now = Instant::now();
         if watcher_debounce.poll(now).is_some() {
             if let Some(ref eng) = app.engine {
-                let token = app.cancels.reset_status();
+                let token = app.tasks.cancels.reset_status();
                 spawn_changes_scan(eng, &changes_tx, token);
             }
         } else if let Some(remaining) = watcher_debounce.time_until_fire(now) {
             wait = wait.min(remaining);
         }
 
-        // Dispatch speculative commit diff + DiffDocument prefetch if idle timer has expired
-        if let Some((target_oid, deadline)) = app.pending_speculative_prefetch {
+        // Dispatch speculative commit diff + DiffDocument prefetch on dedicated prefetch channel
+        if let Some((target_oid, deadline)) = app.tasks.pending_speculative_prefetch {
             let now = Instant::now();
             if now >= deadline {
-                app.pending_speculative_prefetch = None;
+                app.tasks.pending_speculative_prefetch = None;
                 let render_key = app.current_diff_render_key();
                 let radius =
-                    crate::options::UiMemoryBudget::for_profile(app.options.memory_profile)
+                    crate::options::UiMemoryBudget::for_profile(app.config.options.memory_profile)
                         .prefetch_window_radius;
                 let mut prefetch_oids = Vec::with_capacity(radius * 2 + 1);
                 {
-                    let mut doc_cache = app.diff_document_cache.borrow_mut();
+                    let mut doc_cache = app.tasks.diff_document_cache.borrow_mut();
                     if doc_cache.get(target_oid, &render_key).is_none() {
                         prefetch_oids.push(target_oid);
                     }
-                    if let Some(ref main) = app.views.main_view {
+                    if let Some(main) = app.views.main() {
                         let commits = main.commits();
                         let (_, sel_oid) = dispatch::main_selection(&app);
                         if let Some(center_oid) = sel_oid
@@ -2344,11 +2344,11 @@ pub fn run_app_with_state(
                     && let Some(ref engine) = app.engine
                 {
                     let eng = engine.clone();
-                    let worker_tx = app.diff_task.tx.clone();
-                    let opts = app.options.clone();
-                    let caps = app.caps.clone();
+                    let worker_tx = app.tasks.prefetch_tx.clone();
+                    let opts = app.config.options.clone();
+                    let caps = app.config.caps.clone();
                     let generation = engine.generation();
-                    let token = app.cancels.reset_prefetch();
+                    let token = app.tasks.cancels.reset_prefetch();
                     tigrs_core::global_compute_pool().spawn(move || {
                         let blob_provider =
                             |oid: tigrs_git::ObjectId| eng.read_blob_raw_lines(oid).ok();
@@ -2397,7 +2397,7 @@ pub fn run_app_with_state(
         select! {
             recv(eff_refs_rx) -> msg => {
                 if let Ok(refs) = msg
-                    && let Some(ref mut main) = app.views.main_view {
+                    && let Some(main) = app.views.main_mut() {
                         main.set_ref_badges(&refs);
                         needs_render = true;
                     }
@@ -2409,9 +2409,27 @@ pub fn run_app_with_state(
                 }
             },
 
+            recv(prefetch_rx) -> msg => {
+                if let Ok(resp) = msg {
+                    needs_render |= on_diff_result(&mut app, resp);
+                }
+            },
+
             recv(log_rx) -> msg => {
                 if let Ok(resp) = msg {
                     needs_render |= on_log_batch(&mut app, resp);
+                }
+            },
+
+            recv(grep_rx) -> msg => {
+                if let Ok(resp) = msg {
+                    needs_render |= on_grep_result(&mut app, resp);
+                }
+            },
+
+            recv(refresh_rx) -> msg => {
+                if let Ok(resp) = msg {
+                    needs_render |= on_refresh_result(&mut app, resp);
                 }
             },
 
@@ -2429,9 +2447,9 @@ pub fn run_app_with_state(
 
             recv(eff_commit_rx) -> msg => if let Ok(batch) = msg {
                 let absorb_limit =
-                    crate::options::UiMemoryBudget::for_profile(app.options.memory_profile)
+                    crate::options::UiMemoryBudget::for_profile(app.config.options.memory_profile)
                         .revwalk_absorb_batches;
-                if let Some(ref mut main) = app.views.main_view {
+                if let Some(main) = app.views.main_mut() {
                     main.append_commits(batch);
                     // Absorb up to a bounded number of batches per tick,
                     // breaking immediately if user input is pending so keystrokes remain instantaneous.
@@ -2458,7 +2476,7 @@ pub fn run_app_with_state(
                 active_commit_rx = crossbeam_channel::never();
                 if is_streaming {
                     is_streaming = false;
-                    if let Some(ref mut main) = app.views.main_view {
+                    if let Some(main) = app.views.main_mut() {
                         main.set_finished();
                     }
                     if pending_split_sync_after_reload {
@@ -2509,7 +2527,7 @@ pub fn run_app_with_state(
 
             recv(panic_rx) -> _ => {
                 if let Some(panic_msg) = tigrs_core::global_compute_pool().take_last_panic() {
-                    app.status_message = Some(format!("Internal worker error: {panic_msg}"));
+                    app.ui.status_message = Some(format!("Internal worker error: {panic_msg}"));
                     needs_render = true;
                 }
             },
@@ -2549,7 +2567,7 @@ pub fn run_app_with_state(
         }
     };
 
-    app.defer_view_refresh = false;
+    app.ui.defer_view_refresh = false;
     app.cancel_all();
     app.save_history_if_writable();
     exit_res
@@ -2642,7 +2660,7 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
                 && !commit_id.is_null()
                 && *commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind())
             {
-                app.diff_document_cache.borrow_mut().insert(
+                app.tasks.diff_document_cache.borrow_mut().insert(
                     *commit_id,
                     render_key.clone(),
                     Arc::clone(view.document_arc()),
@@ -2654,7 +2672,7 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
             if let (Ok(diff_data), Some(view)) = (&resp.result, &resp.precomputed_view)
                 && resp.render_key.as_ref() == Some(&current_key)
             {
-                app.changes_diff_cache.insert(
+                app.tasks.changes_diff_cache.put(
                     (*kind, resp.generation),
                     (Arc::clone(diff_data), view.clone()),
                 );
@@ -2662,7 +2680,7 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
         }
         DiffRequestTarget::StatusItem(item) => {
             if let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view) {
-                app.status_item_diff_cache.insert(
+                app.tasks.status_item_diff_cache.put(
                     (item.clone(), resp.generation, render_key.clone()),
                     view.clone(),
                 );
@@ -2672,14 +2690,14 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
     if resp.is_prefetch {
         return false;
     }
-    if !app.views.view_stack.contains(&ViewKind::Diff) || !app.diff_task.is_current(resp.request_id)
+    if !app.views.stack_contains(ViewKind::Diff) || !app.tasks.diff_task.is_current(resp.request_id)
     {
         return false;
     }
     if let Some(view) = resp.precomputed_view
         && resp.render_key.as_ref() == Some(&current_key)
     {
-        app.views.diff_view = Some(view);
+        app.views.set_diff(view);
         return true;
     }
     match resp.result {
@@ -2687,7 +2705,7 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
             let view = match resp.target {
                 DiffRequestTarget::StatusItem(item) => {
                     let v = app.create_status_diff_view(Arc::clone(&diff_data), item.clone());
-                    app.status_item_diff_cache.insert(
+                    app.tasks.status_item_diff_cache.put(
                         (item, resp.generation, app.current_diff_render_key()),
                         v.clone(),
                     );
@@ -2695,26 +2713,27 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
                 }
                 DiffRequestTarget::Changes(kind) => {
                     let v = app.create_diff_view(Arc::clone(&diff_data));
-                    app.changes_diff_cache
-                        .insert((kind, resp.generation), (diff_data, v.clone()));
+                    app.tasks
+                        .changes_diff_cache
+                        .put((kind, resp.generation), (diff_data, v.clone()));
                     v
                 }
                 DiffRequestTarget::Commit(_) => app.create_diff_view(Arc::clone(&diff_data)),
             };
-            app.views.diff_view = Some(view);
+            app.views.set_diff(view);
             true
         }
         Err(tigrs_core::TigError::Cancelled) => false,
         Err(err) => {
-            app.status_message = Some(format!("Failed to compute diff: {err}"));
+            app.ui.status_message = Some(format!("Failed to compute diff: {err}"));
             true
         }
     }
 }
 
 fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
-    if app.log_task.is_current(resp.request_id)
-        && let Some(ref mut log) = app.views.log_view
+    if app.tasks.log_task.is_current(resp.request_id)
+        && let Some(log) = app.views.log_mut()
     {
         let was_empty = log.is_empty();
         for (diff, refs) in resp.diffs {
@@ -2732,6 +2751,87 @@ fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
     false
 }
 
+fn on_grep_result(app: &mut AppState, resp: GrepWorkerResponse) -> bool {
+    if !app.tasks.grep_task.is_current(resp.request_id) {
+        return false;
+    }
+    let clean_pat = tigrs_core::strip_control_chars(&resp.pattern).into_owned();
+    match resp.result {
+        Ok(matches) => {
+            let count = matches.len();
+            let gv = GrepView::new(resp.pattern, matches);
+            app.views.open_grep(gv);
+            app.invalidate_screen();
+            app.ui.status_message = Some(format!("Found {count} grep matches for '{clean_pat}'"));
+        }
+        Err(tigrs_core::TigError::Cancelled) => return false,
+        Err(err) => {
+            app.ui.status_message = Some(format!("Grep failed: {err}"));
+        }
+    }
+    true
+}
+
+fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
+    if !app.tasks.refresh_task.is_current(resp.request_id) {
+        return false;
+    }
+    match resp.payload {
+        RefreshWorkerPayload::Status {
+            report: Ok(report),
+            old_cursor,
+            visible_height,
+        } => {
+            app.tasks.changes_report = Some(report.clone());
+            let _ = app.apply_changes_rows();
+            if app.views.status().is_some() {
+                let mut new_status = StatusView::new(report);
+                new_status.set_cursor(old_cursor, visible_height);
+                app.views.set_status(new_status);
+            }
+            dispatch::sync_split_status_diff_if_open(app);
+            app.ui.status_message = Some("Refreshed".to_string());
+        }
+        RefreshWorkerPayload::Refs(Ok(refs)) => {
+            if app.views.refs().is_some() {
+                app.views.set_refs(RefsView::new(refs));
+            }
+            app.ui.status_message = Some("Refreshed".to_string());
+        }
+        RefreshWorkerPayload::Stash(Ok(stashes)) => {
+            if app.views.stash().is_some() {
+                app.views.set_stash(StashView::new(stashes));
+            }
+            app.ui.status_message = Some("Refreshed".to_string());
+        }
+        RefreshWorkerPayload::General(Ok(report)) => {
+            app.tasks.changes_report = Some(report);
+            let _ = app.apply_changes_rows();
+            app.refresh_diff_view();
+            app.ui.status_message = Some("Refreshed".to_string());
+        }
+        RefreshWorkerPayload::Status {
+            report: Err(tigrs_core::TigError::Cancelled),
+            ..
+        }
+        | RefreshWorkerPayload::Refs(Err(tigrs_core::TigError::Cancelled))
+        | RefreshWorkerPayload::Stash(Err(tigrs_core::TigError::Cancelled))
+        | RefreshWorkerPayload::General(Err(tigrs_core::TigError::Cancelled)) => {
+            return false;
+        }
+        RefreshWorkerPayload::Status {
+            report: Err(err), ..
+        }
+        | RefreshWorkerPayload::Refs(Err(err))
+        | RefreshWorkerPayload::Stash(Err(err))
+        | RefreshWorkerPayload::General(Err(err)) => {
+            app.ui.status_message = Some(format!("Refresh failed: {err}"));
+        }
+    }
+    app.invalidate_screen();
+    true
+}
+
 fn on_changes_result(
     app: &mut AppState,
     report: tigrs_git::StatusReport,
@@ -2741,21 +2841,22 @@ fn on_changes_result(
     let mut needs_render = false;
     if let Some(ref eng) = app.engine {
         let generation = eng.generation();
-        app.changes_diff_cache.retain(|&(_, g), _| g == generation);
-        app.status_item_diff_cache
-            .retain(|&(_, g, _), _| g == generation);
+        app.tasks.retain_generation(generation);
     } else {
-        app.changes_diff_cache.clear();
-        app.status_item_diff_cache.clear();
+        app.tasks.changes_diff_cache.clear();
+        app.tasks.status_item_diff_cache.clear();
     }
     let mut sections_to_warm = Vec::with_capacity(3);
-    if app.options.memory_profile != tigrs_core::MemoryProfile::Lean && app.options.show_changes {
+    if app.config.options.memory_profile != tigrs_core::MemoryProfile::Lean
+        && app.config.options.show_changes
+    {
         let generation = app.engine.as_ref().map_or(0, GitEngine::generation);
-        if app.options.show_untracked
+        if app.config.options.show_untracked
             && !report.untracked.is_empty()
             && !app
+                .tasks
                 .changes_diff_cache
-                .contains_key(&(ChangesKind::Untracked, generation))
+                .contains(&(ChangesKind::Untracked, generation))
         {
             sections_to_warm.push((
                 ChangesKind::Untracked,
@@ -2765,8 +2866,9 @@ fn on_changes_result(
         }
         if !report.unstaged.is_empty()
             && !app
+                .tasks
                 .changes_diff_cache
-                .contains_key(&(ChangesKind::Unstaged, generation))
+                .contains(&(ChangesKind::Unstaged, generation))
         {
             sections_to_warm.push((
                 ChangesKind::Unstaged,
@@ -2776,8 +2878,9 @@ fn on_changes_result(
         }
         if !report.staged.is_empty()
             && !app
+                .tasks
                 .changes_diff_cache
-                .contains_key(&(ChangesKind::Staged, generation))
+                .contains(&(ChangesKind::Staged, generation))
         {
             sections_to_warm.push((
                 ChangesKind::Staged,
@@ -2788,8 +2891,8 @@ fn on_changes_result(
     }
     let visible = app.active_view_visible_height(width, height);
     let is_status_active = app.active_view() == Some(ViewKind::Status);
-    let has_status_in_stack = app.views.view_stack.contains(&ViewKind::Status);
-    if let Some(ref mut status) = app.views.status_view {
+    let has_status_in_stack = app.views.stack_contains(ViewKind::Status);
+    if let Some(status) = app.views.status_mut() {
         status.refresh(report.clone());
         if is_status_active {
             let cur = status.cursor_index();
@@ -2802,19 +2905,19 @@ fn on_changes_result(
     if has_status_in_stack {
         dispatch::sync_split_status_diff_if_open(app);
     }
-    app.changes_report = Some(report);
+    app.tasks.changes_report = Some(report);
     if app.apply_changes_rows() && app.active_view() == Some(ViewKind::Main) {
         needs_render = true;
     }
     if !sections_to_warm.is_empty()
-        && let (Some(engine), Some(worker_tx)) = (app.engine.clone(), app.diff_task.tx.clone())
+        && let (Some(engine), Some(worker_tx)) = (app.engine.clone(), app.tasks.prefetch_tx.clone())
     {
         let generation = engine.generation();
         let eng = engine;
-        let opts = app.options.clone();
-        let caps = app.caps.clone();
+        let opts = app.config.options.clone();
+        let caps = app.config.caps.clone();
         let render_key = app.current_diff_render_key();
-        let token = app.cancels.reset_changes_warmup();
+        let token = app.tasks.cancels.reset_changes_warmup();
         tigrs_core::global_compute_pool().spawn(move || {
             let blob_provider = |oid: tigrs_git::ObjectId| eng.read_blob_raw_lines(oid).ok();
             for (kind, section, items) in sections_to_warm {
@@ -2854,15 +2957,15 @@ fn on_changes_result(
 }
 
 fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
-    if !app.blame_task.is_current(resp.request_id) {
+    if !app.tasks.blame_task.is_current(resp.request_id) {
         return false;
     }
     match resp.result {
         Ok(res) => {
-            if let Some(ref mut blame) = app.views.blame_view {
+            if let Some(blame) = app.views.blame_mut() {
                 match resp.nav {
                     BlameNavKind::Initial => {
-                        blame.apply_blame_result_with_options(res, &app.options);
+                        blame.apply_blame_result_with_options(res, &app.config.options);
                     }
                     BlameNavKind::Parent {
                         commit_id,
@@ -2871,7 +2974,7 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
                         visible_height,
                     } => {
                         blame.navigate_to(commit_id, path, cursor);
-                        blame.apply_blame_result_with_options(res, &app.options);
+                        blame.apply_blame_result_with_options(res, &app.config.options);
                         blame.set_cursor(cursor, visible_height);
                     }
                     BlameNavKind::Back {
@@ -2882,7 +2985,7 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
                         blame.navigate_back_to_with_options(
                             prev_entry,
                             res,
-                            &app.options,
+                            &app.config.options,
                             visible_height,
                         );
                     }
@@ -2891,7 +2994,7 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
             }
         }
         Err(err) => {
-            if let Some(ref mut blame) = app.views.blame_view {
+            if let Some(blame) = app.views.blame_mut() {
                 blame.set_status_message(format!("Blame error: {err}"));
                 return true;
             }
@@ -2913,7 +3016,7 @@ fn on_watcher_event(
     }
     watcher_debounce.arm(());
 
-    let should_shed = match app.options.memory_profile {
+    let should_shed = match app.config.options.memory_profile {
         tigrs_core::MemoryProfile::Lean => {
             tigrs_core::evaluate_memory_pressure() >= tigrs_core::MemoryPressureLevel::High
         }
@@ -2925,7 +3028,7 @@ fn on_watcher_event(
         }
     };
     if should_shed {
-        if let Some(ref mut main) = app.views.main_view {
+        if let Some(main) = app.views.main_mut() {
             main.shrink_to_fit();
         }
         if let Some(ref mut eng) = app.engine {
@@ -2950,9 +3053,6 @@ fn handle_signal(
                 *width = w;
                 *height = h;
             }
-            // Terminals reflow (and often clear) the alternate screen when the
-            // window changes size, so nothing previously painted can be
-            // assumed to still be there.
             app.invalidate_screen();
         }
         UiSignal::Quit => {
@@ -2963,7 +3063,7 @@ fn handle_signal(
         }
         UiSignal::Suspend => {
             if let Err(err) = tty.suspend_for_job_control(input_reader) {
-                app.status_message = Some(format!("Suspend failed: {err}"));
+                app.ui.status_message = Some(format!("Suspend failed: {err}"));
             }
             signals.drain();
             if let Ok((w, h)) = tty.size() {
@@ -2985,6 +3085,102 @@ fn handle_signal(
     Ok(Flow::Continue)
 }
 
+/// Fires any pending ambiguous keymap action whose [`KEY_AMBIGUOUS_TIMEOUT`] has elapsed as of `now`.
+///
+/// Returns `Some(flow)` when a pending action was executed, or `None` if nothing was ready.
+pub fn flush_pending_ambiguous(
+    app: &mut AppState,
+    now: Instant,
+    visible_height: usize,
+) -> Option<Flow> {
+    let expired = app
+        .ui
+        .pending_ambiguous
+        .as_ref()
+        .is_some_and(|amb| now >= amb.deadline);
+    if !expired {
+        return None;
+    }
+    let amb = app.ui.pending_ambiguous.take()?;
+    let trailing: Vec<Key> = if amb.prefix_len <= app.ui.pending_keys.len() {
+        app.ui.pending_keys.drain(amb.prefix_len..).collect()
+    } else {
+        Vec::new()
+    };
+    app.ui.pending_keys.clear();
+
+    let flow = execute_action(app, &amb.action, visible_height);
+    if flow == Flow::Quit {
+        return Some(Flow::Quit);
+    }
+    for key in trailing {
+        if app.modal.is_some() {
+            break;
+        }
+        if feed_keymap_key(app, key, visible_height) == Flow::Quit {
+            return Some(Flow::Quit);
+        }
+    }
+    Some(Flow::Continue)
+}
+
+/// Feeds a single normalized [`Key`] into the keymap state machine, handling prefixes,
+/// Vim-style ~250ms ambiguous chords, and trailing-key replay on divergence.
+fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) -> Flow {
+    let mut queue = std::collections::VecDeque::with_capacity(2);
+    queue.push_back(key_entry);
+    // Bound total iterations so malformed replay chains can never loop indefinitely.
+    let mut budget = 16usize;
+
+    while let Some(k) = queue.pop_front() {
+        if budget == 0 || app.modal.is_some() {
+            break;
+        }
+        budget -= 1;
+
+        app.ui.pending_keys.push(k);
+        let scope = app.active_keymap_scope();
+        match app.ui.keymap.lookup(scope, &app.ui.pending_keys) {
+            KeymapLookupResult::Prefix => {}
+            KeymapLookupResult::Ambiguous(action) => {
+                app.ui.pending_ambiguous = Some(PendingAmbiguous {
+                    action,
+                    prefix_len: app.ui.pending_keys.len(),
+                    deadline: Instant::now() + KEY_AMBIGUOUS_TIMEOUT,
+                });
+            }
+            KeymapLookupResult::Match(action) => {
+                app.ui.pending_keys.clear();
+                app.ui.pending_ambiguous = None;
+                if execute_action(app, &action, visible_height) == Flow::Quit {
+                    return Flow::Quit;
+                }
+            }
+            KeymapLookupResult::NoMatch => {
+                if let Some(amb) = app.ui.pending_ambiguous.take() {
+                    let trailing: Vec<Key> = if amb.prefix_len <= app.ui.pending_keys.len() {
+                        app.ui.pending_keys.drain(amb.prefix_len..).collect()
+                    } else {
+                        Vec::new()
+                    };
+                    app.ui.pending_keys.clear();
+                    if execute_action(app, &amb.action, visible_height) == Flow::Quit {
+                        return Flow::Quit;
+                    }
+                    // Prepend trailing keys ahead of any keys already queued.
+                    for tk in trailing.into_iter().rev() {
+                        queue.push_front(tk);
+                    }
+                } else {
+                    app.ui.pending_keys.clear();
+                }
+            }
+        }
+    }
+
+    Flow::Continue
+}
+
 /// Applies a terminal event to the active view, reporting whether the app should exit.
 ///
 /// Mouse events are routed to the focused pane. Prefer
@@ -3002,7 +3198,7 @@ pub fn handle_event_with_dimensions(
     width: u16,
     height: u16,
 ) -> Flow {
-    app.last_terminal_size = Some((width, height));
+    app.ui.last_terminal_size = Some((width, height));
     let visible = app.active_view_visible_height(width, height);
     handle_event_impl(event, app, visible, Some((width, height)))
 }
@@ -3015,8 +3211,6 @@ fn handle_event_impl(
     visible_height: usize,
     dimensions: Option<(u16, u16)>,
 ) -> Flow {
-    app.ensure_view_stack();
-
     match event {
         Event::Key(key) => {
             // Key events repeat on release under the Kitty protocol; only act on press.
@@ -3024,32 +3218,32 @@ fn handle_event_impl(
                 return Flow::Continue;
             }
 
-            // If prompt is active, intercept all key events
-            if let Some(ref mut prompt) = app.prompt {
-                let result = prompt.handle_key(key, &mut app.history);
+            // If a modal overlay (prompt, option menu, or confirmation) is active, intercept all key events.
+            if let Some(ref mut modal) = app.modal {
+                let result = modal.handle_key(key, &mut app.ui.history);
                 match result {
                     PromptResult::None => return Flow::Continue,
                     PromptResult::Cancel => {
-                        app.prompt = None;
+                        app.modal = None;
                         return Flow::Continue;
                     }
                     PromptResult::Confirm(confirmed) => {
-                        let Some(prompt_obj) = app.prompt.take() else {
+                        let Some(modal_obj) = app.modal.take() else {
                             return Flow::Continue;
                         };
-                        if let PromptKind::Confirm {
-                            expanded_command,
-                            run_command,
-                            ..
-                        } = prompt_obj.kind
+                        if let ModalState::Confirm(confirm) = modal_obj
                             && confirmed
                         {
-                            return execute_run_command(app, &expanded_command, &run_command);
+                            return execute_run_command(
+                                app,
+                                &confirm.expanded_command,
+                                &confirm.run_command,
+                            );
                         }
                         return Flow::Continue;
                     }
                     PromptResult::OptionSelected(menu_action) => {
-                        app.prompt = None;
+                        app.modal = None;
                         app.apply_menu_action(menu_action);
                         return Flow::Continue;
                     }
@@ -3059,64 +3253,65 @@ fn handle_event_impl(
                     }
                     PromptResult::SaveConfig { path, minimal } => {
                         app.save_config_to_toml(path.as_deref(), minimal);
-                        if let Some(ref mut p) = app.prompt
-                            && let crate::prompt::PromptKind::OptionMenu(ref mut menu) = p.kind
-                        {
-                            menu.config_file_path.clone_from(&app.config_file_path);
+                        if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                            menu.config_file_path
+                                .clone_from(&app.config.config_file_path);
                         }
                         return Flow::Continue;
                     }
                     PromptResult::Submit(text) => {
-                        let Some(prompt_obj) = app.prompt.take() else {
+                        let Some(modal_obj) = app.modal.take() else {
                             return Flow::Continue;
                         };
-                        if !text.is_empty() && app.options.history_size > 0 {
-                            app.history.add(&text);
-                            app.history_dirty = true;
+                        if !text.is_empty() && app.config.options.history_size > 0 {
+                            app.ui.history.add(&text);
+                            app.ui.history_dirty = true;
                             app.save_history_if_writable();
                         }
-                        match prompt_obj.kind {
-                            PromptKind::OptionMenu(_) => {
+                        match modal_obj {
+                            ModalState::OptionMenu(_) => {
                                 app.toggle_option(&text);
                                 return Flow::Continue;
                             }
-                            PromptKind::Command => {
-                                let parsed = ParsedCommand::parse(&text);
-                                return execute_parsed_command(app, parsed, visible_height);
-                            }
-                            PromptKind::SearchForward => {
-                                execute_search(
-                                    app,
-                                    &text,
-                                    SearchDirection::Forward,
-                                    visible_height,
-                                );
-                                return Flow::Continue;
-                            }
-                            PromptKind::SearchBackward => {
-                                execute_search(
-                                    app,
-                                    &text,
-                                    SearchDirection::Backward,
-                                    visible_height,
-                                );
-                                return Flow::Continue;
-                            }
-                            PromptKind::InteractiveMacro {
-                                template,
-                                answers,
-                                run_command,
-                                ..
-                            } => {
-                                return handle_interactive_macro_submit(
-                                    app,
-                                    &template,
+                            ModalState::Confirm(_) => return Flow::Continue,
+                            ModalState::Prompt(prompt_obj) => match prompt_obj.kind {
+                                PromptKind::Command => {
+                                    let parsed = ParsedCommand::parse(&text);
+                                    return execute_parsed_command(app, parsed, visible_height);
+                                }
+                                PromptKind::SearchForward => {
+                                    execute_search(
+                                        app,
+                                        &text,
+                                        SearchDirection::Forward,
+                                        visible_height,
+                                    );
+                                    return Flow::Continue;
+                                }
+                                PromptKind::SearchBackward => {
+                                    execute_search(
+                                        app,
+                                        &text,
+                                        SearchDirection::Backward,
+                                        visible_height,
+                                    );
+                                    return Flow::Continue;
+                                }
+                                PromptKind::InteractiveMacro {
+                                    template,
                                     answers,
-                                    &text,
-                                    run_command.as_deref(),
-                                );
-                            }
-                            PromptKind::Confirm { .. } => return Flow::Continue,
+                                    run_command,
+                                    ..
+                                } => {
+                                    return handle_interactive_macro_submit(
+                                        app,
+                                        &template,
+                                        answers,
+                                        &text,
+                                        run_command.as_deref(),
+                                    );
+                                }
+                            },
                         }
                     }
                 }
@@ -3124,38 +3319,24 @@ fn handle_event_impl(
 
             // Global quit via Ctrl-C
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                app.pending_keys.clear();
+                app.ui.pending_keys.clear();
+                app.ui.pending_ambiguous = None;
                 return Flow::Quit;
             }
 
             // If user presses Escape while multi-key sequence is pending, cancel the pending sequence
-            if key.code == KeyCode::Esc && !app.pending_keys.is_empty() {
-                app.pending_keys.clear();
+            if key.code == KeyCode::Esc && !app.ui.pending_keys.is_empty() {
+                app.ui.pending_keys.clear();
+                app.ui.pending_ambiguous = None;
                 return Flow::Continue;
             }
 
             let key_entry = Key::from(*key);
-            app.pending_keys.push(key_entry);
-
-            let scope = app
-                .active_view()
-                .map_or(KeymapScope::Generic, KeymapScope::from);
-
-            match app.keymap.lookup(scope, &app.pending_keys) {
-                KeymapLookupResult::Prefix => Flow::Continue,
-                KeymapLookupResult::Match(action) | KeymapLookupResult::Ambiguous(action) => {
-                    app.pending_keys.clear();
-                    execute_action(app, &action, visible_height)
-                }
-                KeymapLookupResult::NoMatch => {
-                    app.pending_keys.clear();
-                    Flow::Continue
-                }
-            }
+            feed_keymap_key(app, key_entry, visible_height)
         }
 
         Event::Mouse(mouse) => {
-            if app.prompt.is_some() {
+            if app.modal.is_some() {
                 return Flow::Continue;
             }
 

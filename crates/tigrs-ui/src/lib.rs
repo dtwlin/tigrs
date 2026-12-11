@@ -24,7 +24,9 @@ pub mod ui_theme;
 pub mod view;
 
 pub use app::{
-    AppState, Flow, PaneLayout, ViewKind, ViewLayout, ViewManager, execute_parsed_command,
+    AppState, Flow, GrepWorkerResponse, KEY_AMBIGUOUS_TIMEOUT, PaneLayout, PendingAmbiguous,
+    RefreshWorkerPayload, RefreshWorkerResponse, SessionConfig, TaskCoordinator, UiSession,
+    ViewKind, ViewLayout, ViewManager, execute_parsed_command, flush_pending_ambiguous,
     handle_event, handle_event_with_dimensions, parse_git_grep_output, render_active, run_app,
     run_app_with_spec, run_blame_app, run_blob_app, run_diff_app, run_git_grep, run_grep_app,
     run_help_app, run_log_app, run_log_app_with_spec, run_pager_app, run_reflog_app, run_refs_app,
@@ -50,7 +52,7 @@ pub use options::{
     OptionMenuState, TOGGLE_MENU_ITEMS, ToggleMenuItem, UiThemeId, ViewOptions, abbreviate_author,
     author_email_prefix, format_timestamp,
 };
-pub use prompt::{ParsedCommand, PromptKind, PromptResult, PromptState};
+pub use prompt::{ConfirmState, ModalState, ParsedCommand, PromptKind, PromptResult, PromptState};
 pub use search::{ActiveSearch, SearchDirection, SearchPattern, SearchResult};
 pub use signal::{SignalCoordinator, UiSignal, record_exit_signal, take_last_exit_signal};
 pub use term_cap::{
@@ -64,5 +66,6 @@ pub use ui_theme::{ThemeCategory, UiPalette};
 pub use view::{
     BlameHistoryEntry, BlameView, BlobView, ChangesKind, ChangesRow, DiffLineType, DiffView,
     DiffViewLine, GrepMatch, GrepView, HelpRow, HelpView, LogLine, LogLineKind, LogView, MainRow,
-    MainView, PagerView, ReflogView, RefsView, StashView, StatusRow, StatusView, TreeRow, TreeView,
+    MainView, PagerView, ReflogView, RefsView, SelectedFileTarget, StashView, StatusRow,
+    StatusView, TreeRow, TreeView,
 };

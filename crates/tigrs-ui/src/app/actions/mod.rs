@@ -172,7 +172,7 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
             if app.check_read_only_blocked("stage-split-chunk") {
                 return Flow::Continue;
             }
-            app.status_message =
+            app.ui.status_message =
                 Some("Chunk cannot be split further (use '1' to stage single lines)".to_string());
             Flow::Continue
         }
@@ -180,12 +180,13 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
             if app.check_read_only_blocked("status-merge") {
                 return Flow::Continue;
             }
-            app.status_message =
+            app.ui.status_message =
                 Some("No unmerged conflict resolution tool configured".to_string());
             Flow::Continue
         }
         Action::ToggleSortOrder | Action::ToggleSortField => {
-            app.status_message = Some("Sorting is fixed to chronological/alphabetical".to_string());
+            app.ui.status_message =
+                Some("Sorting is fixed to chronological/alphabetical".to_string());
             Flow::Continue
         }
         Action::StatusRevert => {
@@ -223,55 +224,109 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
         }
         Action::StopLoading => {
             app.cancel_all();
-            app.status_message = Some("Stopped background loading".to_string());
+            app.ui.status_message = Some("Stopped background loading".to_string());
             Flow::Continue
         }
         Action::ShowVersion => {
-            app.status_message = Some(format!("tigrs version {}", env!("CARGO_PKG_VERSION")));
+            app.ui.status_message = Some(format!("tigrs version {}", env!("CARGO_PKG_VERSION")));
             Flow::Continue
         }
         Action::Suspend => {
-            app.pending_suspend = true;
+            app.ui.pending_suspend = true;
             Flow::Continue
         }
         Action::Refresh => {
             if let Some(ref mut eng) = app.engine {
                 let _ = eng.purge_caches();
             }
+            app.tasks.changes_diff_cache.clear();
+            app.tasks.status_item_diff_cache.clear();
+
             if let Some(eng) = app.engine.clone() {
-                match app.active_view() {
+                let active = app.active_view();
+                if active == Some(crate::app::layout::ViewKind::Diff) {
+                    app.refresh_diff_view();
+                    app.invalidate_screen();
+                    app.ui.status_message = Some("Refreshed".to_string());
+                    return Flow::Continue;
+                }
+
+                if app.tasks.refresh_task.has_sender() {
+                    let old_cursor = app
+                        .views
+                        .status()
+                        .map_or(0, crate::view::StatusView::cursor_index);
+                    if let (req_id, token, Some(worker_tx)) = app.tasks.refresh_task.begin_request()
+                    {
+                        tigrs_core::global_compute_pool().spawn(move || {
+                            if token.is_cancelled() {
+                                return;
+                            }
+                            let payload = match active {
+                                Some(crate::app::layout::ViewKind::Status) => {
+                                    crate::app::RefreshWorkerPayload::Status {
+                                        report: eng.load_status(&token),
+                                        old_cursor,
+                                        visible_height,
+                                    }
+                                }
+                                Some(crate::app::layout::ViewKind::Refs) => {
+                                    crate::app::RefreshWorkerPayload::Refs(eng.list_refs())
+                                }
+                                Some(crate::app::layout::ViewKind::Stash) => {
+                                    crate::app::RefreshWorkerPayload::Stash(eng.list_stashes())
+                                }
+                                _ => crate::app::RefreshWorkerPayload::General(
+                                    eng.load_status(&token),
+                                ),
+                            };
+                            if token.is_cancelled() {
+                                return;
+                            }
+                            let _ = tigrs_core::send_or_yield(
+                                &worker_tx,
+                                crate::app::RefreshWorkerResponse {
+                                    request_id: req_id,
+                                    payload,
+                                },
+                                &token,
+                            );
+                        });
+                    }
+                    app.ui.status_message = Some("Refreshing...".to_string());
+                    app.invalidate_screen();
+                    return Flow::Continue;
+                }
+
+                match active {
                     Some(crate::app::layout::ViewKind::Status) => {
                         let old_cursor = app
                             .views
-                            .status_view
-                            .as_ref()
+                            .status()
                             .map_or(0, crate::view::StatusView::cursor_index);
                         let (_src, token) = tigrs_core::cancel::CancellationToken::new();
                         if let Ok(report) = eng.load_status(&token) {
-                            app.changes_report = Some(report.clone());
+                            app.tasks.changes_report = Some(report.clone());
                             let _ = app.apply_changes_rows();
                             let mut new_status = crate::view::StatusView::new(report);
                             new_status.set_cursor(old_cursor, visible_height);
-                            app.views.status_view = Some(new_status);
+                            app.views.set_status(new_status);
                         }
                     }
                     Some(crate::app::layout::ViewKind::Refs) => {
                         if let Ok(refs) = eng.list_refs() {
-                            app.views.refs_view = Some(crate::view::RefsView::new(refs));
+                            app.views.set_refs(crate::view::RefsView::new(refs));
                         }
                     }
                     Some(crate::app::layout::ViewKind::Stash) => {
                         if let Ok(stashes) = eng.list_stashes() {
-                            app.views.stash_view = Some(crate::view::StashView::new(stashes));
+                            app.views.set_stash(crate::view::StashView::new(stashes));
                         }
-                    }
-                    Some(crate::app::layout::ViewKind::Diff) => {
-                        app.refresh_diff_view();
                     }
                     _ => {
                         let (_src, token) = tigrs_core::cancel::CancellationToken::new();
                         if let Ok(report) = eng.load_status(&token) {
-                            app.changes_report = Some(report);
+                            app.tasks.changes_report = Some(report);
                             let _ = app.apply_changes_rows();
                         }
                         app.refresh_diff_view();
@@ -279,7 +334,7 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
                 }
             }
             app.invalidate_screen();
-            app.status_message = Some("Refreshed".to_string());
+            app.ui.status_message = Some("Refreshed".to_string());
             Flow::Continue
         }
 

@@ -172,17 +172,18 @@ fn test_chaos_monkey_ui_fuzz_3500_consecutive_actions_and_viewport_resizes() {
 
     let mut main_view = MainView::new("main".to_string());
     main_view.append_commits(commits);
-    app.views.main_view = Some(main_view);
-    app.views.diff_view = Some(DiffView::new(diff));
-    app.views.status_view = Some(StatusView::new(status_snapshot));
-    app.views.refs_view = Some(RefsView::new(refs_list));
-    app.views.stash_view = Some(StashView::new(stashes));
-    app.views.reflog_view = Some(ReflogView::new("HEAD".to_string(), reflogs));
-    app.views.tree_view = Some(TreeView::new(tree_listing));
-    app.views.blame_view = Some(BlameView::from_result(blame_res));
-    app.views.blob_view = Some(BlobView::new(head_id, blob_content));
-    app.views.help_view = Some(HelpView::new());
-    app.views.view_stack.push(ViewKind::Main);
+    app.views.set_main(main_view);
+    app.views.set_diff(DiffView::new(diff));
+    app.views.set_status(StatusView::new(status_snapshot));
+    app.views.set_refs(RefsView::new(refs_list));
+    app.views.set_stash(StashView::new(stashes));
+    app.views
+        .set_reflog(ReflogView::new("HEAD".to_string(), reflogs));
+    app.views.set_tree(TreeView::new(tree_listing));
+    app.views.set_blame(BlameView::from_result(blame_res));
+    app.views.set_blob(BlobView::new(head_id, blob_content));
+    app.views.set_help(HelpView::new());
+    app.push_view(ViewKind::Main);
 
     let actions = [
         Action::MoveDown,
@@ -261,8 +262,12 @@ fn test_chaos_monkey_ui_fuzz_3500_consecutive_actions_and_viewport_resizes() {
             // Execute random keymap action
             let action = rng.choose(&actions);
             let flow = execute_action(&mut app, action, current_vp.1 as usize);
-            if flow == Flow::Quit || app.views.view_stack.is_empty() {
-                app.views.view_stack.push(ViewKind::Main);
+            if flow == Flow::Quit || app.views.stack().is_empty() {
+                let _ = execute_action(
+                    &mut app,
+                    &Action::OpenView(ViewKind::Main),
+                    current_vp.1 as usize,
+                );
             }
         } else if roll < 80 {
             // Toggle random option
@@ -273,8 +278,12 @@ fn test_chaos_monkey_ui_fuzz_3500_consecutive_actions_and_viewport_resizes() {
             let cmd_str = rng.choose(&colon_commands);
             let parsed = ParsedCommand::parse(cmd_str);
             let flow = execute_parsed_command(&mut app, parsed, current_vp.1 as usize);
-            if flow == Flow::Quit || app.views.view_stack.is_empty() {
-                app.views.view_stack.push(ViewKind::Main);
+            if flow == Flow::Quit || app.views.stack().is_empty() {
+                let _ = execute_action(
+                    &mut app,
+                    &Action::OpenView(ViewKind::Main),
+                    current_vp.1 as usize,
+                );
             }
         } else {
             // Resize viewport to random dimension (including pathological 1x1 or 3x2)

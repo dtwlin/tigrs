@@ -700,15 +700,10 @@ fn test_snapshot_full_view_stack_transitions() {
     let engine = GitEngine::open(Some(p)).unwrap();
     let head_id = engine.head_commit_id().unwrap();
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
-    if let Some(ref mut main) = app.views.main_view
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.engine = Some(engine);
+    if let Some(main) = app.views.main_mut()
         && let Some(ref eng) = app.engine
     {
         let (_src, token) = tigrs_core::cancel::CancellationToken::new();
@@ -1100,14 +1095,9 @@ fn test_headless_split_view_scrolling_rolls_down_content() {
     main.append_commits(sample_commits(25));
     main.set_finished();
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(main),
-            diff_view: Some(DiffView::new(sample_commit_diff())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.views.set_diff(DiffView::new(sample_commit_diff()));
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
 
@@ -1128,14 +1118,14 @@ fn test_headless_split_view_scrolling_rolls_down_content() {
     for _ in 0..5 {
         handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
     }
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 5);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 5);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 
     // 6th move: cursor steps to index 6.
     // The view MUST roll down: scroll_offset becomes 1!
     handle_event_with_dimensions(&key(KeyCode::Down), &mut app, 80, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().cursor_index(), 6);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 1);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 6);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 1);
 
     // Re-render and verify the buffer content actually rolled down!
     term.clear();
@@ -1156,7 +1146,7 @@ fn test_headless_split_view_scrolling_rolls_down_content() {
         modifiers: KeyModifiers::NONE,
     });
     handle_event_with_dimensions(&mouse_down, &mut app, 80, 24);
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 4);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 4);
 
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render");
@@ -1170,17 +1160,12 @@ fn test_headless_vertical_split_wheel_scrolls_pane_under_pointer() {
     main.append_commits(sample_commits(25));
     main.set_finished();
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(main),
-            diff_view: Some(DiffView::new(sample_commit_diff())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.views.set_diff(DiffView::new(sample_commit_diff()));
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
-    app.options.vertical_split = tigrs_ui::options::VerticalSplitMode::Vertical;
+    app.config.options.vertical_split = tigrs_ui::options::VerticalSplitMode::Vertical;
 
     // The Diff pane (right) holds focus; the Main pane (left) does not.
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
@@ -1208,8 +1193,8 @@ fn test_headless_vertical_split_wheel_scrolls_pane_under_pointer() {
     });
     handle_event_with_dimensions(&wheel_over_left_pane, &mut app, 160, 24);
 
-    assert_eq!(app.views.main_view.as_ref().unwrap().scroll_offset(), 3);
-    assert_eq!(app.views.diff_view.as_ref().unwrap().scroll_offset(), 0);
+    assert_eq!(app.views.main().unwrap().scroll_offset(), 3);
+    assert_eq!(app.views.diff().unwrap().scroll_offset(), 0);
     assert_eq!(
         app.active_view(),
         Some(ViewKind::Diff),
@@ -1308,15 +1293,10 @@ fn dirty_changes_app() -> (TempDir, AppState) {
 
     let (_status_src, status_token) = tigrs_core::cancel::CancellationToken::new();
     let report = engine.load_status(&status_token).expect("status scan");
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(main),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        changes_report: Some(report),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.engine = Some(engine);
+    app.tasks.changes_report = Some(report);
     app.push_view(ViewKind::Main);
     assert!(app.apply_changes_rows(), "dirty repo must produce rows");
     (dir, app)
@@ -1395,7 +1375,7 @@ fn test_headless_main_view_changes_rows_use_ascii_marker_when_configured() {
 fn test_headless_changes_rows_reflect_real_status_scan() {
     let (_dir, app) = dirty_changes_app();
 
-    let main = app.views.main_view.as_ref().unwrap();
+    let main = app.views.main().unwrap();
     assert_eq!(
         main.changes()
             .iter()
@@ -1434,7 +1414,7 @@ fn test_headless_enter_on_changes_row_opens_section_diff() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    let diff = app.views.diff_view.as_ref().expect("diff view");
+    let diff = app.views.diff().expect("diff view");
     assert_eq!(diff.title(), "Untracked changes");
     assert!(
         diff_mentions(diff, "untracked.txt"),
@@ -1447,36 +1427,27 @@ fn test_headless_enter_on_changes_row_opens_section_diff() {
     // `,` walks the parent main view downwards, refreshing the split diff in place.
     tigrs_ui::handle_event(&key(KeyCode::Char(',')), &mut app, 24);
     assert_eq!(
-        app.views.diff_view.as_ref().unwrap().title(),
+        app.views.diff().unwrap().title(),
         "Unstaged changes",
         "advancing to the next changes row must refresh the section diff"
     );
 
     tigrs_ui::handle_event(&key(KeyCode::Char(',')), &mut app, 24);
-    let diff = app.views.diff_view.as_ref().unwrap();
+    let diff = app.views.diff().unwrap();
     assert_eq!(diff.title(), "Staged changes");
     assert!(diff_mentions(diff, "staged.txt"));
 
     // Stepping past the last changes row lands on a real commit diff.
     tigrs_ui::handle_event(&key(KeyCode::Char(',')), &mut app, 24);
-    assert_eq!(
-        app.views.diff_view.as_ref().unwrap().title(),
-        "Commit 1: baseline"
-    );
+    assert_eq!(app.views.diff().unwrap().title(), "Commit 1: baseline");
 
     // `K` (previous) walks the parent main view back *up* towards the changes rows.
     tigrs_ui::handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(
-        app.views.diff_view.as_ref().unwrap().title(),
-        "Staged changes"
-    );
+    assert_eq!(app.views.diff().unwrap().title(), "Staged changes");
 
     // `J` (next) walks back *down*, the exact mirror of `K`.
     tigrs_ui::handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(
-        app.views.diff_view.as_ref().unwrap().title(),
-        "Commit 1: baseline"
-    );
+    assert_eq!(app.views.diff().unwrap().title(), "Commit 1: baseline");
 }
 
 #[test]
@@ -1492,8 +1463,8 @@ fn test_headless_toggling_show_changes_removes_rows_from_frame() {
     // message behind, which takes over the status bar, so clear it before
     // asserting on the bar itself.
     app.toggle_option("show-untracked");
-    app.status_message = None;
-    assert_eq!(app.views.main_view.as_ref().unwrap().changes_len(), 2);
+    app.ui.status_message = None;
+    assert_eq!(app.views.main().unwrap().changes_len(), 2);
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render");
     term.assert_line_contains(1, "Unstaged changes");
@@ -1502,8 +1473,8 @@ fn test_headless_toggling_show_changes_removes_rows_from_frame() {
 
     // `show-changes` drops the whole prefix, leaving the commit history alone.
     app.toggle_option("show-changes");
-    app.status_message = None;
-    assert_eq!(app.views.main_view.as_ref().unwrap().changes_len(), 0);
+    app.ui.status_message = None;
+    assert_eq!(app.views.main().unwrap().changes_len(), 0);
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render");
     term.assert_line_contains(1, "Commit 1: baseline");
@@ -1512,40 +1483,28 @@ fn test_headless_toggling_show_changes_removes_rows_from_frame() {
     // Toggling back restores them.
     app.toggle_option("show-changes");
     app.toggle_option("show-untracked");
-    assert_eq!(app.views.main_view.as_ref().unwrap().changes_len(), 3);
+    assert_eq!(app.views.main().unwrap().changes_len(), 3);
 }
 
 #[test]
 fn test_headless_changes_rows_preserve_commit_selection() {
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some({
-                let mut main = MainView::new("main".to_string());
-                main.append_commits(sample_commits(5));
-                main.set_finished();
-                main
-            }),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main({
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(sample_commits(5));
+        main.set_finished();
+        main
+    });
     app.push_view(ViewKind::Main);
 
     // Park the cursor on the third commit before any status scan completes.
-    app.views.main_view.as_mut().unwrap().set_cursor(2, 22);
-    let selected = app
-        .views
-        .main_view
-        .as_ref()
-        .unwrap()
-        .selected_commit()
-        .unwrap()
-        .id;
+    app.views.main_mut().unwrap().set_cursor(2, 22);
+    let selected = app.views.main().unwrap().selected_commit().unwrap().id;
 
-    app.changes_report = Some(sample_status_report());
+    app.tasks.changes_report = Some(sample_status_report());
     assert!(app.apply_changes_rows());
 
-    let main = app.views.main_view.as_ref().unwrap();
+    let main = app.views.main().unwrap();
     assert_eq!(main.changes_len(), 3);
     assert_eq!(
         main.cursor_index(),
@@ -1575,14 +1534,10 @@ fn test_headless_grep_view_enter_opens_blob_view() {
         line_num: 1,
         content: "v1".to_string(),
     }];
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            grep_view: Some(GrepView::new("v1".to_string(), grep_matches)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views
+        .set_grep(GrepView::new("v1".to_string(), grep_matches));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Grep);
     assert_eq!(app.active_view(), Some(ViewKind::Grep));
 
@@ -1595,7 +1550,7 @@ fn test_headless_grep_view_enter_opens_blob_view() {
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Blob));
 
-    let blob = app.views.blob_view.as_ref().expect("blob view open");
+    let blob = app.views.blob().expect("blob view open");
     // Line num 1 maps to 0-based cursor 0
     assert_eq!(blob.cursor(), 0);
 
@@ -1626,14 +1581,9 @@ fn test_headless_refs_view_enter_opens_diff_view() {
         author_name: "Tester".to_string(),
         author_time_secs: 1_700_000_000,
     }];
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            refs_view: Some(RefsView::new(refs)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_refs(RefsView::new(refs));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Refs);
     assert_eq!(app.active_view(), Some(ViewKind::Refs));
 
@@ -1646,7 +1596,7 @@ fn test_headless_refs_view_enter_opens_diff_view() {
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
 
-    let diff = app.views.diff_view.as_ref().expect("diff view open");
+    let diff = app.views.diff().expect("diff view open");
     assert!(diff.title().contains("Commit 1: baseline"));
 
     // Press 'q' returns to RefsView
@@ -1666,14 +1616,9 @@ fn test_headless_stash_view_enter_opens_diff_view() {
         summary: "WIP on main: test stash".to_string(),
         time_secs: 1_700_000_000,
     }];
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            stash_view: Some(StashView::new(stashes)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_stash(StashView::new(stashes));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Stash);
     assert_eq!(app.active_view(), Some(ViewKind::Stash));
 
@@ -1705,14 +1650,10 @@ fn test_headless_reflog_view_enter_opens_diff_view() {
         time_secs: 1_700_000_000,
         message: "commit: baseline".to_string(),
     }];
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            reflog_view: Some(ReflogView::new("HEAD".to_string(), reflog)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views
+        .set_reflog(ReflogView::new("HEAD".to_string(), reflog));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Reflog);
     assert_eq!(app.active_view(), Some(ViewKind::Reflog));
 
@@ -1805,37 +1746,29 @@ fn test_headless_next_previous_in_refs_view_resyncs_diff() {
             author_time_secs: 1_700_000_000,
         },
     ];
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            refs_view: Some(RefsView::new(refs)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_refs(RefsView::new(refs));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Refs);
 
     tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(newer)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(newer));
 
     // `next` steps the parent refs cursor down and pulls the diff along.
     tigrs_ui::handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(app.views.refs_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app.views.refs().unwrap().cursor(), 1);
     assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
+        app.views.diff().map(DiffView::commit_id),
         Some(older),
         "`next` must refresh the diff for the newly selected ref"
     );
 
     // `previous` is the exact mirror.
     tigrs_ui::handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.refs_view.as_ref().unwrap().cursor(), 0);
+    assert_eq!(app.views.refs().unwrap().cursor(), 0);
     assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
+        app.views.diff().map(DiffView::commit_id),
         Some(newer),
         "`previous` must refresh the diff for the newly selected ref"
     );
@@ -1859,36 +1792,22 @@ fn test_headless_next_previous_in_stash_view_resyncs_diff() {
             time_secs: 1_700_000_000,
         },
     ];
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            stash_view: Some(StashView::new(stashes)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_stash(StashView::new(stashes));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Stash);
 
     tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(newer)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(newer));
 
     tigrs_ui::handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(app.views.stash_view.as_ref().unwrap().cursor(), 1);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(older)
-    );
+    assert_eq!(app.views.stash().unwrap().cursor(), 1);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(older));
 
     tigrs_ui::handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.stash_view.as_ref().unwrap().cursor(), 0);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(newer)
-    );
+    assert_eq!(app.views.stash().unwrap().cursor(), 0);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(newer));
 }
 
 #[test]
@@ -1913,36 +1832,23 @@ fn test_headless_next_previous_in_reflog_view_resyncs_diff() {
             message: "commit (initial): baseline".to_string(),
         },
     ];
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            reflog_view: Some(ReflogView::new("HEAD".to_string(), reflog)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views
+        .set_reflog(ReflogView::new("HEAD".to_string(), reflog));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Reflog);
 
     tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(newer)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(newer));
 
     tigrs_ui::handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(app.views.reflog_view.as_ref().unwrap().cursor(), 1);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(older)
-    );
+    assert_eq!(app.views.reflog().unwrap().cursor(), 1);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(older));
 
     tigrs_ui::handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.reflog_view.as_ref().unwrap().cursor(), 0);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(newer)
-    );
+    assert_eq!(app.views.reflog().unwrap().cursor(), 0);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(newer));
 }
 
 #[test]
@@ -1982,47 +1888,28 @@ fn test_headless_next_previous_in_blame_view_resyncs_diff() {
             },
         ],
     };
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            blame_view: Some(BlameView::from_result(blame)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_blame(BlameView::from_result(blame));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Blame);
 
     tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(newer)
-    );
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(newer));
 
     tigrs_ui::handle_event(&key(KeyCode::Char('J')), &mut app, 24);
-    assert_eq!(app.views.blame_view.as_ref().unwrap().cursor(), 1);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(older)
-    );
+    assert_eq!(app.views.blame().unwrap().cursor(), 1);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(older));
 
     tigrs_ui::handle_event(&key(KeyCode::Char('K')), &mut app, 24);
-    assert_eq!(app.views.blame_view.as_ref().unwrap().cursor(), 0);
-    assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
-        Some(newer)
-    );
+    assert_eq!(app.views.blame().unwrap().cursor(), 0);
+    assert_eq!(app.views.diff().map(DiffView::commit_id), Some(newer));
 }
 
 #[test]
 fn test_headless_help_view_navigation() {
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            help_view: Some(HelpView::new()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_help(HelpView::new());
     app.push_view(ViewKind::Help);
     assert_eq!(app.active_view(), Some(ViewKind::Help));
 
@@ -2033,28 +1920,22 @@ fn test_headless_help_view_navigation() {
     term.assert_line_contains(5, "View Switching");
     assert!(!term.line_text(5).contains("==="));
 
-    let initial_cursor = app.views.help_view.as_ref().unwrap().cursor();
+    let initial_cursor = app.views.help().unwrap().cursor();
     // Move down
     tigrs_ui::handle_event(&key(KeyCode::Char('j')), &mut app, 24);
-    assert_eq!(
-        app.views.help_view.as_ref().unwrap().cursor(),
-        initial_cursor + 1
-    );
+    assert_eq!(app.views.help().unwrap().cursor(), initial_cursor + 1);
 
     // Move up
     tigrs_ui::handle_event(&key(KeyCode::Char('k')), &mut app, 24);
-    assert_eq!(
-        app.views.help_view.as_ref().unwrap().cursor(),
-        initial_cursor
-    );
+    assert_eq!(app.views.help().unwrap().cursor(), initial_cursor);
 
     // Page down
     tigrs_ui::handle_event(&key(KeyCode::PageDown), &mut app, 24);
-    assert!(app.views.help_view.as_ref().unwrap().cursor() > initial_cursor);
+    assert!(app.views.help().unwrap().cursor() > initial_cursor);
 
     // Jump to first line with Home key
     tigrs_ui::handle_event(&key(KeyCode::Home), &mut app, 24);
-    assert_eq!(app.views.help_view.as_ref().unwrap().cursor(), 0);
+    assert_eq!(app.views.help().unwrap().cursor(), 0);
 }
 
 #[test]
@@ -2159,27 +2040,22 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
         },
     };
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some({
-                let mut main = MainView::new("main".to_string());
-                main.append_commits(sample_commits(2));
-                main
-            }),
-            diff_view: Some(DiffView::new(multi_diff)),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main({
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(sample_commits(2));
+        main
+    });
+    app.views.set_diff(DiffView::new(multi_diff));
     app.push_view(ViewKind::Main);
     app.push_view(ViewKind::Diff);
 
     // Initially at cursor 0
-    assert_eq!(app.views.diff_view.as_ref().unwrap().cursor_index(), 0);
+    assert_eq!(app.views.diff().unwrap().cursor_index(), 0);
 
     // NextHunk: ')'
     tigrs_ui::handle_event(&key(KeyCode::Char(')')), &mut app, 24);
-    let cur_hunk1 = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let cur_hunk1 = app.views.diff().unwrap().cursor_index();
     assert!(
         cur_hunk1 > 0,
         "NextHunk ')' should jump to first hunk header"
@@ -2187,7 +2063,7 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
 
     // NextHunk again: jumps to second hunk (also test '@' works for NextHunk)
     tigrs_ui::handle_event(&key(KeyCode::Char('@')), &mut app, 24);
-    let cur_hunk2 = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let cur_hunk2 = app.views.diff().unwrap().cursor_index();
     assert!(
         cur_hunk2 > cur_hunk1,
         "NextHunk '@' should jump to second hunk header"
@@ -2195,7 +2071,7 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
 
     // PrevHunk: '('
     tigrs_ui::handle_event(&key(KeyCode::Char('(')), &mut app, 24);
-    let cur_back = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let cur_back = app.views.diff().unwrap().cursor_index();
     assert_eq!(
         cur_back, cur_hunk1,
         "PrevHunk '(' should return to first hunk header"
@@ -2203,7 +2079,7 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
 
     // NextFile: '}'
     tigrs_ui::handle_event(&key(KeyCode::Char('}')), &mut app, 24);
-    let cur_file2 = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let cur_file2 = app.views.diff().unwrap().cursor_index();
     assert!(
         cur_file2 > cur_hunk2,
         "NextFile should jump to file2.rs header"
@@ -2211,43 +2087,39 @@ fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
 
     // PrevFile: '{'
     tigrs_ui::handle_event(&key(KeyCode::Char('{')), &mut app, 24);
-    let cur_file1 = app.views.diff_view.as_ref().unwrap().cursor_index();
+    let cur_file1 = app.views.diff().unwrap().cursor_index();
     assert!(
         cur_file1 < cur_file2,
         "PrevFile should jump back to file1.rs header"
     );
 
     // Action::ToggleDiffContext via ']' and '[' (upstream Tig parity)
-    let initial_ctx = app.options.diff_context;
+    let initial_ctx = app.config.options.diff_context;
     tigrs_ui::handle_event(&key(KeyCode::Char(']')), &mut app, 24);
-    assert_eq!(app.options.diff_context, initial_ctx + 1);
+    assert_eq!(app.config.options.diff_context, initial_ctx + 1);
     tigrs_ui::handle_event(&key(KeyCode::Char('[')), &mut app, 24);
-    assert_eq!(app.options.diff_context, initial_ctx);
+    assert_eq!(app.config.options.diff_context, initial_ctx);
 
     // Maximize toggle: 'O'
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
     tigrs_ui::handle_event(&key(KeyCode::Char('O')), &mut app, 24);
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
     tigrs_ui::handle_event(&key(KeyCode::Char('O')), &mut app, 24);
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 }
 
 #[test]
 fn test_headless_extreme_terminal_dimensions() {
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some({
-                let mut main = MainView::new("main".to_string());
-                main.append_commits(sample_commits(5));
-                main
-            }),
-            diff_view: Some(DiffView::new(sample_commit_diff())),
-            status_view: Some(StatusView::new(StatusReport::default())),
-            help_view: Some(HelpView::new()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main({
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(sample_commits(5));
+        main
+    });
+    app.views.set_diff(DiffView::new(sample_commit_diff()));
+    app.views
+        .set_status(StatusView::new(StatusReport::default()));
+    app.views.set_help(HelpView::new());
     app.push_view(ViewKind::Main);
 
     let extreme_sizes = [(1, 1), (2, 2), (5, 3), (10, 4), (300, 100)];
@@ -2277,90 +2149,93 @@ fn test_headless_extreme_terminal_dimensions() {
 
 #[test]
 fn test_headless_multibyte_utf8_prompt_editing() {
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
     app.push_view(ViewKind::Main);
 
     // 1. Open command prompt with ':'
     tigrs_ui::handle_event(&key(KeyCode::Char(':')), &mut app, 24);
-    assert!(app.prompt.is_some());
-    assert_eq!(app.prompt.as_ref().unwrap().kind, PromptKind::Command);
+    assert!(app.modal.is_some());
+    assert_eq!(
+        app.modal.as_ref().and_then(|m| m.as_prompt()).unwrap().kind,
+        PromptKind::Command
+    );
 
     // 2. Type multibyte Unicode / CJK characters: '🦀', '中', '文', '🚀'
     for ch in ['🦀', '中', '文', '🚀'] {
         tigrs_ui::handle_event(&key(KeyCode::Char(ch)), &mut app, 24);
     }
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "🦀中文🚀");
-    assert_eq!(app.prompt.as_ref().unwrap().char_count(), 4);
-    assert_eq!(app.prompt.as_ref().unwrap().cursor, 4);
+    let prompt = app.modal.as_ref().and_then(|m| m.as_prompt()).unwrap();
+    assert_eq!(prompt.buffer, "🦀中文🚀");
+    assert_eq!(prompt.char_count(), 4);
+    assert_eq!(prompt.cursor, 4);
 
     // 3. Move left by one char, then backspace should delete '文'
     tigrs_ui::handle_event(&key(KeyCode::Left), &mut app, 24);
-    assert_eq!(app.prompt.as_ref().unwrap().cursor, 3);
+    assert_eq!(
+        app.modal
+            .as_ref()
+            .and_then(|m| m.as_prompt())
+            .unwrap()
+            .cursor,
+        3
+    );
 
     tigrs_ui::handle_event(&key(KeyCode::Backspace), &mut app, 24);
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "🦀中🚀");
-    assert_eq!(app.prompt.as_ref().unwrap().cursor, 2);
+    let prompt = app.modal.as_ref().and_then(|m| m.as_prompt()).unwrap();
+    assert_eq!(prompt.buffer, "🦀中🚀");
+    assert_eq!(prompt.cursor, 2);
 
     // 4. Delete at cursor: should delete '🚀'
     tigrs_ui::handle_event(&key(KeyCode::Delete), &mut app, 24);
-    assert_eq!(app.prompt.as_ref().unwrap().buffer, "🦀中");
-    assert_eq!(app.prompt.as_ref().unwrap().cursor, 2);
+    let prompt = app.modal.as_ref().and_then(|m| m.as_prompt()).unwrap();
+    assert_eq!(prompt.buffer, "🦀中");
+    assert_eq!(prompt.cursor, 2);
 
     // 5. Cancel with Esc
     tigrs_ui::handle_event(&key(KeyCode::Esc), &mut app, 24);
-    assert!(app.prompt.is_none());
+    assert!(app.modal.is_none());
 }
 
 #[test]
 fn test_headless_secondary_view_stack_transitions() {
     let oid = make_oid(0x22);
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            grep_view: Some(GrepView::new(
-                "pattern".to_string(),
-                vec![GrepMatch {
-                    path: "test.rs".to_string(),
-                    line_num: 1,
-                    content: "match content".to_string(),
-                }],
-            )),
-            stash_view: Some(StashView::new(vec![StashEntry {
-                index: 0,
-                commit_id: oid,
-                summary: "WIP test".to_string(),
-                time_secs: 1_700_000_000,
-            }])),
-            reflog_view: Some(ReflogView::new(
-                "HEAD".to_string(),
-                vec![ReflogEntry {
-                    index: 0,
-                    old_id: oid,
-                    new_id: oid,
-                    committer_name: "Tester".to_string(),
-                    time_secs: 1_700_000_000,
-                    message: "commit: message".to_string(),
-                }],
-            )),
-            refs_view: Some(RefsView::new(vec![RefEntry {
-                name: "main".to_string(),
-                full_name: "refs/heads/main".to_string(),
-                kind: RefKind::LocalBranch,
-                commit_id: oid,
-                summary: "commit".to_string(),
-                author_name: "Author".to_string(),
-                author_time_secs: 1_700_000_000,
-            }])),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.views.set_grep(GrepView::new(
+        "pattern".to_string(),
+        vec![GrepMatch {
+            path: "test.rs".to_string(),
+            line_num: 1,
+            content: "match content".to_string(),
+        }],
+    ));
+    app.views.set_stash(StashView::new(vec![StashEntry {
+        index: 0,
+        commit_id: oid,
+        summary: "WIP test".to_string(),
+        time_secs: 1_700_000_000,
+    }]));
+    app.views.set_reflog(ReflogView::new(
+        "HEAD".to_string(),
+        vec![ReflogEntry {
+            index: 0,
+            old_id: oid,
+            new_id: oid,
+            committer_name: "Tester".to_string(),
+            time_secs: 1_700_000_000,
+            message: "commit: message".to_string(),
+        }],
+    ));
+    app.views.set_refs(RefsView::new(vec![RefEntry {
+        name: "main".to_string(),
+        full_name: "refs/heads/main".to_string(),
+        kind: RefKind::LocalBranch,
+        commit_id: oid,
+        summary: "commit".to_string(),
+        author_name: "Author".to_string(),
+        author_time_secs: 1_700_000_000,
+    }]));
     app.push_view(ViewKind::Main);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
@@ -2395,13 +2270,8 @@ fn test_headless_secondary_view_stack_transitions() {
 
 #[test]
 fn test_headless_resize_event_flow() {
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
     app.push_view(ViewKind::Main);
 
     let resize_ev = Event::Resize(120, 40);
@@ -2415,41 +2285,35 @@ fn test_headless_edit_in_status_view() {
     let (_src, token) = tigrs_core::cancel::CancellationToken::new();
     let report = engine.load_status(&token).expect("status report");
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            status_view: Some(StatusView::new(report)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_status(StatusView::new(report));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Status);
 
     let expected_path = app
         .views
-        .status_view
-        .as_ref()
+        .status()
         .unwrap()
         .selected_item()
         .unwrap()
         .path
         .clone();
 
-    assert!(!app.options.read_only);
+    assert!(!app.config.options.read_only);
     // Press 'e' when Read-Only mode is enabled -> blocked with READ_ONLY_WARNING_MSG
-    app.options.read_only = true;
+    app.config.options.read_only = true;
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut app, 24);
-    assert!(app.pending_editor.is_none());
+    assert!(app.ui.pending_editor.is_none());
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(tigrs_ui::app::READ_ONLY_WARNING_MSG)
     );
 
     // Unlock Update Mode and press 'e' to edit
-    app.options.read_only = false;
+    app.config.options.read_only = false;
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut app, 24);
 
-    let inv = app.pending_editor.expect("pending editor should be set");
+    let inv = app.ui.pending_editor.expect("pending editor should be set");
     assert_eq!(inv.target.path, expected_path);
     assert_eq!(inv.target.line, None);
     assert!(!inv.used_line_number);
@@ -2464,21 +2328,16 @@ fn test_headless_edit_in_diff_view() {
     // Move to first hunk
     diff_view.next_hunk(24);
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            diff_view: Some(diff_view),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
-    app.options.read_only = false;
+    let mut app = AppState::default();
+    app.views.set_diff(diff_view);
+    app.engine = Some(engine);
+    app.config.options.read_only = false;
     app.push_view(ViewKind::Diff);
 
     // Press 'e' on the diff hunk
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut app, 24);
 
-    let inv = app.pending_editor.expect("pending editor should be set");
+    let inv = app.ui.pending_editor.expect("pending editor should be set");
     assert_eq!(inv.target.path, "tracked.txt");
     assert!(inv.target.line.is_some());
     assert!(inv.used_line_number);
@@ -2489,21 +2348,16 @@ fn test_headless_edit_in_diff_view() {
 fn test_headless_edit_in_blame_view() {
     let (_dir, engine, _older, newer) = two_commit_repo();
     let blame_res = engine.blame_file(newer, "tracked.txt").expect("blame");
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            blame_view: Some(BlameView::from_result(blame_res)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
-    app.options.read_only = false;
+    let mut app = AppState::default();
+    app.views.set_blame(BlameView::from_result(blame_res));
+    app.engine = Some(engine);
+    app.config.options.read_only = false;
     app.push_view(ViewKind::Blame);
 
     // Press 'e' on blame view line 1
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut app, 24);
 
-    let inv = app.pending_editor.expect("pending editor should be set");
+    let inv = app.ui.pending_editor.expect("pending editor should be set");
     assert_eq!(inv.target.path, "tracked.txt");
     assert_eq!(inv.target.line, Some(1));
     assert!(inv.used_line_number);
@@ -2514,29 +2368,24 @@ fn test_headless_edit_in_blame_view() {
 fn test_headless_edit_refusals() {
     let (_dir, engine, _older, newer) = two_commit_repo();
 
-    // 1. In Main view: default is Update Mode (`!app.options.read_only`);
+    // 1. In Main view: default is Update Mode (`!app.config.options.read_only`);
     //    when Read-Only mode is enabled -> READ_ONLY_WARNING_MSG;
     //    when unlocked (`read_only = false`) -> "Nothing to edit"
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(MainView::new("main".to_string())),
-            ..Default::default()
-        },
-        engine: Some(engine.clone()),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.engine = Some(engine.clone());
     app.push_view(ViewKind::Main);
-    assert!(!app.options.read_only);
-    app.options.read_only = true;
+    assert!(!app.config.options.read_only);
+    app.config.options.read_only = true;
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut app, 24);
     assert_eq!(
-        app.status_message.as_deref(),
+        app.ui.status_message.as_deref(),
         Some(tigrs_ui::app::READ_ONLY_WARNING_MSG)
     );
-    app.options.read_only = false;
+    app.config.options.read_only = false;
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut app, 24);
-    assert_eq!(app.status_message.as_deref(), Some("Nothing to edit"));
-    assert!(app.pending_editor.is_none());
+    assert_eq!(app.ui.status_message.as_deref(), Some("Nothing to edit"));
+    assert!(app.ui.pending_editor.is_none());
 
     // 2. In Diff view on deleted file -> "File has been deleted."
     let commit_diff = tigrs_git::CommitDiff {
@@ -2568,22 +2417,17 @@ fn test_headless_edit_refusals() {
     };
     let mut diff_view = DiffView::new(commit_diff);
     diff_view.next_file(24);
-    let mut diff_app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            diff_view: Some(diff_view),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
-    diff_app.options.read_only = false;
+    let mut diff_app = AppState::default();
+    diff_app.views.set_diff(diff_view);
+    diff_app.engine = Some(engine);
+    diff_app.config.options.read_only = false;
     diff_app.push_view(ViewKind::Diff);
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut diff_app, 24);
     assert_eq!(
-        diff_app.status_message.as_deref(),
+        diff_app.ui.status_message.as_deref(),
         Some("File has been deleted.")
     );
-    assert!(diff_app.pending_editor.is_none());
+    assert!(diff_app.ui.pending_editor.is_none());
 }
 
 #[test]
@@ -2593,22 +2437,16 @@ fn test_headless_edit_line_number_disabled() {
     let mut diff_view = DiffView::new((*diff_data).clone());
     diff_view.next_hunk(24);
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            diff_view: Some(diff_view),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        editor_line_number_disabled: true,
-        // Auto-disabled runtime toggle
-        ..Default::default()
-    };
-    app.options.read_only = false;
+    let mut app = AppState::default();
+    app.views.set_diff(diff_view);
+    app.engine = Some(engine);
+    app.config.editor_line_number_disabled = true;
+    app.config.options.read_only = false;
     app.push_view(ViewKind::Diff);
 
     tigrs_ui::handle_event(&key(KeyCode::Char('e')), &mut app, 24);
 
-    let inv = app.pending_editor.expect("pending editor should be set");
+    let inv = app.ui.pending_editor.expect("pending editor should be set");
     assert_eq!(inv.target.path, "tracked.txt");
     assert!(!inv.used_line_number);
     // Command line must not contain +1
@@ -2659,18 +2497,14 @@ fn test_headless_d_key_opens_diff_view_across_views() {
         message: "commit: baseline".to_string(),
     }];
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(main),
-            status_view: Some(StatusView::new(report)),
-            refs_view: Some(RefsView::new(refs)),
-            stash_view: Some(StashView::new(stashes)),
-            reflog_view: Some(ReflogView::new("HEAD".to_string(), reflogs)),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.views.set_status(StatusView::new(report));
+    app.views.set_refs(RefsView::new(refs));
+    app.views.set_stash(StashView::new(stashes));
+    app.views
+        .set_reflog(ReflogView::new("HEAD".to_string(), reflogs));
+    app.engine = Some(engine);
     app.push_view(ViewKind::Main);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
@@ -2678,8 +2512,8 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.diff_view.is_some());
-    assert!(app.views.maximized);
+    assert!(app.views.diff().is_some());
+    assert!(app.views.is_maximized());
 
     let mut term = HeadlessTerminal::new(80, 24);
     app.invalidate_screen();
@@ -2690,13 +2524,13 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
 
     // Press 'q' -> pops DiffView back to MainView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 
     // 2. Switch to StatusView, press 'd' -> opens DiffView for selected status item maximized
     app.push_view(ViewKind::Status);
@@ -2704,8 +2538,8 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.diff_view.is_some());
-    assert!(app.views.maximized);
+    assert!(app.views.diff().is_some());
+    assert!(app.views.is_maximized());
 
     term.clear();
     app.invalidate_screen();
@@ -2716,7 +2550,7 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Status));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 
     // 3. Switch to RefsView, press 'd' -> opens DiffView maximized
     app.push_view(ViewKind::Refs);
@@ -2724,8 +2558,8 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.diff_view.is_some());
-    assert!(app.views.maximized);
+    assert!(app.views.diff().is_some());
+    assert!(app.views.is_maximized());
 
     term.clear();
     app.invalidate_screen();
@@ -2736,7 +2570,7 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Refs));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 
     // 4. Switch to StashView, press 'd' -> opens DiffView maximized
     app.push_view(ViewKind::Stash);
@@ -2744,8 +2578,8 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.diff_view.is_some());
-    assert!(app.views.maximized);
+    assert!(app.views.diff().is_some());
+    assert!(app.views.is_maximized());
 
     term.clear();
     app.invalidate_screen();
@@ -2756,7 +2590,7 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Stash));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 
     // 5. Switch to ReflogView, press 'd' -> opens DiffView maximized
     app.push_view(ViewKind::Reflog);
@@ -2764,8 +2598,8 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.diff_view.is_some());
-    assert!(app.views.maximized);
+    assert!(app.views.diff().is_some());
+    assert!(app.views.is_maximized());
 
     term.clear();
     app.invalidate_screen();
@@ -2776,7 +2610,7 @@ fn test_headless_d_key_opens_diff_view_across_views() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Reflog));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 }
 
 #[test]
@@ -2795,14 +2629,9 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     main.append_commits(vec![commit]);
     main.set_finished();
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(main),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.engine = Some(engine);
     app.push_view(ViewKind::Main);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
@@ -2817,7 +2646,7 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
 
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render split");
@@ -2828,7 +2657,7 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
 
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render full diff");
@@ -2837,19 +2666,22 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     assert!(!term.line_text_raw(8).contains("[diff]"));
 
     // Step 4: Redundant 'd' while already maximized -> silent no-op
-    app.status_message = None;
+    app.ui.status_message = None;
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
-    assert!(app.status_message.is_none());
+    assert!(app.views.is_maximized());
+    assert!(app.ui.status_message.is_none());
 
     // Step 5: Press 'O' (Action::Maximize) -> restores dual split view
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('O')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(!app.views.maximized);
-    assert_eq!(app.status_message.as_deref(), Some("View split restored"));
+    assert!(!app.views.is_maximized());
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some("View split restored")
+    );
 
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render split restored");
@@ -2860,8 +2692,8 @@ fn test_headless_diff_view_split_enter_and_maximize_d_lifecycle() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Main));
-    assert_eq!(app.views.view_stack.len(), 1);
-    assert!(!app.views.maximized);
+    assert_eq!(app.views.stack_len(), 1);
+    assert!(!app.views.is_maximized());
 
     term.clear();
     render_active(&app, &mut term, 80, 24).expect("render returned main");
@@ -2885,14 +2717,9 @@ fn test_headless_14_canonical_view_keys_and_navigation() {
     main.append_commits(vec![commit]);
     main.set_finished();
 
-    let mut app = AppState {
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(main),
-            ..Default::default()
-        },
-        engine: Some(engine),
-        ..Default::default()
-    };
+    let mut app = AppState::default();
+    app.views.set_main(main);
+    app.engine = Some(engine);
     app.push_view(ViewKind::Main);
     let mut term = HeadlessTerminal::new(80, 24);
 
@@ -2909,7 +2736,7 @@ fn test_headless_14_canonical_view_keys_and_navigation() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('d')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
 
     // 3. 's' / 'S' (view-status)
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('s')), &mut app, 24);
@@ -2929,7 +2756,7 @@ fn test_headless_14_canonical_view_keys_and_navigation() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('c')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
 
     // 5. 't' (view-tree)
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('t')), &mut app, 24);
@@ -2974,21 +2801,23 @@ fn test_headless_14_canonical_view_keys_and_navigation() {
     assert_eq!(app.active_view(), Some(ViewKind::Blame));
 
     // 11. 'g' (view-grep)
-    app.views.grep_view = Some(GrepView::new("search".to_string(), vec![]));
+    app.views
+        .set_grep(GrepView::new("search".to_string(), vec![]));
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('g')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Grep));
     // In grep view, 'g' triggers prompt
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('g')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert!(app.prompt.is_some());
-    app.prompt = None;
+    assert!(app.modal.is_some());
+    app.modal = None;
 
     // 12. 'p' (view-pager)
-    app.views.pager_view = Some(PagerView::new(
+    app.views.set_pager(PagerView::new(
         "Log".to_string(),
         vec!["Pager output line 1".to_string()],
     ));
+    app.views.hide_view(ViewKind::Pager);
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('p')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Pager));
@@ -3048,8 +2877,8 @@ fn test_headless_log_view_shows_summary_changes_and_diff_enter() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('l')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Log));
-    assert!(app.views.maximized);
-    assert!(app.views.log_view.is_some());
+    assert!(app.views.is_maximized());
+    assert!(app.views.log().is_some());
 
     // Render the LogView
     term.clear();
@@ -3092,17 +2921,17 @@ fn test_headless_log_view_shows_summary_changes_and_diff_enter() {
     // Navigation in LogView: move down and up
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('j')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.log_view.as_ref().unwrap().cursor(), 1);
+    assert_eq!(app.views.log().unwrap().cursor(), 1);
 
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('k')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
-    assert_eq!(app.views.log_view.as_ref().unwrap().cursor(), 0);
+    assert_eq!(app.views.log().unwrap().cursor(), 0);
 
     // Press 'Enter' on the commit header in LogView to open full DiffView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(app.views.diff_view.is_some());
+    assert!(app.views.diff().is_some());
 
     // Press 'l' switches back to LogView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('l')), &mut app, 24);
@@ -3192,15 +3021,8 @@ fn test_headless_shallow_repo_first_commit_log_and_diff_views() {
     main.append_commits(commits);
     main.set_finished();
 
-    let mut app = AppState {
-        engine: Some(engine),
-        views: tigrs_ui::app::ViewManager {
-            main_view: Some(main),
-            view_stack: vec![ViewKind::Main],
-            ..Default::default()
-        },
-        ..Default::default()
-    };
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    app.views.open_main(main);
 
     // Move to the first (oldest/shallow) commit in MainView
     assert_eq!(
@@ -3208,12 +3030,7 @@ fn test_headless_shallow_repo_first_commit_log_and_diff_views() {
         Flow::Continue
     );
     assert_eq!(
-        app.views
-            .main_view
-            .as_ref()
-            .unwrap()
-            .selected_commit()
-            .map(|c| c.id),
+        app.views.main().unwrap().selected_commit().map(|c| c.id),
         Some(boundary_oid)
     );
 
@@ -3224,7 +3041,7 @@ fn test_headless_shallow_repo_first_commit_log_and_diff_views() {
     );
     assert_eq!(app.active_view(), Some(ViewKind::Log));
     assert_eq!(
-        app.views.log_view.as_ref().unwrap().selected_commit_id(),
+        app.views.log().unwrap().selected_commit_id(),
         Some(boundary_oid)
     );
 
@@ -3285,17 +3102,17 @@ fn test_headless_shallow_repo_first_commit_log_and_diff_views() {
     );
 
     // 3. Return to MainView, open split DiffView via Enter, and then switch to maximized LogView via 'l'
-    app.views.diff_view = None;
-    app.views.log_view = None;
-    app.views.view_stack = vec![ViewKind::Main];
+    app.views.clear_view(ViewKind::Diff);
+    app.views.clear_view(ViewKind::Log);
+    app.views.focus_only(ViewKind::Main);
     assert_eq!(
         tigrs_ui::handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 100, 24),
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    assert!(!app.views.maximized);
+    assert!(!app.views.is_maximized());
     assert_eq!(
-        app.views.diff_view.as_ref().map(DiffView::commit_id),
+        app.views.diff().map(DiffView::commit_id),
         Some(boundary_oid)
     );
     assert_eq!(
@@ -3303,7 +3120,7 @@ fn test_headless_shallow_repo_first_commit_log_and_diff_views() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Log));
-    assert!(app.views.maximized);
+    assert!(app.views.is_maximized());
     let mut split_log_term = HeadlessTerminal::new(100, 24);
     render_active(&app, &mut split_log_term, 100, 24).expect("render log from split view");
     let split_log_screen: String = (0..24)

@@ -8,10 +8,10 @@ use crate::app::dispatch::{
 };
 use crate::app::layout::ViewKind;
 use crate::app::{AppState, Flow};
-use crate::prompt::{PromptKind, PromptState};
+use crate::prompt::{ModalState, PromptKind};
 use crate::view::{
-    BlobView, DiffView, HelpView, LogView, MainView, ReflogView, RefsView, StashView, StatusView,
-    TreeRow, TreeView, View,
+    BlobView, DiffView, HelpView, LogView, MainView, ReflogView, RefsView, SelectedFileTarget,
+    StashView, StatusView, TreeView, View,
 };
 use std::sync::Arc;
 use tigrs_core::cancel::CancellationToken;
@@ -42,13 +42,13 @@ pub fn handle_open_view(app: &mut AppState, kind: ViewKind, visible_height: usiz
 /// Handles the `ViewClose` action: navigates up the directory hierarchy or pops the active view.
 pub fn handle_view_close(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Diff)
-        && let Some(ref mut diff_view) = app.views.diff_view
+        && let Some(diff_view) = app.views.diff_mut()
         && diff_view.close_file_details()
     {
         return Flow::Continue;
     }
     if app.active_view() == Some(ViewKind::Tree) {
-        let tree_info = app.views.tree_view.as_ref().and_then(|tree| {
+        let tree_info = app.views.tree().and_then(|tree| {
             if tree.current_path().is_empty() {
                 None
             } else {
@@ -61,7 +61,7 @@ pub fn handle_view_close(app: &mut AppState) -> Flow {
         if let Some((parent, commit_oid)) = tree_info {
             if let Some(engine) = &app.engine
                 && let Ok(listing) = engine.read_tree(commit_oid, &parent)
-                && let Some(ref mut tree) = app.views.tree_view
+                && let Some(tree) = app.views.tree_mut()
             {
                 tree.set_listing(listing);
             }
@@ -69,7 +69,7 @@ pub fn handle_view_close(app: &mut AppState) -> Flow {
         }
     }
 
-    if app.views.view_stack.len() > 1 {
+    if app.views.stack_len() > 1 {
         app.pop_active_view();
         Flow::Continue
     } else {
@@ -79,9 +79,9 @@ pub fn handle_view_close(app: &mut AppState) -> Flow {
 
 /// Handles the `ViewMain` action: opens or brings focus to the commit log (`MainView`).
 pub fn handle_view_main(app: &mut AppState) -> Flow {
-    if app.views.main_view.is_some() {
+    if app.views.main().is_some() {
         app.push_view(ViewKind::Main);
-        app.views.maximized = true;
+        app.views.set_maximized(true);
     } else if let Some(engine) = &app.engine {
         let branch = engine
             .current_branch()
@@ -90,21 +90,28 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
         if let Some(total) = engine.fast_commit_count_estimate() {
             main.set_total_commits(total);
         }
-        let (_cancel_src, token) = CancellationToken::new();
-        let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
-        spec.order = app.options.commit_order;
-        if let Ok(iter) = engine
-            .resolve_spec_tips(spec)
-            .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
-        {
-            for commits in iter.flatten() {
-                main.append_commits(commits);
+        if app.tasks.async_history_reload {
+            app.views.open_main(main);
+            app.views.set_maximized(true);
+            app.tasks.pending_history_reload = true;
+            app.invalidate_screen();
+        } else {
+            let (_cancel_src, token) = CancellationToken::new();
+            let mut spec = app.config.active_revwalk_spec.clone().unwrap_or_default();
+            spec.order = app.config.options.commit_order;
+            if let Ok(iter) = engine
+                .resolve_spec_tips(spec)
+                .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
+            {
+                for commits in iter.flatten() {
+                    main.append_commits(commits);
+                }
             }
+            main.set_finished();
+            app.views.open_main(main);
+            app.views.set_maximized(true);
+            app.invalidate_screen();
         }
-        main.set_finished();
-        app.views.main_view = Some(main);
-        app.push_view(ViewKind::Main);
-        app.views.maximized = true;
     }
     Flow::Continue
 }
@@ -112,8 +119,8 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
 /// Handles the `ViewLog` action: opens the rich revision log view with diffstats.
 pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
     if app.active_view() == Some(ViewKind::Log) {
-        if !app.views.maximized {
-            app.views.maximized = true;
+        if !app.views.is_maximized() {
+            app.views.set_maximized(true);
         }
     } else {
         let target_commit_id = app
@@ -122,7 +129,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             .and_then(View::selected_commit_id)
             .or_else(|| app.engine.as_ref().and_then(|e| e.head_commit_id().ok()));
 
-        if app.views.log_view.is_none()
+        if app.views.log().is_none()
             && let Some(engine) = app.engine.clone()
         {
             const MAX_LOG_VIEW_WINDOW: usize = 4096;
@@ -131,7 +138,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                 .current_branch()
                 .unwrap_or_else(|_| "HEAD".to_string());
             let mut log = LogView::new(branch);
-            let commit_ids: Vec<ObjectId> = if let Some(ref main) = app.views.main_view {
+            let commit_ids: Vec<ObjectId> = if let Some(main) = app.views.main() {
                 let commits = main.commits();
                 let full_target_idx = target_commit_id
                     .and_then(|tid| main.commit_index_for_id(&tid))
@@ -142,8 +149,8 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             } else {
                 let (_src, token) = CancellationToken::new();
                 let mut ids = Vec::new();
-                let mut spec = app.active_revwalk_spec.clone().unwrap_or_default();
-                spec.order = app.options.commit_order;
+                let mut spec = app.config.active_revwalk_spec.clone().unwrap_or_default();
+                spec.order = app.config.options.commit_order;
                 if let Ok(iter) = engine
                     .resolve_spec_tips(spec)
                     .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
@@ -161,7 +168,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             };
 
             let refs_by_commit: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
-                if let Some(ref main) = app.views.main_view
+                if let Some(main) = app.views.main()
                     && !main.ref_names_by_commit().is_empty()
                 {
                     main.ref_names_by_commit()
@@ -179,18 +186,19 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                 .and_then(|tid| commit_ids.iter().position(|id| *id == tid))
                 .unwrap_or(0);
 
-            let (sync_start, sync_end) = if app.log_task.has_sender() && !commit_ids.is_empty() {
-                (
-                    target_idx.saturating_sub(2),
-                    (target_idx + 2).min(commit_ids.len() - 1),
-                )
-            } else {
-                (0, commit_ids.len().saturating_sub(1))
-            };
+            let (sync_start, sync_end) =
+                if app.tasks.log_task.has_sender() && !commit_ids.is_empty() {
+                    (
+                        target_idx.saturating_sub(2),
+                        (target_idx + 2).min(commit_ids.len() - 1),
+                    )
+                } else {
+                    (0, commit_ids.len().saturating_sub(1))
+                };
 
             for (idx, &id) in commit_ids.iter().enumerate() {
                 let ref_names = refs_by_commit.get(&id).map(Vec::as_slice);
-                if !app.log_task.has_sender() || (idx >= sync_start && idx <= sync_end) {
+                if !app.tasks.log_task.has_sender() || (idx >= sync_start && idx <= sync_end) {
                     if let Ok(diff) = engine.compute_commit_diff(id) {
                         log.append_commit_diff(&diff, ref_names);
                     } else {
@@ -200,16 +208,18 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                     log.append_commit_placeholder(id, ref_names);
                 }
             }
-            app.views.log_view = Some(log);
+            app.views.open_log(log);
+            app.views.set_maximized(true);
+            app.invalidate_screen();
 
-            if app.log_task.has_sender() && !commit_ids.is_empty() {
+            if app.tasks.log_task.has_sender() && !commit_ids.is_empty() {
                 let after = (sync_end + 1)..commit_ids.len();
                 let before = (0..sync_start).rev();
                 let rem: Vec<tigrs_git::ObjectId> =
                     after.chain(before).map(|i| commit_ids[i]).collect();
 
                 if !rem.is_empty()
-                    && let (req_id, token, Some(worker_tx)) = app.log_task.begin_request()
+                    && let (req_id, token, Some(worker_tx)) = app.tasks.log_task.begin_request()
                 {
                     let eng = engine;
                     tigrs_core::global_compute_pool().spawn(move || {
@@ -243,18 +253,15 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                     });
                 }
             }
-        }
-
-        if app.views.log_view.is_some() {
+        } else if app.views.log().is_some() {
             app.push_view(ViewKind::Log);
-            app.views.maximized = true;
+            app.views.set_maximized(true);
         }
 
-        if let (Some(target_id), Some(ref mut log)) =
-            (target_commit_id, app.views.log_view.as_mut())
-        {
+        if let (Some(target_id), Some(log)) = (target_commit_id, app.views.log_mut()) {
             let log_visible_height =
-                app.last_terminal_size
+                app.ui
+                    .last_terminal_size
                     .map_or(visible_height, |(_, height)| {
                         (height as usize).saturating_sub(crate::app::layout::VIEW_CHROME_ROWS)
                     });
@@ -269,23 +276,17 @@ pub fn handle_view_diff(app: &mut AppState) -> Flow {
     match app.active_view() {
         Some(ViewKind::Main) => open_diff_for_main_selection_with_mode(app, true),
         Some(ViewKind::Diff) => {
-            if app.views.view_stack.len() >= 2 && !app.views.maximized {
-                app.views.maximized = true;
+            if app.views.stack_len() >= 2 && !app.views.is_maximized() {
+                app.views.set_maximized(true);
             }
         }
         Some(ViewKind::Status) => {
-            let item = app
-                .views
-                .status_view
-                .as_ref()
-                .and_then(|s| s.selected_item().cloned());
+            let item = app.views.status().and_then(|s| s.selected_item().cloned());
             if let Some(item) = item
                 && let Some(view) =
                     crate::app::dispatch::get_or_create_status_item_diff_view(app, item)
             {
-                app.views.diff_view = Some(view);
-                app.push_view(ViewKind::Diff);
-                app.views.maximized = true;
+                app.open_diff_view(view, true);
             }
         }
         Some(
@@ -296,25 +297,24 @@ pub fn handle_view_diff(app: &mut AppState) -> Flow {
             | ViewKind::Log),
         ) => {
             let commit_id = app.view_ref(kind).and_then(View::selected_commit_id);
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
+            if let (Some(commit_id), Some(engine)) = (commit_id, app.engine.clone()) {
                 match engine.compute_commit_diff(commit_id) {
                     Ok(diff_data) => {
-                        app.views.diff_view = Some(app.create_diff_view(diff_data));
-                        app.push_view(ViewKind::Diff);
-                        app.views.maximized = true;
+                        let view = app.create_diff_view(diff_data);
+                        app.open_diff_view(view, true);
                     }
                     Err(err) => {
                         if kind != ViewKind::Blame {
-                            app.status_message = Some(format!("Failed to compute diff: {err}"));
+                            app.ui.status_message = Some(format!("Failed to compute diff: {err}"));
                         }
                     }
                 }
             }
         }
         _ => {
-            if app.views.diff_view.is_some() {
+            if app.views.diff().is_some() {
                 app.push_view(ViewKind::Diff);
-                app.views.maximized = true;
+                app.views.set_maximized(true);
             }
         }
     }
@@ -324,18 +324,18 @@ pub fn handle_view_diff(app: &mut AppState) -> Flow {
 /// Handles the `ViewStatus` action: toggles or opens the working tree status view.
 pub fn handle_view_status(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Status) {
-        if app.views.view_stack.len() > 1 {
+        if app.views.stack_len() > 1 {
             app.pop_active_view();
         } else {
             return Flow::Quit;
         }
-    } else if app.views.status_view.is_some() {
+    } else if app.views.status().is_some() {
         app.push_view(ViewKind::Status);
     } else if let Some(engine) = &app.engine {
         let (_src, token) = CancellationToken::new();
         if let Ok(report) = engine.load_status(&token) {
-            app.views.status_view = Some(StatusView::new(report));
-            app.push_view(ViewKind::Status);
+            app.views.open_status(StatusView::new(report));
+            app.invalidate_screen();
         }
     }
     Flow::Continue
@@ -345,72 +345,47 @@ pub fn handle_view_status(app: &mut AppState) -> Flow {
 pub fn handle_view_stage(app: &mut AppState) -> Flow {
     match app.active_view() {
         Some(ViewKind::Status) => {
-            let item = app
-                .views
-                .status_view
-                .as_ref()
-                .and_then(|s| s.selected_item().cloned());
+            let item = app.views.status().and_then(|s| s.selected_item().cloned());
             if let Some(item) = item
                 && let Some(view) =
                     crate::app::dispatch::get_or_create_status_item_diff_view(app, item)
             {
-                app.views.diff_view = Some(view);
-                app.push_view(ViewKind::Diff);
-                app.views.maximized = true;
+                app.open_diff_view(view, true);
             }
         }
         Some(ViewKind::Main) => {
             let (changes_kind, _) = main_selection(app);
             if let Some(kind) = changes_kind {
                 if let Some(diff_data) = compute_changes_diff(app, kind) {
-                    app.views.diff_view = Some(app.create_diff_view(diff_data));
-                    app.push_view(ViewKind::Diff);
-                    app.views.maximized = true;
+                    let view = app.create_diff_view(diff_data);
+                    app.open_diff_view(view, true);
                 }
-            } else if app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(DiffView::status_item)
-                .is_some()
-            {
+            } else if app.views.diff().and_then(DiffView::status_item).is_some() {
                 app.push_view(ViewKind::Diff);
-                app.views.maximized = true;
+                app.views.set_maximized(true);
             } else {
-                app.status_message = Some(
+                app.ui.status_message = Some(
                     "No stage content, press 's' to open the status view and choose file"
                         .to_string(),
                 );
             }
         }
         Some(ViewKind::Diff) => {
-            if app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(DiffView::status_item)
-                .is_some()
-            {
-                app.views.maximized = true;
+            if app.views.diff().and_then(DiffView::status_item).is_some() {
+                app.views.set_maximized(true);
             } else {
-                app.status_message = Some(
+                app.ui.status_message = Some(
                     "No stage content, press 's' to open the status view and choose file"
                         .to_string(),
                 );
             }
         }
         _ => {
-            if app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(DiffView::status_item)
-                .is_some()
-            {
+            if app.views.diff().and_then(DiffView::status_item).is_some() {
                 app.push_view(ViewKind::Diff);
-                app.views.maximized = true;
+                app.views.set_maximized(true);
             } else {
-                app.status_message = Some(
+                app.ui.status_message = Some(
                     "No stage content, press 's' to open the status view and choose file"
                         .to_string(),
                 );
@@ -422,340 +397,167 @@ pub fn handle_view_stage(app: &mut AppState) -> Flow {
 
 /// Handles the `ViewTree` action: opens directory tree view for the selected commit or HEAD.
 pub fn handle_view_tree(app: &mut AppState) -> Flow {
-    match app.active_view() {
-        Some(ViewKind::Diff) => {
-            let is_status = app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(DiffView::status_item)
-                .is_some();
-            let commit_id = app.views.diff_view.as_ref().map(DiffView::commit_id);
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine) {
-                let resolved_commit = if is_status
-                    || commit_id.is_null()
-                    || commit_id == tigrs_git::ObjectId::empty_tree(commit_id.kind())
-                {
-                    engine.head_commit_id().ok().unwrap_or(commit_id)
-                } else {
-                    commit_id
-                };
-                if let Ok(listing) = engine.read_tree(resolved_commit, "") {
-                    app.views.tree_view = Some(TreeView::new(listing));
-                    app.push_view(ViewKind::Tree);
-                }
-            }
-        }
-        Some(ViewKind::Status) => {
-            if let Some(engine) = &app.engine
-                && let Ok(head_id) = engine.head_commit_id()
-                && let Ok(listing) = engine.read_tree(head_id, "")
-            {
-                app.views.tree_view = Some(TreeView::new(listing));
-                app.push_view(ViewKind::Tree);
-            }
-        }
-        Some(ViewKind::Main) => {
-            if let Some(engine) = &app.engine {
-                let commit_id = app
-                    .views
-                    .main_view
-                    .as_ref()
-                    .and_then(|m| m.selected_commit().map(|c| c.id))
-                    .or_else(|| engine.head_commit_id().ok());
-                if let Some(id) = commit_id
-                    && let Ok(listing) = engine.read_tree(id, "")
-                {
-                    app.views.tree_view = Some(TreeView::new(listing));
-                    app.push_view(ViewKind::Tree);
-                }
-            }
-        }
+    let active = app.active_view();
+    if matches!(
+        active,
         Some(
-            kind @ (ViewKind::Blame
-            | ViewKind::Blob
-            | ViewKind::Refs
-            | ViewKind::Stash
-            | ViewKind::Reflog
-            | ViewKind::Log),
-        ) => {
-            let commit_id = app.view_ref(kind).and_then(View::selected_commit_id);
-            if let (Some(commit_id), Some(engine)) = (commit_id, &app.engine)
-                && let Ok(listing) = engine.read_tree(commit_id, "")
-            {
-                app.views.tree_view = Some(TreeView::new(listing));
-                app.push_view(ViewKind::Tree);
-            }
+            ViewKind::Diff
+                | ViewKind::Status
+                | ViewKind::Main
+                | ViewKind::Blame
+                | ViewKind::Blob
+                | ViewKind::Refs
+                | ViewKind::Stash
+                | ViewKind::Reflog
+                | ViewKind::Log
+        )
+    ) {
+        let Some(engine) = &app.engine else {
+            return Flow::Continue;
+        };
+        let commit_id = active
+            .and_then(|kind| app.view_ref(kind))
+            .and_then(View::selected_commit_id)
+            .or_else(|| {
+                if matches!(
+                    active,
+                    Some(ViewKind::Diff | ViewKind::Status | ViewKind::Main)
+                ) {
+                    engine.head_commit_id().ok()
+                } else {
+                    None
+                }
+            });
+        if let Some(id) = commit_id
+            && let Ok(listing) = engine.read_tree(id, "")
+        {
+            app.views.open_tree(TreeView::new(listing));
+            app.invalidate_screen();
         }
-        _ => {
-            if app.views.tree_view.is_some() {
-                app.push_view(ViewKind::Tree);
-            } else if let Some(engine) = &app.engine
-                && let Ok(head_id) = engine.head_commit_id()
-                && let Ok(listing) = engine.read_tree(head_id, "")
-            {
-                app.views.tree_view = Some(TreeView::new(listing));
-                app.push_view(ViewKind::Tree);
-            }
-        }
+    } else if app.views.tree().is_some() {
+        app.push_view(ViewKind::Tree);
+    } else if let Some(engine) = &app.engine
+        && let Ok(head_id) = engine.head_commit_id()
+        && let Ok(listing) = engine.read_tree(head_id, "")
+    {
+        app.views.open_tree(TreeView::new(listing));
+        app.invalidate_screen();
     }
     Flow::Continue
 }
 
-/// Handles the `ViewBlob` action: inspects the selected file blob in `BlobView`.
+/// Handles the `ViewBlob` action: inspects the selected file blob in `BlobView`
+/// via [`View::selected_file_target`].
 pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
-    match app.active_view() {
-        Some(ViewKind::Tree) => {
-            let entry = app
-                .views
-                .tree_view
-                .as_ref()
-                .and_then(|t| match t.selected_row() {
-                    Some(TreeRow::Entry(e)) if !e.is_dir() => Some(e.clone()),
-                    _ => None,
-                });
-            let commit_id = app.views.tree_view.as_ref().map(TreeView::commit_oid);
-            if let (Some(entry), Some(commit_id), Some(engine)) = (entry, commit_id, &app.engine) {
-                let blob_res = if entry.kind == tigrs_git::TreeEntryKind::Commit {
-                    Ok(Arc::new(tigrs_git::BlobContent {
-                        oid: entry.oid,
-                        path: entry.path.clone(),
-                        size: 0,
-                        is_binary: false,
-                        lines: tigrs_core::LineBuffer::from(vec![format!(
-                            "Subproject commit {}",
-                            entry.oid
-                        )]),
-                    }))
-                } else {
-                    engine.read_blob(entry.oid, &entry.path)
-                };
-                if let Ok(blob) = blob_res {
-                    app.views.blob_view =
-                        Some(BlobView::new_with_options(commit_id, blob, &app.options));
-                    app.push_view(ViewKind::Blob);
-                }
+    let active = app.active_view();
+    if active == Some(ViewKind::Blob) {
+        return Flow::Continue;
+    }
+
+    let target = active
+        .and_then(|kind| app.view_ref(kind))
+        .and_then(View::selected_file_target);
+
+    if let Some(SelectedFileTarget::File {
+        path,
+        commit_id,
+        blob_oid,
+        line,
+        is_submodule,
+        ..
+    }) = target
+    {
+        let Some(engine) = &app.engine else {
+            return Flow::Continue;
+        };
+        let resolved_commit = match commit_id {
+            Some(cid) => cid,
+            None => match engine.head_commit_id() {
+                Ok(head) => head,
+                Err(_) => return Flow::Continue,
+            },
+        };
+        let blob_res = if is_submodule && let Some(oid) = blob_oid {
+            Ok(Arc::new(tigrs_git::BlobContent {
+                oid,
+                path,
+                size: 0,
+                is_binary: false,
+                lines: tigrs_core::LineBuffer::from(vec![format!("Subproject commit {oid}")]),
+            }))
+        } else if let Some(oid) = blob_oid {
+            engine.read_blob(oid, &path)
+        } else {
+            engine.read_blob_at_commit_path(resolved_commit, &path)
+        };
+        if let Ok(blob) = blob_res {
+            let mut bv = BlobView::new_with_options(resolved_commit, blob, &app.config.options);
+            if let Some(line_num) = line {
+                bv.set_cursor(line_num.saturating_sub(1) as usize, visible_height);
             }
+            app.views.open_blob(bv);
+            app.invalidate_screen();
         }
-        Some(ViewKind::Blame) => {
-            let info = app
-                .views
-                .blame_view
-                .as_ref()
-                .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor()));
-            if let (Some((commit_oid, path, cursor)), Some(engine)) = (info, &app.engine)
-                && let Ok(blob) = engine.read_blob_at_commit_path(commit_oid, &path)
-            {
-                let mut bv = BlobView::new_with_options(commit_oid, blob, &app.options);
-                bv.set_cursor(cursor, visible_height);
-                app.views.blob_view = Some(bv);
-                app.push_view(ViewKind::Blob);
-            }
-        }
-        Some(ViewKind::Diff) => {
-            let is_status = app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(DiffView::status_item)
-                .is_some();
-            let info = app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(|d| d.current_file().map(|f| (d.commit_id(), f.to_string())));
-            if let (Some((commit_id, path)), Some(engine)) = (info, &app.engine) {
-                let resolved_commit = if is_status
-                    || commit_id.is_null()
-                    || commit_id == tigrs_git::ObjectId::empty_tree(commit_id.kind())
-                {
-                    engine.head_commit_id().ok().unwrap_or(commit_id)
-                } else {
-                    commit_id
-                };
-                if let Ok(blob) = engine.read_blob_at_commit_path(resolved_commit, &path) {
-                    app.views.blob_view = Some(BlobView::new_with_options(
-                        resolved_commit,
-                        blob,
-                        &app.options,
-                    ));
-                    app.push_view(ViewKind::Blob);
-                }
-            }
-        }
-        Some(ViewKind::Status) => {
-            let item = app
-                .views
-                .status_view
-                .as_ref()
-                .and_then(|s| s.selected_item().cloned());
-            if let (Some(item), Some(engine)) = (item, &app.engine)
-                && let Ok(head_id) = engine.head_commit_id()
-                && let Ok(blob) = engine.read_blob_at_commit_path(head_id, &item.path)
-            {
-                app.views.blob_view = Some(BlobView::new_with_options(head_id, blob, &app.options));
-                app.push_view(ViewKind::Blob);
-            }
-        }
-        Some(ViewKind::Grep) => {
-            let m = app
-                .views
-                .grep_view
-                .as_ref()
-                .and_then(|g| g.selected_match().cloned());
-            if let (Some(m), Some(engine)) = (m, &app.engine)
-                && let Ok(head_id) = engine.head_commit_id()
-                && let Ok(blob) = engine.read_blob_at_commit_path(head_id, &m.path)
-            {
-                let mut bv = BlobView::new_with_options(head_id, blob, &app.options);
-                bv.set_cursor(m.line_num.saturating_sub(1), visible_height);
-                app.views.blob_view = Some(bv);
-                app.push_view(ViewKind::Blob);
-            }
-        }
-        Some(ViewKind::Log) => {
-            let info = app
-                .views
-                .log_view
-                .as_ref()
-                .and_then(|l| l.selected_file().map(|(p, c)| (c, p.to_string())));
-            if let (Some((commit_id, path)), Some(engine)) = (info, &app.engine)
-                && let Ok(blob) = engine.read_blob_at_commit_path(commit_id, &path)
-            {
-                app.views.blob_view =
-                    Some(BlobView::new_with_options(commit_id, blob, &app.options));
-                app.push_view(ViewKind::Blob);
-            }
-        }
-        _ => {
-            if app.views.blob_view.is_some() {
-                app.push_view(ViewKind::Blob);
-            } else {
-                app.status_message =
-                    Some("No file chosen, press 't' to open tree view".to_string());
-            }
+        return Flow::Continue;
+    }
+
+    if target.is_none() {
+        if app.views.blob().is_some() {
+            app.push_view(ViewKind::Blob);
+        } else {
+            app.ui.status_message = Some("No file chosen, press 't' to open tree view".to_string());
         }
     }
     Flow::Continue
 }
 
-/// Handles the `ViewBlame` action: opens line annotations in `BlameView`.
+/// Handles the `ViewBlame` action: opens line annotations in `BlameView`
+/// via [`View::selected_file_target`].
 pub fn handle_view_blame(app: &mut AppState, visible_height: usize) -> Flow {
-    match app.active_view() {
-        Some(ViewKind::Diff) => {
-            let is_status = app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(DiffView::status_item)
-                .is_some();
-            let info = app
-                .views
-                .diff_view
-                .as_ref()
-                .and_then(|d| d.current_file().map(|f| (d.commit_id(), f.to_string())));
-            if let Some((commit_id, path)) = info {
-                let resolved_commit = if is_status
-                    || commit_id.is_null()
-                    || commit_id == tigrs_git::ObjectId::empty_tree(commit_id.kind())
-                {
-                    app.engine
-                        .as_ref()
-                        .and_then(|e| e.head_commit_id().ok())
-                        .unwrap_or(commit_id)
-                } else {
-                    commit_id
-                };
-                open_blame(app, resolved_commit, &path, 0, visible_height);
-            }
+    let active = app.active_view();
+    if active == Some(ViewKind::Blame) {
+        return Flow::Continue;
+    }
+
+    let target = active
+        .and_then(|kind| app.view_ref(kind))
+        .and_then(View::selected_file_target);
+
+    if let Some(SelectedFileTarget::File {
+        path,
+        commit_id,
+        line,
+        ..
+    }) = target
+    {
+        let resolved_commit =
+            commit_id.or_else(|| app.engine.as_ref().and_then(|e| e.head_commit_id().ok()));
+        if let Some(cid) = resolved_commit {
+            let cursor = line.map_or(0, |l| l.saturating_sub(1) as usize);
+            open_blame(app, cid, &path, cursor, visible_height);
         }
-        Some(ViewKind::Blob) => {
-            let info = app
-                .views
-                .blob_view
-                .as_ref()
-                .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor()));
-            if let Some((commit_oid, path, cursor)) = info {
-                open_blame(app, commit_oid, &path, cursor, visible_height);
-            }
-        }
-        Some(ViewKind::Tree) => {
-            let entry = app
-                .views
-                .tree_view
-                .as_ref()
-                .and_then(|t| match t.selected_row() {
-                    Some(TreeRow::Entry(e)) if !e.is_dir() => Some(e.clone()),
-                    _ => None,
-                });
-            let commit_id = app.views.tree_view.as_ref().map(TreeView::commit_oid);
-            if let (Some(entry), Some(commit_id)) = (entry, commit_id) {
-                open_blame(app, commit_id, &entry.path, 0, visible_height);
-            }
-        }
-        Some(ViewKind::Status) => {
-            let item = app
-                .views
-                .status_view
-                .as_ref()
-                .and_then(|s| s.selected_item().cloned());
-            if let (Some(item), Some(engine)) = (item, &app.engine)
-                && let Ok(head_id) = engine.head_commit_id()
-            {
-                open_blame(app, head_id, &item.path, 0, visible_height);
-            }
-        }
-        Some(ViewKind::Grep) => {
-            let m = app
-                .views
-                .grep_view
-                .as_ref()
-                .and_then(|g| g.selected_match().cloned());
-            if let (Some(m), Some(engine)) = (m, &app.engine)
-                && let Ok(head_id) = engine.head_commit_id()
-            {
-                open_blame(
-                    app,
-                    head_id,
-                    &m.path,
-                    m.line_num.saturating_sub(1),
-                    visible_height,
-                );
-            }
-        }
-        Some(ViewKind::Log) => {
-            let info = app
-                .views
-                .log_view
-                .as_ref()
-                .and_then(|l| l.selected_file().map(|(p, c)| (c, p.to_string())));
-            if let Some((commit_id, path)) = info {
-                open_blame(app, commit_id, &path, 0, visible_height);
-            }
-        }
-        _ => {
-            if app.views.blame_view.is_some() {
-                app.push_view(ViewKind::Blame);
-            } else {
-                app.status_message =
-                    Some("No file chosen, press 't' to open tree view".to_string());
-            }
+        return Flow::Continue;
+    }
+
+    if target.is_none() {
+        if app.views.blame().is_some() {
+            app.push_view(ViewKind::Blame);
+        } else {
+            app.ui.status_message = Some("No file chosen, press 't' to open tree view".to_string());
         }
     }
     Flow::Continue
 }
 
-/// Handles the `ViewHelp` action: displays keybinding quick-reference guide.
+/// Handles the `ViewHelp` action: displays keybinding quick-reference guide derived from the live keymap.
 pub fn handle_view_help(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Help) {
-        if app.views.view_stack.len() > 1 {
+        if app.views.stack_len() > 1 {
             app.pop_active_view();
         }
     } else {
-        if app.views.help_view.is_none() {
-            app.views.help_view = Some(HelpView::new());
-        }
-        app.push_view(ViewKind::Help);
+        app.views.open_help(HelpView::from_keymap(&app.ui.keymap));
+        app.invalidate_screen();
     }
     Flow::Continue
 }
@@ -763,20 +565,20 @@ pub fn handle_view_help(app: &mut AppState) -> Flow {
 /// Handles the `ViewRefs` action: displays repository branches, tags, and remotes.
 pub fn handle_view_refs(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Refs) {
-        if app.views.view_stack.len() > 1 {
+        if app.views.stack_len() > 1 {
             app.pop_active_view();
         }
     } else if let Some(ref engine) = app.engine {
         match engine.list_refs() {
             Ok(refs) => {
-                app.views.refs_view = Some(RefsView::new(refs));
-                app.push_view(ViewKind::Refs);
+                app.views.open_refs(RefsView::new(refs));
+                app.invalidate_screen();
             }
             Err(err) => {
-                app.status_message = Some(format!("Failed to list refs: {err}"));
+                app.ui.status_message = Some(format!("Failed to list refs: {err}"));
             }
         }
-    } else if app.views.refs_view.is_some() {
+    } else if app.views.refs().is_some() {
         app.push_view(ViewKind::Refs);
     }
     Flow::Continue
@@ -785,20 +587,20 @@ pub fn handle_view_refs(app: &mut AppState) -> Flow {
 /// Handles the `ViewStash` action: displays git stash stack.
 pub fn handle_view_stash(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Stash) {
-        if app.views.view_stack.len() > 1 {
+        if app.views.stack_len() > 1 {
             app.pop_active_view();
         }
     } else if let Some(ref engine) = app.engine {
         match engine.list_stashes() {
             Ok(stashes) => {
-                app.views.stash_view = Some(StashView::new(stashes));
-                app.push_view(ViewKind::Stash);
+                app.views.open_stash(StashView::new(stashes));
+                app.invalidate_screen();
             }
             Err(err) => {
-                app.status_message = Some(format!("Failed to list stashes: {err}"));
+                app.ui.status_message = Some(format!("Failed to list stashes: {err}"));
             }
         }
-    } else if app.views.stash_view.is_some() {
+    } else if app.views.stash().is_some() {
         app.push_view(ViewKind::Stash);
     }
     Flow::Continue
@@ -807,7 +609,7 @@ pub fn handle_view_stash(app: &mut AppState) -> Flow {
 /// Handles the `ViewReflog` action: displays HEAD/branch reference transitions.
 pub fn handle_view_reflog(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Reflog) {
-        if app.views.view_stack.len() > 1 {
+        if app.views.stack_len() > 1 {
             app.pop_active_view();
         }
     } else if let Some(ref engine) = app.engine {
@@ -816,14 +618,14 @@ pub fn handle_view_reflog(app: &mut AppState) -> Flow {
             .unwrap_or_else(|_| "HEAD".to_string());
         match engine.read_reflog(&branch) {
             Ok(entries) => {
-                app.views.reflog_view = Some(ReflogView::new(branch, entries));
-                app.push_view(ViewKind::Reflog);
+                app.views.open_reflog(ReflogView::new(branch, entries));
+                app.invalidate_screen();
             }
             Err(err) => {
-                app.status_message = Some(format!("Failed to read reflog: {err}"));
+                app.ui.status_message = Some(format!("Failed to read reflog: {err}"));
             }
         }
-    } else if app.views.reflog_view.is_some() {
+    } else if app.views.reflog().is_some() {
         app.push_view(ViewKind::Reflog);
     }
     Flow::Continue
@@ -831,8 +633,11 @@ pub fn handle_view_reflog(app: &mut AppState) -> Flow {
 
 /// Handles the `ViewGrep` action: opens prompt for grep query or switches to results.
 pub fn handle_view_grep(app: &mut AppState) -> Flow {
-    if app.active_view() == Some(ViewKind::Grep) || app.views.grep_view.is_none() {
-        app.prompt = Some(PromptState::with_initial_text(PromptKind::Command, "grep "));
+    if app.active_view() == Some(ViewKind::Grep) || app.views.grep().is_none() {
+        app.modal = Some(ModalState::prompt_with_initial_text(
+            PromptKind::Command,
+            "grep ",
+        ));
     } else {
         app.push_view(ViewKind::Grep);
     }
@@ -842,35 +647,21 @@ pub fn handle_view_grep(app: &mut AppState) -> Flow {
 /// Handles the `ViewPager` action: displays arbitrary piped text in `PagerView`.
 pub fn handle_view_pager(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Pager) {
-        if app.views.view_stack.len() > 1 {
-            app.views.view_stack.retain(|&v| v != ViewKind::Pager);
+        if app.views.stack_len() > 1 {
+            app.views.hide_view(ViewKind::Pager);
+            app.invalidate_screen();
         }
-    } else if app.views.pager_view.is_some() {
+    } else if app.views.pager().is_some() {
         app.push_view(ViewKind::Pager);
     } else {
-        app.status_message = Some("No pager content".to_string());
+        app.ui.status_message = Some("No pager content".to_string());
     }
     Flow::Continue
 }
 
 /// Handles the `ViewNext` action: cycles active pane focus across the split panes or view stack.
 pub fn handle_view_next(app: &mut AppState) -> Flow {
-    if !app.views.maximized
-        && let Some((primary, secondary)) = app.views.split_views()
-    {
-        let next = if app.active_view() == Some(primary) {
-            secondary
-        } else {
-            primary
-        };
-        app.views.view_stack.retain(|&v| v != next);
-        app.views.view_stack.push(next);
-        app.invalidate_screen();
-        return Flow::Continue;
-    }
-    if app.views.view_stack.len() > 1 {
-        let first = app.views.view_stack.remove(0);
-        app.views.view_stack.push(first);
+    if app.views.cycle_next() {
         app.invalidate_screen();
     }
     Flow::Continue
@@ -878,16 +669,18 @@ pub fn handle_view_next(app: &mut AppState) -> Flow {
 
 /// Handles the `Maximize` action: toggles between split-view and full-screen layout.
 pub fn handle_maximize(app: &mut AppState) -> Flow {
-    if app.views.view_stack.len() >= 2 {
-        app.views.maximized = !app.views.maximized;
-        app.invalidate_screen();
-        app.status_message = Some(if app.views.maximized {
-            "View maximized".to_string()
-        } else {
-            "View split restored".to_string()
-        });
-    } else {
-        app.status_message = Some("No split view to maximize".to_string());
+    match app.views.toggle_maximized() {
+        Some(maximized) => {
+            app.invalidate_screen();
+            app.ui.status_message = Some(if maximized {
+                "View maximized".to_string()
+            } else {
+                "View split restored".to_string()
+            });
+        }
+        None => {
+            app.ui.status_message = Some("No split view to maximize".to_string());
+        }
     }
     Flow::Continue
 }

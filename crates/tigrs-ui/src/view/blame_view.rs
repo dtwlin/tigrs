@@ -761,6 +761,21 @@ impl super::View for BlameView {
         self.current_commit_id()
     }
 
+    fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
+        let line = self
+            .selected_line()
+            .map(|l| l.line_number as u32)
+            .or_else(|| Some((self.cursor() + 1) as u32));
+        Some(super::SelectedFileTarget::File {
+            path: self.path().to_string(),
+            commit_id: Some(self.commit_oid()),
+            blob_oid: None,
+            line,
+            is_submodule: false,
+            is_deleted: false,
+        })
+    }
+
     fn has_content(&self) -> bool {
         self.line_count() > 0 || self.is_binary()
     }

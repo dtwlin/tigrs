@@ -1,13 +1,23 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
-//! Asynchronous worker task payloads, request slots, and cancellation management.
+//! Asynchronous worker task payloads, request slots, bounded caches, and cancellation management.
 
 use super::layout::ViewKind;
 use crate::view::{ChangesKind, DiffView};
+use clru::CLruCache;
+use std::cell::RefCell;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+use std::time::Instant;
 use tigrs_core::cancel::{CancellationSource, CancellationToken};
 use tigrs_core::error::Result;
+
+/// Maximum number of generation-scoped uncommitted section diffs retained in [`TaskCoordinator`].
+pub const CHANGES_DIFF_CACHE_CAPACITY: usize = 16;
+
+/// Maximum number of generation-scoped per-file status item diffs retained in [`TaskCoordinator`].
+pub const STATUS_ITEM_DIFF_CACHE_CAPACITY: usize = 64;
 
 /// Target of a debounced or background diff computation.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -126,6 +136,46 @@ pub struct LogWorkerResponse {
     pub diffs: Vec<(Arc<tigrs_git::CommitDiff>, Option<Vec<String>>)>,
 }
 
+/// Result of an asynchronous `:grep` repository search executed on `ComputePool`.
+#[derive(Debug)]
+pub struct GrepWorkerResponse {
+    /// Original search pattern entered by the user.
+    pub pattern: String,
+    /// Monotonic request ID for epoch tracking.
+    pub request_id: u64,
+    /// Resulting matches or subprocess/security error.
+    pub result: Result<Vec<tigrs_git::grep::GrepMatch>>,
+}
+
+/// Payload produced by an asynchronous `Action::Refresh` worker.
+#[derive(Debug)]
+pub enum RefreshWorkerPayload {
+    /// Refreshed working-tree status when `StatusView` was focused.
+    Status {
+        /// Newly scanned worktree status report.
+        report: Result<tigrs_git::StatusReport>,
+        /// Cursor index captured before the refresh started.
+        old_cursor: usize,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
+    /// Refreshed reference list when `RefsView` was focused.
+    Refs(Result<Vec<tigrs_git::RefEntry>>),
+    /// Refreshed stash list when `StashView` was focused.
+    Stash(Result<Vec<tigrs_git::StashEntry>>),
+    /// General background worktree status refresh (for `MainView` changes rows + open `DiffView`).
+    General(Result<tigrs_git::StatusReport>),
+}
+
+/// Result of an asynchronous `Action::Refresh` operation.
+#[derive(Debug)]
+pub struct RefreshWorkerResponse {
+    /// Monotonic request ID for epoch tracking.
+    pub request_id: u64,
+    /// View-specific refresh payload.
+    pub payload: RefreshWorkerPayload,
+}
+
 /// Single-slot cancellation handle that automatically cancels any superseded
 /// task when reset or cleared.
 #[derive(Default)]
@@ -211,18 +261,12 @@ impl<T> AsyncTaskSlot<T> {
     }
 }
 
-/// Manages active [`CancelSlot`] handles per background task domain,
+/// Manages active [`CancelSlot`] handles for background domains without a dedicated [`AsyncTaskSlot`],
 /// automatically cancelling superseded tasks when a newer request is dispatched.
 #[derive(Default)]
 pub struct ActiveTaskCancels {
-    /// Active cancellation slot for commit or working-tree diff computation.
-    pub diff_cancel: CancelSlot,
-    /// Active cancellation slot for file blame computation.
-    pub blame_cancel: CancelSlot,
     /// Active cancellation slot for working-tree status scanning.
     pub status_cancel: CancelSlot,
-    /// Active cancellation slot for `LogView` diffstat streaming.
-    pub log_cancel: CancelSlot,
     /// Active cancellation slot for idle speculative diff prefetching.
     pub prefetch_cancel: CancelSlot,
     /// Active cancellation slot for background uncommitted-section diff warmup.
@@ -256,22 +300,137 @@ impl ActiveTaskCancels {
 
     /// Cancels background tasks associated with a specific view kind when closed.
     pub fn cancel_for_view(&mut self, kind: ViewKind) {
-        match kind {
-            ViewKind::Diff => self.diff_cancel.cancel(),
-            ViewKind::Blame => self.blame_cancel.cancel(),
-            ViewKind::Status => self.status_cancel.cancel(),
-            ViewKind::Log => self.log_cancel.cancel(),
-            _ => {}
+        if kind == ViewKind::Status {
+            self.status_cancel.cancel();
         }
     }
 
-    /// Cancels all active background task sources.
+    /// Cancels all active background task sources managed here.
     pub fn cancel_all(&mut self) {
-        self.diff_cancel.cancel();
-        self.blame_cancel.cancel();
         self.status_cancel.cancel();
-        self.log_cancel.cancel();
         self.prefetch_cancel.cancel();
         self.changes_warmup_cancel.cancel();
+    }
+}
+
+/// Coordinates all background worker slots, cancellation tokens, debounced targets,
+/// and bounded diff caches for [`super::AppState`].
+pub struct TaskCoordinator {
+    /// Async task slot for background blame computations.
+    pub blame_task: AsyncTaskSlot<BlameWorkerResponse>,
+    /// Async task slot for foreground commit and working-tree diff computations.
+    pub diff_task: AsyncTaskSlot<DiffWorkerResponse>,
+    /// Async task slot for background log diffstat streaming.
+    pub log_task: AsyncTaskSlot<LogWorkerResponse>,
+    /// Async task slot for background `:grep` execution.
+    pub grep_task: AsyncTaskSlot<GrepWorkerResponse>,
+    /// Async task slot for background `Action::Refresh` execution.
+    pub refresh_task: AsyncTaskSlot<RefreshWorkerResponse>,
+    /// Dedicated channel sender for idle speculative prefetch and section warmup results,
+    /// isolated from foreground [`Self::diff_task`] so speculative work never contends with navigation.
+    pub prefetch_tx: Option<crossbeam_channel::Sender<DiffWorkerResponse>>,
+    /// Active cancellation sources for status scans, speculative prefetch, and changes warmup.
+    pub cancels: ActiveTaskCancels,
+    /// Pending commit or section diff target awaiting debounce expiry: (`target`, deadline, `request_id`).
+    pub pending_diff_target: Option<(DiffRequestTarget, Instant, u64)>,
+    /// Pending speculative diff prefetch target awaiting idle debounce expiry: (`commit_id`, deadline).
+    pub pending_speculative_prefetch: Option<(tigrs_git::ObjectId, Instant)>,
+    /// Most recent worktree status scan, used to build the main view's uncommitted-changes rows.
+    pub changes_report: Option<tigrs_git::StatusReport>,
+    /// Bounded LRU cache of generation-scoped uncommitted section diffs and their `DiffView`s.
+    pub changes_diff_cache: CLruCache<(ChangesKind, u64), (Arc<tigrs_git::CommitDiff>, DiffView)>,
+    /// Bounded LRU cache of generation-scoped per-file `StatusItem` `DiffView`s.
+    pub status_item_diff_cache:
+        CLruCache<(tigrs_git::StatusItem, u64, crate::diff::DiffRenderKey), DiffView>,
+    /// Bounded LRU cache of laid-out `Arc<DiffDocument>`s keyed by `(ObjectId, DiffRenderKey)`.
+    pub diff_document_cache: RefCell<crate::diff::DiffDocumentCache>,
+    /// Coalesced flag indicating commit history views (`MainView`, `LogView`) must reload.
+    pub pending_history_reload: bool,
+    /// True inside [`super::run_app_with_state`], where history reloads stream asynchronously.
+    pub async_history_reload: bool,
+    /// Cancellation handle for any in-flight history reload worker spawned by the event loop.
+    pub history_reload_cancel: Option<CancellationSource>,
+}
+
+impl Default for TaskCoordinator {
+    fn default() -> Self {
+        Self {
+            blame_task: AsyncTaskSlot::default(),
+            diff_task: AsyncTaskSlot::default(),
+            log_task: AsyncTaskSlot::default(),
+            grep_task: AsyncTaskSlot::default(),
+            refresh_task: AsyncTaskSlot::default(),
+            prefetch_tx: None,
+            cancels: ActiveTaskCancels::default(),
+            pending_diff_target: None,
+            pending_speculative_prefetch: None,
+            changes_report: None,
+            changes_diff_cache: CLruCache::new(
+                NonZeroUsize::new(CHANGES_DIFF_CACHE_CAPACITY).expect("non-zero cache capacity"),
+            ),
+            status_item_diff_cache: CLruCache::new(
+                NonZeroUsize::new(STATUS_ITEM_DIFF_CACHE_CAPACITY)
+                    .expect("non-zero cache capacity"),
+            ),
+            diff_document_cache: RefCell::new(crate::diff::DiffDocumentCache::default()),
+            pending_history_reload: false,
+            async_history_reload: false,
+            history_reload_cancel: None,
+        }
+    }
+}
+
+impl TaskCoordinator {
+    /// Evicts entries from [`Self::changes_diff_cache`] and [`Self::status_item_diff_cache`]
+    /// whose repository generation does not match `generation`.
+    pub fn retain_generation(&mut self, generation: u64) {
+        let stale_changes: Vec<_> = self
+            .changes_diff_cache
+            .iter()
+            .filter_map(|(k, _)| (k.1 != generation).then_some(*k))
+            .collect();
+        for k in stale_changes {
+            let _ = self.changes_diff_cache.pop(&k);
+        }
+
+        let stale_items: Vec<_> = self
+            .status_item_diff_cache
+            .iter()
+            .filter(|&(k, _)| k.1 != generation)
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in stale_items {
+            let _ = self.status_item_diff_cache.pop(&k);
+        }
+    }
+
+    /// Cancels background tasks associated with a specific view kind when closed.
+    pub fn cancel_for_view(&mut self, kind: ViewKind) {
+        match kind {
+            ViewKind::Diff => {
+                self.pending_diff_target = None;
+                self.diff_task.cancel_in_flight();
+            }
+            ViewKind::Blame => self.blame_task.cancel_in_flight(),
+            ViewKind::Log => self.log_task.cancel_in_flight(),
+            ViewKind::Grep => self.grep_task.cancel_in_flight(),
+            _ => {}
+        }
+        self.cancels.cancel_for_view(kind);
+    }
+
+    /// Cancels all active background tasks across every slot and cancel source.
+    pub fn cancel_all(&mut self) {
+        self.pending_diff_target = None;
+        self.pending_speculative_prefetch = None;
+        self.diff_task.cancel_in_flight();
+        self.blame_task.cancel_in_flight();
+        self.log_task.cancel_in_flight();
+        self.grep_task.cancel_in_flight();
+        self.refresh_task.cancel_in_flight();
+        if let Some(ref src) = self.history_reload_cancel {
+            src.cancel();
+        }
+        self.cancels.cancel_all();
     }
 }

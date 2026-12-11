@@ -57,7 +57,7 @@ pub fn render_active<W: Write>(
     height: u16,
 ) -> Result<()> {
     let t0 = Instant::now();
-    let log_stats = app.debug_frame_stats
+    let log_stats = app.config.debug_frame_stats
         || GLOBAL_DEBUG_FRAME_STATS.load(Ordering::Relaxed)
         || env_frame_stats_enabled();
     let mut counting = CountingWriter {
@@ -153,38 +153,53 @@ fn paint_overlay_to_canvas(
     if height == 0 || width == 0 {
         return None;
     }
-    let bar_style = if app.options.no_color {
+    let bar_style = if app.config.options.no_color {
         Style::attrs_only(CellAttrs::REVERSE)
     } else {
         palette.status_bar
     };
 
-    if let Some(ref prompt) = app.prompt {
-        if let crate::prompt::PromptKind::OptionMenu(ref menu) = prompt.kind
-            && height >= 8
-            && width >= 30
-        {
-            let max_panel_rows = (height * 3 / 5).clamp(6, 18);
-            let panel_h = menu.panel_height(width, max_panel_rows);
-            let start_y = height.saturating_sub(panel_h);
-            menu.render_panel_to_canvas(
-                canvas,
-                start_y,
-                &app.options,
-                &app.saved_options_baseline,
-                &DEFAULT_VIEW_OPTIONS,
-                &app.keymap,
-                app.config_file_path.as_deref(),
-                max_panel_rows,
-            );
-            return None;
+    if let Some(ref modal) = app.modal {
+        match modal {
+            crate::prompt::ModalState::OptionMenu(menu) if height >= 8 && width >= 30 => {
+                let max_panel_rows = (height * 3 / 5).clamp(6, 18);
+                let panel_h = menu.panel_height(width, max_panel_rows);
+                let start_y = height.saturating_sub(panel_h);
+                menu.render_panel_to_canvas(
+                    canvas,
+                    start_y,
+                    &app.config.options,
+                    &app.config.saved_options_baseline,
+                    &DEFAULT_VIEW_OPTIONS,
+                    &app.ui.keymap,
+                    app.config.config_file_path.as_deref(),
+                    max_panel_rows,
+                );
+                None
+            }
+            crate::prompt::ModalState::OptionMenu(_) => {
+                let (text, cursor_x) = modal.render_line(width);
+                let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
+                canvas.fill_row(height - 1, bar_style);
+                canvas.put_str(0, height - 1, &text, bar_style);
+                Some(cursor_col_1based)
+            }
+            crate::prompt::ModalState::Prompt(prompt) => {
+                let (prompt_text, cursor_x) = prompt.render_line(width);
+                let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
+                canvas.fill_row(height - 1, bar_style);
+                canvas.put_str(0, height - 1, &prompt_text, bar_style);
+                Some(cursor_col_1based)
+            }
+            crate::prompt::ModalState::Confirm(confirm) => {
+                let (confirm_text, cursor_x) = confirm.render_line(width);
+                let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
+                canvas.fill_row(height - 1, bar_style);
+                canvas.put_str(0, height - 1, &confirm_text, bar_style);
+                Some(cursor_col_1based)
+            }
         }
-        let (prompt_text, cursor_x) = prompt.render_line(width);
-        let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
-        canvas.fill_row(height - 1, bar_style);
-        canvas.put_str(0, height - 1, &prompt_text, bar_style);
-        Some(cursor_col_1based)
-    } else if let Some(ref msg) = app.status_message {
+    } else if let Some(ref msg) = app.ui.status_message {
         let clean = tigrs_core::ansi::strip_control_chars(msg);
         canvas.fill_row(height - 1, bar_style);
         canvas.put_str(0, height - 1, &clean, bar_style);
@@ -235,16 +250,16 @@ fn flush_rendered_frame<W: Write>(
     height: u16,
     cursor_col: Option<usize>,
 ) -> Result<()> {
-    let sync = app.caps.supports_synchronized_output;
+    let sync = app.config.caps.supports_synchronized_output;
     renderer.frame_spool.clear();
     if sync {
         renderer.frame_spool.extend_from_slice(b"\x1b[?2026h");
     }
     let prefix_len = renderer.frame_spool.len();
-    let effective_profile = if app.options.no_color {
+    let effective_profile = if app.config.options.no_color {
         ColorProfile::Monochrome
     } else {
-        app.caps.color_profile
+        app.config.caps.color_profile
     };
     present_frame_to_spool(renderer, effective_profile);
     if let Some(col_1based) = cursor_col {
@@ -257,7 +272,7 @@ fn flush_rendered_frame<W: Write>(
         renderer.frame_spool.extend_from_slice(b"\x1b[?25l");
         renderer.cursor_visible = Some(false);
     }
-    let pending_yank = app.pending_clipboard_yank.borrow_mut().take();
+    let pending_yank = app.ui.pending_clipboard_yank.borrow_mut().take();
     if renderer.frame_spool.len() > prefix_len {
         if sync {
             renderer.frame_spool.extend_from_slice(b"\x1b[?2026l");
@@ -283,7 +298,7 @@ pub(crate) fn render_active_direct<W: Write>(
     height: u16,
 ) -> Result<()> {
     if width == 0 || height == 0 {
-        if let Some(payload) = app.pending_clipboard_yank.borrow_mut().take() {
+        if let Some(payload) = app.ui.pending_clipboard_yank.borrow_mut().take() {
             let mut osc = Vec::new();
             crate::canvas::write_osc52_clipboard_to_spool(&payload, &mut osc);
             writer.write_all(&osc)?;
@@ -291,9 +306,10 @@ pub(crate) fn render_active_direct<W: Write>(
         return Ok(());
     }
 
-    let mut renderer_guard = app.renderer.borrow_mut();
+    let mut renderer_guard = app.ui.renderer.borrow_mut();
     let renderer = &mut *renderer_guard;
     if app
+        .ui
         .screen_dirty
         .swap(false, std::sync::atomic::Ordering::Relaxed)
     {
@@ -304,9 +320,9 @@ pub(crate) fn render_active_direct<W: Write>(
     let h = height as usize;
     renderer.begin_frame(w, h);
 
-    let palette = app.options.ui_palette();
-    let diff_theme = app.options.diff_theme(&app.caps);
-    let base_style = if app.options.no_color {
+    let palette = app.config.options.ui_palette();
+    let diff_theme = app.config.options.diff_theme(&app.config.caps);
+    let base_style = if app.config.options.no_color {
         Style::default()
     } else {
         Style {
@@ -318,7 +334,7 @@ pub(crate) fn render_active_direct<W: Write>(
 
     let cursor_col = {
         let mut canvas = Canvas::new(&mut renderer.front_grid, &mut renderer.graphemes);
-        if !app.options.no_color && palette.canvas_bg.is_some() {
+        if !app.config.options.no_color && palette.canvas_bg.is_some() {
             canvas.clear(base_style);
         }
 
@@ -330,28 +346,28 @@ pub(crate) fn render_active_direct<W: Write>(
             }) => {
                 let active = app.active_view();
                 let primary_ctx = RenderContext {
-                    options: &app.options,
+                    options: &app.config.options,
                     palette: &palette,
                     diff_theme: &diff_theme,
-                    caps: &app.caps,
+                    caps: &app.config.caps,
                     is_active_pane: active == Some(primary.kind),
                 };
                 let secondary_ctx = RenderContext {
-                    options: &app.options,
+                    options: &app.config.options,
                     palette: &palette,
                     diff_theme: &diff_theme,
-                    caps: &app.caps,
+                    caps: &app.config.caps,
                     is_active_pane: active == Some(secondary.kind),
                 };
 
                 render_pane_to_canvas(app, &mut canvas, &primary, &primary_ctx);
 
                 if vertical {
-                    let sep_char = match app.options.line_graphics {
+                    let sep_char = match app.config.options.line_graphics {
                         crate::options::LineGraphics::Ascii => '|',
                         crate::options::LineGraphics::Utf8 => '│',
                     };
-                    let sep_style = if app.options.no_color {
+                    let sep_style = if app.config.options.no_color {
                         Style::default()
                     } else {
                         Style {
@@ -370,10 +386,10 @@ pub(crate) fn render_active_direct<W: Write>(
             }
             Some(ViewLayout::Single(pane)) => {
                 let ctx = RenderContext {
-                    options: &app.options,
+                    options: &app.config.options,
                     palette: &palette,
                     diff_theme: &diff_theme,
-                    caps: &app.caps,
+                    caps: &app.config.caps,
                     is_active_pane: true,
                 };
                 render_pane_to_canvas(app, &mut canvas, &pane, &ctx);
@@ -723,13 +739,10 @@ mod tests {
     #[test]
     fn test_prompt_close_with_invalidate_screen_emits_cursor_hide() {
         let mut app = AppState::default();
-        app.views.help_view = Some(crate::view::HelpView::new());
-        app.views
-            .view_stack
-            .push(crate::app::layout::ViewKind::Help);
+        app.views.open_help(crate::view::HelpView::new());
 
         // Open `:` command prompt -> must show hardware cursor (`\x1b[?25h`)
-        app.prompt = Some(crate::prompt::PromptState::new(
+        app.modal = Some(crate::prompt::ModalState::prompt(
             crate::prompt::PromptKind::Command,
         ));
         let mut frame_open = Vec::new();
@@ -741,7 +754,7 @@ mod tests {
 
         // Close prompt AND invalidate screen (as `:set`, `:toggle`, `:source` do) ->
         // next frame MUST still emit `\x1b[?25l` to hide the hardware cursor!
-        app.prompt = None;
+        app.modal = None;
         app.invalidate_screen();
         let mut frame_close = Vec::new();
         render_active(&app, &mut frame_close, 80, 12).unwrap();

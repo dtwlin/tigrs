@@ -58,7 +58,9 @@ impl Key {
             KeyCode::Char(c) if modifiers.contains(KeyModifiers::CONTROL) => {
                 (KeyCode::Char(c.to_ascii_lowercase()), modifiers)
             }
-            KeyCode::Char(c) if c.is_ascii_uppercase() => {
+            KeyCode::Char(c)
+                if c.is_ascii_uppercase() && !modifiers.contains(KeyModifiers::CONTROL) =>
+            {
                 (KeyCode::Char(c), modifiers & !KeyModifiers::SHIFT)
             }
             _ => (code, modifiers),
@@ -101,7 +103,7 @@ impl From<(KeyCode, KeyModifiers)> for Key {
 }
 
 impl Key {
-    /// Parses a single key token string, e.g. `<Enter>`, `<Ctrl-N>`, `<Down>`, `q`.
+    /// Parses a single key token string, e.g. `<Enter>`, `<Ctrl-N>`, `<C-S-g>`, `<M-C-x>`, `<Down>`, `q`.
     pub fn parse(s: &str) -> Result<Self, ParseKeyError> {
         let s = s.trim();
         if s.is_empty() {
@@ -109,41 +111,40 @@ impl Key {
         }
 
         if s.starts_with('<') && s.ends_with('>') {
-            let inner = &s[1..s.len() - 1];
-
-            // 1. Check for modifiers like <Ctrl-X>, <C-X>, <Alt-X>, <M-X>, <Shift-X>
-            if let Some(rest) = inner
-                .strip_prefix("Ctrl-")
-                .or_else(|| inner.strip_prefix("C-"))
-            {
-                let sub_key = Self::parse_single_token(rest)?;
-                return Ok(Self::new(
-                    sub_key.code,
-                    sub_key.modifiers | KeyModifiers::CONTROL,
-                ));
-            }
-            if let Some(rest) = inner
-                .strip_prefix("Alt-")
-                .or_else(|| inner.strip_prefix("M-"))
-            {
-                let sub_key = Self::parse_single_token(rest)?;
-                return Ok(Self::new(
-                    sub_key.code,
-                    sub_key.modifiers | KeyModifiers::ALT,
-                ));
-            }
-            if let Some(rest) = inner
-                .strip_prefix("Shift-")
-                .or_else(|| inner.strip_prefix("S-"))
-            {
-                let sub_key = Self::parse_single_token(rest)?;
-                return Ok(Self::new(
-                    sub_key.code,
-                    sub_key.modifiers | KeyModifiers::SHIFT,
-                ));
+            let mut rest = &s[1..s.len() - 1];
+            if rest.is_empty() {
+                return Err(ParseKeyError::Empty);
             }
 
-            Self::parse_single_token(inner)
+            // Peel arbitrary combinations of Ctrl-/C-, Alt-/M-, Shift-/S- (ASCII case-insensitive).
+            let mut mods = KeyModifiers::NONE;
+            while let Some((prefix, tail)) = rest.split_once('-') {
+                let matched_mod = if prefix.eq_ignore_ascii_case("ctrl")
+                    || prefix.eq_ignore_ascii_case("c")
+                {
+                    Some(KeyModifiers::CONTROL)
+                } else if prefix.eq_ignore_ascii_case("alt") || prefix.eq_ignore_ascii_case("m") {
+                    Some(KeyModifiers::ALT)
+                } else if prefix.eq_ignore_ascii_case("shift") || prefix.eq_ignore_ascii_case("s") {
+                    Some(KeyModifiers::SHIFT)
+                } else {
+                    None
+                };
+                if let Some(m) = matched_mod {
+                    if tail.is_empty() {
+                        return Err(ParseKeyError::UnknownKeyName(rest.to_string()));
+                    }
+                    mods |= m;
+                    rest = tail;
+                } else if !mods.is_empty() {
+                    return Err(ParseKeyError::UnknownModifier(prefix.to_string()));
+                } else {
+                    break;
+                }
+            }
+
+            let sub_key = Self::parse_single_token(rest)?;
+            Ok(Self::new(sub_key.code, sub_key.modifiers | mods))
         } else {
             // Single UTF-8 character or raw string
             let mut chars = s.chars();
@@ -788,6 +789,49 @@ pub enum KeymapScope {
 }
 
 impl KeymapScope {
+    /// All 16 keymap scopes.
+    pub const ALL: [Self; 16] = [
+        Self::Generic,
+        Self::Main,
+        Self::Diff,
+        Self::Status,
+        Self::Stage,
+        Self::Tree,
+        Self::Blob,
+        Self::Blame,
+        Self::Search,
+        Self::Pager,
+        Self::Log,
+        Self::Reflog,
+        Self::Refs,
+        Self::Help,
+        Self::Stash,
+        Self::Grep,
+    ];
+
+    /// Returns the canonical lowercase name of this scope.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Generic => "generic",
+            Self::Main => "main",
+            Self::Diff => "diff",
+            Self::Status => "status",
+            Self::Stage => "stage",
+            Self::Tree => "tree",
+            Self::Blob => "blob",
+            Self::Blame => "blame",
+            Self::Search => "search",
+            Self::Pager => "pager",
+            Self::Log => "log",
+            Self::Reflog => "reflog",
+            Self::Refs => "refs",
+            Self::Help => "help",
+            Self::Stash => "stash",
+            Self::Grep => "grep",
+        }
+    }
+
     /// Parses a keymap scope name string (case-insensitive).
     pub fn parse(s: &str) -> Result<Self, ParseKeyError> {
         match s.trim().to_ascii_lowercase().as_str() {
@@ -896,6 +940,19 @@ impl KeymapTrie {
             current_path.pop();
         }
         None
+    }
+
+    fn collect_bindings(&self, current_path: &mut Vec<Key>, out: &mut Vec<(KeySequence, Action)>) {
+        if let Some(ref action) = self.action
+            && !current_path.is_empty()
+        {
+            out.push((KeySequence::new(current_path.clone()), action.clone()));
+        }
+        for (key, child) in &self.children {
+            current_path.push(*key);
+            child.collect_bindings(current_path, out);
+            current_path.pop();
+        }
     }
 }
 
@@ -1127,6 +1184,96 @@ impl KeymapEngine {
         }
         None
     }
+
+    /// Returns all active key sequences bound to `action` in `scope` (excluding sequences
+    /// masked to [`Action::None`] or overridden to another action in `scope`), ordered by
+    /// insertion order in the scope trie.
+    #[must_use]
+    pub fn keys_for_action_in_scope(
+        &self,
+        scope: KeymapScope,
+        action: &Action,
+    ) -> Vec<KeySequence> {
+        let mut results = Vec::new();
+        let mut collect_from = |table_scope: KeymapScope| {
+            if let Some(table) = self.tables.get(&table_scope) {
+                let mut path = Vec::new();
+                let mut pairs = Vec::new();
+                table.collect_bindings(&mut path, &mut pairs);
+                for (seq, act) in pairs {
+                    if &act == action
+                        && matches!(
+                            self.lookup(scope, seq.as_slice()),
+                            KeymapLookupResult::Match(ref resolved)
+                                | KeymapLookupResult::Ambiguous(ref resolved)
+                                if resolved == action
+                        )
+                        && !results.contains(&seq)
+                    {
+                        results.push(seq);
+                    }
+                }
+            }
+        };
+        collect_from(scope);
+        if scope != KeymapScope::Generic && scope != KeymapScope::Search {
+            collect_from(KeymapScope::Generic);
+        }
+        results
+    }
+
+    /// Returns every explicitly registered `(scope, sequence, action)` binding across all scopes.
+    #[must_use]
+    pub fn all_bindings(&self) -> Vec<(KeymapScope, KeySequence, Action)> {
+        let mut out = Vec::new();
+        let mut path = Vec::new();
+        for scope in KeymapScope::ALL {
+            if let Some(table) = self.tables.get(&scope) {
+                let mut pairs = Vec::new();
+                path.clear();
+                table.collect_bindings(&mut path, &mut pairs);
+                for (seq, action) in pairs {
+                    out.push((scope, seq, action));
+                }
+            }
+        }
+        out
+    }
+
+    /// Audits every scope in this keymap and returns all `(scope, prefix, action)` entries
+    /// where `lookup(scope, prefix)` returns [`KeymapLookupResult::Ambiguous`].
+    #[must_use]
+    pub fn find_ambiguous_prefixes(&self) -> Vec<(KeymapScope, KeySequence, Action)> {
+        let mut ambiguous = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for scope in KeymapScope::ALL {
+            let mut candidate_seqs = Vec::new();
+            let mut path = Vec::new();
+            if let Some(table) = self.tables.get(&scope) {
+                table.collect_bindings(&mut path, &mut candidate_seqs);
+            }
+            if scope != KeymapScope::Generic
+                && scope != KeymapScope::Search
+                && let Some(gt) = self.tables.get(&KeymapScope::Generic)
+            {
+                path.clear();
+                gt.collect_bindings(&mut path, &mut candidate_seqs);
+            }
+            for (seq, _) in candidate_seqs {
+                let slice = seq.as_slice();
+                for prefix_len in 1..slice.len() {
+                    let prefix = &slice[..prefix_len];
+                    if let KeymapLookupResult::Ambiguous(action) = self.lookup(scope, prefix) {
+                        let key_seq = KeySequence::new(prefix.to_vec());
+                        if seen.insert((scope, key_seq.clone())) {
+                            ambiguous.push((scope, key_seq, action));
+                        }
+                    }
+                }
+            }
+        }
+        ambiguous
+    }
 }
 
 /// Declarative helper macro for batch-binding single-key actions into a [`KeymapEngine`].
@@ -1284,6 +1431,7 @@ impl KeymapEngine {
             'T' => Action::ToggleOption(crate::options::OptionId::SyntaxTheme),
             'i' => Action::ToggleDiffFileDetails,
             'y' => Action::YankDiffText,
+            '.' => Action::Next,
             'z' => Action::None,
         ]);
 
@@ -2027,6 +2175,46 @@ mod tests {
         assert_eq!(
             engine.lookup(KeymapScope::Main, &[Key::from('g'), Key::from('g')]),
             KeymapLookupResult::Match(move_first)
+        );
+    }
+
+    #[test]
+    fn test_multi_modifier_key_parse_chords() {
+        let cs_g = Key::parse("<C-S-g>").unwrap();
+        assert_eq!(cs_g.code, KeyCode::Char('g'));
+        assert_eq!(cs_g.modifiers, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+        assert_eq!(cs_g, Key::parse("<Ctrl-Shift-G>").unwrap());
+        assert_eq!(cs_g, Key::parse("<S-C-g>").unwrap());
+
+        let mc_x = Key::parse("<M-C-x>").unwrap();
+        assert_eq!(mc_x.code, KeyCode::Char('x'));
+        assert_eq!(mc_x.modifiers, KeyModifiers::ALT | KeyModifiers::CONTROL);
+        assert_eq!(mc_x, Key::parse("<alt-ctrl-X>").unwrap());
+
+        let cs_up = Key::parse("<Ctrl-Shift-Up>").unwrap();
+        assert_eq!(cs_up.code, KeyCode::Up);
+        assert_eq!(cs_up.modifiers, KeyModifiers::CONTROL | KeyModifiers::SHIFT);
+
+        let acs_f5 = Key::parse("<Alt-Ctrl-Shift-F5>").unwrap();
+        assert_eq!(acs_f5.code, KeyCode::F(5));
+        assert_eq!(
+            acs_f5.modifiers,
+            KeyModifiers::ALT | KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        );
+
+        // Invalid multi-modifier specifications must fail cleanly.
+        assert!(Key::parse("<>").is_err());
+        assert!(Key::parse("<Ctrl->").is_err());
+        assert!(Key::parse("<C-Bogus-x>").is_err());
+    }
+
+    #[test]
+    fn test_default_keymap_has_zero_ambiguous_prefixes() {
+        let engine = KeymapEngine::default_tig();
+        let ambiguous = engine.find_ambiguous_prefixes();
+        assert!(
+            ambiguous.is_empty(),
+            "Default Tig keymap must have zero ambiguous prefixes across all scopes, found: {ambiguous:?}"
         );
     }
 }
