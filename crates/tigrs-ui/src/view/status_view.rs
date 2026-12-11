@@ -4,8 +4,8 @@
 //! Status view component rendering working tree status sections and items.
 
 use super::ViewportCursor;
+use crate::canvas::{Canvas, CellAttrs, RenderContext, Style};
 use std::io::Write;
-use tigrs_core::ansi::truncate_display_width;
 use tigrs_core::error::Result;
 use tigrs_git::{StatusItem, StatusReport, StatusSection};
 
@@ -139,7 +139,7 @@ impl StatusView {
 
     /// Returns the textual representation of a row at `idx` for search matching.
     pub fn row_text(&self, idx: usize) -> Option<String> {
-        self.rows.get(idx).map(|r| format_row(r).0)
+        self.rows.get(idx).map(format_row_text)
     }
 
     /// Returns the current cursor row index.
@@ -324,14 +324,26 @@ impl StatusView {
         height: u16,
         options: &crate::options::ViewOptions,
     ) -> Result<()> {
-        if width == 0 || height == 0 {
-            return Ok(());
+        crate::canvas::render_view_to_writer(
+            self,
+            writer,
+            width,
+            height,
+            options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let w = canvas.width();
+        let h = canvas.height();
+        if w == 0 || h == 0 {
+            return;
         }
 
-        let w = width as usize;
-        let visible_height = (height as usize).saturating_sub(2);
+        let visible_height = h.saturating_sub(2);
 
-        // 1. Title bar (Row 1)
+        // 1. Title bar (Row 0)
         let branch_clean = if self.report.branch.is_empty() {
             std::borrow::Cow::Borrowed("HEAD")
         } else {
@@ -340,66 +352,64 @@ impl StatusView {
         let total = self.report.total_count();
         let change_str = if total == 1 { "change" } else { "changes" };
         let title_raw = format!("[status] {branch_clean} - {total} {change_str}");
-        let title_line = truncate_display_width(&title_raw, w);
-        let title_padded = tigrs_core::ansi::pad_display_width(title_line, w);
-        write!(writer, "\x1b[1;1H\x1b[7m\x1b[1m{title_padded}\x1b[0m")?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        canvas.put_str(0, 0, &title_raw, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
-        // 2. Viewport body (Rows 2 .. height - 1)
+        // 2. Viewport body (Rows 1 .. height - 1)
+        let base_style = ctx.base_style();
         for row_idx in 0..visible_height {
-            let term_row = row_idx + 2;
+            let y = row_idx + 1;
             let line_idx = self.nav.scroll_offset + row_idx;
 
-            let _ = options;
             if line_idx < self.rows.len() {
                 let row = &self.rows[line_idx];
                 let is_cursor = line_idx == self.nav.cursor;
-                let (text, color) = format_row(row);
-                let text_truncated = truncate_display_width(&text, w);
-
-                write!(writer, "\x1b[{term_row};1H\x1b[2K")?;
-
+                let (text, style) = format_row(row, ctx, is_cursor);
                 if is_cursor {
-                    // Reversed background for highlighted row
-                    let cursor_padded = tigrs_core::ansi::pad_display_width(text_truncated, w);
-                    write!(writer, "\x1b[7m{cursor_padded}\x1b[0m")?;
+                    canvas.fill_row(y, style);
+                    canvas.put_str(0, y, &text, style);
                 } else {
-                    write!(writer, "{color}{text_truncated}\x1b[0m")?;
+                    canvas.fill_row(y, base_style);
+                    canvas.put_str(0, y, &text, style);
                 }
             } else {
-                write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
+                canvas.fill_row(y, base_style);
+                canvas.put_char(0, y, '~', base_style);
             }
         }
 
-        // 3. Status bar (Row height)
-        let row_total = self.rows.len();
-        let current = if row_total == 0 {
-            0
-        } else {
-            self.nav.cursor + 1
-        };
-        let pct = (current * 100).checked_div(row_total).unwrap_or(100);
-
-        let status_left = if let Some(item) = self.selected_item() {
-            let action_hint = match item.section {
-                StatusSection::Staged => "u: unstage",
-                StatusSection::Unstaged => "u: stage, !: discard",
-                StatusSection::Untracked => "u: stage, !: delete",
-                StatusSection::Unmerged => "u: stage",
+        // 3. Status bar (Row height - 1)
+        if h >= 2 {
+            let row_total = self.rows.len();
+            let current = if row_total == 0 {
+                0
+            } else {
+                self.nav.cursor + 1
             };
-            let clean_path = tigrs_core::ansi::strip_control_chars(&item.path);
-            format!(
-                "[status] line {current} of {row_total} ({pct}%) - {} {clean_path} [{action_hint}]",
-                item.label()
-            )
-        } else {
-            format!("[status] line {current} of {row_total} ({pct}%)")
-        };
+            let pct = (current * 100).checked_div(row_total).unwrap_or(100);
 
-        let status_line = truncate_display_width(&status_left, w);
-        let status_padded = tigrs_core::ansi::pad_display_width(status_line, w);
-        write!(writer, "\x1b[{height};1H\x1b[7m{status_padded}\x1b[0m")?;
+            let status_left = if let Some(item) = self.selected_item() {
+                let action_hint = match item.section {
+                    StatusSection::Staged => "u: unstage",
+                    StatusSection::Unstaged => "u: stage, !: discard",
+                    StatusSection::Untracked => "u: stage, !: delete",
+                    StatusSection::Unmerged => "u: stage",
+                };
+                let clean_path = tigrs_core::ansi::strip_control_chars(&item.path);
+                format!(
+                    "[status] line {current} of {row_total} ({pct}%) - {} {clean_path} [{action_hint}]",
+                    item.label()
+                )
+            } else {
+                format!("[status] line {current} of {row_total} ({pct}%)")
+            };
 
-        Ok(())
+            let status_style = ctx.status_bar_style();
+            canvas.fill_row(h - 1, status_style);
+            canvas.put_str(0, h - 1, &status_left, status_style);
+        }
     }
 }
 
@@ -469,44 +479,70 @@ fn build_status_rows(report: &StatusReport, rows: &mut Vec<StatusRow>) {
     }
 }
 
-/// Formats a [`StatusRow`] into display text and ANSI color styling.
-fn format_row(row: &StatusRow) -> (String, &'static str) {
+/// Formats the plain display text of a [`StatusRow`] (used by both rendering and search).
+fn format_row_text(row: &StatusRow) -> String {
     match row {
-        StatusRow::Header { section, count } => {
-            let text = format!("{}: ({count})", section.title());
-            let color = match section {
-                StatusSection::Staged => "\x1b[1;32m",    // Bold Green
-                StatusSection::Unstaged => "\x1b[1;36m",  // Bold Cyan
-                StatusSection::Untracked => "\x1b[1;31m", // Bold Red
-                StatusSection::Unmerged => "\x1b[1;33m",  // Bold Yellow
-            };
-            (text, color)
-        }
+        StatusRow::Header { section, count } => format!("{}: ({count})", section.title()),
         StatusRow::Item(item) => {
             let clean_path = tigrs_core::ansi::strip_control_chars(&item.path);
-            let text = if let Some(ref old) = item.old_path {
+            if let Some(ref old) = item.old_path {
                 let clean_old = tigrs_core::ansi::strip_control_chars(old);
                 format!("    {:<12} {clean_old} -> {clean_path}", item.label())
             } else {
                 format!("    {:<12} {clean_path}", item.label())
-            };
-            let color = match item.section {
-                StatusSection::Staged => "\x1b[32m", // Green
-                StatusSection::Unstaged => match item.status_code {
-                    'D' => "\x1b[31m", // Red for deleted
-                    _ => "\x1b[36m",   // Cyan for modified/typechange
-                },
-                StatusSection::Untracked => "\x1b[31m", // Red
-                StatusSection::Unmerged => "\x1b[33m",  // Yellow
-            };
-            (text, color)
+            }
         }
-        StatusRow::Empty => (String::new(), "\x1b[0m"),
-        StatusRow::CleanNotice => (
-            "    nothing to commit, working tree clean".to_string(),
-            "\x1b[32m", // Green
-        ),
+        StatusRow::Empty => String::new(),
+        StatusRow::CleanNotice => "    nothing to commit, working tree clean".to_string(),
     }
+}
+
+/// Formats a [`StatusRow`] into display text and semantic [`Style`].
+fn format_row(row: &StatusRow, ctx: &RenderContext<'_>, is_cursor: bool) -> (String, Style) {
+    let p = ctx.palette;
+    let text = format_row_text(row);
+    let style = match row {
+        StatusRow::Header { section, .. } => {
+            if is_cursor {
+                ctx.cursor_style().add_attrs(CellAttrs::BOLD)
+            } else {
+                match section {
+                    StatusSection::Staged => {
+                        ctx.semantic_style(p.status_staged_fg, CellAttrs::BOLD, false)
+                    }
+                    StatusSection::Unstaged => {
+                        ctx.semantic_style(p.status_unstaged_fg, CellAttrs::BOLD, false)
+                    }
+                    StatusSection::Untracked => {
+                        ctx.semantic_style(p.status_untracked_fg, CellAttrs::BOLD, false)
+                    }
+                    StatusSection::Unmerged => {
+                        let mut st = p.status_section_header;
+                        st.bg = st.bg.or(p.canvas_bg);
+                        if ctx.options.no_color {
+                            Style::attrs_only(CellAttrs::BOLD)
+                        } else {
+                            st
+                        }
+                    }
+                }
+            }
+        }
+        StatusRow::Item(item) => {
+            let fg = match item.section {
+                StatusSection::Staged => p.status_staged_fg,
+                StatusSection::Unstaged => p.status_unstaged_fg,
+                StatusSection::Untracked => p.status_untracked_fg,
+                StatusSection::Unmerged => p.commit_id_fg,
+            };
+            ctx.semantic_style(fg, CellAttrs::empty(), is_cursor)
+        }
+        StatusRow::Empty => ctx.row_style(is_cursor),
+        StatusRow::CleanNotice => {
+            ctx.semantic_style(p.status_staged_fg, CellAttrs::empty(), is_cursor)
+        }
+    };
+    (text, style)
 }
 
 impl super::View for StatusView {
@@ -526,14 +562,8 @@ impl super::View for StatusView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width, height, options)
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {

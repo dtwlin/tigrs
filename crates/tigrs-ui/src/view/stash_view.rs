@@ -4,13 +4,10 @@
 //! Interactive stash view listing git stashes.
 
 use super::ViewportCursor;
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
 use std::io::Write;
 use tigrs_core::error::Result;
 use tigrs_git::StashEntry;
-use unicode_width::UnicodeWidthStr;
 
 /// Interactive stash view component.
 #[derive(Debug)]
@@ -107,74 +104,70 @@ impl StashView {
 
     /// Renders the stash view into the writer.
     pub fn render<W: Write>(&self, w: &mut W, width: usize, height: usize) -> Result<()> {
+        crate::canvas::render_view_to_writer(
+            self,
+            w,
+            width.min(u16::MAX as usize) as u16,
+            height.min(u16::MAX as usize) as u16,
+            &crate::options::ViewOptions::default(),
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         use std::fmt::Write as _;
 
+        let width = canvas.width();
+        let height = canvas.height();
+        if width == 0 || height == 0 {
+            return;
+        }
         let content_height = height.saturating_sub(2);
         let start = self.scroll_offset();
         let end = (start + content_height).min(self.stashes.len());
 
         if self.stashes.is_empty() {
-            super::render_empty_list_placeholder(w, width, content_height, "  No stashes found.")?;
-            return Ok(());
+            super::render_empty_list_placeholder(
+                canvas,
+                ctx,
+                content_height,
+                "  No stashes found.",
+            );
+            return;
         }
 
         let mut tag_buf = String::with_capacity(16);
         let mut line_buf = String::with_capacity(128);
+        let base_style = ctx.base_style();
 
         for row_idx in 0..content_height {
+            let y = row_idx + 1;
             let item_idx = start + row_idx;
-            queue!(w, MoveTo(0, (row_idx + 1) as u16))?;
 
             if item_idx < end {
                 let s = &self.stashes[item_idx];
                 let is_selected = item_idx == self.cursor();
-
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reverse))?;
-                }
+                let row_style = ctx.row_style(is_selected);
+                canvas.fill_row(y, row_style);
 
                 tag_buf.clear();
                 let _ = write!(tag_buf, "stash@{{{}}}", s.index);
-                let trunc_tag_len =
-                    tigrs_core::ansi::truncate_display_width(&tag_buf, 13.min(width)).len();
-                tag_buf.truncate(trunc_tag_len);
-                let tag_vis = UnicodeWidthStr::width(tag_buf.as_str());
+                let tag_style =
+                    ctx.semantic_style(ctx.palette.ref_stash_fg, CellAttrs::empty(), is_selected);
                 let tag_target = 14.min(width);
-                for _ in 0..tag_target.saturating_sub(tag_vis) {
-                    tag_buf.push(' ');
-                }
-                let tag_width = tag_vis.max(tag_target);
+                let col = canvas.put_str_padded(0, y, &tag_buf, tag_target, tag_style);
 
-                if !is_selected {
-                    queue!(w, SetForegroundColor(Color::Magenta))?;
-                }
-                write!(w, "{tag_buf}")?;
-                if !is_selected {
-                    queue!(w, ResetColor)?;
-                }
-
-                let rem_after_tag = width.saturating_sub(tag_width);
-                let short_oid = s.commit_id.to_hex_with_len(7);
-                let rem = width.saturating_sub(tag_width + 8);
-                let summary_col = tigrs_core::ansi::truncate_display_width(&s.summary, rem);
-
-                line_buf.clear();
-                let _ = write!(line_buf, "{short_oid:>7} {summary_col}");
-                let rendered_rest =
-                    tigrs_core::ansi::truncate_display_width(&line_buf, rem_after_tag);
-                let line_width = tag_width + UnicodeWidthStr::width(rendered_rest);
-                write!(w, "{rendered_rest}")?;
-                super::write_line_el_or_pad(w, width.saturating_sub(line_width), is_selected)?;
-
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reset))?;
+                let rem_after_tag = width.saturating_sub(col);
+                if rem_after_tag > 0 {
+                    let short_oid = s.commit_id.to_hex_with_len(7);
+                    line_buf.clear();
+                    let _ = write!(line_buf, "{short_oid:>7} {}", s.summary);
+                    canvas.put_str_max(col, y, &line_buf, rem_after_tag, row_style);
                 }
             } else {
-                super::write_line_el_or_pad(w, width, false)?;
+                canvas.fill_row(y, base_style);
             }
         }
-
-        Ok(())
     }
 }
 
@@ -195,15 +188,8 @@ impl super::View for StashView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        _options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render(&mut writer, width as usize, height as usize)?;
-        Ok(())
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {

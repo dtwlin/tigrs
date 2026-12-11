@@ -4,10 +4,10 @@
 //! Interactive blame view for displaying per-line commit annotations and history navigation.
 
 use super::ViewportCursor;
-use crate::highlight::{IncrementalHighlighter, MAX_HIGHLIGHT_LINES};
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
+use crate::highlight::{INITIAL_HIGHLIGHT_LINES, LazySyntaxCache, MAX_HIGHLIGHT_LINES};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use tigrs_core::ansi::truncate_display_width;
+use std::sync::Arc;
 use tigrs_core::error::Result;
 use tigrs_git::{BlameLine, BlameResult, BlobContent, ObjectId};
 
@@ -33,10 +33,8 @@ pub struct BlameView {
     result: Arc<BlameResult>,
     /// Sanitized path of the file relative to repository root.
     path: String,
-    /// Incremental highlighter, None if binary or all lines highlighted or exceeds max.
-    highlighter: Mutex<Option<IncrementalHighlighter>>,
-    /// Syntax-highlighted lines (ANSI `TrueColor` escaped).
-    highlighted_lines: Mutex<Vec<String>>,
+    /// Shared lazy, frame-budgeted syntax-span cache.
+    syntax_cache: LazySyntaxCache,
     /// Active cursor line index and viewport scroll.
     nav: ViewportCursor,
     /// Whether background blame calculation is still running.
@@ -68,8 +66,7 @@ impl BlameView {
             commit_oid,
             result,
             path,
-            highlighter: Mutex::new(None),
-            highlighted_lines: Mutex::new(Vec::new()),
+            syntax_cache: LazySyntaxCache::new(),
             nav: ViewportCursor::new(),
             is_loading: false,
             status_message: None,
@@ -126,8 +123,7 @@ impl BlameView {
             commit_oid,
             result,
             path,
-            highlighter: Mutex::new(None),
-            highlighted_lines: Mutex::new(Vec::new()),
+            syntax_cache: LazySyntaxCache::new(),
             nav: ViewportCursor::new(),
             is_loading: true,
             status_message: None,
@@ -175,76 +171,39 @@ impl BlameView {
     /// Rebuilds syntax highlighting for all visible lines when `syntax_highlighting` or `syntax_theme` changes.
     pub fn refresh_highlighting(&mut self, options: &crate::options::ViewOptions) {
         let total = self.result.lines.len();
-        if !options.syntax_highlighting
-            || self.result.is_binary
-            || total == 0
-            || total > MAX_HIGHLIGHT_LINES
+        if options.syntax_highlighting
+            && !self.result.is_binary
+            && total > 0
+            && total <= MAX_HIGHLIGHT_LINES
         {
-            if let Ok(mut g) = self.highlighter.lock() {
-                *g = None;
-            }
-            if let Ok(mut lines_g) = self.highlighted_lines.lock() {
-                lines_g.clear();
-            }
-            return;
+            #[cfg(test)]
+            self.highlight_passes
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-
-        let mut inc = IncrementalHighlighter::with_theme(&self.path, &options.syntax_theme);
-        #[cfg(test)]
-        self.highlight_passes
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let initial_count = (self.scroll_offset() + 128).min(total);
-        let mut hl = Vec::with_capacity(total);
-        for line in &self.result.lines[..initial_count] {
-            hl.push(inc.highlight_next(&line.content));
-        }
-        let hl_opt = if initial_count < total {
-            Some(inc)
-        } else {
-            None
-        };
-        if let Ok(mut g) = self.highlighter.lock() {
-            *g = hl_opt;
-        }
-        if let Ok(mut lines_g) = self.highlighted_lines.lock() {
-            *lines_g = hl;
-        }
+        let initial = self.scroll_offset() + INITIAL_HIGHLIGHT_LINES;
+        self.syntax_cache.refresh(
+            &self.path,
+            &options.syntax_theme,
+            options.syntax_highlighting,
+            self.result.is_binary,
+            total,
+            initial,
+            |idx| self.result.lines[idx].content.as_str(),
+        );
     }
 
-    /// Ensures that syntax highlighting is computed up to `target_line` (inclusive).
+    /// Ensures that syntax highlighting is computed toward `target_line` within the per-frame budget.
     pub fn ensure_highlighted(&self, target_line: usize) {
-        let mut highlighter_guard = match self.highlighter.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let Some(highlighter) = highlighter_guard.as_mut() else {
-            return;
-        };
-
-        let mut lines_guard = match self.highlighted_lines.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        let current_count = lines_guard.len();
-        let target = target_line.min(self.result.lines.len());
-        if current_count >= target {
-            return;
-        }
-
-        for line in &self.result.lines[current_count..target] {
-            lines_guard.push(highlighter.highlight_next(&line.content));
-        }
-
-        if lines_guard.len() >= self.result.lines.len() {
-            *highlighter_guard = None;
-        }
+        self.syntax_cache
+            .ensure_highlighted(target_line, self.result.lines.len(), |idx| {
+                self.result.lines[idx].content.as_str()
+            });
     }
 
     /// Returns the number of lines currently highlighted.
     #[must_use]
     pub fn highlighted_lines_len(&self) -> usize {
-        self.highlighted_lines.lock().map_or(0, |l| l.len())
+        self.syntax_cache.len()
     }
 
     #[cfg(test)]
@@ -482,17 +441,30 @@ impl BlameView {
         height: u16,
         options: &crate::options::ViewOptions,
     ) -> Result<()> {
-        let w = width as usize;
-        let h = height as usize;
+        crate::canvas::render_view_to_writer(
+            self,
+            writer,
+            width,
+            height,
+            options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        use std::fmt::Write as _;
+
+        let w = canvas.width();
+        let h = canvas.height();
 
         if h < 3 || w < 10 {
-            return Ok(());
+            return;
         }
 
         let visible_height = h.saturating_sub(2);
         let short_oid = self.commit_oid.to_hex_with_len(7).to_string();
 
-        // 1. Header bar (Row 1)
+        // 1. Header bar (Row 0)
         let total_lines = self.result.lines.len();
         let loading_str = if self.is_loading { " (loading...)" } else { "" };
         let title_raw = if self.result.is_binary {
@@ -503,19 +475,28 @@ impl BlameView {
                 self.path
             )
         };
-        let title_line = truncate_display_width(&title_raw, w);
-        let title_padded = tigrs_core::ansi::pad_display_width(title_line, w);
-        write!(writer, "\x1b[1;1H\x1b[7m\x1b[1m{title_padded}\x1b[0m")?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        canvas.put_str(0, 0, &title_raw, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
-        // 2. Body rows (Row 2 .. height - 1)
+        let base_style = ctx.base_style();
+
+        // 2. Body rows (Row 1 .. height - 1)
         if self.result.is_binary {
-            write!(
-                writer,
-                "\x1b[2;1H\x1b[2K\x1b[33m[Binary file: cannot display blame annotations]\x1b[0m"
-            )?;
+            canvas.fill_row(1, base_style);
+            let warn_style =
+                ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::empty(), false);
+            canvas.put_str(
+                0,
+                1,
+                "[Binary file: cannot display blame annotations]",
+                warn_style,
+            );
             for row_idx in 1..visible_height {
-                let term_row = row_idx + 2;
-                write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
+                let y = row_idx + 1;
+                canvas.fill_row(y, base_style);
+                canvas.put_char(0, y, '~', base_style);
             }
         } else if self.result.lines.is_empty() {
             let msg = if self.is_loading {
@@ -523,99 +504,110 @@ impl BlameView {
             } else {
                 "  Empty file."
             };
-            write!(writer, "\x1b[2;1H\x1b[2K{msg}")?;
+            canvas.fill_row(1, base_style);
+            canvas.put_str(0, 1, msg, base_style);
             for row_idx in 1..visible_height {
-                let term_row = row_idx + 2;
-                write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
+                let y = row_idx + 1;
+                canvas.fill_row(y, base_style);
+                canvas.put_char(0, y, '~', base_style);
             }
         } else {
             let gutter_w = total_lines.to_string().len().max(3);
-            let prefix_w = if w >= 65 {
-                gutter_w + 36
-            } else {
-                gutter_w + 12
-            };
-            let content_max_w = w.saturating_sub(prefix_w);
+            let sep = if ctx.is_ascii() { '|' } else { '│' };
+            let meta_style = ctx.semantic_style(ctx.palette.author_fg, CellAttrs::empty(), false);
+            let gutter_style = ctx.muted_style(false);
+            let cursor_prefix_style = ctx.cursor_style().add_attrs(CellAttrs::BOLD);
+            let profile = ctx.effective_profile();
 
-            // Ensure highlighting up to visible viewport plus 32 lines lookahead
-            if options.syntax_highlighting {
+            // Ensure highlighting up to visible viewport plus 32 lines lookahead (frame-budgeted)
+            if ctx.options.syntax_highlighting {
                 self.ensure_highlighted(self.scroll_offset() + visible_height + 32);
             }
 
-            let highlighted = match self.highlighted_lines.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut num_buf = String::with_capacity(gutter_w + 4);
+            self.syntax_cache.with_spans(|spans_by_line| {
+                for row_idx in 0..visible_height {
+                    let y = row_idx + 1;
+                    let line_idx = self.scroll_offset() + row_idx;
+                    canvas.fill_row(y, base_style);
 
-            for row_idx in 0..visible_height {
-                let term_row = row_idx + 2;
-                let line_idx = self.scroll_offset() + row_idx;
+                    if line_idx < self.result.lines.len() {
+                        let line = &self.result.lines[line_idx];
+                        let line_num = line.line_number;
+                        let is_cursor = line_idx == self.cursor();
+                        num_buf.clear();
 
-                if line_idx < self.result.lines.len() {
-                    let line = &self.result.lines[line_idx];
-                    let line_num = line.line_number;
-                    let is_cursor = line_idx == self.cursor();
-
-                    let raw_line = if options.syntax_highlighting {
-                        highlighted
-                            .get(line_idx)
-                            .map_or(line.content.as_str(), String::as_str)
-                    } else {
-                        line.content.as_str()
-                    };
-                    let expanded = crate::diff::expand_tabs(raw_line, options.tab_size);
-                    let line_content =
-                        tigrs_core::ansi::truncate_visible_width(&expanded, content_max_w);
-
-                    write!(writer, "\x1b[{term_row};1H\x1b[2K")?;
-
-                    // Build blame prefix directly into writer without per-row String allocation:
-                    // If terminal width >= 65: [hash 8] [author 12] [date 10]
-                    // If terminal width < 65: [hash 8]
-                    let author_padded = tigrs_core::ansi::pad_display_width(
-                        truncate_display_width(&line.author, 12),
-                        12,
-                    );
-                    let sep = match options.line_graphics {
-                        crate::options::LineGraphics::Ascii => '|',
-                        crate::options::LineGraphics::Utf8 => '│',
-                    };
-                    if is_cursor {
-                        // Highlighted cursor row
-                        if w >= 65 {
-                            write!(
-                                writer,
-                                "\x1b[7m\x1b[1m{:<8} {author_padded} {:<10} {line_num:>gutter_w$} >\x1b[0m {line_content}\x1b[0m",
-                                line.short_commit_id, line.author_date
-                            )?;
+                        let col = if is_cursor {
+                            let mut c = canvas.put_str_padded(
+                                0,
+                                y,
+                                &line.short_commit_id,
+                                8,
+                                cursor_prefix_style,
+                            );
+                            c += canvas.put_char(c, y, ' ', cursor_prefix_style);
+                            if w >= 65 {
+                                c += canvas.put_str_padded(
+                                    c,
+                                    y,
+                                    &line.author,
+                                    12,
+                                    cursor_prefix_style,
+                                );
+                                c += canvas.put_char(c, y, ' ', cursor_prefix_style);
+                                c += canvas.put_str_padded(
+                                    c,
+                                    y,
+                                    &line.author_date,
+                                    10,
+                                    cursor_prefix_style,
+                                );
+                                c += canvas.put_char(c, y, ' ', cursor_prefix_style);
+                            }
+                            let _ = write!(num_buf, "{line_num:>gutter_w$} >");
+                            c += canvas.put_str(c, y, &num_buf, cursor_prefix_style);
+                            c + canvas.put_char(c, y, ' ', base_style)
                         } else {
-                            write!(
-                                writer,
-                                "\x1b[7m\x1b[1m{:<8} {line_num:>gutter_w$} >\x1b[0m {line_content}\x1b[0m",
-                                line.short_commit_id
-                            )?;
+                            let mut c =
+                                canvas.put_str_padded(0, y, &line.short_commit_id, 8, meta_style);
+                            if w >= 65 {
+                                c += canvas.put_char(c, y, ' ', meta_style);
+                                c += canvas.put_str_padded(c, y, &line.author, 12, meta_style);
+                                c += canvas.put_char(c, y, ' ', meta_style);
+                                c += canvas.put_str_padded(c, y, &line.author_date, 10, meta_style);
+                            }
+                            c += canvas.put_char(c, y, ' ', base_style);
+                            let _ = write!(num_buf, "{line_num:>gutter_w$} {sep}");
+                            c += canvas.put_str(c, y, &num_buf, gutter_style);
+                            c + canvas.put_char(c, y, ' ', base_style)
+                        };
+
+                        if col < w {
+                            let line_spans = if ctx.options.syntax_highlighting {
+                                spans_by_line.get(line_idx).map_or(&[][..], Vec::as_slice)
+                            } else {
+                                &[]
+                            };
+                            canvas.put_highlighted_str(
+                                col,
+                                y,
+                                &line.content,
+                                line_spans,
+                                0,
+                                ctx.options.tab_size,
+                                base_style,
+                                profile,
+                                w.saturating_sub(col),
+                            );
                         }
-                    } else if w >= 65 {
-                        // Normal row with colored metadata and dim gutter separator
-                        write!(
-                            writer,
-                            "\x1b[36m{:<8} {author_padded} {:<10}\x1b[0m \x1b[2m{line_num:>gutter_w$} {sep}\x1b[0m {line_content}\x1b[0m",
-                            line.short_commit_id, line.author_date
-                        )?;
                     } else {
-                        write!(
-                            writer,
-                            "\x1b[36m{:<8}\x1b[0m \x1b[2m{line_num:>gutter_w$} {sep}\x1b[0m {line_content}\x1b[0m",
-                            line.short_commit_id
-                        )?;
+                        canvas.put_char(0, y, '~', base_style);
                     }
-                } else {
-                    write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
                 }
-            }
+            });
         }
 
-        // 3. Status bar (Row height)
+        // 3. Status bar (Row height - 1)
         let total = self.result.lines.len();
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
@@ -638,11 +630,9 @@ impl BlameView {
             }
         };
 
-        let status_line = truncate_display_width(&status_left, w);
-        let status_padded = tigrs_core::ansi::pad_display_width(status_line, w);
-        write!(writer, "\x1b[{height};1H\x1b[7m{status_padded}\x1b[0m")?;
-
-        Ok(())
+        let status_style = ctx.status_bar_style();
+        canvas.fill_row(h - 1, status_style);
+        canvas.put_str(0, h - 1, &status_left, status_style);
     }
 }
 
@@ -663,14 +653,12 @@ impl super::View for BlameView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width, height, options)
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
+    }
+
+    fn needs_followup_render(&self) -> bool {
+        self.syntax_cache.has_pending_work()
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {

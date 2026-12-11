@@ -3,18 +3,16 @@
 
 //! Main commit log view with virtual scrolling and column layout.
 
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::{Attribute, Color, SetAttribute};
+use crate::canvas::{Canvas, CellAttrs, Color, RenderContext, Style};
+use crate::graph::{CompactGraphRow, GraphRowBuilder};
+use crate::view::ViewportCursor;
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tigrs_git::{CommitSummary, ObjectId, RefEntry, RefKind};
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
-
-use crate::graph::{COMMIT_COLOR_ANSI, CompactGraphRow, GraphRowBuilder, RESET_ANSI};
-use crate::view::ViewportCursor;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// Abbreviated object ID displayed for synthetic uncommitted-changes rows.
 ///
@@ -1255,17 +1253,32 @@ impl MainView {
         height: u16,
         options: &crate::options::ViewOptions,
     ) -> std::io::Result<()> {
+        crate::canvas::render_view_to_writer(
+            self,
+            w,
+            width,
+            height,
+            options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+        .map_err(|err| match err {
+            tigrs_core::TigError::Io(io) => io,
+            other => std::io::Error::other(other.to_string()),
+        })
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let width = canvas.width();
+        let height = canvas.height();
         if width < 10 || height < 3 {
-            return Ok(());
+            return;
         }
 
-        let width = width as usize;
-        let height = height as usize;
-        let content_height = height.saturating_sub(2); // 1 line for header, 1 for status bar
-        let palette = options.ui_palette();
+        let content_height = height.saturating_sub(2);
+        let options = ctx.options;
+        let palette = ctx.palette;
 
-        // 1. Render Header Line
-        queue!(w, MoveTo(0, 0), SetAttribute(Attribute::Bold))?;
+        // 1. Render Header Line (Row 0)
         let header_text = if let Some(percent) = self.load_percent() {
             format!(" [main] {} - {percent}% commits loaded", self.branch_name)
         } else {
@@ -1276,8 +1289,10 @@ impl MainView {
                 if self.is_loading { " (loading...)" } else { "" }
             )
         };
-        write_padded_line(w, &header_text, width, false)?;
-        queue!(w, SetAttribute(Attribute::Reset))?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        canvas.put_str(0, 0, &header_text, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
         // Precompute spotlight state (`P2`)
         let selected_commit_idx = self.commit_index(self.nav.cursor);
@@ -1293,52 +1308,37 @@ impl MainView {
             None
         };
 
-        // 2. Render Virtual Viewport Rows
+        // 2. Render Virtual Viewport Rows (Rows 1 .. height - 1)
+        let base_style = ctx.base_style();
         if self.row_count() == 0 {
-            for row in 0..content_height {
-                queue!(w, MoveTo(0, (row + 1) as u16))?;
-                if row == 0 {
-                    let msg = if self.is_loading {
-                        "  Loading commits..."
-                    } else {
-                        "  No commits found."
-                    };
-                    write_padded_line(w, msg, width, false)?;
-                } else {
-                    write_padded_line(w, "", width, false)?;
-                }
-            }
+            let msg = if self.is_loading {
+                "  Loading commits..."
+            } else {
+                "  No commits found."
+            };
+            super::render_empty_list_placeholder(canvas, ctx, content_height, msg);
         } else {
-            let mut line_buf = String::with_capacity(width + 64);
             for row in 0..content_height {
+                let y = row + 1;
                 let row_idx = self.nav.scroll_offset + row;
-                queue!(w, MoveTo(0, (row + 1) as u16))?;
-
                 match self.row(row_idx) {
                     Some(main_row) => {
                         self.render_row(
-                            w,
+                            canvas,
+                            y,
                             main_row,
                             row_idx,
-                            width,
-                            options,
-                            &palette,
+                            ctx,
                             selected_author_id,
                             ancestry_set.as_ref(),
-                            &mut line_buf,
-                        )?;
+                        );
                     }
-                    None => write_padded_line(w, "", width, false)?,
+                    None => canvas.fill_row(y, base_style),
                 }
             }
         }
 
         // 3. Render Status Bar (`P2` Spotlight readout)
-        queue!(
-            w,
-            MoveTo(0, (height - 1) as u16),
-            SetAttribute(Attribute::Reverse)
-        )?;
         let row_count = self.row_count();
         let status_pct = ((self.nav.cursor + 1) * 100)
             .checked_div(row_count)
@@ -1381,62 +1381,30 @@ impl MainView {
             status_pct,
             spotlight_suffix
         );
-        write_padded_line(w, &status_text, width, true)?;
-        queue!(w, SetAttribute(Attribute::Reset))?;
-
-        Ok(())
+        let status_style = ctx.status_bar_style();
+        canvas.fill_row(height - 1, status_style);
+        canvas.put_str(0, height - 1, &status_text, status_style);
+        let _ = palette;
     }
 
-    /// Renders one content row (a changes row or a commit) as a full padded line.
+    /// Renders one content row (a changes row or a commit) directly onto `canvas` at row `y`.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn render_row<W: Write>(
+    fn render_row(
         &self,
-        w: &mut W,
+        canvas: &mut Canvas<'_>,
+        y: usize,
         main_row: MainRow<'_>,
         row_idx: usize,
-        width: usize,
-        options: &crate::options::ViewOptions,
-        palette: &crate::ui_theme::UiPalette,
+        ctx: &RenderContext<'_>,
         selected_author_id: Option<u16>,
         ancestry_set: Option<&std::collections::HashSet<usize>>,
-        line: &mut String,
-    ) -> std::io::Result<()> {
+    ) {
+        let width = canvas.width();
+        let options = ctx.options;
+        let palette = ctx.palette;
         let is_selected = row_idx == self.nav.cursor;
         let use_color = !options.no_color;
-        // `P4`: When a named theme (or explicit cursor bg) is active, use a colored background
-        // cursor bar so per-column foreground colors remain vibrant on the selected row!
         let use_colored_cursor = is_selected && use_color && palette.cursor_row.bg.is_some();
-
-        let mut row_base_sgr = String::new();
-        if is_selected {
-            if use_colored_cursor {
-                row_base_sgr.push_str(RESET_ANSI);
-                if let Some(bg) = palette.cursor_row.bg {
-                    crate::ui_theme::UiPalette::write_bg_sgr(&mut row_base_sgr, bg);
-                }
-                row_base_sgr.push_str("\x1b[1m");
-                if let Some(fg) = palette.cursor_row.fg {
-                    crate::ui_theme::UiPalette::write_fg_sgr(&mut row_base_sgr, fg);
-                }
-            } else {
-                queue!(w, SetAttribute(Attribute::Reverse))?;
-            }
-        }
-        let reset_sgr = if use_colored_cursor {
-            row_base_sgr.as_str()
-        } else if is_selected {
-            "\x1b[0;7m"
-        } else {
-            RESET_ANSI
-        };
-        let paint_columns = use_color
-            && (!is_selected
-                || (use_colored_cursor
-                    && !matches!(
-                        palette.category,
-                        crate::ui_theme::ThemeCategory::HighContrastDark
-                            | crate::ui_theme::ThemeCategory::HighContrastLight
-                    )));
 
         let commit_idx = self.commit_index(row_idx);
         let meta = commit_idx
@@ -1465,40 +1433,80 @@ impl MainView {
             && (meta.flags & FLAG_REACHABLE_FROM_HEAD) == 0;
         let is_row_dimmed = (is_spotlight_dimmed || is_unreachable_dimmed) && !is_selected;
 
+        let row_base_style = if is_selected {
+            if use_colored_cursor {
+                Style {
+                    fg: palette.cursor_row.fg,
+                    bg: palette.cursor_row.bg,
+                    attrs: palette.cursor_row.attrs | CellAttrs::BOLD,
+                }
+            } else {
+                Style::attrs_only(CellAttrs::REVERSE)
+            }
+        } else {
+            let mut st = ctx.base_style();
+            if is_row_dimmed {
+                st.attrs |= CellAttrs::DIM;
+                if use_color && let Some(muted_fg) = palette.muted_style.fg {
+                    st.fg = Some(muted_fg);
+                }
+            }
+            st
+        };
+
+        let paint_columns = use_color
+            && (!is_selected
+                || (use_colored_cursor
+                    && !matches!(
+                        palette.category,
+                        crate::ui_theme::ThemeCategory::HighContrastDark
+                            | crate::ui_theme::ThemeCategory::HighContrastLight
+                    )));
+
+        let styled_fg = |fg: Color, extra_attrs: CellAttrs| -> Style {
+            if !paint_columns {
+                return row_base_style.add_attrs(extra_attrs);
+            }
+            let resolved = palette.resolve_row_fg(fg, is_selected);
+            Style {
+                fg: Some(resolved),
+                bg: row_base_style.bg,
+                attrs: row_base_style.attrs | extra_attrs,
+            }
+        };
+
+        canvas.fill_row(y, row_base_style);
+
         let fields = row_fields(main_row, self.now_secs);
-        line.clear();
-        if use_colored_cursor {
-            line.push_str(&row_base_sgr);
-        }
+        let mut col = 0usize;
 
         // `P2`: Left-edge spotlight gutter indicator (`▎` in UTF-8, `|` in ASCII)
-        if options.main_spotlight != tigrs_core::config_enums::MainSpotlight::Off {
+        if options.main_spotlight != tigrs_core::config_enums::MainSpotlight::Off && col < width {
             if is_spotlight_match {
                 let bar = match options.line_graphics {
-                    crate::options::LineGraphics::Utf8 => "▎",
-                    crate::options::LineGraphics::Ascii => "|",
+                    crate::options::LineGraphics::Utf8 => '▎',
+                    crate::options::LineGraphics::Ascii => '|',
                 };
-                if paint_columns {
+                let bar_style = if paint_columns {
                     let bar_color = author_entry.map_or(palette.ref_head_fg, |e| {
                         palette.author_hues[e.hue_idx as usize % 10]
                     });
-                    crate::ui_theme::UiPalette::write_fg_sgr(line, bar_color);
-                    line.push_str(bar);
-                    line.push_str(reset_sgr);
+                    Style {
+                        fg: Some(palette.resolve_row_fg(bar_color, is_selected)),
+                        bg: row_base_style.bg,
+                        attrs: row_base_style.attrs.difference(CellAttrs::DIM),
+                    }
                 } else {
-                    line.push_str(bar);
-                }
+                    row_base_style
+                };
+                col += canvas.put_char(col, y, bar, bar_style);
             } else {
-                line.push(' ');
+                col += canvas.put_char(col, y, ' ', row_base_style);
             }
         }
 
-        if is_row_dimmed {
-            line.push_str("\x1b[2m");
-        }
-
         // Optional Commit ID (`P0`, `P6` Push-Status, `P10` Unique Prefix)
-        if options.commit_id {
+        if options.commit_id && col < width {
             let is_unpushed = options.main_push_status && (meta.flags & FLAG_UNPUSHED) != 0;
             let is_unmerged = options.main_push_status && (meta.flags & FLAG_UNMERGED) != 0;
             let sha_color = if is_unpushed {
@@ -1516,6 +1524,7 @@ impl MainView {
             } else {
                 ""
             };
+            let target_end = (col + 8).min(width);
             if let MainRow::Commit(commit) = main_row
                 && options.main_unique_prefix
                 && paint_columns
@@ -1525,86 +1534,93 @@ impl MainView {
                     .unique_prefix_len(&commit.id)
                     .min(fields.short_id.len());
                 let (uniq_part, tail_part) = fields.short_id.split_at(uniq_len);
-                if paint_columns {
-                    crate::ui_theme::UiPalette::write_fg_sgr(line, sha_color);
+                let bold_sha = Style {
+                    fg: Some(sha_color),
+                    bg: row_base_style.bg,
+                    attrs: (row_base_style.attrs | CellAttrs::BOLD).difference(CellAttrs::DIM),
+                };
+                let dim_sha = Style {
+                    fg: Some(sha_color),
+                    bg: row_base_style.bg,
+                    attrs: (row_base_style.attrs | CellAttrs::DIM).difference(CellAttrs::BOLD),
+                };
+                if !arrow.is_empty() && col < target_end {
+                    col += canvas.put_str_max(col, y, arrow, target_end - col, bold_sha);
                 }
-                line.push_str("\x1b[1m");
-                line.push_str(arrow);
-                line.push_str(uniq_part);
-                line.push_str("\x1b[22;2m");
-                line.push_str(tail_part);
-                line.push_str(reset_sgr);
-                let used_w = UnicodeWidthStr::width(arrow) + fields.short_id.len();
-                for _ in used_w..8 {
-                    line.push(' ');
+                if col < target_end {
+                    col += canvas.put_str_max(col, y, uniq_part, target_end - col, bold_sha);
                 }
-                if is_row_dimmed {
-                    line.push_str("\x1b[2m");
+                if col < target_end {
+                    col += canvas.put_str_max(col, y, tail_part, target_end - col, dim_sha);
+                }
+                if col < target_end {
+                    canvas.fill_rect(col, y, target_end - col, 1, ' ', row_base_style);
+                    col = target_end;
                 }
             } else {
                 let display_id = if arrow.is_empty() {
-                    fields.short_id.clone()
+                    std::borrow::Cow::Borrowed(fields.short_id.as_str())
                 } else {
-                    format!("{arrow}{}", fields.short_id)
+                    std::borrow::Cow::Owned(format!("{arrow}{}", fields.short_id))
                 };
-                if paint_columns {
-                    crate::ui_theme::UiPalette::write_fg_sgr(line, sha_color);
-                }
-                append_column(line, &display_id, 8);
-                if paint_columns && options.date_format == crate::options::DateFormat::Off {
-                    line.push_str(reset_sgr);
-                }
+                let sha_st = styled_fg(sha_color, CellAttrs::empty());
+                col += canvas.put_str_padded(col, y, &display_id, 8, sha_st);
             }
         }
 
         // Date column (`P0` & `P7` 6-Bucket Relative Date Heatmap)
-        if options.date_format != crate::options::DateFormat::Off {
-            if paint_columns && !is_row_dimmed {
+        if options.date_format != crate::options::DateFormat::Off && col < width {
+            let date_style = if paint_columns && !is_row_dimmed {
                 let date_color = if options.main_date_heat {
                     let bucket = date_heat_bucket(fields.time_secs, self.now_secs);
                     palette.date_heat[bucket]
                 } else {
                     palette.date_fg
                 };
-                crate::ui_theme::UiPalette::write_fg_sgr(line, date_color);
-            }
+                styled_fg(date_color, CellAttrs::empty())
+            } else {
+                row_base_style
+            };
+            let date_sep_style = if options.author_format == crate::options::AuthorFormat::Off {
+                row_base_style
+            } else {
+                date_style
+            };
             match options.date_format {
                 crate::options::DateFormat::Relative => {
                     let date_str = tigrs_git::format_relative_date(fields.time_secs, self.now_secs);
-                    append_column(line, &date_str, 10);
-                    line.push(' ');
+                    col += canvas.put_str_padded(col, y, &date_str, 10, date_style);
+                    col += canvas.put_char(col, y, ' ', date_sep_style);
                 }
                 crate::options::DateFormat::Short => {
                     let date_str = crate::options::format_timestamp(fields.time_secs, false);
-                    append_column(line, &date_str, 10);
-                    line.push(' ');
+                    col += canvas.put_str_padded(col, y, &date_str, 10, date_style);
+                    col += canvas.put_char(col, y, ' ', date_sep_style);
                 }
                 crate::options::DateFormat::Iso => {
                     let date_str = crate::options::format_timestamp(fields.time_secs, true);
-                    append_column(line, &date_str, 16);
-                    line.push(' ');
+                    col += canvas.put_str_padded(col, y, &date_str, 16, date_style);
+                    col += canvas.put_char(col, y, ' ', date_sep_style);
                 }
                 crate::options::DateFormat::Off => {}
-            }
-            if paint_columns
-                && !is_row_dimmed
-                && options.author_format == crate::options::AuthorFormat::Off
-            {
-                line.push_str(reset_sgr);
             }
         }
 
         // Author column (`P0`, `P1` Deterministic 10-Hue Hash, `P3` "me" Marker)
-        if options.author_format != crate::options::AuthorFormat::Off {
+        if options.author_format != crate::options::AuthorFormat::Off && col < width {
             let is_me = (meta.flags & FLAG_IS_ME) != 0
                 && options.main_author_color != tigrs_core::config_enums::MainAuthorColor::Off;
-            if paint_columns && !is_row_dimmed {
+            let extra = if paint_columns && (is_me || is_spotlight_match) {
+                CellAttrs::BOLD
+            } else {
+                CellAttrs::empty()
+            };
+            let author_style = if paint_columns && !is_row_dimmed {
                 let ac = Self::resolve_author_color(fields.author, author_entry, options, palette);
-                crate::ui_theme::UiPalette::write_fg_sgr(line, ac);
-            }
-            if paint_columns && (is_me || is_spotlight_match) {
-                line.push_str("\x1b[1m");
-            }
+                styled_fg(ac, extra)
+            } else {
+                row_base_style.add_attrs(extra)
+            };
             let raw_author = match options.author_format {
                 crate::options::AuthorFormat::Full => std::borrow::Cow::Borrowed(fields.author),
                 crate::options::AuthorFormat::Abbreviated => {
@@ -1621,64 +1637,65 @@ impl MainView {
                     crate::options::LineGraphics::Ascii => "* ",
                 };
                 let decorated = format!("{me_glyph}{raw_author}");
-                append_column(line, &decorated, 15);
+                col += canvas.put_str_padded(col, y, &decorated, 15, author_style);
             } else {
-                append_column(line, &raw_author, 15);
+                col += canvas.put_str_padded(col, y, &raw_author, 15, author_style);
             }
-            let author_wrote_sgr = paint_columns && (!is_row_dimmed || is_me || is_spotlight_match);
-            // Coalesce SGR reset when unselected default graph column immediately follows
-            let graph_follows_with_ansi = !is_selected
-                && paint_columns
-                && !is_row_dimmed
-                && !is_me
-                && !is_spotlight_match
-                && options.commit_title_graph != crate::options::GraphDisplay::No
-                && palette.id == tigrs_core::config_enums::UiThemeId::Default;
-            if !graph_follows_with_ansi && author_wrote_sgr {
-                line.push_str(reset_sgr);
-                if is_row_dimmed {
-                    line.push_str("\x1b[2m");
-                }
+            if col < width {
+                let author_sep_style = if !is_selected
+                    && !is_row_dimmed
+                    && !is_me
+                    && !is_spotlight_match
+                    && options.commit_title_graph != crate::options::GraphDisplay::No
+                {
+                    author_style
+                } else {
+                    row_base_style
+                };
+                col += canvas.put_char(col, y, ' ', author_sep_style);
             }
-            line.push(' ');
         }
 
         // Graph marker with DAG lanes (`P0`)
-        if options.commit_title_graph != crate::options::GraphDisplay::No {
-            self.append_graph_column(
-                line,
+        if options.commit_title_graph != crate::options::GraphDisplay::No && col < width {
+            let rem = width.saturating_sub(col);
+            col += self.paint_graph_column(
+                canvas,
+                col,
+                y,
                 main_row,
                 row_idx,
-                is_selected && !use_colored_cursor,
-                !paint_columns,
+                row_base_style,
+                paint_columns,
+                is_selected,
                 options,
                 palette,
-                reset_sgr,
+                rem,
             );
-            if is_row_dimmed {
-                line.push_str("\x1b[2m");
+            if col < width {
+                col += canvas.put_char(col, y, ' ', row_base_style);
             }
-            line.push(' ');
         }
 
         // `P6`: Compact unpushed `↑` indicator when `id` column is hidden
-        if !options.commit_id && options.main_push_status && (meta.flags & FLAG_UNPUSHED) != 0 {
+        if !options.commit_id
+            && options.main_push_status
+            && (meta.flags & FLAG_UNPUSHED) != 0
+            && col < width
+        {
             let up_glyph = match options.line_graphics {
-                crate::options::LineGraphics::Utf8 => "↑",
-                crate::options::LineGraphics::Ascii => "^",
+                crate::options::LineGraphics::Utf8 => '↑',
+                crate::options::LineGraphics::Ascii => '^',
             };
-            if paint_columns {
-                crate::ui_theme::UiPalette::write_fg_sgr(line, palette.sha_unpushed_fg);
-                line.push_str("\x1b[1m");
-                line.push_str(up_glyph);
-                line.push_str(reset_sgr);
-                if is_row_dimmed {
-                    line.push_str("\x1b[2m");
-                }
+            let st = if paint_columns {
+                styled_fg(palette.sha_unpushed_fg, CellAttrs::BOLD)
             } else {
-                line.push_str(up_glyph);
+                row_base_style
+            };
+            col += canvas.put_char(col, y, up_glyph, st);
+            if col < width {
+                col += canvas.put_char(col, y, ' ', row_base_style);
             }
-            line.push(' ');
         }
 
         // Ref badges (`P0` & `P8` Co-Located Ref Merging, e.g. `[main ⇄ origin]`, `<v1.0>`)
@@ -1687,53 +1704,46 @@ impl MainView {
             && let Some(badges) = self.ref_badges.get(&commit.id)
         {
             for (badge, color) in badges {
-                if paint_columns {
+                if col >= width {
+                    break;
+                }
+                let badge_style = if paint_columns {
                     let badge_fg = match color {
-                        Color::Red | Color::DarkRed => palette.ref_remote_fg,
-                        Color::Yellow | Color::DarkYellow => palette.ref_tag_fg,
-                        Color::Magenta | Color::DarkMagenta => palette.ref_stash_fg,
-                        Color::Cyan | Color::DarkCyan => palette.ref_head_fg,
+                        Color::Red | Color::BrightRed => palette.ref_remote_fg,
+                        Color::Yellow | Color::BrightYellow => palette.ref_tag_fg,
+                        Color::Magenta | Color::BrightMagenta => palette.ref_stash_fg,
+                        Color::Cyan | Color::BrightCyan => palette.ref_head_fg,
                         _ => palette.ref_branch_fg,
                     };
-                    crate::ui_theme::UiPalette::write_fg_sgr(line, badge_fg);
-                    line.push_str(badge);
-                    line.push_str(reset_sgr);
-                    if is_row_dimmed {
-                        line.push_str("\x1b[2m");
-                    }
+                    styled_fg(badge_fg, CellAttrs::empty())
                 } else {
-                    line.push_str(badge);
+                    row_base_style
+                };
+                col += canvas.put_str(col, y, badge, badge_style);
+                if col < width {
+                    col += canvas.put_char(col, y, ' ', row_base_style);
                 }
-                line.push(' ');
             }
         }
 
-        let prefix_width = tigrs_core::ansi::visible_width(line);
-        let remaining_width = width.saturating_sub(prefix_width);
-        Self::append_styled_subject(
-            line,
-            fields.title,
-            remaining_width,
-            options,
-            palette,
-            meta,
-            is_selected && !use_colored_cursor,
-            !paint_columns,
-            matches!(main_row, MainRow::Changes(_)),
-            is_row_dimmed,
-            reset_sgr,
-        );
-        if is_row_dimmed && !line.ends_with(RESET_ANSI) {
-            line.push_str(RESET_ANSI);
+        let remaining_width = width.saturating_sub(col);
+        if remaining_width > 0 {
+            Self::paint_styled_subject(
+                canvas,
+                col,
+                y,
+                fields.title,
+                remaining_width,
+                options,
+                palette,
+                meta,
+                row_base_style,
+                paint_columns,
+                is_selected,
+                matches!(main_row, MainRow::Changes(_)),
+                is_row_dimmed,
+            );
         }
-
-        write_padded_line(w, line, width, is_selected)?;
-
-        if is_selected {
-            queue!(w, SetAttribute(Attribute::Reset))?;
-        }
-
-        Ok(())
     }
 
     fn resolve_author_color(
@@ -1741,7 +1751,7 @@ impl MainView {
         entry: Option<&AuthorEntry>,
         options: &crate::options::ViewOptions,
         palette: &crate::ui_theme::UiPalette,
-    ) -> crate::headless::Color {
+    ) -> Color {
         // 1. Check explicit `[colors.authors]` override first (`P1`)
         if !options.author_colors.is_empty() {
             for (key, spec_str) in &options.author_colors {
@@ -1764,10 +1774,7 @@ impl MainView {
                 if entry.is_some_and(|e| e.is_me) {
                     palette.ref_head_fg
                 } else {
-                    palette
-                        .muted_style
-                        .fg
-                        .unwrap_or(crate::headless::Color::BrightBlack)
+                    palette.muted_style.fg.unwrap_or(Color::BrightBlack)
                 }
             }
             tigrs_core::config_enums::MainAuthorColor::Hash => {
@@ -1784,97 +1791,130 @@ impl MainView {
         }
     }
 
-    /// Builds the graph cell for a row.
+    /// Paints the graph cell for a row directly onto `canvas`, returning columns written.
     #[allow(clippy::too_many_arguments)]
-    fn append_graph_column(
+    fn paint_graph_column(
         &self,
-        line: &mut String,
+        canvas: &mut Canvas<'_>,
+        x: usize,
+        y: usize,
         main_row: MainRow<'_>,
         row_idx: usize,
-        is_reverse_selected: bool,
-        no_color: bool,
+        row_base_style: Style,
+        paint_columns: bool,
+        is_selected: bool,
         options: &crate::options::ViewOptions,
         palette: &crate::ui_theme::UiPalette,
-        reset_sgr: &str,
-    ) {
+        max_cols: usize,
+    ) -> usize {
         match main_row {
             MainRow::Changes(_) => {
-                append_changes_graph_marker(
-                    line,
-                    options.line_graphics,
-                    is_reverse_selected || no_color,
-                    reset_sgr,
-                );
+                let glyph = match options.line_graphics {
+                    crate::options::LineGraphics::Utf8 => " ○",
+                    crate::options::LineGraphics::Ascii => " o",
+                };
+                let st = if paint_columns {
+                    let fg = if palette.id == tigrs_core::config_enums::UiThemeId::Default {
+                        Color::BrightCyan
+                    } else {
+                        palette.ref_head_fg
+                    };
+                    Style {
+                        fg: Some(palette.resolve_row_fg(fg, is_selected)),
+                        bg: row_base_style.bg,
+                        attrs: row_base_style.attrs,
+                    }
+                } else {
+                    row_base_style
+                };
+                canvas.put_str_max(x, y, glyph, max_cols, st)
             }
             MainRow::Commit(commit) => {
                 match self
                     .commit_index(row_idx)
                     .and_then(|i| self.graph_rows.get(i))
                 {
-                    Some(graph) => {
-                        if is_reverse_selected || no_color {
-                            graph.render_into(line, options.line_graphics);
-                        } else {
-                            graph.render_palette_into(
-                                line,
-                                options.line_graphics,
-                                palette,
-                                reset_sgr,
-                            );
-                        }
-                    }
-                    None => line.push(if commit.is_merge() { 'M' } else { '*' }),
+                    Some(graph) => graph.render_to_canvas(
+                        canvas,
+                        x,
+                        y,
+                        options.line_graphics,
+                        palette,
+                        row_base_style,
+                        paint_columns,
+                        is_selected,
+                        max_cols,
+                    ),
+                    None => canvas.put_char(
+                        x,
+                        y,
+                        if commit.is_merge() { 'M' } else { '*' },
+                        row_base_style,
+                    ),
                 }
             }
         }
     }
 
-    /// Appends the commit subject with `P9` semantic token rules, `P11` merge dimming,
-    /// and `commit-title-overflow` coloring.
+    /// Paints the commit subject onto `canvas` with `P9` semantic token rules,
+    /// `P11` merge dimming, and `commit-title-overflow` coloring.
     #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-    fn append_styled_subject(
-        out: &mut String,
+    fn paint_styled_subject(
+        canvas: &mut Canvas<'_>,
+        x: usize,
+        y: usize,
         title: &str,
         max_width: usize,
         options: &crate::options::ViewOptions,
         palette: &crate::ui_theme::UiPalette,
         meta: CommitHighlightMeta,
-        is_reverse_selected: bool,
-        no_color: bool,
+        row_base_style: Style,
+        paint_columns: bool,
+        is_selected: bool,
         is_changes: bool,
         is_row_dimmed: bool,
-        reset_sgr: &str,
     ) {
-        if is_reverse_selected || no_color {
-            append_truncated(out, title, max_width);
+        if !paint_columns {
+            canvas.put_str_max(x, y, title, max_width, row_base_style);
             return;
         }
+
+        let fg_style = |fg: Color, extra: CellAttrs| -> Style {
+            Style {
+                fg: Some(palette.resolve_row_fg(fg, is_selected)),
+                bg: row_base_style.bg,
+                attrs: row_base_style.attrs | extra,
+            }
+        };
 
         if is_changes {
-            crate::ui_theme::UiPalette::write_fg_sgr(out, palette.status_untracked_fg);
-            append_truncated(out, title, max_width);
-            out.push_str(reset_sgr);
+            let st = fg_style(palette.status_untracked_fg, CellAttrs::empty());
+            canvas.put_str_max(x, y, title, max_width, st);
             return;
         }
 
-        // If `commit-title-overflow` is set, preserve exact overflow red coloring past `limit`
+        // If `commit-title-overflow` is set, preserve exact overflow coloring past `limit`
         if let Some(limit) = options.commit_title_overflow {
-            let mut total = 0;
-            let mut in_overflow = false;
-            for ch in title.chars() {
-                let w = ch.width().unwrap_or(0);
-                if total + w > max_width {
+            let overflow_st = fg_style(palette.title_overflow_fg, CellAttrs::empty());
+            let mut col = 0usize;
+            for g in title.graphemes(true) {
+                let gw = UnicodeWidthStr::width(g).min(2);
+                if gw == 0 {
+                    continue;
+                }
+                if col + gw > max_width {
                     break;
                 }
-                if total >= limit && !in_overflow {
-                    crate::ui_theme::UiPalette::write_fg_sgr(out, palette.title_overflow_fg);
-                    in_overflow = true;
+                let st = if col >= limit {
+                    overflow_st
+                } else {
+                    row_base_style
+                };
+                let adv = canvas.put_grapheme(x + col, y, g, st);
+                if adv == 0 {
+                    break;
                 }
-                out.push(ch);
-                total += w;
-            }
-            if in_overflow {
-                out.push_str(reset_sgr);
+                col += adv;
             }
             return;
         }
@@ -1883,21 +1923,21 @@ impl MainView {
         if options.main_subject_rules && !options.custom_subject_rules.is_empty() {
             for rule in &options.custom_subject_rules {
                 if !rule.pattern.is_empty() && title.contains(rule.pattern.as_str()) {
+                    let mut st = row_base_style;
                     if rule.bold {
-                        out.push_str("\x1b[1m");
+                        st.attrs |= CellAttrs::BOLD;
                     }
                     if rule.dim {
-                        out.push_str("\x1b[2m");
+                        st.attrs |= CellAttrs::DIM;
                     }
                     if let Some(c) = crate::diff::style_from_spec(&tigrs_core::ColorSpec::String(
                         rule.fg.clone(),
                     ))
                     .fg
                     {
-                        crate::ui_theme::UiPalette::write_fg_sgr(out, c);
+                        st.fg = Some(palette.resolve_row_fg(c, is_selected));
                     }
-                    append_truncated(out, title, max_width);
-                    out.push_str(reset_sgr);
+                    canvas.put_str_max(x, y, title, max_width, st);
                     return;
                 }
             }
@@ -1905,32 +1945,35 @@ impl MainView {
 
         // `P11`: Merge commit dimming
         if options.main_dim_merges && meta.subject_kind == SubjectRuleKind::MergeCommit {
-            out.push_str("\x1b[2m");
-            append_truncated(out, title, max_width);
-            out.push_str(reset_sgr);
+            canvas.put_str_max(
+                x,
+                y,
+                title,
+                max_width,
+                row_base_style.add_attrs(CellAttrs::DIM),
+            );
             return;
         }
 
         // `P9`: Built-in semantic subject rules
+        let issue_style = fg_style(palette.ref_head_fg, CellAttrs::UNDERLINE);
         if options.main_subject_rules && !is_row_dimmed {
             match meta.subject_kind {
                 SubjectRuleKind::FixupSquash => {
                     let prefix_end = title.find('!').map_or(title.len(), |i| i + 1);
                     let (prefix, rest) = title.split_at(prefix_end);
-                    let p_trunc = tigrs_core::ansi::truncate_display_width(prefix, max_width);
-                    let p_w = UnicodeWidthStr::width(p_trunc);
-                    crate::ui_theme::UiPalette::write_fg_sgr(out, palette.title_overflow_fg);
-                    out.push_str("\x1b[1m");
-                    out.push_str(p_trunc);
-                    out.push_str(reset_sgr);
-                    if p_w < max_width {
-                        append_subject_with_issue_tokens(
-                            out,
+                    let p_st = fg_style(palette.title_overflow_fg, CellAttrs::BOLD);
+                    let written = canvas.put_str_max(x, y, prefix, max_width, p_st);
+                    if written < max_width {
+                        paint_subject_with_issue_tokens(
+                            canvas,
+                            x + written,
+                            y,
                             rest,
-                            max_width - p_w,
+                            max_width - written,
                             (meta.flags & FLAG_HAS_ISSUE_REF) != 0,
-                            palette.ref_head_fg,
-                            reset_sgr,
+                            row_base_style,
+                            issue_style,
                         );
                     }
                     return;
@@ -1940,29 +1983,25 @@ impl MainView {
                     let trimmed = &title[ws_len..];
                     let kw_len = if trimmed.starts_with("Revert") { 6 } else { 7 };
                     let (prefix, rest) = title.split_at((ws_len + kw_len).min(title.len()));
-                    let p_trunc = tigrs_core::ansi::truncate_display_width(prefix, max_width);
-                    let p_w = UnicodeWidthStr::width(p_trunc);
-                    crate::ui_theme::UiPalette::write_fg_sgr(out, palette.ref_remote_fg);
-                    out.push_str("\x1b[1m");
-                    out.push_str(p_trunc);
-                    out.push_str(reset_sgr);
-                    if p_w < max_width {
-                        append_subject_with_issue_tokens(
-                            out,
+                    let p_st = fg_style(palette.ref_remote_fg, CellAttrs::BOLD);
+                    let written = canvas.put_str_max(x, y, prefix, max_width, p_st);
+                    if written < max_width {
+                        paint_subject_with_issue_tokens(
+                            canvas,
+                            x + written,
+                            y,
                             rest,
-                            max_width - p_w,
+                            max_width - written,
                             (meta.flags & FLAG_HAS_ISSUE_REF) != 0,
-                            palette.ref_head_fg,
-                            reset_sgr,
+                            row_base_style,
+                            issue_style,
                         );
                     }
                     return;
                 }
                 SubjectRuleKind::Wip => {
-                    crate::ui_theme::UiPalette::write_fg_sgr(out, palette.commit_id_fg);
-                    out.push_str("\x1b[1m");
-                    append_truncated(out, title, max_width);
-                    out.push_str(reset_sgr);
+                    let st = fg_style(palette.commit_id_fg, CellAttrs::BOLD);
+                    canvas.put_str_max(x, y, title, max_width, st);
                     return;
                 }
                 SubjectRuleKind::BreakingConventional | SubjectRuleKind::Conventional => {
@@ -1971,49 +2010,50 @@ impl MainView {
                         && let Some(colon_idx) = title.find(':')
                     {
                         let (prefix, rest) = title.split_at(colon_idx + 1);
-                        let p_trunc = tigrs_core::ansi::truncate_display_width(prefix, max_width);
-                        let p_w = UnicodeWidthStr::width(p_trunc);
-                        if is_breaking {
-                            crate::ui_theme::UiPalette::write_fg_sgr(
-                                out,
-                                palette.title_overflow_fg,
-                            );
-                        }
-                        out.push_str("\x1b[1m");
-                        out.push_str(p_trunc);
-                        out.push_str(reset_sgr);
-                        if p_w < max_width {
-                            append_subject_with_issue_tokens(
-                                out,
+                        let p_st = if is_breaking {
+                            fg_style(palette.title_overflow_fg, CellAttrs::BOLD)
+                        } else {
+                            row_base_style.add_attrs(CellAttrs::BOLD)
+                        };
+                        let written = canvas.put_str_max(x, y, prefix, max_width, p_st);
+                        if written < max_width {
+                            paint_subject_with_issue_tokens(
+                                canvas,
+                                x + written,
+                                y,
                                 rest,
-                                max_width - p_w,
+                                max_width - written,
                                 (meta.flags & FLAG_HAS_ISSUE_REF) != 0,
-                                palette.ref_head_fg,
-                                reset_sgr,
+                                row_base_style,
+                                issue_style,
                             );
                         }
                         return;
                     } else if (meta.flags & FLAG_HAS_ISSUE_REF) != 0 {
-                        append_subject_with_issue_tokens(
-                            out,
+                        paint_subject_with_issue_tokens(
+                            canvas,
+                            x,
+                            y,
                             title,
                             max_width,
                             true,
-                            palette.ref_head_fg,
-                            reset_sgr,
+                            row_base_style,
+                            issue_style,
                         );
                         return;
                     }
                 }
                 SubjectRuleKind::Normal | SubjectRuleKind::MergeCommit => {
                     if (meta.flags & FLAG_HAS_ISSUE_REF) != 0 {
-                        append_subject_with_issue_tokens(
-                            out,
+                        paint_subject_with_issue_tokens(
+                            canvas,
+                            x,
+                            y,
                             title,
                             max_width,
                             true,
-                            palette.ref_head_fg,
-                            reset_sgr,
+                            row_base_style,
+                            issue_style,
                         );
                         return;
                     }
@@ -2021,45 +2061,51 @@ impl MainView {
             }
         }
 
-        append_truncated(out, title, max_width);
+        canvas.put_str_max(x, y, title, max_width, row_base_style);
     }
 }
 
-fn append_subject_with_issue_tokens(
-    out: &mut String,
+#[allow(clippy::too_many_arguments)]
+fn paint_subject_with_issue_tokens(
+    canvas: &mut Canvas<'_>,
+    x: usize,
+    y: usize,
     s: &str,
     max_width: usize,
     highlight_issues: bool,
-    issue_color: crate::headless::Color,
-    reset_sgr: &str,
+    base_style: Style,
+    issue_style: Style,
 ) {
-    let truncated = tigrs_core::ansi::truncate_display_width(s, max_width);
     if !highlight_issues {
-        out.push_str(truncated);
+        canvas.put_str_max(x, y, s, max_width, base_style);
         return;
     }
-    let bytes = truncated.as_bytes();
-    let mut last = 0;
-    let mut i = 0;
-    while i < bytes.len() {
+    let bytes = s.as_bytes();
+    let mut last = 0usize;
+    let mut i = 0usize;
+    let mut col = 0usize;
+    while i < bytes.len() && col < max_width {
         if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
-            out.push_str(&truncated[last..i]);
+            if last < i {
+                col += canvas.put_str_max(x + col, y, &s[last..i], max_width - col, base_style);
+                if col >= max_width {
+                    return;
+                }
+            }
             let start = i;
             i += 1;
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            crate::ui_theme::UiPalette::write_fg_sgr(out, issue_color);
-            out.push_str("\x1b[4m");
-            out.push_str(&truncated[start..i]);
-            out.push_str("\x1b[24m");
-            out.push_str(reset_sgr);
+            col += canvas.put_str_max(x + col, y, &s[start..i], max_width - col, issue_style);
             last = i;
         } else {
             i += 1;
         }
     }
-    out.push_str(&truncated[last..]);
+    if last < bytes.len() && col < max_width {
+        canvas.put_str_max(x + col, y, &s[last..], max_width - col, base_style);
+    }
 }
 
 impl super::View for MainView {
@@ -2079,15 +2125,8 @@ impl super::View for MainView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width, height, options)?;
-        Ok(())
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn page_down(&mut self, visible_height: usize) {
@@ -2147,72 +2186,6 @@ fn row_fields(main_row: MainRow<'_>, now_secs: i64) -> RowFields<'_> {
     }
 }
 
-/// Renders the two-column lane-0 node glyph used by changes rows.
-///
-/// Colors are omitted on the selected row so the reverse-video highlight is not
-/// broken by an embedded reset sequence.
-fn append_changes_graph_marker(
-    out: &mut String,
-    style: crate::options::LineGraphics,
-    is_selected: bool,
-    reset_sgr: &str,
-) {
-    let glyph = match style {
-        crate::options::LineGraphics::Utf8 => " ○",
-        crate::options::LineGraphics::Ascii => " o",
-    };
-    if is_selected {
-        out.push_str(glyph);
-    } else {
-        out.push_str(COMMIT_COLOR_ANSI);
-        out.push_str(glyph);
-        out.push_str(reset_sgr);
-    }
-}
-
-/// Appends characters of `s` to `out` until visual column budget `max_width` is reached.
-fn append_truncated(out: &mut String, s: &str, max_width: usize) {
-    out.push_str(tigrs_core::ansi::truncate_display_width(s, max_width));
-}
-
-/// Appends `s` to `out` formatted to exactly `target_width` columns, truncating or right-padding with spaces.
-fn append_column(out: &mut String, s: &str, target_width: usize) {
-    let current_width = UnicodeWidthStr::width(s);
-    if current_width > target_width {
-        append_truncated(out, s, target_width);
-    } else {
-        out.push_str(s);
-        for _ in 0..(target_width - current_width) {
-            out.push(' ');
-        }
-    }
-}
-
-/// Writes a string to the output writer and clears remainder of `width` columns using spaces or `\x1b[K`.
-fn write_padded_line<W: Write>(
-    w: &mut W,
-    s: &str,
-    width: usize,
-    pad_with_spaces: bool,
-) -> std::io::Result<()> {
-    static SPACES: &[u8; 256] = &[b' '; 256];
-    let s_width = tigrs_core::ansi::visible_width(s);
-    w.write_all(s.as_bytes())?;
-    if pad_with_spaces {
-        if s_width < width {
-            let mut rem = width - s_width;
-            while rem > 0 {
-                let chunk = rem.min(SPACES.len());
-                w.write_all(&SPACES[..chunk])?;
-                rem -= chunk;
-            }
-        }
-    } else {
-        w.write_all(b"\x1b[K")?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2255,19 +2228,32 @@ mod tests {
     }
 
     #[test]
-    fn test_append_column_and_truncated() {
-        let mut buf = String::new();
-        append_column(&mut buf, "abc", 6);
-        assert_eq!(buf, "abc   ");
-
-        buf.clear();
-        append_column(&mut buf, "overlength", 4);
-        assert_eq!(buf, "over");
-
-        buf.clear();
-        append_truncated(&mut buf, "日本語テスト", 6);
-        // Each full-width character is 2 visual columns, so 3 characters = 6 visual columns
-        assert_eq!(buf, "日本語");
+    fn test_canvas_column_padding_and_truncation() {
+        let mut grid = crate::canvas::ScreenGrid::new(10, 3);
+        let mut table = crate::canvas::GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            assert_eq!(canvas.put_str_padded(0, 0, "abc", 6, Style::default()), 6);
+            assert_eq!(
+                canvas.put_str_padded(0, 1, "overlength", 4, Style::default()),
+                4
+            );
+            // Each full-width character is 2 visual columns, so 3 characters = 6 visual columns
+            assert_eq!(
+                canvas.put_str_max(0, 2, "日本語テスト", 6, Style::default()),
+                6
+            );
+        }
+        let r0: String = grid.row(0).unwrap()[..6].iter().map(|c| c.ch).collect();
+        assert_eq!(r0, "abc   ");
+        let r1: String = grid.row(1).unwrap()[..4].iter().map(|c| c.ch).collect();
+        assert_eq!(r1, "over");
+        let r2: String = grid.row(2).unwrap()[..6]
+            .iter()
+            .filter(|c| c.ch != '\0')
+            .map(|c| c.ch)
+            .collect();
+        assert_eq!(r2, "日本語");
     }
 
     #[test]
@@ -2591,25 +2577,51 @@ mod tests {
 
     #[test]
     fn test_changes_graph_marker_respects_line_graphics() {
-        let marker = |style, selected| {
-            let mut out = String::new();
-            append_changes_graph_marker(&mut out, style, selected, RESET_ANSI);
-            out
+        let view = MainView::new("main".to_string());
+        let change = ChangesRow::new(ChangesKind::Unstaged, 1);
+        let palette = crate::ui_theme::UiPalette::adaptive_default();
+
+        let paint = |lg, paint_cols| {
+            let mut grid = crate::canvas::ScreenGrid::new(4, 1);
+            let mut table = crate::canvas::GraphemeTable::new();
+            let opts = crate::options::ViewOptions {
+                line_graphics: lg,
+                ..Default::default()
+            };
+            let w = {
+                let mut canvas = Canvas::new(&mut grid, &mut table);
+                view.paint_graph_column(
+                    &mut canvas,
+                    0,
+                    0,
+                    MainRow::Changes(&change),
+                    0,
+                    Style::default(),
+                    paint_cols,
+                    !paint_cols,
+                    &opts,
+                    &palette,
+                    4,
+                )
+            };
+            (w, grid)
         };
 
-        let utf8 = marker(crate::options::LineGraphics::Utf8, false);
-        assert!(utf8.contains(" ○"));
-        assert!(utf8.starts_with(COMMIT_COLOR_ANSI));
+        let (w_utf8, g_utf8) = paint(crate::options::LineGraphics::Utf8, true);
+        assert_eq!(w_utf8, 2);
+        assert_eq!(g_utf8.cell(0, 0).unwrap().ch, ' ');
+        assert_eq!(g_utf8.cell(1, 0).unwrap().ch, '○');
+        assert_eq!(g_utf8.cell(1, 0).unwrap().fg, Some(Color::BrightCyan));
 
-        let ascii = marker(crate::options::LineGraphics::Ascii, false);
-        assert!(ascii.contains(" o"));
+        let (w_ascii, g_ascii) = paint(crate::options::LineGraphics::Ascii, true);
+        assert_eq!(w_ascii, 2);
+        assert_eq!(g_ascii.cell(1, 0).unwrap().ch, 'o');
 
-        // The selected row is reverse-video, so no embedded color is emitted.
-        assert_eq!(marker(crate::options::LineGraphics::Utf8, true), " ○");
-
-        // Both variants occupy exactly two visible columns, like commit lanes.
-        assert_eq!(tigrs_core::ansi::visible_width(&utf8), 2);
-        assert_eq!(tigrs_core::ansi::visible_width(&ascii), 2);
+        // Selected reverse row omits explicit foreground color
+        let (w_sel, g_sel) = paint(crate::options::LineGraphics::Utf8, false);
+        assert_eq!(w_sel, 2);
+        assert_eq!(g_sel.cell(1, 0).unwrap().ch, '○');
+        assert_eq!(g_sel.cell(1, 0).unwrap().fg, None);
     }
 
     #[test]
@@ -2967,12 +2979,21 @@ mod tests {
         view.render_with_options(&mut buf, 100, 10, &opts).unwrap();
         let rendered = String::from_utf8_lossy(&buf);
 
-        // Cursor row in CatppuccinMocha uses surface1 background (\x1b[48;2;69;71;90m)
-        // and switches foreground colors mid-row without resetting background before EOL
+        // Cursor row in CatppuccinMocha uses surface1 background (48;2;69;71;90)
+        // and switches foreground colors mid-row without resetting background before EOL.
         assert!(
-            rendered.contains("\x1b[48;2;69;71;90m"),
+            rendered.contains("48;2;69;71;90"),
             "Expected Mocha cursor surface1 background SGR, got:\n{rendered}"
         );
+        let mut term = crate::headless::HeadlessTerminal::new(100, 10);
+        term.write_all(&buf).unwrap();
+        for x in 0..100 {
+            assert_eq!(
+                term.cell(x, 1).unwrap().bg,
+                Some(Color::Rgb(69, 71, 90)),
+                "Cursor row col {x} lost Mocha surface1 background"
+            );
+        }
     }
 
     #[test]
@@ -3117,17 +3138,36 @@ mod tests {
         };
         let mut buf = Vec::new();
         view.render_with_options(&mut buf, 100, 10, &opts).unwrap();
-        let rendered = String::from_utf8_lossy(&buf);
+        let mut term = crate::headless::HeadlessTerminal::new(100, 10);
+        term.write_all(&buf).unwrap();
 
-        // Issue reference (#42) is underlined & cyan (\x1b[36m\x1b[4m#42\x1b[24m\x1b[0m)
+        // Issue reference (#42) is underlined & cyan
+        let (hash_x, hash_y) = term.find_text("#42").expect("find #42 token");
+        for dx in 0..3 {
+            let cell = term.cell(hash_x + dx, hash_y).unwrap();
+            assert!(
+                cell.attrs.contains(CellAttrs::UNDERLINE),
+                "Expected underlined issue token #42 at col {}",
+                hash_x + dx
+            );
+            assert_eq!(cell.fg, Some(Color::Cyan));
+        }
         assert!(
-            rendered.contains("#42") && rendered.contains("\x1b[4m#42\x1b[24m"),
-            "Expected underlined cyan issue token #42, got:\n{rendered}"
+            !term
+                .cell(hash_x + 3, hash_y)
+                .unwrap()
+                .attrs
+                .contains(CellAttrs::UNDERLINE),
+            "Closing ')' after #42 must not stay underlined"
         );
-        // Merge commit is dimmed (\x1b[2mMerge branch...)
+        // Merge commit is dimmed
+        let (merge_x, merge_y) = term.find_text("Merge branch").expect("find Merge branch");
         assert!(
-            rendered.contains("\x1b[2mMerge branch"),
-            "Expected dimmed merge commit subject, got:\n{rendered}"
+            term.cell(merge_x, merge_y)
+                .unwrap()
+                .attrs
+                .contains(CellAttrs::DIM),
+            "Expected dimmed merge commit subject"
         );
     }
 
@@ -3155,11 +3195,25 @@ mod tests {
         };
         let mut buf = Vec::new();
         view.render_with_options(&mut buf, 100, 10, &opts).unwrap();
-        let rendered = String::from_utf8_lossy(&buf);
-        assert!(
-            rendered.contains("\x1b[1mabcd2\x1b[22;2m00"),
-            "Expected bold unique prefix 'abcd2' followed by dimmed '00', got:\n{rendered}"
-        );
+        let mut term = crate::headless::HeadlessTerminal::new(100, 10);
+        term.write_all(&buf).unwrap();
+        let (sha_x, sha_y) = term
+            .find_text("abcd200")
+            .expect("find colliding SHA abcd200");
+        for dx in 0..5 {
+            let cell = term.cell(sha_x + dx, sha_y).unwrap();
+            assert!(
+                cell.attrs.contains(CellAttrs::BOLD) && !cell.attrs.contains(CellAttrs::DIM),
+                "Unique SHA prefix char {dx} must be BOLD and not DIM"
+            );
+        }
+        for dx in 5..7 {
+            let cell = term.cell(sha_x + dx, sha_y).unwrap();
+            assert!(
+                cell.attrs.contains(CellAttrs::DIM) && !cell.attrs.contains(CellAttrs::BOLD),
+                "Non-unique SHA suffix char {dx} must be DIM and not BOLD"
+            );
+        }
 
         // Monochrome fallback (no_color = true): zero SGR color escapes (only reverse video \x1b[7m on cursor row)
         opts.no_color = true;

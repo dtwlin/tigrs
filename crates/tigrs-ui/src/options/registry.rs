@@ -1132,209 +1132,231 @@ impl ViewOptions {
         }
     }
 
-    /// Formats the interactive widget pill with full-rectangle background selection highlights
-    /// (` ● ON  ` on solid green, ` ○ OFF ` on recessed surface, and ` active ` choice on solid
-    /// cyan/accent background), padded to `slot_width` display columns.
-    #[must_use]
-    pub fn format_option_widget_styled(
+    /// Paints the interactive option value widget pill (` ● ON  `, ` ○ OFF `, or
+    /// `◀  active  · other ▶`) directly onto `canvas` starting at `(x, y)` within
+    /// `slot_width` columns, padded with `base_style`.
+    ///
+    /// Returns the number of columns written (`slot_width.min(remaining_width)`).
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn render_option_widget_to_canvas(
         &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        x: usize,
+        y: usize,
         action: MenuAction,
-        base_sgr: &str,
+        base_style: crate::canvas::Style,
+        palette: &crate::ui_theme::UiPalette,
         slot_width: usize,
-    ) -> String {
-        let palette = self.ui_palette();
-        let on_sgr = if palette.id == UiThemeId::Default {
-            "\x1b[0;1;30;42m".to_string()
-        } else {
-            let fg = palette
-                .title_bar_active
-                .fg
-                .unwrap_or(crate::headless::Color::Black);
-            format!(
-                "\x1b[0m{}",
-                crate::ui_theme::UiPalette::sgr_for_style(crate::diff::DiffStyle {
-                    fg: Some(fg),
-                    bg: Some(palette.ref_branch_fg),
-                    attrs: crate::diff::Attrs::BOLD,
-                })
-            )
-        };
-        let off_sgr = if palette.id == UiThemeId::Default {
-            "\x1b[0;2;37;40m".to_string()
-        } else {
-            format!(
-                "\x1b[0m{}",
-                crate::ui_theme::UiPalette::sgr_for_style(crate::diff::DiffStyle {
-                    fg: palette.muted_style.fg,
-                    bg: palette.status_bar.bg,
-                    attrs: crate::diff::Attrs::DIM,
-                })
-            )
-        };
-        let active_sgr = if palette.id == UiThemeId::Default {
-            "\x1b[0;1;30;46m".to_string()
-        } else {
-            format!(
-                "\x1b[0m{}",
-                crate::ui_theme::UiPalette::sgr_for_style(palette.drawer_footer)
-            )
-        };
-        let dim_sgr = format!("{base_sgr}\x1b[2m");
-        let reset_to_base = format!("\x1b[0m{base_sgr}");
+    ) -> usize {
+        use crate::canvas::{CellAttrs, Color, Style, display_width_graphemes};
 
-        let format_bool_styled = |v: bool| -> (String, usize) {
+        let on_style = if self.no_color {
+            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
+        } else if palette.id == UiThemeId::Default {
+            Style::fg_bg(Color::Black, Color::Green, CellAttrs::BOLD)
+        } else {
+            let fg = palette.title_bar_active.fg.unwrap_or(Color::Black);
+            Style::fg_bg(fg, palette.ref_branch_fg, CellAttrs::BOLD)
+        };
+        let off_style = if self.no_color {
+            Style::attrs_only(CellAttrs::DIM)
+        } else if palette.id == UiThemeId::Default {
+            Style::fg_bg(Color::White, Color::Black, CellAttrs::DIM)
+        } else {
+            Style {
+                fg: palette.muted_style.fg,
+                bg: palette.status_bar.bg,
+                attrs: CellAttrs::DIM,
+            }
+        };
+        let active_style = if self.no_color {
+            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
+        } else if palette.id == UiThemeId::Default {
+            Style::fg_bg(Color::Black, Color::Cyan, CellAttrs::BOLD)
+        } else {
+            palette.drawer_footer
+        };
+        let dim_style = base_style.add_attrs(CellAttrs::DIM);
+        let limit = slot_width.min(canvas.width().saturating_sub(x));
+        if limit == 0 {
+            return 0;
+        }
+
+        let write_bool = |canvas: &mut crate::canvas::Canvas<'_>, v: bool| -> usize {
             if v {
-                (format!("{on_sgr} ● ON  {reset_to_base}"), 7)
+                canvas.put_str_max(x, y, " ● ON  ", limit, on_style)
             } else {
-                (format!("{off_sgr} ○ OFF {reset_to_base}"), 7)
+                canvas.put_str_max(x, y, " ○ OFF ", limit, off_style)
             }
         };
 
-        let format_choices_styled = |choices: &[&str], active: &str| -> (String, usize) {
-            let plain = {
-                let mut p = String::from("◀ ");
+        let write_choices =
+            |canvas: &mut crate::canvas::Canvas<'_>, choices: &[&str], active: &str| -> usize {
+                let mut plain_w = 2usize; // "◀ "
                 for (i, &c) in choices.iter().enumerate() {
                     if i > 0 {
-                        p.push_str(" · ");
+                        plain_w += 3; // " · "
                     }
                     if c.eq_ignore_ascii_case(active) {
-                        p.push(' ');
-                        p.push_str(c);
-                        p.push(' ');
+                        plain_w += 2 + display_width_graphemes(c);
                     } else {
-                        p.push_str(c);
+                        plain_w += display_width_graphemes(c);
                     }
                 }
-                p.push_str(" ▶");
-                p
+                plain_w += 2; // " ▶"
+
+                let mut col = 0usize;
+                let mut push = |c: &mut crate::canvas::Canvas<'_>, s: &str, st: Style| {
+                    if col < limit {
+                        col += c.put_str_max(x + col, y, s, limit - col, st);
+                    }
+                };
+
+                if plain_w > slot_width {
+                    let idx = choices
+                        .iter()
+                        .position(|&c| c.eq_ignore_ascii_case(active))
+                        .unwrap_or(0);
+                    let idx_str = format!(" ({}/{}) ▶", idx + 1, choices.len());
+                    push(canvas, "◀ ", dim_style);
+                    push(canvas, " ", active_style);
+                    push(canvas, active, active_style);
+                    push(canvas, " ", active_style);
+                    push(canvas, &idx_str, dim_style);
+                } else {
+                    push(canvas, "◀ ", dim_style);
+                    for (i, &choice) in choices.iter().enumerate() {
+                        if i > 0 {
+                            push(canvas, " · ", dim_style);
+                        }
+                        if choice.eq_ignore_ascii_case(active) {
+                            push(canvas, " ", active_style);
+                            push(canvas, choice, active_style);
+                            push(canvas, " ", active_style);
+                        } else {
+                            push(canvas, choice, dim_style);
+                        }
+                    }
+                    push(canvas, " ▶", dim_style);
+                }
+                col
             };
-            let plain_w = unicode_width::UnicodeWidthStr::width(plain.as_str());
-            if plain_w > slot_width {
-                let idx = choices
-                    .iter()
-                    .position(|&c| c.eq_ignore_ascii_case(active))
-                    .unwrap_or(0);
-                let idx_str = format!("({}/{})", idx + 1, choices.len());
-                let vis_w = 2 + 1 + active.len() + 1 + 1 + idx_str.len() + 2;
-                let s = format!(
-                    "{dim_sgr}◀ {reset_to_base}{active_sgr} {active} {reset_to_base} {dim_sgr}{idx_str} ▶{reset_to_base}"
-                );
-                (s, vis_w)
-            } else {
-                use std::fmt::Write as _;
-                let mut s = format!("{dim_sgr}◀ {reset_to_base}");
-                for (i, &c) in choices.iter().enumerate() {
-                    if i > 0 {
-                        let _ = write!(s, "{dim_sgr} · {reset_to_base}");
-                    }
-                    if c.eq_ignore_ascii_case(active) {
-                        let _ = write!(s, "{active_sgr} {c} {reset_to_base}");
-                    } else {
-                        let _ = write!(s, "{dim_sgr}{c}{reset_to_base}");
-                    }
-                }
-                let _ = write!(s, "{dim_sgr} ▶{reset_to_base}");
-                (s, plain_w)
-            }
-        };
 
-        let (styled, vis_w) = match action {
+        let written = match action {
             MenuAction::DiffContext(_) => {
                 let val = if self.diff_context == Self::DIFF_CONTEXT_FULL {
                     "full".to_string()
                 } else {
                     format!("{} lines", self.diff_context)
                 };
-                let plain = format!("◀  {val}  (0..full) ▶");
-                let w = unicode_width::UnicodeWidthStr::width(plain.as_str());
-                let s = format!(
-                    "{dim_sgr}◀ {reset_to_base}{active_sgr} {val} {reset_to_base} {dim_sgr}(0..full) ▶{reset_to_base}"
-                );
-                (s, w)
+                let mut col = 0usize;
+                col += canvas.put_str_max(x + col, y, "◀ ", limit - col, dim_style);
+                if col < limit {
+                    let pill = format!(" {val} ");
+                    col += canvas.put_str_max(x + col, y, &pill, limit - col, active_style);
+                }
+                if col < limit {
+                    col += canvas.put_str_max(x + col, y, " (0..full) ▶", limit - col, dim_style);
+                }
+                col
             }
             MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => match id {
-                OptionId::LineNumber => format_bool_styled(self.line_number),
-                OptionId::Committer => format_bool_styled(self.committer),
-                OptionId::FileName => format_bool_styled(self.file_name),
-                OptionId::FileSize => format_bool_styled(self.file_size),
-                OptionId::WordDiff => format_bool_styled(self.word_diff),
-                OptionId::CommitTitleRefs => format_bool_styled(self.commit_title_refs),
-                OptionId::ShowChanges => format_bool_styled(self.show_changes),
-                OptionId::ShowUntracked => format_bool_styled(self.show_untracked),
-                OptionId::Id => format_bool_styled(self.commit_id),
-                OptionId::FileFilter => format_bool_styled(self.file_filter),
-                OptionId::RevFilter => format_bool_styled(self.rev_filter),
+                OptionId::LineNumber => write_bool(canvas, self.line_number),
+                OptionId::Committer => write_bool(canvas, self.committer),
+                OptionId::FileName => write_bool(canvas, self.file_name),
+                OptionId::FileSize => write_bool(canvas, self.file_size),
+                OptionId::WordDiff => write_bool(canvas, self.word_diff),
+                OptionId::CommitTitleRefs => write_bool(canvas, self.commit_title_refs),
+                OptionId::ShowChanges => write_bool(canvas, self.show_changes),
+                OptionId::ShowUntracked => write_bool(canvas, self.show_untracked),
+                OptionId::Id => write_bool(canvas, self.commit_id),
+                OptionId::FileFilter => write_bool(canvas, self.file_filter),
+                OptionId::RevFilter => write_bool(canvas, self.rev_filter),
                 OptionId::StatusShowUntrackedDirs => {
-                    format_bool_styled(self.status_show_untracked_dirs)
+                    write_bool(canvas, self.status_show_untracked_dirs)
                 }
-                OptionId::VerticalSplit => format_bool_styled(self.vertical_split),
-                OptionId::Mouse => format_bool_styled(self.mouse),
-                OptionId::SyntaxHighlighting => format_bool_styled(self.syntax_highlighting),
-                OptionId::ReadOnly => format_bool_styled(self.read_only),
-                OptionId::WrapLines => format_bool_styled(self.wrap_lines),
-                OptionId::ColorMoved => format_bool_styled(self.color_moved),
-                OptionId::DiffStickyHeader => format_bool_styled(self.diff_sticky_header),
-                OptionId::DiffCollapseGenerated => format_bool_styled(self.diff_collapse_generated),
+                OptionId::VerticalSplit => write_bool(canvas, self.vertical_split),
+                OptionId::Mouse => write_bool(canvas, self.mouse),
+                OptionId::SyntaxHighlighting => write_bool(canvas, self.syntax_highlighting),
+                OptionId::ReadOnly => write_bool(canvas, self.read_only),
+                OptionId::WrapLines => write_bool(canvas, self.wrap_lines),
+                OptionId::ColorMoved => write_bool(canvas, self.color_moved),
+                OptionId::DiffStickyHeader => write_bool(canvas, self.diff_sticky_header),
+                OptionId::DiffCollapseGenerated => write_bool(canvas, self.diff_collapse_generated),
                 OptionId::MainSpotlightDimOthers => {
-                    format_bool_styled(self.main_spotlight_dim_others)
+                    write_bool(canvas, self.main_spotlight_dim_others)
                 }
-                OptionId::MainDimUnreachable => format_bool_styled(self.main_dim_unreachable),
-                OptionId::MainPushStatus => format_bool_styled(self.main_push_status),
-                OptionId::MainDateHeat => format_bool_styled(self.main_date_heat),
-                OptionId::MainSubjectRules => format_bool_styled(self.main_subject_rules),
-                OptionId::MainUniquePrefix => format_bool_styled(self.main_unique_prefix),
-                OptionId::MainDimMerges => format_bool_styled(self.main_dim_merges),
-                OptionId::MainAuthorColor => {
-                    format_choices_styled(&["hash", "me", "off"], self.main_author_color.as_str())
-                }
-                OptionId::MainSpotlight => format_choices_styled(
+                OptionId::MainDimUnreachable => write_bool(canvas, self.main_dim_unreachable),
+                OptionId::MainPushStatus => write_bool(canvas, self.main_push_status),
+                OptionId::MainDateHeat => write_bool(canvas, self.main_date_heat),
+                OptionId::MainSubjectRules => write_bool(canvas, self.main_subject_rules),
+                OptionId::MainUniquePrefix => write_bool(canvas, self.main_unique_prefix),
+                OptionId::MainDimMerges => write_bool(canvas, self.main_dim_merges),
+                OptionId::MainAuthorColor => write_choices(
+                    canvas,
+                    &["hash", "me", "off"],
+                    self.main_author_color.as_str(),
+                ),
+                OptionId::MainSpotlight => write_choices(
+                    canvas,
                     &["off", "author", "ancestry"],
                     self.main_spotlight.as_str(),
                 ),
                 OptionId::CommitTitleOverflow => match self.commit_title_overflow {
-                    Some(limit) => {
-                        let p = format!(" ● {limit} col ");
-                        let w = unicode_width::UnicodeWidthStr::width(p.as_str());
-                        (format!("{on_sgr} ● {limit} col {reset_to_base}"), w)
+                    Some(limit_col) => {
+                        let p = format!(" ● {limit_col} col ");
+                        canvas.put_str_max(x, y, &p, limit, on_style)
                     }
-                    None => (format!("{off_sgr} ○ OFF {reset_to_base}"), 7),
+                    None => canvas.put_str_max(x, y, " ○ OFF ", limit, off_style),
                 },
-                OptionId::Date => format_choices_styled(
+                OptionId::Date => write_choices(
+                    canvas,
                     &["relative", "short", "iso", "no"],
                     self.date_format.as_str(),
                 ),
-                OptionId::Author => format_choices_styled(
+                OptionId::Author => write_choices(
+                    canvas,
                     &["full", "abbrev", "email", "no"],
                     self.author_short_str(),
                 ),
                 OptionId::LineGraphics => {
-                    format_choices_styled(&["utf-8", "ascii"], self.line_graphics.as_str())
+                    write_choices(canvas, &["utf-8", "ascii"], self.line_graphics.as_str())
                 }
-                OptionId::CommitTitleGraph => {
-                    format_choices_styled(&["auto", "v2", "no"], self.commit_title_graph.as_str())
-                }
-                OptionId::IgnoreSpace => format_choices_styled(
+                OptionId::CommitTitleGraph => write_choices(
+                    canvas,
+                    &["auto", "v2", "no"],
+                    self.commit_title_graph.as_str(),
+                ),
+                OptionId::IgnoreSpace => write_choices(
+                    canvas,
                     &["no", "all", "some", "at-eol"],
                     self.ignore_space.as_str(),
                 ),
-                OptionId::CommitOrder => format_choices_styled(
+                OptionId::CommitOrder => write_choices(
+                    canvas,
                     &["default", "topo", "date", "author-date", "reverse"],
                     self.commit_order.as_str(),
                 ),
-                OptionId::DiffPresentation => format_choices_styled(
+                OptionId::DiffPresentation => write_choices(
+                    canvas,
                     &["banner", "fancy", "classic"],
                     self.diff_presentation.as_str(),
                 ),
-                OptionId::DiffHints => {
-                    format_choices_styled(&["auto", "always", "never"], self.diff_hints.as_str())
-                }
-                OptionId::DiffLayout => {
-                    format_choices_styled(&["unified", "side-by-side"], self.diff_layout.as_str())
-                }
+                OptionId::DiffHints => write_choices(
+                    canvas,
+                    &["auto", "always", "never"],
+                    self.diff_hints.as_str(),
+                ),
+                OptionId::DiffLayout => write_choices(
+                    canvas,
+                    &["unified", "side-by-side"],
+                    self.diff_layout.as_str(),
+                ),
                 OptionId::DiffIndicator => {
-                    format_choices_styled(&["auto", "yes", "no"], self.diff_indicator.as_str())
+                    write_choices(canvas, &["auto", "yes", "no"], self.diff_indicator.as_str())
                 }
-                OptionId::WordDiffPairing => format_choices_styled(
+                OptionId::WordDiffPairing => write_choices(
+                    canvas,
                     &["similarity", "positional"],
                     self.word_diff_pairing.as_str(),
                 ),
@@ -1344,41 +1366,49 @@ impl ViewOptions {
                         .iter()
                         .position(|&t| t.eq_ignore_ascii_case(&self.syntax_theme))
                         .map_or(1, |i| i + 1);
-                    let suffix = format!("({}/{})", pos, themes.len());
-                    let max_name = slot_width.saturating_sub(7 + suffix.len()).max(6);
+                    let suffix = format!(" ({}/{}) ▶", pos, themes.len());
+                    let max_name = slot_width
+                        .saturating_sub(7 + suffix.len().saturating_sub(2))
+                        .max(6);
                     let short_name =
                         tigrs_core::ansi::truncate_display_width(&self.syntax_theme, max_name);
-                    let plain = format!("◀  {short_name}  {suffix} ▶");
-                    let w = unicode_width::UnicodeWidthStr::width(plain.as_str());
-                    let s = format!(
-                        "{dim_sgr}◀ {reset_to_base}{active_sgr} {short_name} {reset_to_base} {dim_sgr}{suffix} ▶{reset_to_base}"
-                    );
-                    (s, w)
+                    let pill = format!(" {short_name} ");
+                    let mut col = 0usize;
+                    col += canvas.put_str_max(x + col, y, "◀ ", limit - col, dim_style);
+                    if col < limit {
+                        col += canvas.put_str_max(x + col, y, &pill, limit - col, active_style);
+                    }
+                    if col < limit {
+                        col += canvas.put_str_max(x + col, y, &suffix, limit - col, dim_style);
+                    }
+                    col
                 }
                 OptionId::UiTheme => {
                     let suffix = format!(
-                        "{} {}/{}",
+                        " {} {}/{} ▶",
                         self.ui_theme.family_label(),
                         self.ui_theme.position(),
                         UiThemeId::ALL.len()
                     );
-                    let name = self.ui_theme.as_str();
-                    let plain = format!("◀  {name}  {suffix} ▶");
-                    let w = unicode_width::UnicodeWidthStr::width(plain.as_str());
-                    let s = format!(
-                        "{dim_sgr}◀ {reset_to_base}{active_sgr} {name} {reset_to_base} {dim_sgr}{suffix} ▶{reset_to_base}"
-                    );
-                    (s, w)
+                    let pill = format!(" {} ", self.ui_theme.as_str());
+                    let mut col = 0usize;
+                    col += canvas.put_str_max(x + col, y, "◀ ", limit - col, dim_style);
+                    if col < limit {
+                        col += canvas.put_str_max(x + col, y, &pill, limit - col, active_style);
+                    }
+                    if col < limit {
+                        col += canvas.put_str_max(x + col, y, &suffix, limit - col, dim_style);
+                    }
+                    col
                 }
             },
-            MenuAction::ResetAll => (String::new(), 0),
+            MenuAction::ResetAll => 0,
         };
 
-        if vis_w < slot_width {
-            format!("{styled}{}", " ".repeat(slot_width - vis_w))
-        } else {
-            styled
+        if written < limit {
+            canvas.fill_rect(x + written, y, limit - written, 1, ' ', base_style);
         }
+        limit
     }
 
     /// Returns `true` if the given menu action's underlying option differs between `self` and `other`.

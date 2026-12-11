@@ -22,6 +22,47 @@ pub mod registry;
 pub use menu::*;
 pub use registry::*;
 
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Default)]
+struct ThemeCacheInner {
+    palette_id: Option<UiThemeId>,
+    palette_colors: Option<indexmap::IndexMap<String, tigrs_core::ColorSpec>>,
+    palette: Option<Arc<crate::ui_theme::UiPalette>>,
+    diff_key: Option<(
+        UiThemeId,
+        DiffPresentation,
+        DiffIndicator,
+        crate::term_cap::ColorProfile,
+    )>,
+    diff_colors: Option<indexmap::IndexMap<String, tigrs_core::ColorSpec>>,
+    diff_theme: Option<Arc<crate::diff::DiffTheme>>,
+}
+
+/// Opaque memoization cache for resolved [`crate::ui_theme::UiPalette`] and
+/// [`crate::diff::DiffTheme`] instances on [`ViewOptions`].
+///
+/// Cache hits are validated against the active fields on each lookup so direct
+/// field mutations (e.g. `options.ui_theme = ...`) never observe stale themes.
+#[derive(Debug, Default)]
+pub struct ThemeCache {
+    inner: Mutex<ThemeCacheInner>,
+}
+
+impl Clone for ThemeCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for ThemeCache {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for ThemeCache {}
+
 /// Complete configuration options controlling display behavior across views.
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -135,6 +176,9 @@ pub struct ViewOptions {
     pub custom_subject_rules: Vec<MainSubjectRuleConfig>,
     /// Whether ANSI color output is disabled (`NO_COLOR` / `ColorLevel::Monochrome`).
     pub no_color: bool,
+    /// Opaque memoization cache for resolved [`crate::ui_theme::UiPalette`] and [`crate::diff::DiffTheme`].
+    #[doc(hidden)]
+    pub theme_cache: ThemeCache,
 }
 
 impl Default for ViewOptions {
@@ -194,6 +238,7 @@ impl Default for ViewOptions {
             author_colors: indexmap::IndexMap::new(),
             custom_subject_rules: Vec::new(),
             no_color: false,
+            theme_cache: ThemeCache::default(),
         }
     }
 }
@@ -253,13 +298,97 @@ impl ViewOptions {
 
     /// Resolves the semantic [`crate::ui_theme::UiPalette`] for `self.ui_theme`
     /// with any explicit `[colors]` user overrides layered on top.
+    ///
+    /// Built-in themes without custom `[colors]` overrides return a static cached
+    /// [`Arc`] in $O(1)$ without locking or allocating; custom `[colors]` maps are
+    /// memoized on [`Self::theme_cache`] and automatically invalidated on mutation.
     #[must_use]
-    pub fn ui_palette(&self) -> crate::ui_theme::UiPalette {
-        let mut palette = crate::ui_theme::UiPalette::for_theme(self.ui_theme);
-        if !self.colors.is_empty() {
-            palette.apply_custom_colors(&self.colors);
+    pub fn ui_palette(&self) -> Arc<crate::ui_theme::UiPalette> {
+        if self.colors.is_empty() {
+            return crate::ui_theme::UiPalette::cached_builtin(self.ui_theme);
         }
-        palette
+        {
+            let guard = self
+                .theme_cache
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.palette_id == Some(self.ui_theme)
+                && guard.palette_colors.as_ref() == Some(&self.colors)
+                && let Some(ref cached) = guard.palette
+            {
+                return Arc::clone(cached);
+            }
+        }
+        let mut palette = crate::ui_theme::UiPalette::for_theme(self.ui_theme);
+        palette.apply_custom_colors(&self.colors);
+        let arc = Arc::new(palette);
+        let mut guard = self
+            .theme_cache
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.palette_id = Some(self.ui_theme);
+        guard.palette_colors = Some(self.colors.clone());
+        guard.palette = Some(Arc::clone(&arc));
+        arc
+    }
+
+    /// Resolves the cached [`crate::diff::DiffTheme`] for `self` and `caps`.
+    #[must_use]
+    pub fn diff_theme(
+        &self,
+        caps: &crate::term_cap::TerminalCapabilities,
+    ) -> Arc<crate::diff::DiffTheme> {
+        let effective_profile = if self.no_color {
+            crate::term_cap::ColorProfile::Monochrome
+        } else {
+            caps.color_profile
+        };
+        let key = (
+            self.ui_theme,
+            self.diff_presentation,
+            self.diff_indicator,
+            effective_profile,
+        );
+        {
+            let guard = self
+                .theme_cache
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let colors_match = if self.colors.is_empty() {
+                guard.diff_colors.is_none()
+            } else {
+                guard.diff_colors.as_ref() == Some(&self.colors)
+            };
+            if guard.diff_key == Some(key)
+                && colors_match
+                && let Some(ref cached) = guard.diff_theme
+            {
+                return Arc::clone(cached);
+            }
+        }
+        // Build outside the mutex so `DiffTheme::from_options` -> `self.ui_palette()`
+        // can never re-enter `theme_cache.inner`.
+        let effective_caps = crate::term_cap::TerminalCapabilities {
+            color_profile: effective_profile,
+            ..*caps
+        };
+        let arc = Arc::new(crate::diff::DiffTheme::from_options(self, &effective_caps));
+        let mut guard = self
+            .theme_cache
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.diff_key = Some(key);
+        guard.diff_colors = if self.colors.is_empty() {
+            None
+        } else {
+            Some(self.colors.clone())
+        };
+        guard.diff_theme = Some(Arc::clone(&arc));
+        arc
     }
 
     /// Returns true if full file diff context expansion is enabled.
@@ -1649,5 +1778,41 @@ mod tests {
         assert!(bal.revwalk_absorb_batches <= greedy.revwalk_absorb_batches);
         assert!(lean.prefetch_window_radius <= bal.prefetch_window_radius);
         assert!(bal.prefetch_window_radius <= greedy.prefetch_window_radius);
+    }
+
+    #[test]
+    fn test_theme_cache_coherence_and_custom_colors_no_deadlock() {
+        let mut opts = ViewOptions::default();
+        let caps = crate::term_cap::TerminalCapabilities::default();
+
+        // Built-in cache hits return identical Arc pointers without locking.
+        let p1 = opts.ui_palette();
+        let p2 = opts.ui_palette();
+        assert!(std::sync::Arc::ptr_eq(&p1, &p2));
+
+        // Direct field mutation must immediately invalidate and return the new palette.
+        opts.ui_theme = UiThemeId::Dracula;
+        let p_dracula = opts.ui_palette();
+        assert_eq!(p_dracula.id, UiThemeId::Dracula);
+        assert!(!std::sync::Arc::ptr_eq(&p1, &p_dracula));
+
+        // Custom `[colors]` must resolve both `ui_palette` and `diff_theme` without deadlocking
+        // and reflect subsequent edits immediately.
+        opts.colors.insert(
+            "diff-add".to_string(),
+            tigrs_core::ColorSpec::String("cyan".to_string()),
+        );
+        let dt1 = opts.diff_theme(&caps);
+        assert_eq!(dt1.add.fg, Some(crate::canvas::Color::Cyan));
+        let dt2 = opts.diff_theme(&caps);
+        assert!(std::sync::Arc::ptr_eq(&dt1, &dt2));
+
+        opts.colors.insert(
+            "diff-add".to_string(),
+            tigrs_core::ColorSpec::String("magenta".to_string()),
+        );
+        let dt3 = opts.diff_theme(&caps);
+        assert_eq!(dt3.add.fg, Some(crate::canvas::Color::Magenta));
+        assert!(!std::sync::Arc::ptr_eq(&dt1, &dt3));
     }
 }

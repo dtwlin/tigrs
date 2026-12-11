@@ -10,8 +10,9 @@
 //! - **Light (4 themes)**: `catppuccin-latte`, `github-light`, `solarized-light`, `gruvbox-light`.
 //! - **High-Contrast WCAG AAA >= 10:1 (2 themes)**: `high-contrast-dark`, `high-contrast-light`.
 
-use crate::diff::{Attrs, DiffStyle, style_from_spec};
-use crate::headless::Color;
+use crate::canvas::{CellAttrs as Attrs, Color, Style as DiffStyle};
+use crate::diff::style_from_spec;
+use std::sync::{Arc, LazyLock};
 use tigrs_core::config_enums::UiThemeId;
 
 /// Polarity and contrast family of a UI color theme.
@@ -152,6 +153,46 @@ const fn style_fg_bg(fg: Color, bg: Color, attrs: Attrs) -> DiffStyle {
 }
 
 impl UiPalette {
+    /// Returns a cached [`Arc<UiPalette>`] for a built-in [`UiThemeId`] with zero allocation.
+    #[must_use]
+    pub fn cached_builtin(id: UiThemeId) -> Arc<Self> {
+        static BUILTINS: LazyLock<[Arc<UiPalette>; 14]> = LazyLock::new(|| {
+            [
+                Arc::new(UiPalette::adaptive_default()),
+                Arc::new(UiPalette::catppuccin_mocha()),
+                Arc::new(UiPalette::dracula()),
+                Arc::new(UiPalette::tokyo_night()),
+                Arc::new(UiPalette::gruvbox_dark()),
+                Arc::new(UiPalette::nord()),
+                Arc::new(UiPalette::solarized_dark()),
+                Arc::new(UiPalette::github_dark()),
+                Arc::new(UiPalette::catppuccin_latte()),
+                Arc::new(UiPalette::github_light()),
+                Arc::new(UiPalette::solarized_light()),
+                Arc::new(UiPalette::gruvbox_light()),
+                Arc::new(UiPalette::high_contrast_dark()),
+                Arc::new(UiPalette::high_contrast_light()),
+            ]
+        });
+        let idx = match id {
+            UiThemeId::Default => 0,
+            UiThemeId::CatppuccinMocha => 1,
+            UiThemeId::Dracula => 2,
+            UiThemeId::TokyoNight => 3,
+            UiThemeId::GruvboxDark => 4,
+            UiThemeId::Nord => 5,
+            UiThemeId::SolarizedDark => 6,
+            UiThemeId::GithubDark => 7,
+            UiThemeId::CatppuccinLatte => 8,
+            UiThemeId::GithubLight => 9,
+            UiThemeId::SolarizedLight => 10,
+            UiThemeId::GruvboxLight => 11,
+            UiThemeId::HighContrastDark => 12,
+            UiThemeId::HighContrastLight => 13,
+        };
+        Arc::clone(&BUILTINS[idx])
+    }
+
     /// Constructs the curated [`UiPalette`] for the given [`UiThemeId`].
     #[must_use]
     #[allow(clippy::too_many_lines)]
@@ -183,7 +224,7 @@ impl UiPalette {
             canvas_bg: None,
             text_fg: None,
             muted_style: DiffStyle::attrs_only(Attrs::DIM),
-            title_bar_active: DiffStyle::attrs_only(Attrs::BOLD),
+            title_bar_active: DiffStyle::attrs_only(Attrs::REVERSE.union(Attrs::BOLD)),
             title_bar_inactive: DiffStyle::fg(Color::BrightBlack),
             status_bar: DiffStyle::attrs_only(Attrs::REVERSE),
             split_separator_fg: Color::Cyan,
@@ -1029,79 +1070,6 @@ impl UiPalette {
         }
     }
 
-    /// Returns a static 5-byte ANSI foreground escape slice for standard/bright 16-color variants,
-    /// or `None` for 256-color / 24-bit RGB variants.
-    #[must_use]
-    pub const fn fg_sgr_str(color: Color) -> Option<&'static str> {
-        match color {
-            Color::Black => Some("\x1b[30m"),
-            Color::Red => Some("\x1b[31m"),
-            Color::Green => Some("\x1b[32m"),
-            Color::Yellow => Some("\x1b[33m"),
-            Color::Blue => Some("\x1b[34m"),
-            Color::Magenta => Some("\x1b[35m"),
-            Color::Cyan => Some("\x1b[36m"),
-            Color::White => Some("\x1b[37m"),
-            Color::BrightBlack => Some("\x1b[90m"),
-            Color::BrightRed => Some("\x1b[91m"),
-            Color::BrightGreen => Some("\x1b[92m"),
-            Color::BrightYellow => Some("\x1b[93m"),
-            Color::BrightBlue => Some("\x1b[94m"),
-            Color::BrightMagenta => Some("\x1b[95m"),
-            Color::BrightCyan => Some("\x1b[96m"),
-            Color::BrightWhite => Some("\x1b[97m"),
-            Color::Ansi256(_) | Color::Rgb(_, _, _) => None,
-        }
-    }
-
-    /// Appends a compact foreground-only SGR sequence (preserving background and text attributes)
-    /// directly to `out` without heap allocation.
-    pub fn write_fg_sgr(out: &mut String, color: Color) {
-        use std::fmt::Write;
-        if let Some(s) = Self::fg_sgr_str(color) {
-            out.push_str(s);
-        } else {
-            match color {
-                Color::Ansi256(n) => {
-                    let _ = write!(out, "\x1b[38;5;{n}m");
-                }
-                Color::Rgb(r, g, b) => {
-                    let _ = write!(out, "\x1b[38;2;{r};{g};{b}m");
-                }
-                _ => {}
-            }
-        }
-    }
-
-    /// Appends a compact background-only SGR sequence directly to `out` without heap allocation.
-    pub fn write_bg_sgr(out: &mut String, color: Color) {
-        use std::fmt::Write;
-        match color {
-            Color::Black => out.push_str("\x1b[40m"),
-            Color::Red => out.push_str("\x1b[41m"),
-            Color::Green => out.push_str("\x1b[42m"),
-            Color::Yellow => out.push_str("\x1b[43m"),
-            Color::Blue => out.push_str("\x1b[44m"),
-            Color::Magenta => out.push_str("\x1b[45m"),
-            Color::Cyan => out.push_str("\x1b[46m"),
-            Color::White => out.push_str("\x1b[47m"),
-            Color::BrightBlack => out.push_str("\x1b[100m"),
-            Color::BrightRed => out.push_str("\x1b[101m"),
-            Color::BrightGreen => out.push_str("\x1b[102m"),
-            Color::BrightYellow => out.push_str("\x1b[103m"),
-            Color::BrightBlue => out.push_str("\x1b[104m"),
-            Color::BrightMagenta => out.push_str("\x1b[105m"),
-            Color::BrightCyan => out.push_str("\x1b[106m"),
-            Color::BrightWhite => out.push_str("\x1b[107m"),
-            Color::Ansi256(n) => {
-                let _ = write!(out, "\x1b[48;5;{n}m");
-            }
-            Color::Rgb(r, g, b) => {
-                let _ = write!(out, "\x1b[48;2;{r};{g};{b}m");
-            }
-        }
-    }
-
     /// Computes the WCAG 2.1 relative luminance contrast ratio (`1.0 ..= 21.0`) between two colors.
     #[must_use]
     pub fn contrast_ratio(fg: Color, bg: Color) -> f64 {
@@ -1200,101 +1168,6 @@ impl UiPalette {
             }
         }
     }
-
-    /// Formats an SGR escape sequence string for the given `DiffStyle`.
-    #[must_use]
-    pub fn sgr_for_style(style: DiffStyle) -> String {
-        use std::fmt::Write;
-        let mut out = String::from("\x1b[0");
-        if style.attrs.contains(Attrs::BOLD) {
-            out.push_str(";1");
-        }
-        if style.attrs.contains(Attrs::DIM) {
-            out.push_str(";2");
-        }
-        if style.attrs.contains(Attrs::ITALIC) {
-            out.push_str(";3");
-        }
-        if style.attrs.contains(Attrs::UNDERLINE) {
-            out.push_str(";4");
-        }
-        if style.attrs.contains(Attrs::REVERSE) {
-            out.push_str(";7");
-        }
-        if let Some(fg) = style.fg {
-            Self::push_color_sgr(&mut out, fg, false);
-        }
-        if let Some(bg) = style.bg {
-            Self::push_color_sgr(&mut out, bg, true);
-        }
-        out.push('m');
-        let _ = Write::write_str(&mut out, "");
-        out
-    }
-
-    fn push_color_sgr(out: &mut String, color: Color, is_bg: bool) {
-        use std::fmt::Write;
-        let base = if is_bg { 40 } else { 30 };
-        let bright = if is_bg { 100 } else { 90 };
-        match color {
-            Color::Black => {
-                let _ = write!(out, ";{base}");
-            }
-            Color::Red => {
-                let _ = write!(out, ";{}", base + 1);
-            }
-            Color::Green => {
-                let _ = write!(out, ";{}", base + 2);
-            }
-            Color::Yellow => {
-                let _ = write!(out, ";{}", base + 3);
-            }
-            Color::Blue => {
-                let _ = write!(out, ";{}", base + 4);
-            }
-            Color::Magenta => {
-                let _ = write!(out, ";{}", base + 5);
-            }
-            Color::Cyan => {
-                let _ = write!(out, ";{}", base + 6);
-            }
-            Color::White => {
-                let _ = write!(out, ";{}", base + 7);
-            }
-            Color::BrightBlack => {
-                let _ = write!(out, ";{bright}");
-            }
-            Color::BrightRed => {
-                let _ = write!(out, ";{}", bright + 1);
-            }
-            Color::BrightGreen => {
-                let _ = write!(out, ";{}", bright + 2);
-            }
-            Color::BrightYellow => {
-                let _ = write!(out, ";{}", bright + 3);
-            }
-            Color::BrightBlue => {
-                let _ = write!(out, ";{}", bright + 4);
-            }
-            Color::BrightMagenta => {
-                let _ = write!(out, ";{}", bright + 5);
-            }
-            Color::BrightCyan => {
-                let _ = write!(out, ";{}", bright + 6);
-            }
-            Color::BrightWhite => {
-                let _ = write!(out, ";{}", bright + 7);
-            }
-            Color::Ansi256(n) => {
-                let p = if is_bg { 48 } else { 38 };
-                let _ = write!(out, ";{p};5;{n}");
-            }
-            Color::Rgb(r, g, b) => {
-                let p = if is_bg { 48 } else { 38 };
-                let _ = write!(out, ";{p};2;{r};{g};{b}");
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -1328,12 +1201,11 @@ mod tests {
             );
             let palette = UiPalette::for_theme(theme_id);
             assert_eq!(palette.id, theme_id);
-
-            let sgr = UiPalette::sgr_for_style(palette.title_bar_active);
             assert!(
-                sgr.starts_with("\x1b[") && sgr.ends_with('m'),
-                "Expected valid CSI SGR sequence for {canonical}, got: {sgr:?}"
+                palette.title_bar_active.attrs.contains(Attrs::BOLD),
+                "Expected bold active title bar for {canonical}"
             );
+            assert_eq!(*UiPalette::cached_builtin(theme_id), palette);
         }
     }
 

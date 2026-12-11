@@ -76,6 +76,14 @@ const THEME_ALIASES: &[(&str, &str)] = &[
 /// Larger files fall back to plain text for instant rendering and bounded memory.
 pub const MAX_HIGHLIGHT_LINES: usize = 10_000;
 
+/// Initial number of lines eagerly highlighted when opening a blob or blame view.
+pub const INITIAL_HIGHLIGHT_LINES: usize = 128;
+
+/// Maximum number of additional lines highlighted synchronously within a single
+/// render frame by [`LazySyntaxCache`]. Large jumps (e.g., `G` on a 9,000-line
+/// file) highlight incrementally across frames without stalling UI input.
+pub const DEFAULT_HIGHLIGHT_FRAME_BUDGET: usize = 1_024;
+
 /// Maximum cumulative diff lines across an entire `CommitDiff` to highlight eagerly with `syntect`.
 /// Prevents multi-file diffs (e.g. 60+ modified files totaling 30,000+ lines) from stalling
 /// on single-threaded regex highlighting while keeping typical multi-file commits fully highlighted.
@@ -377,6 +385,166 @@ impl IncrementalHighlighter {
     }
 }
 
+#[derive(Debug, Default)]
+struct LazySyntaxCacheInner {
+    highlighter: Option<IncrementalHighlighter>,
+    spans: Vec<Vec<SyntaxSpan>>,
+    pending_target: usize,
+}
+
+/// Shared lazy, frame-budgeted syntax-span cache used by `BlobView` and `BlameView`.
+///
+/// Stores structured [`SyntaxSpan`] runs (`Vec<Vec<SyntaxSpan>>`) rather than
+/// pre-baked ANSI escape strings, allowing the [`crate::canvas::Canvas`] renderer
+/// to paint syntax tokens directly with full grapheme, tab, and color-profile support.
+#[derive(Debug, Default)]
+pub struct LazySyntaxCache {
+    inner: std::sync::Mutex<LazySyntaxCacheInner>,
+}
+
+impl LazySyntaxCache {
+    /// Creates an empty, inactive syntax cache.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Re-initializes the highlighter for `path` and `theme_name`, eagerly
+    /// highlighting up to `initial_target` lines (bounded by `total_lines`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn refresh<'a>(
+        &self,
+        path: &str,
+        theme_name: &str,
+        enabled: bool,
+        is_binary: bool,
+        total_lines: usize,
+        initial_target: usize,
+        mut line_at: impl FnMut(usize) -> &'a str,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !enabled || is_binary || total_lines == 0 || total_lines > MAX_HIGHLIGHT_LINES {
+            guard.highlighter = None;
+            guard.spans.clear();
+            guard.pending_target = 0;
+            return;
+        }
+
+        let mut inc = IncrementalHighlighter::with_theme(path, theme_name);
+        let target = initial_target.min(total_lines);
+        let eager = target.min(DEFAULT_HIGHLIGHT_FRAME_BUDGET);
+        let mut spans = Vec::with_capacity(total_lines);
+        for idx in 0..eager {
+            spans.push(inc.highlight_line_spans(line_at(idx)));
+        }
+        guard.highlighter = if eager < total_lines { Some(inc) } else { None };
+        guard.spans = spans;
+        guard.pending_target = if eager < target { target } else { 0 };
+    }
+
+    /// Advances syntax highlighting toward `target_line` (exclusive count, i.e.
+    /// ensures indices `0..target_line` are populated), highlighting at most
+    /// `max_lines_this_frame` new lines in this call.
+    pub fn ensure_highlighted_budgeted<'a>(
+        &self,
+        target_line: usize,
+        total_lines: usize,
+        max_lines_this_frame: usize,
+        mut line_at: impl FnMut(usize) -> &'a str,
+    ) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let target = target_line.min(total_lines);
+        let current = guard.spans.len();
+        if current >= target {
+            if current >= guard.pending_target {
+                guard.pending_target = 0;
+            }
+            return;
+        }
+        let Some(mut highlighter) = guard.highlighter.take() else {
+            guard.pending_target = 0;
+            return;
+        };
+
+        let budget = max_lines_this_frame.max(1);
+        let stop = target.min(current.saturating_add(budget));
+        for idx in current..stop {
+            guard
+                .spans
+                .push(highlighter.highlight_line_spans(line_at(idx)));
+        }
+
+        if guard.spans.len() >= total_lines {
+            guard.highlighter = None;
+            guard.pending_target = 0;
+        } else {
+            guard.highlighter = Some(highlighter);
+            guard.pending_target = if guard.spans.len() < target {
+                target
+            } else {
+                0
+            };
+        }
+    }
+
+    /// Advances syntax highlighting using [`DEFAULT_HIGHLIGHT_FRAME_BUDGET`].
+    pub fn ensure_highlighted<'a>(
+        &self,
+        target_line: usize,
+        total_lines: usize,
+        line_at: impl FnMut(usize) -> &'a str,
+    ) {
+        self.ensure_highlighted_budgeted(
+            target_line,
+            total_lines,
+            DEFAULT_HIGHLIGHT_FRAME_BUDGET,
+            line_at,
+        );
+    }
+
+    /// Returns `true` if a budgeted frame stopped short of the visible target
+    /// and a follow-up render frame should continue advancing syntax spans.
+    #[must_use]
+    pub fn has_pending_work(&self) -> bool {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.highlighter.is_some() && guard.pending_target > guard.spans.len()
+    }
+
+    /// Returns the number of lines currently highlighted in this cache.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .spans
+            .len()
+    }
+
+    /// Returns `true` if no lines are currently cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Runs `f` while holding a single lock guard over all cached line spans.
+    pub fn with_spans<R>(&self, f: impl FnOnce(&[Vec<SyntaxSpan>]) -> R) -> R {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        f(&guard.spans)
+    }
+}
+
 /// Highlights lines of source code for the given file path using the default theme.
 ///
 /// Returns ANSI `TrueColor` escaped strings per line.
@@ -664,5 +832,43 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_lazy_syntax_cache_frame_budget_and_convergence() {
+        let lines: Vec<String> = (0..3_000)
+            .map(|i| format!("fn item_{i}() -> usize {{ {i} + 1 }}"))
+            .collect();
+        let cache = LazySyntaxCache::new();
+        cache.refresh(
+            "src/lib.rs",
+            DEFAULT_SYNTAX_THEME,
+            true,
+            false,
+            lines.len(),
+            INITIAL_HIGHLIGHT_LINES,
+            |i| lines[i].as_str(),
+        );
+        assert_eq!(cache.len(), INITIAL_HIGHLIGHT_LINES);
+        assert!(!cache.has_pending_work());
+
+        // Jump deep into the file with an explicit per-frame budget of 256 lines.
+        cache.ensure_highlighted_budgeted(2_500, lines.len(), 256, |i| lines[i].as_str());
+        assert_eq!(cache.len(), INITIAL_HIGHLIGHT_LINES + 256);
+        assert!(cache.has_pending_work());
+
+        // Subsequent budgeted passes advance until target is reached.
+        let mut steps = 0;
+        while cache.has_pending_work() {
+            cache.ensure_highlighted_budgeted(2_500, lines.len(), 512, |i| lines[i].as_str());
+            steps += 1;
+            assert!(steps < 20);
+        }
+        assert_eq!(cache.len(), 2_500);
+        assert!(!cache.has_pending_work());
+        cache.with_spans(|spans| {
+            assert!(!spans[0].is_empty());
+            assert!(!spans[2_499].is_empty());
+        });
     }
 }

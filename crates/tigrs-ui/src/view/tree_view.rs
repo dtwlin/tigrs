@@ -4,10 +4,10 @@
 //! Interactive directory tree view for inspecting repository tree at any revision.
 
 use super::ViewportCursor;
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
 use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::Arc;
-use tigrs_core::ansi::truncate_display_width;
 use tigrs_core::error::Result;
 use tigrs_git::{ObjectId, TreeEntry, TreeListing};
 
@@ -225,11 +225,22 @@ impl TreeView {
         height: u16,
         options: &crate::options::ViewOptions,
     ) -> Result<()> {
-        let w = width as usize;
-        let h = height as usize;
+        crate::canvas::render_view_to_writer(
+            self,
+            writer,
+            width,
+            height,
+            options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let w = canvas.width();
+        let h = canvas.height();
 
         if h < 3 || w < 10 {
-            return Ok(());
+            return;
         }
 
         let visible_height = h.saturating_sub(2);
@@ -240,7 +251,7 @@ impl TreeView {
             format!("/{}", self.current_path)
         };
 
-        // 1. Header bar (Row 1)
+        // 1. Header bar (Row 0)
         let total_entries = self
             .rows
             .iter()
@@ -254,22 +265,25 @@ impl TreeView {
                 "entries"
             }
         );
-        let title_line = truncate_display_width(&title_raw, w);
-        let title_padded = tigrs_core::ansi::pad_display_width(title_line, w);
-        write!(writer, "\x1b[1;1H\x1b[7m\x1b[1m{title_padded}\x1b[0m")?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        canvas.put_str(0, 0, &title_raw, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
-        // 2. Body rows (Row 2 .. height - 1)
+        // 2. Body rows (Row 1 .. height - 1)
         let mut formatted_name = String::with_capacity(64);
         let mut row_text = String::with_capacity(128);
+        let base_style = ctx.base_style();
+        let mode_style = ctx.muted_style(false);
 
         for row_idx in 0..visible_height {
-            let term_row = row_idx + 2;
+            let y = row_idx + 1;
             let line_idx = self.scroll_offset() + row_idx;
 
             if line_idx < self.rows.len() {
                 let row = &self.rows[line_idx];
                 let is_cursor = line_idx == self.cursor();
-                let (mode, size, name_str, color);
+                let (mode, size, name_str, name_style);
                 let formatted_size;
 
                 match row {
@@ -277,15 +291,30 @@ impl TreeView {
                         mode = "drwxr-xr-x";
                         size = "-";
                         name_str = "..";
-                        color = "\x1b[1;34m";
+                        name_style =
+                            ctx.semantic_style(ctx.palette.tree_dir_fg, CellAttrs::BOLD, false);
                     }
                     TreeRow::Entry(entry) => {
-                        color = match entry.kind {
-                            tigrs_git::TreeEntryKind::Tree => "\x1b[1;34m",
-                            tigrs_git::TreeEntryKind::Executable => "\x1b[1;32m",
-                            tigrs_git::TreeEntryKind::Link => "\x1b[36m",
-                            tigrs_git::TreeEntryKind::Commit => "\x1b[35m",
-                            _ => "\x1b[0m",
+                        name_style = match entry.kind {
+                            tigrs_git::TreeEntryKind::Tree => {
+                                ctx.semantic_style(ctx.palette.tree_dir_fg, CellAttrs::BOLD, false)
+                            }
+                            tigrs_git::TreeEntryKind::Executable => ctx.semantic_style(
+                                ctx.palette.status_staged_fg,
+                                CellAttrs::BOLD,
+                                false,
+                            ),
+                            tigrs_git::TreeEntryKind::Link => ctx.semantic_style(
+                                ctx.palette.tree_symlink_fg,
+                                CellAttrs::empty(),
+                                false,
+                            ),
+                            tigrs_git::TreeEntryKind::Commit => ctx.semantic_style(
+                                ctx.palette.ref_stash_fg,
+                                CellAttrs::empty(),
+                                false,
+                            ),
+                            _ => base_style,
                         };
                         formatted_name.clear();
                         match entry.kind {
@@ -309,44 +338,44 @@ impl TreeView {
                     }
                 }
 
-                row_text.clear();
-                if options.file_size {
-                    let _ = write!(row_text, "{mode:<10}  {size:>7}  {name_str}");
-                } else {
-                    let _ = write!(row_text, "{mode:<10}  {name_str}");
-                }
-                let text_truncated = truncate_display_width(&row_text, w);
-
-                write!(writer, "\x1b[{term_row};1H\x1b[2K")?;
-
                 if is_cursor {
-                    let cursor_padded = tigrs_core::ansi::pad_display_width(text_truncated, w);
-                    write!(writer, "\x1b[7m{cursor_padded}\x1b[0m")?;
-                } else {
-                    let prefix_w = 12 + if options.file_size { 9 } else { 0 };
-                    if w <= prefix_w {
-                        write!(writer, "{text_truncated}")?;
+                    let cur_style = ctx.cursor_style();
+                    canvas.fill_row(y, cur_style);
+                    row_text.clear();
+                    if ctx.options.file_size {
+                        let _ = write!(row_text, "{mode:<10}  {size:>7}  {name_str}");
                     } else {
-                        let name_truncated = truncate_display_width(name_str, w - prefix_w);
-                        if options.file_size {
-                            write!(
-                                writer,
-                                "\x1b[2m{mode:<10}\x1b[0m  {size:>7}  {color}{name_truncated}\x1b[0m"
-                            )?;
+                        let _ = write!(row_text, "{mode:<10}  {name_str}");
+                    }
+                    canvas.put_str(0, y, &row_text, cur_style);
+                } else {
+                    canvas.fill_row(y, base_style);
+                    let prefix_w = 12 + if ctx.options.file_size { 9 } else { 0 };
+                    if w <= prefix_w {
+                        row_text.clear();
+                        if ctx.options.file_size {
+                            let _ = write!(row_text, "{mode:<10}  {size:>7}  {name_str}");
                         } else {
-                            write!(
-                                writer,
-                                "\x1b[2m{mode:<10}\x1b[0m  {color}{name_truncated}\x1b[0m"
-                            )?;
+                            let _ = write!(row_text, "{mode:<10}  {name_str}");
                         }
+                        canvas.put_str(0, y, &row_text, base_style);
+                    } else {
+                        let mut col = canvas.put_str_padded(0, y, mode, 10, mode_style);
+                        col += canvas.put_str(col, y, "  ", base_style);
+                        if ctx.options.file_size {
+                            col += canvas.put_str_right_aligned(col, y, size, 7, base_style);
+                            col += canvas.put_str(col, y, "  ", base_style);
+                        }
+                        canvas.put_str(col, y, name_str, name_style);
                     }
                 }
             } else {
-                write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
+                canvas.fill_row(y, base_style);
+                canvas.put_char(0, y, '~', base_style);
             }
         }
 
-        // 3. Status bar (Row height)
+        // 3. Status bar (Row height - 1)
         let total = self.rows.len();
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
@@ -366,11 +395,9 @@ impl TreeView {
             )
         };
 
-        let status_line = truncate_display_width(&status_left, w);
-        let status_padded = tigrs_core::ansi::pad_display_width(status_line, w);
-        write!(writer, "\x1b[{height};1H\x1b[7m{status_padded}\x1b[0m")?;
-
-        Ok(())
+        let status_style = ctx.status_bar_style();
+        canvas.fill_row(h - 1, status_style);
+        canvas.put_str(0, h - 1, &status_left, status_style);
     }
 }
 
@@ -391,14 +418,8 @@ impl super::View for TreeView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width, height, options)
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {

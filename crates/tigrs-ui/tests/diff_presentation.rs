@@ -1710,7 +1710,15 @@ Signed-off-by: Alice Developer <alice@example.com>";
     log_view.append_commit_diff(&diff, None);
     let mut log_term = HeadlessTerminal::new(120, 40);
     let opts = ViewOptions::default();
-    tigrs_ui::view::View::render(&log_view, &mut log_term, 120, 40, &opts).expect("render LogView");
+    tigrs_ui::canvas::render_view_to_writer(
+        &log_view,
+        &mut log_term,
+        120,
+        40,
+        &opts,
+        &TerminalCapabilities::default(),
+    )
+    .expect("render LogView");
 
     let log_screen = log_term.screen_text();
     for expected in &expected_lines {

@@ -3,8 +3,8 @@
 
 //! Diff view component rendering commit metadata, diffstat, and unified hunks.
 
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
 use std::io::Write;
-use tigrs_core::ansi::truncate_display_width;
 use tigrs_core::error::Result;
 use tigrs_git::{CommitDiff, DiffHunk, FileDiff, ObjectId, StatusItem, StatusSection};
 
@@ -1079,7 +1079,6 @@ impl DiffView {
     }
 
     /// Renders the complete diff view to the terminal with options and capabilities.
-    #[allow(clippy::too_many_lines)]
     pub fn render_with_capabilities<W: Write>(
         &self,
         writer: &mut W,
@@ -1088,14 +1087,22 @@ impl DiffView {
         options: &ViewOptions,
         caps: &TerminalCapabilities,
     ) -> Result<()> {
-        if width == 0 || height == 0 {
-            return Ok(());
+        crate::canvas::render_view_to_writer(self, writer, width, height, options, caps)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let w = canvas.width();
+        let h = canvas.height();
+        if w == 0 || h == 0 {
+            return;
         }
 
-        let w = width as usize;
-        let ascii = options.line_graphics == crate::options::LineGraphics::Ascii;
+        let options = ctx.options;
+        let caps = ctx.caps;
+        let ascii = ctx.is_ascii();
 
-        // 1. Title bar (Row 1) with File X of Y breadcrumb (P6)
+        // 1. Title bar (Row 0) with File X of Y breadcrumb (P6)
         let short_id = {
             let hex = self.diff.commit_id.to_hex().to_string();
             hex[..7.min(hex.len())].to_string()
@@ -1117,13 +1124,12 @@ impl DiffView {
             "[diff]{} {}{} - {}",
             ext_indicator, short_id, breadcrumb, self.diff.title
         );
-        let title_line = truncate_display_width(&title_raw, w);
-        let title_padded = tigrs_core::ansi::pad_display_width(title_line, w);
-        write!(writer, "\x1b[1;1H\x1b[7m\x1b[1m{title_padded}\x1b[0m")?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        canvas.put_str(0, 0, &title_raw, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
-        // 2. Viewport body (Rows 2 .. height - 1)
-        let theme = crate::diff::theme::DiffTheme::from_options(options, caps);
-
+        // 2. Viewport body (Rows 1 .. height - 1)
         let is_narrow_fallback = options.diff_layout == crate::options::DiffLayout::SideBySide
             && w < options.side_by_side_min_width as usize;
 
@@ -1152,31 +1158,28 @@ impl DiffView {
             let screen_delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
             let mapped_scroll = mapped_cursor.saturating_sub(screen_delta);
             let viewport = crate::diff::paint::DiffViewport {
-                width,
-                height,
+                width: w.min(u16::MAX as usize) as u16,
+                height: h.min(u16::MAX as usize) as u16,
                 scroll_offset: mapped_scroll,
                 col_offset: self.col_offset,
                 cursor: mapped_cursor,
+                is_external_formatter: false,
             };
-            crate::diff::paint::paint_diff(writer, fallback_doc, &theme, options, &viewport)?;
+            crate::diff::paint::paint_diff(canvas, fallback_doc, ctx, &viewport);
         } else {
             let viewport = crate::diff::paint::DiffViewport {
-                width,
-                height,
+                width: w.min(u16::MAX as usize) as u16,
+                height: h.min(u16::MAX as usize) as u16,
                 scroll_offset: self.nav.scroll_offset,
                 col_offset: self.col_offset,
                 cursor: self.nav.cursor,
+                is_external_formatter: self.is_external_formatter,
             };
-            crate::diff::paint::paint_diff(writer, &self.document, &theme, options, &viewport)?;
+            crate::diff::paint::paint_diff(canvas, &self.document, ctx, &viewport);
         }
 
         // 2b. Adaptive Sticky File & Function Header (P2)
-        // Only draws on row 2 when:
-        // - diff_sticky_header is enabled
-        // - visible_height >= 10 (never crowds compact splits)
-        // - cursor > scroll_offset (never occludes the active cursor row at top of screen)
-        // - scroll_offset > file_header_row (the file banner itself has scrolled off-screen)
-        let visible_height = (height as usize).saturating_sub(2);
+        let visible_height = h.saturating_sub(2);
         if options.diff_sticky_header
             && visible_height >= 10
             && self.nav.cursor > self.nav.scroll_offset
@@ -1244,9 +1247,9 @@ impl DiffView {
                     file.additions,
                     file.deletions
                 );
-                let sticky_trunc = truncate_display_width(&sticky_raw, w);
-                let sticky_padded = tigrs_core::ansi::pad_display_width(sticky_trunc, w);
-                write!(writer, "\x1b[2;1H\x1b[2K\x1b[7m{sticky_padded}\x1b[0m")?;
+                let sticky_style = ctx.status_bar_style();
+                canvas.fill_row(1, sticky_style);
+                canvas.put_str(0, 1, &sticky_raw, sticky_style);
             }
         }
 
@@ -1258,66 +1261,69 @@ impl DiffView {
                 .and_then(|i| self.diff.files.get(i))
                 .or_else(|| self.diff.files.first())
         {
-            Self::render_file_details_popover(writer, w, visible_height, file, ascii)?;
+            Self::render_file_details_popover(canvas, ctx, visible_height, file, ascii);
         }
 
-        // 3. Status bar (Row height)
-        let total = self.document.len();
-        let current = if total == 0 { 0 } else { self.nav.cursor + 1 };
-        let pct = (current * 100).checked_div(total).unwrap_or(100);
-        let file_ctx = self.current_file().unwrap_or("");
-        let mut status_left = if let Some(item) = &self.status_item {
-            let action_hint = match item.section {
-                StatusSection::Staged => "u: unstage hunk, 1: unstage line",
-                StatusSection::Unstaged => "u: stage hunk, 1: stage line",
-                StatusSection::Untracked | StatusSection::Unmerged => "u: stage hunk",
+        // 3. Status bar (Row height - 1)
+        if h >= 2 {
+            let total = self.document.len();
+            let current = if total == 0 { 0 } else { self.nav.cursor + 1 };
+            let pct = (current * 100).checked_div(total).unwrap_or(100);
+            let file_ctx = self.current_file().unwrap_or("");
+            let mut status_left = if let Some(item) = &self.status_item {
+                let action_hint = match item.section {
+                    StatusSection::Staged => "u: unstage hunk, 1: unstage line",
+                    StatusSection::Unstaged => "u: stage hunk, 1: stage line",
+                    StatusSection::Untracked | StatusSection::Unmerged => "u: stage hunk",
+                };
+                format!(
+                    "[status-diff] line {current} of {total} ({pct}%) - {file_ctx} [{action_hint}]"
+                )
+            } else if file_ctx.is_empty() {
+                format!("[diff] line {current} of {total} ({pct}%)")
+            } else {
+                format!("[diff] line {current} of {total} ({pct}%) - {file_ctx}")
             };
-            format!("[status-diff] line {current} of {total} ({pct}%) - {file_ctx} [{action_hint}]")
-        } else if file_ctx.is_empty() {
-            format!("[diff] line {current} of {total} ({pct}%)")
-        } else {
-            format!("[diff] line {current} of {total} ({pct}%) - {file_ctx}")
-        };
-        if options.wrap_lines && self.col_offset == 0 {
-            status_left.push_str(" [wrap]");
-        } else if self.col_offset > 0 {
-            use std::fmt::Write as _;
-            let _ = write!(status_left, " [col +{}]", self.col_offset);
+            if options.wrap_lines && self.col_offset == 0 {
+                status_left.push_str(" [wrap]");
+            } else if self.col_offset > 0 {
+                use std::fmt::Write as _;
+                let _ = write!(status_left, " [col +{}]", self.col_offset);
+            }
+            if !self.folded_files.is_empty() {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    status_left,
+                    " [folded: {}/{}]",
+                    self.folded_files.len(),
+                    self.diff.files.len()
+                );
+            }
+            if is_narrow_fallback {
+                use std::fmt::Write as _;
+                let _ = write!(
+                    status_left,
+                    " [unified layout: width {w} < {} min]",
+                    options.side_by_side_min_width
+                );
+            }
+            let status_style = ctx.status_bar_style();
+            canvas.fill_row(h - 1, status_style);
+            canvas.put_str(0, h - 1, &status_left, status_style);
         }
-        if !self.folded_files.is_empty() {
-            use std::fmt::Write as _;
-            let _ = write!(
-                status_left,
-                " [folded: {}/{}]",
-                self.folded_files.len(),
-                self.diff.files.len()
-            );
-        }
-        if is_narrow_fallback {
-            use std::fmt::Write as _;
-            let _ = write!(
-                status_left,
-                " [unified layout: width {w} < {} min]",
-                options.side_by_side_min_width
-            );
-        }
-        let status_line = truncate_display_width(&status_left, w);
-        let status_padded = tigrs_core::ansi::pad_display_width(status_line, w);
-        write!(writer, "\x1b[{height};1H\x1b[7m{status_padded}\x1b[0m")?;
-
-        Ok(())
     }
 
-    fn render_file_details_popover<W: Write>(
-        writer: &mut W,
-        w: usize,
+    fn render_file_details_popover(
+        canvas: &mut Canvas<'_>,
+        ctx: &RenderContext<'_>,
         visible_height: usize,
         file: &FileDiff,
         ascii: bool,
-    ) -> Result<()> {
+    ) {
+        let w = canvas.width();
         let card_w = w.saturating_sub(4).clamp(24, 76);
         let inner_w = card_w.saturating_sub(4);
-        let start_col = (w.saturating_sub(card_w)) / 2 + 1;
+        let start_col = w.saturating_sub(card_w) / 2;
         let status_desc = match &file.status {
             tigrs_git::FileChangeStatus::Modified => "Modified".to_string(),
             tigrs_git::FileChangeStatus::Added => "Added".to_string(),
@@ -1376,32 +1382,28 @@ impl DiffView {
             .repeat(card_w.saturating_sub(2 + bot_title.len()));
         let bot_border = format!("{bl}{bot_title}{bot_fill}{br}");
 
-        let start_row = 3usize;
-        write!(
-            writer,
-            "\x1b[{start_row};{start_col}H\x1b[7m\x1b[1m{top_border}\x1b[0m"
-        )?;
+        let border_style = ctx.status_bar_style().add_attrs(CellAttrs::BOLD);
+        let body_style = ctx.status_bar_style();
+
+        let start_row = 2usize;
+        canvas.put_str_max(start_col, start_row, &top_border, card_w, border_style);
         for (idx, line) in body_lines.iter().enumerate() {
             let r = start_row + 1 + idx;
-            if r > visible_height {
+            if r >= visible_height {
                 break;
             }
-            let clipped = truncate_display_width(line, inner_w);
-            let padded = tigrs_core::ansi::pad_display_width(clipped, inner_w);
-            write!(
-                writer,
-                "\x1b[{r};{start_col}H\x1b[7m{vt} {padded} {vt}\x1b[0m"
-            )?;
+            let mut col = start_col;
+            col += canvas.put_char(col, r, vt, body_style);
+            col += canvas.put_char(col, r, ' ', body_style);
+            col += canvas.put_str_padded(col, r, line, inner_w, body_style);
+            col += canvas.put_char(col, r, ' ', body_style);
+            canvas.put_char(col, r, vt, body_style);
         }
-        let bot_row = (start_row + 1 + body_lines.len()).min(visible_height + 1);
-        write!(
-            writer,
-            "\x1b[{bot_row};{start_col}H\x1b[7m\x1b[1m{bot_border}\x1b[0m"
-        )?;
-        Ok(())
+        let bot_row = (start_row + 1 + body_lines.len()).min(visible_height);
+        canvas.put_str_max(start_col, bot_row, &bot_border, card_w, border_style);
     }
 
-    /// Renders the complete diff view to the terminal with options.
+    /// Renders the complete diff view to the terminal with options and default capabilities.
     pub fn render_with_options<W: Write>(
         &self,
         writer: &mut W,
@@ -1409,8 +1411,13 @@ impl DiffView {
         height: u16,
         options: &ViewOptions,
     ) -> Result<()> {
-        let caps = TerminalCapabilities::detect();
-        self.render_with_capabilities(writer, width, height, options, &caps)
+        self.render_with_capabilities(
+            writer,
+            width,
+            height,
+            options,
+            &TerminalCapabilities::default(),
+        )
     }
 }
 
@@ -1431,14 +1438,8 @@ impl super::View for DiffView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width, height, options)
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn page_down(&mut self, visible_height: usize) {
@@ -1907,8 +1908,14 @@ mod tests {
             ..Default::default()
         };
         let mut buffer = Vec::new();
-        view.render_with_options(&mut buffer, 100, 24, &opts)
-            .expect("render succeeds");
+        view.render_with_capabilities(
+            &mut buffer,
+            100,
+            24,
+            &opts,
+            &TerminalCapabilities::default(),
+        )
+        .expect("render succeeds");
         let rendered = String::from_utf8_lossy(&buffer);
 
         assert!(
@@ -1934,8 +1941,14 @@ mod tests {
             ..Default::default()
         };
         let mut buffer = Vec::new();
-        view.render_with_options(&mut buffer, 100, 24, &opts)
-            .expect("render succeeds");
+        view.render_with_capabilities(
+            &mut buffer,
+            100,
+            24,
+            &opts,
+            &TerminalCapabilities::default(),
+        )
+        .expect("render succeeds");
         let rendered = String::from_utf8_lossy(&buffer);
 
         assert!(!rendered.contains("48;5;22m"));

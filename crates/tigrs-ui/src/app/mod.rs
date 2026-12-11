@@ -2016,7 +2016,22 @@ pub fn run_app_with_state(
                     }
                     return Err(err);
                 }
-                needs_render = false;
+                needs_render = app
+                    .view_layout(width, height)
+                    .is_some_and(|layout| match layout {
+                        ViewLayout::Single(p) => app
+                            .view_ref(p.kind)
+                            .is_some_and(View::needs_followup_render),
+                        ViewLayout::Split {
+                            primary, secondary, ..
+                        } => {
+                            app.view_ref(primary.kind)
+                                .is_some_and(View::needs_followup_render)
+                                || app
+                                    .view_ref(secondary.kind)
+                                    .is_some_and(View::needs_followup_render)
+                        }
+                    });
                 pending_input_render = false;
                 last_render = Instant::now();
                 painted_content |= has_content;

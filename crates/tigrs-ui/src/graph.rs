@@ -272,54 +272,60 @@ impl CompactGraphRow {
         }
     }
 
-    /// Appends the row's palette-themed characters to `out`, using `palette.graph_lanes`
-    /// when a named theme is active (or `GRAPH_PALETTE_ANSI` in adaptive default mode)
-    /// and restoring `reset_sgr` after colored segments.
-    pub fn render_palette_into(
+    /// Paints the row's lane glyphs directly onto `canvas` starting at `(x, y)`
+    /// within at most `max_cols` columns, returning the columns written.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_canvas(
         &self,
-        out: &mut String,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        x: usize,
+        y: usize,
         style: LineGraphics,
         palette: &crate::ui_theme::UiPalette,
-        reset_sgr: &str,
-    ) {
-        if palette.id == tigrs_core::config_enums::UiThemeId::Default && reset_sgr == RESET_ANSI {
-            self.render_colored_into(out, style);
-            return;
-        }
+        base_style: crate::canvas::Style,
+        paint_columns: bool,
+        is_selected: bool,
+        max_cols: usize,
+    ) -> usize {
         let count = (self.num_lanes as usize).clamp(1, MAX_GRAPH_LANES);
-        out.reserve(count * 16);
-        let mut current_color = None;
+        let mut col = 0usize;
 
         for i in 0..count {
+            if col >= max_cols {
+                break;
+            }
             let glyph = self.glyph_at(i);
+            let rem = max_cols - col;
             if glyph == GraphGlyph::Empty {
-                if current_color.is_some() {
-                    out.push_str(reset_sgr);
-                    current_color = None;
-                }
-                out.push_str("  ");
+                col += canvas.put_str_max(x + col, y, "  ", rem, base_style);
                 continue;
             }
 
             let text = glyph.as_str(style);
-            let color = if glyph == GraphGlyph::Merge || glyph == GraphGlyph::MergeFork {
-                palette.commit_id_fg
-            } else if glyph.is_commit_node() {
-                palette.ref_head_fg
+            let cell_style = if paint_columns {
+                let fg = if glyph == GraphGlyph::Merge || glyph == GraphGlyph::MergeFork {
+                    palette.commit_id_fg
+                } else if glyph.is_commit_node() {
+                    if palette.id == tigrs_core::config_enums::UiThemeId::Default {
+                        crate::canvas::Color::BrightCyan
+                    } else {
+                        palette.ref_head_fg
+                    }
+                } else {
+                    palette.graph_lanes[i % palette.graph_lanes.len()]
+                };
+                let fg = palette.resolve_row_fg(fg, is_selected);
+                crate::canvas::Style {
+                    fg: Some(fg),
+                    bg: base_style.bg,
+                    attrs: base_style.attrs,
+                }
             } else {
-                palette.graph_lanes[i % palette.graph_lanes.len()]
+                base_style
             };
-
-            if current_color != Some(color) {
-                crate::ui_theme::UiPalette::write_fg_sgr(out, color);
-                current_color = Some(color);
-            }
-            out.push_str(text);
+            col += canvas.put_str_max(x + col, y, text, rem, cell_style);
         }
-
-        if current_color.is_some() {
-            out.push_str(reset_sgr);
-        }
+        col
     }
 
     /// Formats the row into plain visual characters without ANSI color styling.

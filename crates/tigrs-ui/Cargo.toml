@@ -21,6 +21,7 @@ tigrs-git.workspace = true
 crossterm.workspace = true
 signal-hook.workspace = true
 rustix = { workspace = true, features = ["termios", "process", "fs", "stdio", "pipe"] }
+unicode-segmentation.workspace = true
 unicode-width.workspace = true
 thiserror.workspace = true
 crossbeam-channel.workspace = true

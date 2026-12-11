@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod canvas;
 pub mod diff;
 pub mod editor;
 pub mod graph;
@@ -29,6 +30,7 @@ pub use app::{
     run_help_app, run_log_app, run_log_app_with_spec, run_pager_app, run_reflog_app, run_refs_app,
     run_stash_app, run_status_app, run_tree_app, set_debug_frame_stats,
 };
+pub use canvas::{Canvas, Cell, CellAttrs, Color, GraphemeTable, RenderContext, ScreenGrid, Style};
 pub use editor::{
     EditRefusal, EditTarget, EditorInvocation, build_editor_command_line, hunk_new_lineno,
     resolve_edit_target, resolve_editor,
@@ -36,7 +38,7 @@ pub use editor::{
 pub use graph::{
     CompactGraphRow, GRAPH_PALETTE_ANSI, GraphGlyph, GraphRowBuilder, MAX_GRAPH_LANES,
 };
-pub use headless::{Cell, CellAttrs, Color, HeadlessTerminal};
+pub use headless::HeadlessTerminal;
 pub use highlight::highlight_code_with_profile;
 pub use keymap::{
     Action, Key, KeySequence, KeymapEngine, KeymapLookupResult, KeymapScope, ParseKeyError,

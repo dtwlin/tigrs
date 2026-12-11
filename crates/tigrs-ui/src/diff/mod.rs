@@ -19,7 +19,7 @@ pub use layout::{
     BlobLineProvider, SHALLOW_BOUNDARY_NOTICE, build_diff_document, build_diff_document_with_state,
     classify_commit_body_lines, detect_moved_blocks, expand_tabs, is_commit_trailer,
 };
-pub use paint::{DiffViewport, paint_diff, style_for_type, write_style};
+pub use paint::{DiffViewport, paint_diff, style_for_type};
 pub use theme::{Attrs, DiffStyle, DiffTheme, style_from_spec};
 
 use crate::options::{

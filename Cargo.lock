@@ -2489,6 +2489,7 @@ dependencies = [
  "tigrs-core",
  "tigrs-git",
  "two-face",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

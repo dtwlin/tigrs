@@ -4,9 +4,7 @@
 //! Interactive pager view for scrolling and inspecting text streams.
 
 use super::ViewportCursor;
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::{Attribute, SetAttribute};
+use crate::canvas::{Canvas, RenderContext};
 use std::io::Write;
 use tigrs_core::error::Result;
 
@@ -117,59 +115,65 @@ impl PagerView {
         height: usize,
         options: &crate::options::ViewOptions,
     ) -> Result<()> {
-        use std::fmt::Write as _;
-
-        let content_height = height.saturating_sub(2);
-        let start = self.scroll_offset();
-        let end = (start + content_height).min(self.lines.len());
-        let mut num_buf = String::with_capacity(16);
-
-        for row_idx in 0..content_height {
-            let item_idx = start + row_idx;
-            queue!(w, MoveTo(0, (row_idx + 1) as u16))?;
-
-            if item_idx < end {
-                let text = &self.lines[item_idx];
-                let is_selected = item_idx == self.cursor();
-
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reverse))?;
-                }
-
-                num_buf.clear();
-                let _ = write!(num_buf, "{:>5} ", item_idx + 1);
-                let num_len = num_buf.len();
-                let rem = width.saturating_sub(num_len);
-
-                let expanded = crate::diff::expand_tabs(text, options.tab_size);
-                let mut text_col = tigrs_core::ansi::truncate_visible_width(&expanded, rem);
-                if is_selected && (text_col.contains("\x1b[0m") || text_col.contains("\x1b[m")) {
-                    text_col = text_col
-                        .replace("\x1b[0m", "\x1b[0;7m")
-                        .replace("\x1b[m", "\x1b[0;7m");
-                }
-
-                let line_width = num_len + tigrs_core::ansi::visible_width(&text_col);
-                write!(w, "{num_buf}{text_col}")?;
-                if is_selected {
-                    write!(w, "\x1b[7m")?;
-                }
-                super::write_line_el_or_pad(w, width.saturating_sub(line_width), is_selected)?;
-
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reset))?;
-                }
-            } else {
-                super::write_line_el_or_pad(w, width, false)?;
-            }
-        }
-
-        Ok(())
+        crate::canvas::render_view_to_writer(
+            self,
+            w,
+            width.min(u16::MAX as usize) as u16,
+            height.min(u16::MAX as usize) as u16,
+            options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
     }
 
     /// Renders the pager view into the writer using default options.
     pub fn render<W: Write>(&self, w: &mut W, width: usize, height: usize) -> Result<()> {
         self.render_with_options(w, width, height, &crate::options::ViewOptions::default())
+    }
+
+    /// Renders the pager view directly onto `canvas`.
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        use std::fmt::Write as _;
+
+        let width = canvas.width();
+        let height = canvas.height();
+        if width == 0 || height == 0 {
+            return;
+        }
+        let content_height = height.saturating_sub(2);
+        let start = self.scroll_offset();
+        let end = (start + content_height).min(self.lines.len());
+        let mut num_buf = String::with_capacity(16);
+        let base_style = ctx.base_style();
+
+        for row_idx in 0..content_height {
+            let y = row_idx + 1;
+            let item_idx = start + row_idx;
+
+            if item_idx < end {
+                let text = &self.lines[item_idx];
+                let is_selected = item_idx == self.cursor();
+                let row_style = ctx.row_style(is_selected);
+                canvas.fill_row(y, row_style);
+
+                num_buf.clear();
+                let _ = write!(num_buf, "{:>5} ", item_idx + 1);
+                let num_written = canvas.put_str(0, y, &num_buf, row_style);
+                let rem = width.saturating_sub(num_written);
+                if rem > 0 {
+                    canvas.put_sgr_str(
+                        num_written,
+                        y,
+                        text,
+                        0,
+                        ctx.options.tab_size,
+                        row_style,
+                        rem,
+                    );
+                }
+            } else {
+                canvas.fill_row(y, base_style);
+            }
+        }
     }
 }
 
@@ -190,15 +194,8 @@ impl super::View for PagerView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width as usize, height as usize, options)?;
-        Ok(())
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {

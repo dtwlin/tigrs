@@ -6,7 +6,8 @@
 //! Provides `DiffStyle` and `DiffTheme` modeling colors, attributes, and
 //! presentation modes across different terminal capabilities.
 
-use crate::headless::{CellAttrs, Color};
+use crate::canvas::{CellAttrs, Color, Style};
+use crate::diff::document::LineMarker;
 use crate::options::{DiffIndicator, DiffPresentation};
 use crate::term_cap::{ColorProfile, TerminalCapabilities};
 
@@ -16,59 +17,11 @@ use crate::term_cap::{ColorProfile, TerminalCapabilities};
 /// attribute set, so this is an alias rather than a parallel type.
 pub type Attrs = CellAttrs;
 
-/// A combined foreground, background, and attribute style specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DiffStyle {
-    /// Foreground color.
-    pub fg: Option<Color>,
-    /// Background color.
-    pub bg: Option<Color>,
-    /// Font / text attributes.
-    pub attrs: Attrs,
-}
-
-impl DiffStyle {
-    /// Creates a style with only a foreground color.
-    #[must_use]
-    pub const fn fg(color: Color) -> Self {
-        Self {
-            fg: Some(color),
-            bg: None,
-            attrs: Attrs::empty(),
-        }
-    }
-
-    /// Creates a style with a foreground color and attributes.
-    #[must_use]
-    pub const fn fg_attrs(color: Color, attrs: Attrs) -> Self {
-        Self {
-            fg: Some(color),
-            bg: None,
-            attrs,
-        }
-    }
-
-    /// Creates a style with only text attributes, preserving the terminal's
-    /// default foreground and background colors (`\x1b[39m` / `\x1b[49m`).
-    #[must_use]
-    pub const fn attrs_only(attrs: Attrs) -> Self {
-        Self {
-            fg: None,
-            bg: None,
-            attrs,
-        }
-    }
-
-    /// Creates a style with reverse video.
-    #[must_use]
-    pub const fn reverse(fg: Option<Color>, bg: Option<Color>) -> Self {
-        Self {
-            fg,
-            bg,
-            attrs: Attrs::REVERSE,
-        }
-    }
-}
+/// Unified foreground, background, and attribute style specification.
+///
+/// Alias for [`crate::canvas::Style`] so diff themes, UI palettes, and canvas
+/// cells share one style type with zero conversion cost.
+pub type DiffStyle = Style;
 
 /// A custom dynamic line prefix color rule matching upstream Tig `color "<prefix>" fg bg [attr]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +81,30 @@ pub struct DiffTheme {
     pub gutter: DiffStyle,
     /// Empty line block indicator for added/removed whitespace-only lines.
     pub empty_block: DiffStyle,
+    /// Side-by-side added line background tint.
+    pub sbs_add_bg: Option<Color>,
+    /// Side-by-side removed line background tint.
+    pub sbs_del_bg: Option<Color>,
+    /// Moved-to (added) block background tint.
+    pub moved_add_bg: Option<Color>,
+    /// Moved-from (removed) block background tint.
+    pub moved_del_bg: Option<Color>,
+    /// Side-by-side intra-line added word emphasis background tint.
+    pub sbs_add_emph_bg: Option<Color>,
+    /// Side-by-side intra-line removed word emphasis background tint.
+    pub sbs_del_emph_bg: Option<Color>,
+    /// Moved-to intra-line word emphasis background tint.
+    pub moved_add_emph_bg: Option<Color>,
+    /// Moved-from intra-line word emphasis background tint.
+    pub moved_del_emph_bg: Option<Color>,
+    /// Shaded filler background for unpaired half-rows in side-by-side mode.
+    pub sbs_filler_bg: Option<Color>,
+    /// Subtle TrueColor-only background tint for syntax-highlighted added lines in unified mode.
+    pub syntax_add_bg: Option<Color>,
+    /// Subtle TrueColor-only background tint for syntax-highlighted removed lines in unified mode.
+    pub syntax_del_bg: Option<Color>,
+    /// Whether this theme targets light-polarity surfaces.
+    pub is_light: bool,
     /// Whether leading `+`/`-`/` ` sign characters should be stripped during paint.
     pub strip_signs: bool,
     /// Custom dynamic line prefix rules (evaluated in order).
@@ -172,6 +149,18 @@ impl DiffTheme {
             delimiter: DiffStyle::attrs_only(Attrs::DIM),
             gutter: DiffStyle::attrs_only(Attrs::DIM),
             empty_block: DiffStyle::reverse(Some(Color::Green), None),
+            sbs_add_bg: Some(Color::Rgb(20, 44, 28)),
+            sbs_del_bg: Some(Color::Rgb(54, 24, 30)),
+            moved_add_bg: Some(Color::Rgb(18, 46, 62)),
+            moved_del_bg: Some(Color::Rgb(48, 28, 66)),
+            sbs_add_emph_bg: Some(Color::Rgb(45, 94, 64)),
+            sbs_del_emph_bg: Some(Color::Rgb(110, 48, 59)),
+            moved_add_emph_bg: Some(Color::Rgb(32, 86, 118)),
+            moved_del_emph_bg: Some(Color::Rgb(92, 48, 128)),
+            sbs_filler_bg: Some(Color::Rgb(30, 32, 42)),
+            syntax_add_bg: Some(Color::Rgb(20, 44, 28)),
+            syntax_del_bg: Some(Color::Rgb(54, 24, 30)),
+            is_light: false,
             strip_signs: false,
             custom_rules: Vec::new(),
             profile: ColorProfile::TrueColor,
@@ -205,6 +194,18 @@ impl DiffTheme {
             delimiter: DiffStyle::attrs_only(Attrs::DIM),
             gutter: DiffStyle::attrs_only(Attrs::DIM),
             empty_block: DiffStyle::reverse(Some(Color::Green), None),
+            sbs_add_bg: Some(Color::Rgb(20, 44, 28)),
+            sbs_del_bg: Some(Color::Rgb(54, 24, 30)),
+            moved_add_bg: Some(Color::Rgb(18, 46, 62)),
+            moved_del_bg: Some(Color::Rgb(48, 28, 66)),
+            sbs_add_emph_bg: Some(Color::Rgb(45, 94, 64)),
+            sbs_del_emph_bg: Some(Color::Rgb(110, 48, 59)),
+            moved_add_emph_bg: Some(Color::Rgb(32, 86, 118)),
+            moved_del_emph_bg: Some(Color::Rgb(92, 48, 128)),
+            sbs_filler_bg: Some(Color::Rgb(30, 32, 42)),
+            syntax_add_bg: Some(Color::Rgb(20, 44, 28)),
+            syntax_del_bg: Some(Color::Rgb(54, 24, 30)),
+            is_light: false,
             strip_signs: true,
             custom_rules: Vec::new(),
             profile: ColorProfile::TrueColor,
@@ -270,8 +271,115 @@ impl DiffTheme {
         }
     }
 
+    /// Populates surface background tints for the active light/dark polarity and `self.profile`.
+    pub fn refresh_surface_tints(&mut self) {
+        let profile = self.profile;
+        if profile == ColorProfile::Monochrome {
+            self.sbs_add_bg = None;
+            self.sbs_del_bg = None;
+            self.moved_add_bg = None;
+            self.moved_del_bg = None;
+            self.sbs_add_emph_bg = None;
+            self.sbs_del_emph_bg = None;
+            self.moved_add_emph_bg = None;
+            self.moved_del_emph_bg = None;
+            self.sbs_filler_bg = None;
+            self.syntax_add_bg = None;
+            self.syntax_del_bg = None;
+            return;
+        }
+        let ds = |r: u8, g: u8, b: u8| Some(Color::Rgb(r, g, b).downsample(profile));
+        if self.is_light {
+            self.sbs_add_bg = ds(218, 251, 225);
+            self.sbs_del_bg = ds(255, 224, 229);
+            self.moved_add_bg = ds(216, 243, 255);
+            self.moved_del_bg = ds(237, 224, 255);
+            self.sbs_add_emph_bg = ds(166, 227, 161);
+            self.sbs_del_emph_bg = ds(245, 169, 184);
+            self.moved_add_emph_bg = ds(166, 220, 250);
+            self.moved_del_emph_bg = ds(210, 180, 250);
+            self.sbs_filler_bg = ds(235, 237, 242);
+        } else {
+            self.sbs_add_bg = ds(20, 44, 28);
+            self.sbs_del_bg = ds(54, 24, 30);
+            self.moved_add_bg = ds(18, 46, 62);
+            self.moved_del_bg = ds(48, 28, 66);
+            self.sbs_add_emph_bg = ds(45, 94, 64);
+            self.sbs_del_emph_bg = ds(110, 48, 59);
+            self.moved_add_emph_bg = ds(32, 86, 118);
+            self.moved_del_emph_bg = ds(92, 48, 128);
+            self.sbs_filler_bg = ds(30, 32, 42);
+        }
+        // Subtle syntax-diff row tint is TrueColor-only so Ansi256 downsampling
+        // cannot collide with `del_emphasis` (`Ansi256(52)`).
+        if profile == ColorProfile::TrueColor {
+            self.syntax_add_bg = Some(Color::Rgb(20, 44, 28));
+            self.syntax_del_bg = Some(Color::Rgb(54, 24, 30));
+        } else {
+            self.syntax_add_bg = None;
+            self.syntax_del_bg = None;
+        }
+    }
+
+    /// Returns the base side-by-side row background tint for `marker`.
+    #[inline]
+    #[must_use]
+    pub const fn sbs_diff_bg(&self, marker: LineMarker) -> Option<Color> {
+        match marker {
+            LineMarker::Add => self.sbs_add_bg,
+            LineMarker::Del => self.sbs_del_bg,
+            _ => None,
+        }
+    }
+
+    /// Returns the moved-block background tint for `marker`.
+    #[inline]
+    #[must_use]
+    pub const fn moved_diff_bg(&self, marker: LineMarker) -> Option<Color> {
+        match marker {
+            LineMarker::Add => self.moved_add_bg,
+            LineMarker::Del => self.moved_del_bg,
+            _ => None,
+        }
+    }
+
+    /// Returns the side-by-side intra-line word emphasis background tint for `marker`.
+    #[inline]
+    #[must_use]
+    pub const fn sbs_emph_bg(&self, marker: LineMarker) -> Option<Color> {
+        match marker {
+            LineMarker::Add => self.sbs_add_emph_bg,
+            LineMarker::Del => self.sbs_del_emph_bg,
+            _ => None,
+        }
+    }
+
+    /// Returns the moved-block intra-line word emphasis background tint for `marker`.
+    #[inline]
+    #[must_use]
+    pub const fn moved_emph_bg(&self, marker: LineMarker) -> Option<Color> {
+        match marker {
+            LineMarker::Add => self.moved_add_emph_bg,
+            LineMarker::Del => self.moved_del_emph_bg,
+            _ => None,
+        }
+    }
+
+    /// Returns the subtle `TrueColor` background tint for syntax-highlighted unified diff lines.
+    #[inline]
+    #[must_use]
+    pub const fn syntax_diff_bg(&self, marker: LineMarker) -> Option<Color> {
+        match marker {
+            LineMarker::Add => self.syntax_add_bg,
+            LineMarker::Del => self.syntax_del_bg,
+            _ => None,
+        }
+    }
+
     /// Applies semantic colors from a [`crate::ui_theme::UiPalette`] onto this diff theme.
     pub fn apply_ui_palette(&mut self, palette: &crate::ui_theme::UiPalette) {
+        self.is_light = palette.id.is_light();
+        self.refresh_surface_tints();
         if palette.id == tigrs_core::UiThemeId::Default {
             return;
         }
@@ -408,6 +516,7 @@ impl DiffTheme {
                 }
             }
         }
+        self.refresh_surface_tints();
         self
     }
 }

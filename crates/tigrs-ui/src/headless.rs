@@ -7,220 +7,11 @@
 //! (cursor positioning, screen/line clearing, SGR styles, truecolor and 256 colors)
 //! to enable robust headless testing of TUI views without an attached terminal.
 
+use std::borrow::Cow;
 use std::io::Write;
 use unicode_width::UnicodeWidthChar;
 
-/// An ANSI color attribute.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Color {
-    /// Standard ANSI black (index 0).
-    Black,
-    /// Standard ANSI red (index 1).
-    Red,
-    /// Standard ANSI green (index 2).
-    Green,
-    /// Standard ANSI yellow (index 3).
-    Yellow,
-    /// Standard ANSI blue (index 4).
-    Blue,
-    /// Standard ANSI magenta (index 5).
-    Magenta,
-    /// Standard ANSI cyan (index 6).
-    Cyan,
-    /// Standard ANSI white (index 7).
-    White,
-    /// Bright ANSI black / dark gray (index 8).
-    BrightBlack,
-    /// Bright ANSI red (index 9).
-    BrightRed,
-    /// Bright ANSI green (index 10).
-    BrightGreen,
-    /// Bright ANSI yellow (index 11).
-    BrightYellow,
-    /// Bright ANSI blue (index 12).
-    BrightBlue,
-    /// Bright ANSI magenta (index 13).
-    BrightMagenta,
-    /// Bright ANSI cyan (index 14).
-    BrightCyan,
-    /// Bright ANSI white (index 15).
-    BrightWhite,
-    /// 8-bit 256-color palette index (`0..=255`).
-    Ansi256(u8),
-    /// 24-bit truecolor `(r, g, b)`.
-    Rgb(u8, u8, u8),
-}
-
-impl Color {
-    /// Parses a color name or specifier string into a `Color`.
-    #[must_use]
-    pub fn parse(s: &str) -> Option<Self> {
-        let s = s.trim().to_ascii_lowercase();
-        if s == "default" || s.is_empty() {
-            return None;
-        }
-        match s.as_str() {
-            "black" => Some(Self::Black),
-            "red" => Some(Self::Red),
-            "green" => Some(Self::Green),
-            "yellow" => Some(Self::Yellow),
-            "blue" => Some(Self::Blue),
-            "magenta" => Some(Self::Magenta),
-            "cyan" => Some(Self::Cyan),
-            "white" => Some(Self::White),
-            "brightblack" | "bright-black" | "gray" | "grey" => Some(Self::BrightBlack),
-            "brightred" | "bright-red" => Some(Self::BrightRed),
-            "brightgreen" | "bright-green" => Some(Self::BrightGreen),
-            "brightyellow" | "bright-yellow" => Some(Self::BrightYellow),
-            "brightblue" | "bright-blue" => Some(Self::BrightBlue),
-            "brightmagenta" | "bright-magenta" => Some(Self::BrightMagenta),
-            "brightcyan" | "bright-cyan" => Some(Self::BrightCyan),
-            "brightwhite" | "bright-white" => Some(Self::BrightWhite),
-            other => {
-                if let Some(num_str) = other.strip_prefix("color")
-                    && let Ok(n) = num_str.parse::<u8>()
-                {
-                    return Some(Self::Ansi256(n));
-                }
-                if let Some(hex_str) = other.strip_prefix('#').or_else(|| other.strip_prefix("0x"))
-                    && hex_str.len() == 6
-                    && hex_str.is_ascii()
-                    && let (Ok(r), Ok(g), Ok(b)) = (
-                        u8::from_str_radix(&hex_str[0..2], 16),
-                        u8::from_str_radix(&hex_str[2..4], 16),
-                        u8::from_str_radix(&hex_str[4..6], 16),
-                    )
-                {
-                    return Some(Self::Rgb(r, g, b));
-                }
-                if let Ok(n) = other.parse::<u8>() {
-                    return Some(Self::Ansi256(n));
-                }
-                None
-            }
-        }
-    }
-
-    /// Maps an ANSI 16-color index (`0..=15` or SGR code `30..=37` / `90..=97`) to a `Color`.
-    #[must_use]
-    pub const fn from_ansi16(code: u8) -> Self {
-        match code {
-            0 | 30 | 40 => Self::Black,
-            1 | 31 | 41 => Self::Red,
-            2 | 32 | 42 => Self::Green,
-            3 | 33 | 43 => Self::Yellow,
-            4 | 34 | 44 => Self::Blue,
-            5 | 35 | 45 => Self::Magenta,
-            6 | 36 | 46 => Self::Cyan,
-            7 | 37 | 47 => Self::White,
-            8 | 90 | 100 => Self::BrightBlack,
-            9 | 91 | 101 => Self::BrightRed,
-            10 | 92 | 102 => Self::BrightGreen,
-            11 | 93 | 103 => Self::BrightYellow,
-            12 | 94 | 104 => Self::BrightBlue,
-            13 | 95 | 105 => Self::BrightMagenta,
-            14 | 96 | 106 => Self::BrightCyan,
-            _ => Self::BrightWhite,
-        }
-    }
-
-    /// Downsamples this color to the target terminal color capability profile.
-    #[must_use]
-    pub fn downsample(self, profile: crate::term_cap::ColorProfile) -> Self {
-        use crate::term_cap::{ColorProfile, ansi256_to_ansi16, rgb_to_ansi256};
-        match profile {
-            ColorProfile::Ansi256 => match self {
-                Self::Rgb(r, g, b) => Self::Ansi256(rgb_to_ansi256(r, g, b)),
-                other => other,
-            },
-            ColorProfile::Ansi16 => match self {
-                Self::Rgb(r, g, b) => {
-                    let idx = rgb_to_ansi256(r, g, b);
-                    Self::from_ansi16(ansi256_to_ansi16(idx, false))
-                }
-                Self::Ansi256(idx) => Self::from_ansi16(ansi256_to_ansi16(idx, false)),
-                other => other,
-            },
-            ColorProfile::TrueColor | ColorProfile::Monochrome => self,
-        }
-    }
-}
-
-bitflags::bitflags! {
-    /// SGR text attributes carried by a terminal cell or a theme style.
-    ///
-    /// Collapsing these into one byte keeps [`Cell`] small (the grid holds one
-    /// per character position) and reduces attribute comparison — performed for
-    /// every cell of every frame by the damage-tracking renderer — to a single
-    /// integer compare.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
-    pub struct CellAttrs: u8 {
-        /// Bold (SGR 1).
-        const BOLD = 1 << 0;
-        /// Dim / faint (SGR 2).
-        const DIM = 1 << 1;
-        /// Italic (SGR 3).
-        const ITALIC = 1 << 2;
-        /// Underline (SGR 4).
-        const UNDERLINE = 1 << 3;
-        /// Reverse video / inverted colors (SGR 7).
-        const REVERSE = 1 << 4;
-        /// Strikethrough (SGR 9).
-        const STRIKE = 1 << 5;
-    }
-}
-
-impl CellAttrs {
-    /// Each attribute paired with its SGR "on" parameter, in emission order.
-    ///
-    /// This is the single source of truth shared by the ANSI parser, the diff
-    /// theme's escape emitter, and the live terminal renderer.
-    pub const SGR_PARAMS: [(Self, u16); 6] = [
-        (Self::BOLD, 1),
-        (Self::DIM, 2),
-        (Self::ITALIC, 3),
-        (Self::UNDERLINE, 4),
-        (Self::REVERSE, 7),
-        (Self::STRIKE, 9),
-    ];
-
-    /// Emits SGR escape codes turning on every active attribute.
-    pub fn write_sgr<W: std::io::Write>(self, w: &mut W) -> std::io::Result<()> {
-        let mut buf = itoa::Buffer::new();
-        for (flag, param) in Self::SGR_PARAMS {
-            if self.contains(flag) {
-                w.write_all(b"\x1b[")?;
-                w.write_all(buf.format(param).as_bytes())?;
-                w.write_all(b"m")?;
-            }
-        }
-        Ok(())
-    }
-}
-
-/// A single cell in the terminal grid.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Cell {
-    /// Rendered unicode character.
-    pub ch: char,
-    /// Active SGR text attributes.
-    pub attrs: CellAttrs,
-    /// Foreground color.
-    pub fg: Option<Color>,
-    /// Background color.
-    pub bg: Option<Color>,
-}
-
-impl Default for Cell {
-    fn default() -> Self {
-        Self {
-            ch: ' ',
-            attrs: CellAttrs::empty(),
-            fg: None,
-            bg: None,
-        }
-    }
-}
+pub use crate::canvas::{Cell, CellAttrs, Color, GraphemeTable};
 
 /// Internal parser state for ANSI escape sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -240,6 +31,10 @@ pub struct HeadlessTerminal {
     cursor_y: usize,
     /// Row-major cell buffer holding exactly `width * height` cells.
     grid: Vec<Cell>,
+    /// Interning table for multi-codepoint extended grapheme clusters received by this terminal.
+    graphemes: GraphemeTable,
+    /// Coordinates of the most recently written base cell (for combining marks / ZWJ sequences).
+    last_cell: Option<(usize, usize)>,
     attrs: CellAttrs,
     fg: Option<Color>,
     bg: Option<Color>,
@@ -269,6 +64,8 @@ impl HeadlessTerminal {
             cursor_x: 0,
             cursor_y: 0,
             grid,
+            graphemes: GraphemeTable::new(),
+            last_cell: None,
             attrs: CellAttrs::empty(),
             fg: None,
             bg: None,
@@ -305,11 +102,14 @@ impl HeadlessTerminal {
         if self.height > 0 {
             self.cursor_y = row.min(self.height - 1);
         }
+        self.last_cell = None;
     }
 
     /// Clears the entire grid back to default empty cells and moves cursor to (0, 0).
     pub fn clear(&mut self) {
         self.grid.fill(Cell::default());
+        self.graphemes.clear();
+        self.last_cell = None;
         self.cursor_x = 0;
         self.cursor_y = 0;
         self.reset_styles();
@@ -377,20 +177,49 @@ impl HeadlessTerminal {
         self.row_range(y).and_then(|r| self.grid.get_mut(r))
     }
 
+    /// Resolves a multi-codepoint cluster interned in this headless terminal.
+    #[must_use]
+    pub fn grapheme(&self, id: u16) -> Option<&str> {
+        self.graphemes.get(id)
+    }
+
+    /// Returns the rendered text of cell `(x, y)` (resolving multi-codepoint grapheme clusters).
+    #[must_use]
+    pub fn cell_text(&self, x: usize, y: usize) -> Option<Cow<'_, str>> {
+        let cell = self.cell(x, y)?;
+        if cell.ch == '\0' {
+            return Some(Cow::Borrowed(""));
+        }
+        if cell.grapheme_id != 0
+            && let Some(g) = self.graphemes.get(cell.grapheme_id)
+        {
+            return Some(Cow::Borrowed(g));
+        }
+        Some(Cow::Owned(cell.ch.to_string()))
+    }
+
     /// Returns the text content of line `y`, trimmed of trailing whitespace.
     pub fn line_text(&self, y: usize) -> String {
-        if let Some(row) = self.line_cells(y) {
-            let s: String = row.iter().filter(|c| c.ch != '\0').map(|c| c.ch).collect();
-            s.trim_end().to_string()
-        } else {
-            String::new()
-        }
+        self.line_text_raw(y).trim_end().to_string()
     }
 
     /// Returns the exact raw text of line `y`.
     pub fn line_text_raw(&self, y: usize) -> String {
         if let Some(row) = self.line_cells(y) {
-            row.iter().filter(|c| c.ch != '\0').map(|c| c.ch).collect()
+            let mut s = String::with_capacity(row.len());
+            for c in row {
+                if c.ch == '\0' {
+                    continue;
+                }
+                if c.grapheme_id != 0
+                    && let Some(g) = self.graphemes.get(c.grapheme_id)
+                {
+                    s.push_str(g);
+                } else {
+                    s.push(c.ch);
+                }
+            }
+            s
         } else {
             String::new()
         }
@@ -465,12 +294,16 @@ impl HeadlessTerminal {
             let mut byte_to_col = Vec::with_capacity(self.width);
             for (col, cell) in row.iter().enumerate() {
                 if cell.ch != '\0' {
-                    let start_byte = visible.len();
-                    visible.push(cell.ch);
+                    if cell.grapheme_id != 0
+                        && let Some(g) = self.graphemes.get(cell.grapheme_id)
+                    {
+                        visible.push_str(g);
+                    } else {
+                        visible.push(cell.ch);
+                    }
                     while byte_to_col.len() < visible.len() {
                         byte_to_col.push(col);
                     }
-                    let _ = start_byte;
                 }
             }
             if let Some(byte_idx) = visible.find(needle)
@@ -503,6 +336,7 @@ impl HeadlessTerminal {
             attrs: self.attrs,
             fg: self.fg,
             bg: self.bg,
+            grapheme_id: 0,
         }
     }
 
@@ -513,97 +347,54 @@ impl HeadlessTerminal {
     }
 
     fn apply_sgr(&mut self, params: &[u16]) {
-        if params.is_empty() {
-            self.reset_styles();
-            return;
-        }
+        crate::canvas::apply_sgr_params(params, &mut self.fg, &mut self.bg, &mut self.attrs);
+    }
 
-        let mut i = 0;
-        while i < params.len() {
-            match params[i] {
-                0 => self.reset_styles(),
-                1 => self.attrs.insert(CellAttrs::BOLD),
-                2 => self.attrs.insert(CellAttrs::DIM),
-                3 => self.attrs.insert(CellAttrs::ITALIC),
-                4 => self.attrs.insert(CellAttrs::UNDERLINE),
-                7 => self.attrs.insert(CellAttrs::REVERSE),
-                9 => self.attrs.insert(CellAttrs::STRIKE),
-                21 => self.attrs.remove(CellAttrs::BOLD),
-                // SGR 22 is "normal intensity": it clears bold and dim together.
-                22 => self.attrs.remove(CellAttrs::BOLD | CellAttrs::DIM),
-                23 => self.attrs.remove(CellAttrs::ITALIC),
-                24 => self.attrs.remove(CellAttrs::UNDERLINE),
-                27 => self.attrs.remove(CellAttrs::REVERSE),
-                29 => self.attrs.remove(CellAttrs::STRIKE),
-                30 => self.fg = Some(Color::Black),
-                31 => self.fg = Some(Color::Red),
-                32 => self.fg = Some(Color::Green),
-                33 => self.fg = Some(Color::Yellow),
-                34 => self.fg = Some(Color::Blue),
-                35 => self.fg = Some(Color::Magenta),
-                36 => self.fg = Some(Color::Cyan),
-                37 => self.fg = Some(Color::White),
-                39 => self.fg = None,
-                40 => self.bg = Some(Color::Black),
-                41 => self.bg = Some(Color::Red),
-                42 => self.bg = Some(Color::Green),
-                43 => self.bg = Some(Color::Yellow),
-                44 => self.bg = Some(Color::Blue),
-                45 => self.bg = Some(Color::Magenta),
-                46 => self.bg = Some(Color::Cyan),
-                47 => self.bg = Some(Color::White),
-                49 => self.bg = None,
-                90 => self.fg = Some(Color::BrightBlack),
-                91 => self.fg = Some(Color::BrightRed),
-                92 => self.fg = Some(Color::BrightGreen),
-                93 => self.fg = Some(Color::BrightYellow),
-                94 => self.fg = Some(Color::BrightBlue),
-                95 => self.fg = Some(Color::BrightMagenta),
-                96 => self.fg = Some(Color::BrightCyan),
-                97 => self.fg = Some(Color::BrightWhite),
-                100 => self.bg = Some(Color::BrightBlack),
-                101 => self.bg = Some(Color::BrightRed),
-                102 => self.bg = Some(Color::BrightGreen),
-                103 => self.bg = Some(Color::BrightYellow),
-                104 => self.bg = Some(Color::BrightBlue),
-                105 => self.bg = Some(Color::BrightMagenta),
-                106 => self.bg = Some(Color::BrightCyan),
-                107 => self.bg = Some(Color::BrightWhite),
-                38 => {
-                    if i + 2 < params.len() && params[i + 1] == 5 {
-                        self.fg = Some(Color::Ansi256(params[i + 2] as u8));
-                        i += 2;
-                    } else if i + 4 < params.len() && params[i + 1] == 2 {
-                        self.fg = Some(Color::Rgb(
-                            params[i + 2] as u8,
-                            params[i + 3] as u8,
-                            params[i + 4] as u8,
-                        ));
-                        i += 4;
-                    }
-                }
-                48 => {
-                    if i + 2 < params.len() && params[i + 1] == 5 {
-                        self.bg = Some(Color::Ansi256(params[i + 2] as u8));
-                        i += 2;
-                    } else if i + 4 < params.len() && params[i + 1] == 2 {
-                        self.bg = Some(Color::Rgb(
-                            params[i + 2] as u8,
-                            params[i + 3] as u8,
-                            params[i + 4] as u8,
-                        ));
-                        i += 4;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
+    fn append_to_last_cell(&mut self, ch: char) -> bool {
+        let Some((lx, ly)) = self.last_cell else {
+            return false;
+        };
+        if ly != self.cursor_y {
+            return false;
         }
+        let Some(idx) = self.index_of(lx, ly) else {
+            return false;
+        };
+        let mut buf = String::new();
+        let gid = self.grid[idx].grapheme_id;
+        if gid != 0
+            && let Some(existing) = self.graphemes.get(gid)
+        {
+            buf.push_str(existing);
+        } else {
+            buf.push(self.grid[idx].ch);
+        }
+        buf.push(ch);
+        self.grid[idx].grapheme_id = self.graphemes.intern(&buf);
+        true
+    }
+
+    fn last_cell_ends_with_zwj(&self) -> bool {
+        let Some((lx, ly)) = self.last_cell else {
+            return false;
+        };
+        if ly != self.cursor_y {
+            return false;
+        }
+        let Some(cell) = self.cell(lx, ly) else {
+            return false;
+        };
+        cell.grapheme_id != 0
+            && self
+                .graphemes
+                .get(cell.grapheme_id)
+                .is_some_and(|s| s.ends_with('\u{200D}'))
     }
 
     fn put_char(&mut self, ch: char) {
         if ch == '\r' {
             self.cursor_x = 0;
+            self.last_cell = None;
             return;
         }
         if ch == '\n' {
@@ -611,20 +402,32 @@ impl HeadlessTerminal {
                 self.cursor_y = (self.cursor_y + 1).min(self.height - 1);
             }
             self.cursor_x = 0;
+            self.last_cell = None;
             return;
         }
         if ch == '\t' {
             let next_tab = (self.cursor_x + 8) & !7;
             self.cursor_x = next_tab.min(self.width);
+            self.last_cell = None;
             return;
         }
         if ch == '\x08' {
             self.cursor_x = self.cursor_x.saturating_sub(1);
+            self.last_cell = None;
+            return;
+        }
+
+        // Attach ZWJ continuation codepoints and zero-width combining marks / variation
+        // selectors onto the preceding base cell so extended grapheme clusters round-trip.
+        if self.last_cell_ends_with_zwj() && self.append_to_last_cell(ch) {
             return;
         }
 
         let (ch, char_width) = match UnicodeWidthChar::width(ch) {
-            Some(0) => return,
+            Some(0) => {
+                let _ = self.append_to_last_cell(ch);
+                return;
+            }
             Some(w) => (ch, w),
             None => (char::REPLACEMENT_CHARACTER, 1),
         };
@@ -633,6 +436,7 @@ impl HeadlessTerminal {
             // If overwriting the second half of a wide char, clear the orphaned leading half
             if self.grid[idx].ch == '\0' && self.cursor_x > 0 && idx > 0 {
                 self.grid[idx - 1].ch = ' ';
+                self.grid[idx - 1].grapheme_id = 0;
             }
             if char_width > 1 && self.cursor_x + 1 >= self.width {
                 // Wide character at last column cannot fit; pad with space
@@ -642,12 +446,15 @@ impl HeadlessTerminal {
                     && self.grid[idx + 1].ch == '\0'
                 {
                     self.grid[idx + 1].ch = ' ';
+                    self.grid[idx + 1].grapheme_id = 0;
                 }
                 self.cursor_x = self.width;
+                self.last_cell = None;
                 return;
             }
 
             self.grid[idx] = self.pen_cell(ch);
+            self.last_cell = Some((self.cursor_x, self.cursor_y));
 
             // If wide character (width 2), fill subsequent cell with '\0' continuation marker
             if char_width > 1 && self.cursor_x + 1 < self.width {
@@ -658,6 +465,7 @@ impl HeadlessTerminal {
                         && self.grid[idx + 2].ch == '\0'
                     {
                         self.grid[idx + 2].ch = ' ';
+                        self.grid[idx + 2].grapheme_id = 0;
                     }
                     self.grid[idx + 1] = self.pen_cell('\0');
                 }
@@ -668,6 +476,7 @@ impl HeadlessTerminal {
             {
                 // Overwrote first half of a wide character with a narrow character
                 self.grid[idx + 1].ch = ' ';
+                self.grid[idx + 1].grapheme_id = 0;
             }
         }
 
@@ -699,16 +508,19 @@ impl HeadlessTerminal {
                                 if idx < self.grid.len() {
                                     if self.grid[idx].ch == '\0' && self.cursor_x > 0 && idx > 0 {
                                         self.grid[idx - 1].ch = ' ';
+                                        self.grid[idx - 1].grapheme_id = 0;
                                     }
                                     if self.cursor_x + 1 < self.width
                                         && idx + 1 < self.grid.len()
                                         && self.grid[idx + 1].ch == '\0'
                                     {
                                         self.grid[idx + 1].ch = ' ';
+                                        self.grid[idx + 1].grapheme_id = 0;
                                     }
                                     let mut cell = base_cell;
                                     cell.ch = c as char;
                                     self.grid[idx] = cell;
+                                    self.last_cell = Some((self.cursor_x, self.cursor_y));
                                 }
                                 self.cursor_x += 1;
                             }
@@ -814,6 +626,7 @@ impl HeadlessTerminal {
                                 self.cursor_x =
                                     (col.saturating_sub(1) as usize).min(self.width - 1);
                             }
+                            self.last_cell = None;
                             self.state = ParserState::Ground;
                             i += 1;
                         }
@@ -869,7 +682,9 @@ impl HeadlessTerminal {
                             let code = self.csi_params.first().copied().unwrap_or(0);
                             if code == 2 {
                                 self.grid.fill(Cell::default());
+                                self.graphemes.clear();
                             }
+                            self.last_cell = None;
                             self.state = ParserState::Ground;
                             i += 1;
                         }
@@ -895,6 +710,7 @@ impl HeadlessTerminal {
                                     row[span].fill(Cell::default());
                                 }
                             }
+                            self.last_cell = None;
                             self.state = ParserState::Ground;
                             i += 1;
                         }

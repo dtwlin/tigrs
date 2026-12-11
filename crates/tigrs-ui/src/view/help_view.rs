@@ -4,13 +4,10 @@
 //! Interactive help view displaying active keybindings and commands.
 
 use super::ViewportCursor;
+use crate::canvas::{Canvas, CellAttrs, RenderContext, display_width_graphemes};
 use crate::options::{LineGraphics, ViewOptions};
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::{Attribute, SetAttribute};
 use std::io::Write;
 use tigrs_core::error::Result;
-use unicode_width::UnicodeWidthStr;
 
 /// Width of the left selection indicator gutter (`"  "` or `"▸ "`).
 const GUTTER_COL_WIDTH: usize = 2;
@@ -611,65 +608,79 @@ impl HelpView {
         height: usize,
         line_graphics: LineGraphics,
     ) -> Result<()> {
+        let options = ViewOptions {
+            line_graphics,
+            ..Default::default()
+        };
+        crate::canvas::render_view_to_writer(
+            self,
+            w,
+            width.min(u16::MAX as usize) as u16,
+            height.min(u16::MAX as usize) as u16,
+            &options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let width = canvas.width();
+        let height = canvas.height();
         if width == 0 || height == 0 {
-            return Ok(());
+            return;
         }
 
         let ver = tigrs_core::APP_VERSION;
         let title_left = format!("[help] tigrs {ver} - Keybindings & Commands Reference");
         let title_right = " /:Search  o:Options  q:Close ";
-        let title_raw = format_bar_with_right_hint(&title_left, title_right, width);
-        write!(w, "\x1b[1;1H\x1b[7m\x1b[1m{title_raw}\x1b[0m")?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        draw_bar_with_right_hint(canvas, 0, &title_left, title_right, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
         let content_height = height.saturating_sub(2);
         let start = self.scroll_offset();
         let end = (start + content_height).min(self.rows.len());
 
-        let (rule_str, cursor_glyph) = match line_graphics {
-            LineGraphics::Utf8 => ("─", "▸ "),
-            LineGraphics::Ascii => ("-", "> "),
+        let (rule_ch, cursor_glyph) = match ctx.options.line_graphics {
+            LineGraphics::Utf8 => ('─', "▸ "),
+            LineGraphics::Ascii => ('-', "> "),
         };
+        let base_style = ctx.base_style();
+        let section_style = ctx.semantic_style(ctx.palette.author_fg, CellAttrs::BOLD, false);
+        let rule_style = ctx.muted_style(false);
+        let key_style = ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::BOLD, false);
+        let action_style = ctx.semantic_style(ctx.palette.ref_branch_fg, CellAttrs::empty(), false);
 
         for row_idx in 0..content_height {
+            let y = row_idx + 1;
             let item_idx = start + row_idx;
-            queue!(w, MoveTo(0, (row_idx + 1) as u16))?;
 
             if item_idx < end {
                 let is_selected = item_idx == self.cursor();
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reverse))?;
-                }
+                let row_style = ctx.row_style(is_selected);
+                canvas.fill_row(y, row_style);
 
                 match &self.rows[item_idx] {
                     HelpRow::Section(title) => {
-                        let gutter = if is_selected {
-                            tigrs_core::ansi::truncate_display_width(cursor_glyph, GUTTER_COL_WIDTH)
+                        let gutter = if is_selected { cursor_glyph } else { "  " };
+                        let st = if is_selected {
+                            row_style.add_attrs(CellAttrs::BOLD)
                         } else {
-                            "  "
+                            section_style
                         };
-                        let header_text = format!("{gutter:<GUTTER_COL_WIDTH$}{title}");
-                        let header_trunc =
-                            tigrs_core::ansi::truncate_display_width(&header_text, width);
-                        let header_w = UnicodeWidthStr::width(header_trunc);
-
-                        if is_selected {
-                            write!(w, "\x1b[1m{header_trunc}")?;
-                        } else {
-                            write!(w, "\x1b[1;36m{header_trunc}")?;
-                        }
-
-                        let rem = width.saturating_sub(header_w);
+                        let mut col = canvas.put_str_padded(0, y, gutter, GUTTER_COL_WIDTH, st);
+                        col += canvas.put_str(col, y, title, st);
+                        let rem = width.saturating_sub(col);
                         if rem > 1 && !is_selected {
-                            write!(w, "\x1b[22;2;90m ")?;
-                            for _ in 0..(rem - 1) {
-                                write!(w, "{rule_str}")?;
-                            }
-                            write!(w, "\x1b[0m")?;
-                        } else {
-                            if !is_selected {
-                                write!(w, "\x1b[0m")?;
-                            }
-                            super::write_line_el_or_pad(w, rem, is_selected)?;
+                            col += canvas.put_char(col, y, ' ', rule_style);
+                            canvas.fill_rect(
+                                col,
+                                y,
+                                width.saturating_sub(col),
+                                1,
+                                rule_ch,
+                                rule_style,
+                            );
                         }
                     }
                     HelpRow::Binding {
@@ -677,46 +688,36 @@ impl HelpView {
                         action,
                         description,
                     } => {
-                        let prefix_cols = GUTTER_COL_WIDTH + KEY_COL_WIDTH + ACTION_COL_WIDTH;
-                        let rem = width.saturating_sub(prefix_cols);
-                        let col3 = tigrs_core::ansi::truncate_display_width(description, rem);
-
                         if is_selected {
-                            let gutter = tigrs_core::ansi::truncate_display_width(
+                            let mut col = canvas.put_str_padded(
+                                0,
+                                y,
                                 cursor_glyph,
                                 GUTTER_COL_WIDTH,
+                                row_style,
                             );
-                            write!(
-                                w,
-                                "{gutter:<GUTTER_COL_WIDTH$}{key:<KEY_COL_WIDTH$}{action:<ACTION_COL_WIDTH$}{col3}"
-                            )?;
+                            col += canvas.put_str_padded(col, y, key, KEY_COL_WIDTH, row_style);
+                            col +=
+                                canvas.put_str_padded(col, y, action, ACTION_COL_WIDTH, row_style);
+                            canvas.put_str(col, y, description, row_style);
                         } else {
-                            write!(
-                                w,
-                                "  \x1b[1;33m{key:<KEY_COL_WIDTH$}\x1b[22;32m{action:<ACTION_COL_WIDTH$}\x1b[39m{col3}"
-                            )?;
+                            let mut col =
+                                canvas.put_str_padded(0, y, "  ", GUTTER_COL_WIDTH, base_style);
+                            col += canvas.put_str_padded(col, y, key, KEY_COL_WIDTH, key_style);
+                            col += canvas.put_str_padded(
+                                col,
+                                y,
+                                action,
+                                ACTION_COL_WIDTH,
+                                action_style,
+                            );
+                            canvas.put_str(col, y, description, base_style);
                         }
-
-                        let key_w = UnicodeWidthStr::width(key.as_str()).max(KEY_COL_WIDTH);
-                        let act_w = UnicodeWidthStr::width(action.as_str()).max(ACTION_COL_WIDTH);
-                        let desc_w = UnicodeWidthStr::width(col3);
-                        let line_width = GUTTER_COL_WIDTH.min(width) + key_w + act_w + desc_w;
-                        super::write_line_el_or_pad(
-                            w,
-                            width.saturating_sub(line_width),
-                            is_selected,
-                        )?;
                     }
-                    HelpRow::Blank => {
-                        super::write_line_el_or_pad(w, width, is_selected)?;
-                    }
-                }
-
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reset))?;
+                    HelpRow::Blank => {}
                 }
             } else {
-                super::write_line_el_or_pad(w, width, false)?;
+                canvas.fill_row(y, base_style);
             }
         }
 
@@ -727,25 +728,30 @@ impl HelpView {
             let status_left =
                 format!("[help] tigrs {ver} - line {current} of {row_total} ({pct}%)");
             let status_right = " j/k:Move  Space/-:Page  /:Search  n/N:Match  q:Close ";
-            let status_padded = format_bar_with_right_hint(&status_left, status_right, width);
-            write!(w, "\x1b[{height};1H\x1b[7m{status_padded}\x1b[0m")?;
+            let status_style = ctx.status_bar_style();
+            canvas.fill_row(height - 1, status_style);
+            draw_bar_with_right_hint(canvas, height - 1, &status_left, status_right, status_style);
         }
-
-        Ok(())
     }
 }
 
-/// Formats a full-width title or status bar with an optional right-aligned key-hint suffix
-/// when `width` has enough room for both without colliding.
-fn format_bar_with_right_hint(left: &str, right: &str, width: usize) -> String {
-    let left_w = UnicodeWidthStr::width(left);
-    let right_w = UnicodeWidthStr::width(right);
+/// Paints a full-width title or status bar with an optional right-aligned hint
+/// suffix when `canvas.width()` has enough room for both without colliding.
+fn draw_bar_with_right_hint(
+    canvas: &mut Canvas<'_>,
+    y: usize,
+    left: &str,
+    right: &str,
+    style: crate::canvas::Style,
+) {
+    let width = canvas.width();
+    let left_w = display_width_graphemes(left);
+    let right_w = display_width_graphemes(right);
     if left_w + right_w + 2 <= width {
-        let pad = width - left_w - right_w;
-        format!("{left}{}{right}", " ".repeat(pad))
+        canvas.put_str(0, y, left, style);
+        canvas.put_str(width - right_w, y, right, style);
     } else {
-        let trunc = tigrs_core::ansi::truncate_display_width(left, width);
-        tigrs_core::ansi::pad_display_width(trunc, width).into_owned()
+        canvas.put_str(0, y, left, style);
     }
 }
 
@@ -766,20 +772,8 @@ impl super::View for HelpView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_graphics(
-            &mut writer,
-            width as usize,
-            height as usize,
-            options.line_graphics,
-        )?;
-        Ok(())
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
@@ -832,8 +826,8 @@ mod tests {
                 description,
             } = row
             {
-                let key_w = UnicodeWidthStr::width(key.as_str());
-                let act_w = UnicodeWidthStr::width(action.as_str());
+                let key_w = display_width_graphemes(key);
+                let act_w = display_width_graphemes(action);
                 assert!(
                     key_w <= KEY_COL_WIDTH - 2,
                     "Row {idx} key {key:?} width {key_w} exceeds max {}",

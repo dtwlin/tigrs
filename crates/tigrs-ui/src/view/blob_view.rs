@@ -4,10 +4,10 @@
 //! Interactive blob view for displaying file contents with syntax highlighting and line numbers.
 
 use super::ViewportCursor;
-use crate::highlight::{IncrementalHighlighter, MAX_HIGHLIGHT_LINES};
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
+use crate::highlight::{INITIAL_HIGHLIGHT_LINES, LazySyntaxCache};
 use std::io::Write;
-use std::sync::{Arc, Mutex};
-use tigrs_core::ansi::truncate_display_width;
+use std::sync::Arc;
 use tigrs_core::error::Result;
 use tigrs_git::{BlobContent, ObjectId, format_human_size};
 
@@ -20,10 +20,8 @@ pub struct BlobView {
     path: String,
     /// Shared decoded blob payload (OID, size, binary flag, contiguous line buffer).
     blob: Arc<BlobContent>,
-    /// Incremental highlighter, None if binary or all lines highlighted or exceeds max.
-    highlighter: Mutex<Option<IncrementalHighlighter>>,
-    /// Syntax-highlighted lines (ANSI `TrueColor` escaped).
-    highlighted_lines: Mutex<Vec<String>>,
+    /// Shared lazy, frame-budgeted syntax-span cache.
+    syntax_cache: LazySyntaxCache,
     /// Active cursor line index and scroll offset.
     nav: ViewportCursor,
 }
@@ -41,109 +39,52 @@ impl BlobView {
         options: &crate::options::ViewOptions,
     ) -> Self {
         let blob = blob.into();
-        let total = blob.lines.len();
-        let (highlighter, highlighted_lines) = if !options.syntax_highlighting
-            || blob.is_binary
-            || total == 0
-            || total > MAX_HIGHLIGHT_LINES
-        {
-            (None, Vec::new())
-        } else {
-            let mut inc = IncrementalHighlighter::with_theme(&blob.path, &options.syntax_theme);
-            let initial_count = total.min(128);
-            let mut hl = Vec::with_capacity(total);
-            for idx in 0..initial_count {
-                hl.push(inc.highlight_next(&blob.lines[idx]));
-            }
-            let hl_opt = if initial_count < total {
-                Some(inc)
-            } else {
-                None
-            };
-            (hl_opt, hl)
-        };
-
         let path = tigrs_core::ansi::strip_control_chars(&blob.path).into_owned();
+        let syntax_cache = LazySyntaxCache::new();
+        syntax_cache.refresh(
+            &blob.path,
+            &options.syntax_theme,
+            options.syntax_highlighting,
+            blob.is_binary,
+            blob.lines.len(),
+            INITIAL_HIGHLIGHT_LINES,
+            |idx| &blob.lines[idx],
+        );
         Self {
             commit_oid,
             path,
             blob,
-            highlighter: Mutex::new(highlighter),
-            highlighted_lines: Mutex::new(highlighted_lines),
+            syntax_cache,
             nav: ViewportCursor::new(),
         }
     }
 
     /// Rebuilds syntax highlighting for all visible lines when `syntax_highlighting` or `syntax_theme` changes.
     pub fn refresh_highlighting(&mut self, options: &crate::options::ViewOptions) {
-        let total = self.blob.lines.len();
-        if !options.syntax_highlighting
-            || self.blob.is_binary
-            || total == 0
-            || total > MAX_HIGHLIGHT_LINES
-        {
-            if let Ok(mut g) = self.highlighter.lock() {
-                *g = None;
-            }
-            if let Ok(mut lines_g) = self.highlighted_lines.lock() {
-                lines_g.clear();
-            }
-            return;
-        }
-
-        let mut inc = IncrementalHighlighter::with_theme(&self.path, &options.syntax_theme);
-        let initial_count = (self.scroll_offset() + 128).min(total);
-        let mut hl = Vec::with_capacity(total);
-        for idx in 0..initial_count {
-            hl.push(inc.highlight_next(&self.blob.lines[idx]));
-        }
-        let hl_opt = if initial_count < total {
-            Some(inc)
-        } else {
-            None
-        };
-        if let Ok(mut g) = self.highlighter.lock() {
-            *g = hl_opt;
-        }
-        if let Ok(mut lines_g) = self.highlighted_lines.lock() {
-            *lines_g = hl;
-        }
+        let initial = self.scroll_offset() + INITIAL_HIGHLIGHT_LINES;
+        self.syntax_cache.refresh(
+            &self.path,
+            &options.syntax_theme,
+            options.syntax_highlighting,
+            self.blob.is_binary,
+            self.blob.lines.len(),
+            initial,
+            |idx| &self.blob.lines[idx],
+        );
     }
 
-    /// Ensures that syntax highlighting is computed up to `target_line` (inclusive).
+    /// Ensures that syntax highlighting is computed toward `target_line` within the per-frame budget.
     pub fn ensure_highlighted(&self, target_line: usize) {
-        let mut highlighter_guard = match self.highlighter.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let Some(highlighter) = highlighter_guard.as_mut() else {
-            return;
-        };
-
-        let mut lines_guard = match self.highlighted_lines.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-
-        let current_count = lines_guard.len();
-        let target = target_line.min(self.blob.lines.len());
-        if current_count >= target {
-            return;
-        }
-
-        for idx in current_count..target {
-            lines_guard.push(highlighter.highlight_next(&self.blob.lines[idx]));
-        }
-
-        if lines_guard.len() >= self.blob.lines.len() {
-            *highlighter_guard = None;
-        }
+        self.syntax_cache
+            .ensure_highlighted(target_line, self.blob.lines.len(), |idx| {
+                &self.blob.lines[idx]
+            });
     }
 
     /// Returns the number of lines currently highlighted.
     #[must_use]
     pub fn highlighted_lines_len(&self) -> usize {
-        self.highlighted_lines.lock().map_or(0, |l| l.len())
+        self.syntax_cache.len()
     }
 
     /// Returns the commit ID.
@@ -270,18 +211,31 @@ impl BlobView {
         height: u16,
         options: &crate::options::ViewOptions,
     ) -> Result<()> {
-        let w = width as usize;
-        let h = height as usize;
+        crate::canvas::render_view_to_writer(
+            self,
+            writer,
+            width,
+            height,
+            options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        use std::fmt::Write as _;
+
+        let w = canvas.width();
+        let h = canvas.height();
 
         if h < 3 || w < 10 {
-            return Ok(());
+            return;
         }
 
         let visible_height = h.saturating_sub(2);
         let short_oid = self.commit_oid.to_hex_with_len(7).to_string();
         let formatted_sz = format_human_size(self.blob.size as u64);
 
-        // 1. Header bar (Row 1)
+        // 1. Header bar (Row 0)
         let total_lines = self.blob.lines.len();
         let title_raw = if self.blob.is_binary {
             format!("[blob] {short_oid}:{} (binary, {formatted_sz})", self.path)
@@ -291,80 +245,84 @@ impl BlobView {
                 self.path
             )
         };
-        let title_line = truncate_display_width(&title_raw, w);
-        let title_padded = tigrs_core::ansi::pad_display_width(title_line, w);
-        write!(writer, "\x1b[1;1H\x1b[7m\x1b[1m{title_padded}\x1b[0m")?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        canvas.put_str(0, 0, &title_raw, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
-        // 2. Body rows (Row 2 .. height - 1)
+        let base_style = ctx.base_style();
+
+        // 2. Body rows (Row 1 .. height - 1)
         if self.blob.is_binary {
-            write!(
-                writer,
-                "\x1b[2;1H\x1b[2K\x1b[33m[Binary file: {} bytes - cannot display]\x1b[0m",
-                self.blob.size
-            )?;
+            canvas.fill_row(1, base_style);
+            let warn_style =
+                ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::empty(), false);
+            let msg = format!("[Binary file: {} bytes - cannot display]", self.blob.size);
+            canvas.put_str(0, 1, &msg, warn_style);
             for row_idx in 1..visible_height {
-                let term_row = row_idx + 2;
-                write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
+                let y = row_idx + 1;
+                canvas.fill_row(y, base_style);
+                canvas.put_char(0, y, '~', base_style);
             }
         } else {
             let gutter_w = total_lines.to_string().len().max(3);
             let content_max_w = w.saturating_sub(gutter_w + 3);
+            let sep = if ctx.is_ascii() { '|' } else { '│' };
+            let cursor_gutter_style = ctx.cursor_style().add_attrs(CellAttrs::BOLD);
+            let normal_gutter_style = ctx.muted_style(false);
+            let profile = ctx.effective_profile();
 
-            // Ensure highlighting up to visible viewport plus 32 lines lookahead
-            if options.syntax_highlighting {
+            // Ensure highlighting up to visible viewport plus 32 lines lookahead (frame-budgeted)
+            if ctx.options.syntax_highlighting {
                 self.ensure_highlighted(self.scroll_offset() + visible_height + 32);
             }
 
-            let highlighted = match self.highlighted_lines.lock() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut gutter_buf = String::with_capacity(gutter_w + 4);
+            self.syntax_cache.with_spans(|spans_by_line| {
+                for row_idx in 0..visible_height {
+                    let y = row_idx + 1;
+                    let line_idx = self.scroll_offset() + row_idx;
+                    canvas.fill_row(y, base_style);
 
-            for row_idx in 0..visible_height {
-                let term_row = row_idx + 2;
-                let line_idx = self.scroll_offset() + row_idx;
-
-                if line_idx < self.blob.lines.len() {
-                    let line_num = line_idx + 1;
-                    let is_cursor = line_idx == self.cursor();
-                    let raw_line = if options.syntax_highlighting {
-                        highlighted
-                            .get(line_idx)
-                            .map_or(&self.blob.lines[line_idx], String::as_str)
-                    } else {
-                        &self.blob.lines[line_idx]
-                    };
-                    let expanded = crate::diff::expand_tabs(raw_line, options.tab_size);
-                    let line_content =
-                        tigrs_core::ansi::truncate_visible_width(&expanded, content_max_w);
-
-                    write!(writer, "\x1b[{term_row};1H\x1b[2K")?;
-
-                    if is_cursor {
-                        // Highlighted gutter with cursor indicator
-                        write!(
-                            writer,
-                            "\x1b[7m\x1b[1m{line_num:>gutter_w$} >\x1b[0m {line_content}\x1b[0m"
-                        )?;
-                    } else {
-                        // Dim gutter with vertical separator bar (uses terminal default foreground + DIM
-                        // so line numbers automatically adapt to both dark and light terminal themes)
-                        let sep = match options.line_graphics {
-                            tigrs_core::config::LineGraphics::Ascii => '|',
-                            tigrs_core::config::LineGraphics::Utf8 => '│',
+                    if line_idx < self.blob.lines.len() {
+                        let line_num = line_idx + 1;
+                        let is_cursor = line_idx == self.cursor();
+                        gutter_buf.clear();
+                        let col = if is_cursor {
+                            let _ = write!(gutter_buf, "{line_num:>gutter_w$} >");
+                            canvas.put_str(0, y, &gutter_buf, cursor_gutter_style)
+                        } else {
+                            let _ = write!(gutter_buf, "{line_num:>gutter_w$} {sep}");
+                            canvas.put_str(0, y, &gutter_buf, normal_gutter_style)
                         };
-                        write!(
-                            writer,
-                            "\x1b[2m{line_num:>gutter_w$} {sep}\x1b[0m {line_content}\x1b[0m"
-                        )?;
+                        let col = col + canvas.put_char(col, y, ' ', base_style);
+                        if content_max_w > 0 && col < w {
+                            let raw_line = &self.blob.lines[line_idx];
+                            let line_spans = if ctx.options.syntax_highlighting {
+                                spans_by_line.get(line_idx).map_or(&[][..], Vec::as_slice)
+                            } else {
+                                &[]
+                            };
+                            canvas.put_highlighted_str(
+                                col,
+                                y,
+                                raw_line,
+                                line_spans,
+                                0,
+                                ctx.options.tab_size,
+                                base_style,
+                                profile,
+                                w.saturating_sub(col),
+                            );
+                        }
+                    } else {
+                        canvas.put_char(0, y, '~', base_style);
                     }
-                } else {
-                    write!(writer, "\x1b[{term_row};1H\x1b[2K~")?;
                 }
-            }
+            });
         }
 
-        // 3. Status bar (Row height)
+        // 3. Status bar (Row height - 1)
         let total = self.blob.lines.len();
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
@@ -378,11 +336,9 @@ impl BlobView {
             )
         };
 
-        let status_line = truncate_display_width(&status_left, w);
-        let status_padded = tigrs_core::ansi::pad_display_width(status_line, w);
-        write!(writer, "\x1b[{height};1H\x1b[7m{status_padded}\x1b[0m")?;
-
-        Ok(())
+        let status_style = ctx.status_bar_style();
+        canvas.fill_row(h - 1, status_style);
+        canvas.put_str(0, h - 1, &status_left, status_style);
     }
 }
 
@@ -403,14 +359,12 @@ impl super::View for BlobView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width, height, options)
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
+    }
+
+    fn needs_followup_render(&self) -> bool {
+        self.syntax_cache.has_pending_work()
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
@@ -645,5 +599,49 @@ mod tests {
         view.render(&mut buf, 80, 24).unwrap();
         // Now all 1000 lines have been highlighted lazily
         assert_eq!(view.highlighted_lines_len(), 1000);
+    }
+
+    #[test]
+    fn test_blob_view_budgeted_syntax_followup_render_converges() {
+        use crate::view::View as _;
+
+        let commit_oid = ObjectId::from_hex(b"0011223344556677889900112233445566778899").unwrap();
+        let lines: Vec<String> = (0..3000)
+            .map(|i| format!("pub fn line_{i}() -> usize {{ {i} + 1 }}"))
+            .collect();
+        let blob = BlobContent {
+            oid: commit_oid,
+            path: "src/huge.rs".to_string(),
+            size: 120_000,
+            is_binary: false,
+            lines: lines.into(),
+        };
+
+        let mut view = BlobView::new(commit_oid, blob);
+        assert!(!view.needs_followup_render());
+
+        // Jumping to the bottom asks for line 3000; one frame budget (1024 lines) cannot reach it.
+        view.move_to_bottom(24);
+        let mut buf = Vec::new();
+        view.render(&mut buf, 80, 24).unwrap();
+        assert!(
+            view.needs_followup_render(),
+            "jumping past one frame budget must schedule follow-up renders"
+        );
+        assert!(view.highlighted_lines_len() < 3000);
+
+        // Drive follow-up frames until convergence (should take <= 4 frames).
+        let mut frames = 1;
+        while view.needs_followup_render() && frames < 10 {
+            buf.clear();
+            view.render(&mut buf, 80, 24).unwrap();
+            frames += 1;
+        }
+        assert!(!view.needs_followup_render());
+        assert_eq!(view.highlighted_lines_len(), 3000);
+        assert!(
+            frames <= 5,
+            "expected convergence in <= 5 frames, took {frames}"
+        );
     }
 }

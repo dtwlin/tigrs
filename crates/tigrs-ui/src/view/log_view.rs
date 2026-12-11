@@ -12,11 +12,8 @@
 //! - Interactive navigation, commit jumping, search, and opening diffs (`Enter`) or files (`e`).
 
 use super::ViewportCursor;
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
 use std::io::Write;
-use tigrs_core::ansi::truncate_display_width;
 use tigrs_core::error::Result;
 use tigrs_git::{CommitDiff, ObjectId};
 use unicode_width::UnicodeWidthStr;
@@ -616,8 +613,21 @@ impl LogView {
 
     /// Renders the log view with title bar, content lines, and status bar.
     pub fn render<W: Write>(&self, w: &mut W, width: usize, height: usize) -> Result<()> {
+        crate::canvas::render_view_to_writer(
+            self,
+            w,
+            width.min(u16::MAX as usize) as u16,
+            height.min(u16::MAX as usize) as u16,
+            &crate::options::ViewOptions::default(),
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let width = canvas.width();
+        let height = canvas.height();
         if height < 3 || width < 10 {
-            return Ok(());
+            return;
         }
 
         let content_height = height.saturating_sub(2);
@@ -625,7 +635,6 @@ impl LogView {
         let end = (start + content_height).min(self.lines.len());
 
         // 1. Title bar (Row 0)
-        queue!(w, MoveTo(0, 0), SetAttribute(Attribute::Bold))?;
         let selected_short_oid = self.selected_commit_id().map(|oid| {
             let hex = oid.to_hex().to_string();
             hex[..7.min(hex.len())].to_string()
@@ -646,55 +655,44 @@ impl LogView {
             }
             None => format!(" [log] {} - 0 commits", self.branch_name),
         };
-        let title_display = truncate_display_width(&title_raw, width);
-        let title_width = UnicodeWidthStr::width(title_display);
-        write!(w, "{title_display}")?;
-        super::write_line_el_or_pad(w, width.saturating_sub(title_width), false)?;
-        queue!(w, SetAttribute(Attribute::Reset))?;
+        let title_style = ctx.title_style();
+        canvas.fill_row(0, title_style);
+        canvas.put_str(0, 0, &title_raw, title_style);
+        super::render_read_only_badge(canvas, ctx);
 
         // 2. Viewport Content (Rows 1 .. height - 1)
+        let base_style = ctx.base_style();
         if self.lines.is_empty() {
-            for row_idx in 0..content_height {
-                queue!(w, MoveTo(0, (row_idx + 1) as u16))?;
-                if row_idx == 0 {
-                    let msg = "  No commits found.";
-                    write!(w, "{msg}")?;
-                    super::write_line_el_or_pad(w, width.saturating_sub(msg.len()), false)?;
-                } else {
-                    super::write_line_el_or_pad(w, width, false)?;
-                }
-            }
+            super::render_empty_list_placeholder(
+                canvas,
+                ctx,
+                content_height,
+                "  No commits found.",
+            );
         } else {
             for row_idx in 0..content_height {
+                let y = row_idx + 1;
                 let item_idx = start + row_idx;
-                queue!(w, MoveTo(0, (row_idx + 1) as u16))?;
 
                 if item_idx < end {
                     let line = &self.lines[item_idx];
                     let is_selected = item_idx == self.cursor();
 
                     if is_selected {
-                        queue!(w, SetAttribute(Attribute::Reverse))?;
-                        let display_text = truncate_display_width(&line.raw_text, width);
-                        write!(w, "{display_text}")?;
-                        let rem = width.saturating_sub(UnicodeWidthStr::width(display_text));
-                        super::write_line_el_or_pad(w, rem, true)?;
-                        queue!(w, SetAttribute(Attribute::Reset))?;
+                        let cur_style = ctx.cursor_style();
+                        canvas.fill_row(y, cur_style);
+                        canvas.put_str(0, y, &line.raw_text, cur_style);
                     } else {
-                        Self::render_styled_line(w, line, width)?;
+                        canvas.fill_row(y, base_style);
+                        Self::render_styled_line(canvas, y, line, ctx);
                     }
                 } else {
-                    super::write_line_el_or_pad(w, width, false)?;
+                    canvas.fill_row(y, base_style);
                 }
             }
         }
 
         // 3. Status bar (Row height - 1)
-        queue!(
-            w,
-            MoveTo(0, (height - 1) as u16),
-            SetAttribute(Attribute::Reverse)
-        )?;
         let total = self.lines.len();
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
@@ -709,99 +707,64 @@ impl LogView {
                 self.branch_name
             )
         };
-        let display_status = truncate_display_width(&status_left, width);
-        write!(w, "{display_status}")?;
-        let rem = width.saturating_sub(UnicodeWidthStr::width(display_status));
-        super::write_line_el_or_pad(w, rem, true)?;
-        queue!(w, SetAttribute(Attribute::Reset))?;
-
-        Ok(())
+        let status_style = ctx.status_bar_style();
+        canvas.fill_row(height - 1, status_style);
+        canvas.put_str(0, height - 1, &status_left, status_style);
     }
 
-    /// Renders a single non-selected line with syntax highlighting.
-    fn render_styled_line<W: Write>(w: &mut W, line: &LogLine, width: usize) -> Result<()> {
+    /// Renders a single non-selected line directly onto `canvas` using `UiPalette` colors.
+    fn render_styled_line(
+        canvas: &mut Canvas<'_>,
+        y: usize,
+        line: &LogLine,
+        ctx: &RenderContext<'_>,
+    ) {
+        let p = ctx.palette;
+        let base = ctx.base_style();
         match &line.kind {
             LogLineKind::Commit { oid, refs } => {
-                let prefix = "commit ";
-                let prefix_display = truncate_display_width(prefix, width);
-                let mut used_w = UnicodeWidthStr::width(prefix_display);
-                queue!(
-                    w,
-                    SetForegroundColor(Color::Green),
-                    SetAttribute(Attribute::Bold)
-                )?;
-                write!(w, "{prefix_display}")?;
-
+                let prefix_style = ctx.semantic_style(p.status_staged_fg, CellAttrs::BOLD, false);
+                let oid_style = ctx.semantic_style(p.commit_id_fg, CellAttrs::BOLD, false);
+                let refs_style = ctx.semantic_style(p.ref_head_fg, CellAttrs::BOLD, false);
+                let mut col = canvas.put_str(0, y, "commit ", prefix_style);
                 let oid_hex = oid.to_string();
-                let oid_display = truncate_display_width(&oid_hex, width.saturating_sub(used_w));
-                used_w += UnicodeWidthStr::width(oid_display);
-                queue!(w, SetForegroundColor(Color::Yellow))?;
-                write!(w, "{oid_display}")?;
-
+                col += canvas.put_str(col, y, &oid_hex, oid_style);
                 if !refs.is_empty() {
-                    let refs_display = truncate_display_width(refs, width.saturating_sub(used_w));
-                    used_w += UnicodeWidthStr::width(refs_display);
-                    queue!(w, SetForegroundColor(Color::Cyan))?;
-                    write!(w, "{refs_display}")?;
+                    canvas.put_str(col, y, refs, refs_style);
                 }
-                queue!(w, ResetColor, SetAttribute(Attribute::Reset))?;
-                super::write_line_el_or_pad(w, width.saturating_sub(used_w), false)?;
             }
-            LogLineKind::Merge { .. } => {
-                let display = truncate_display_width(&line.raw_text, width);
-                queue!(w, SetForegroundColor(Color::Cyan))?;
-                write!(w, "{display}")?;
-                queue!(w, ResetColor)?;
-                let text_w = UnicodeWidthStr::width(display);
-                super::write_line_el_or_pad(w, width.saturating_sub(text_w), false)?;
+            LogLineKind::Merge { .. } | LogLineKind::DiffStatSummary(_) => {
+                let st = ctx.semantic_style(p.author_fg, CellAttrs::empty(), false);
+                canvas.put_str(0, y, &line.raw_text, st);
             }
             LogLineKind::Author { .. } => {
-                let prefix = "Author: ";
-                let prefix_display = truncate_display_width(prefix, width);
-                let mut used_w = UnicodeWidthStr::width(prefix_display);
-                queue!(w, SetForegroundColor(Color::Cyan))?;
-                write!(w, "{prefix_display}")?;
-                queue!(w, ResetColor)?;
+                let prefix_st = ctx.semantic_style(p.author_fg, CellAttrs::empty(), false);
+                let col = canvas.put_str(0, y, "Author: ", prefix_st);
                 let rest = line.raw_text.strip_prefix("Author: ").unwrap_or("");
-                let rest_display = truncate_display_width(rest, width.saturating_sub(used_w));
-                used_w += UnicodeWidthStr::width(rest_display);
-                write!(w, "{rest_display}")?;
-                super::write_line_el_or_pad(w, width.saturating_sub(used_w), false)?;
+                canvas.put_str(col, y, rest, base);
             }
             LogLineKind::Date { .. } => {
-                let prefix = "Date:   ";
-                let prefix_display = truncate_display_width(prefix, width);
-                let mut used_w = UnicodeWidthStr::width(prefix_display);
-                queue!(w, SetForegroundColor(Color::Yellow))?;
-                write!(w, "{prefix_display}")?;
-                queue!(w, ResetColor)?;
+                let prefix_st = ctx.semantic_style(p.date_fg, CellAttrs::empty(), false);
+                let col = canvas.put_str(0, y, "Date:   ", prefix_st);
                 let rest = line.raw_text.strip_prefix("Date:   ").unwrap_or("");
-                let rest_display = truncate_display_width(rest, width.saturating_sub(used_w));
-                used_w += UnicodeWidthStr::width(rest_display);
-                write!(w, "{rest_display}")?;
-                super::write_line_el_or_pad(w, width.saturating_sub(used_w), false)?;
+                canvas.put_str(col, y, rest, base);
             }
             LogLineKind::Subject(_) => {
-                queue!(w, SetAttribute(Attribute::Bold))?;
-                let display = truncate_display_width(&line.raw_text, width);
-                write!(w, "{display}")?;
-                queue!(w, SetAttribute(Attribute::Reset))?;
-                let text_w = UnicodeWidthStr::width(display);
-                super::write_line_el_or_pad(w, width.saturating_sub(text_w), false)?;
+                let st = if ctx.options.no_color {
+                    base.add_attrs(CellAttrs::BOLD)
+                } else {
+                    let mut s = p.diff_message_title;
+                    s.bg = s.bg.or(p.canvas_bg);
+                    s
+                };
+                canvas.put_str(0, y, &line.raw_text, st);
             }
             LogLineKind::Body(_) => {
-                let display = truncate_display_width(&line.raw_text, width);
-                write!(w, "{display}")?;
-                let text_w = UnicodeWidthStr::width(display);
-                super::write_line_el_or_pad(w, width.saturating_sub(text_w), false)?;
+                canvas.put_str(0, y, &line.raw_text, base);
             }
             LogLineKind::Trailer(_) => {
-                let display = truncate_display_width(&line.raw_text, width);
-                queue!(w, SetForegroundColor(Color::Yellow))?;
-                write!(w, "{display}")?;
-                queue!(w, ResetColor)?;
-                let text_w = UnicodeWidthStr::width(display);
-                super::write_line_el_or_pad(w, width.saturating_sub(text_w), false)?;
+                let st = ctx.semantic_style(p.commit_id_fg, CellAttrs::empty(), false);
+                canvas.put_str(0, y, &line.raw_text, st);
             }
             LogLineKind::DiffStatFile {
                 path,
@@ -810,80 +773,46 @@ impl LogView {
                 is_binary,
                 ..
             } => {
-                // Locate the diffstat separator `|` strictly after ` <path>`, so a
-                // file path containing `|`, `+`, or `-` cannot spoof the diffstat
-                // bar rendering (CWE-451).
                 let path_prefix_end = (1 + path.len()).min(line.raw_text.len());
                 if let Some(rel_pipe) = line.raw_text[path_prefix_end..].find('|') {
                     let pipe_pos = path_prefix_end + rel_pipe;
                     let before_pipe = &line.raw_text[..pipe_pos];
                     let after_pipe = &line.raw_text[pipe_pos + 1..];
 
-                    let path_display = truncate_display_width(before_pipe, width);
-                    let mut used_w = UnicodeWidthStr::width(path_display);
-                    write!(w, "{path_display}")?;
-
-                    let pipe_display = truncate_display_width("|", width.saturating_sub(used_w));
-                    used_w += UnicodeWidthStr::width(pipe_display);
-                    queue!(w, SetForegroundColor(Color::DarkGrey))?;
-                    write!(w, "{pipe_display}")?;
-                    queue!(w, ResetColor)?;
+                    let mut col = canvas.put_str(0, y, before_pipe, base);
+                    col += canvas.put_char(col, y, '|', ctx.muted_style(false));
 
                     if *is_binary {
-                        let bin_display =
-                            truncate_display_width(after_pipe, width.saturating_sub(used_w));
-                        used_w += UnicodeWidthStr::width(bin_display);
-                        queue!(w, SetForegroundColor(Color::Magenta))?;
-                        write!(w, "{bin_display}")?;
-                        queue!(w, ResetColor)?;
+                        let bin_st = ctx.semantic_style(p.ref_stash_fg, CellAttrs::empty(), false);
+                        canvas.put_str(col, y, after_pipe, bin_st);
                     } else {
                         let total_bars = plus_count.saturating_add(*minus_count);
                         let count_part_len = after_pipe.len().saturating_sub(total_bars);
                         let count_part = &after_pipe[..count_part_len];
-                        let count_display =
-                            truncate_display_width(count_part, width.saturating_sub(used_w));
-                        used_w += UnicodeWidthStr::width(count_display);
-                        write!(w, "{count_display}")?;
+                        col += canvas.put_str(col, y, count_part, base);
 
                         if *plus_count > 0 {
-                            let plus_str = "+".repeat(*plus_count);
-                            let plus_display =
-                                truncate_display_width(&plus_str, width.saturating_sub(used_w));
-                            used_w += UnicodeWidthStr::width(plus_display);
-                            queue!(w, SetForegroundColor(Color::Green))?;
-                            write!(w, "{plus_display}")?;
+                            let plus_st =
+                                ctx.semantic_style(p.status_staged_fg, CellAttrs::empty(), false);
+                            let rem = canvas.width().saturating_sub(col);
+                            let n = (*plus_count).min(rem);
+                            canvas.fill_rect(col, y, n, 1, '+', plus_st);
+                            col += n;
                         }
                         if *minus_count > 0 {
-                            let minus_str = "-".repeat(*minus_count);
-                            let minus_display =
-                                truncate_display_width(&minus_str, width.saturating_sub(used_w));
-                            used_w += UnicodeWidthStr::width(minus_display);
-                            queue!(w, SetForegroundColor(Color::Red))?;
-                            write!(w, "{minus_display}")?;
+                            let minus_st =
+                                ctx.semantic_style(p.status_unstaged_fg, CellAttrs::empty(), false);
+                            let rem = canvas.width().saturating_sub(col);
+                            let n = (*minus_count).min(rem);
+                            canvas.fill_rect(col, y, n, 1, '-', minus_st);
                         }
-                        queue!(w, ResetColor)?;
                     }
-                    super::write_line_el_or_pad(w, width.saturating_sub(used_w), false)?;
                 } else {
-                    let display = truncate_display_width(&line.raw_text, width);
-                    write!(w, "{display}")?;
-                    let text_w = UnicodeWidthStr::width(display);
-                    super::write_line_el_or_pad(w, width.saturating_sub(text_w), false)?;
+                    canvas.put_str(0, y, &line.raw_text, base);
                 }
             }
-            LogLineKind::DiffStatSummary(_) => {
-                let display = truncate_display_width(&line.raw_text, width);
-                queue!(w, SetForegroundColor(Color::Cyan))?;
-                write!(w, "{display}")?;
-                queue!(w, ResetColor)?;
-                let text_w = UnicodeWidthStr::width(display);
-                super::write_line_el_or_pad(w, width.saturating_sub(text_w), false)?;
-            }
-            LogLineKind::Empty => {
-                super::write_line_el_or_pad(w, width, false)?;
-            }
+            LogLineKind::Empty => {}
         }
-        Ok(())
     }
 }
 
@@ -944,15 +873,8 @@ impl super::View for LogView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        _options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render(&mut writer, width as usize, height as usize)?;
-        Ok(())
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {

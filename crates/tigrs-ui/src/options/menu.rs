@@ -567,33 +567,51 @@ impl OptionMenuState {
         }
     }
 
-    /// Renders the multi-row interactive **Options & Config Panel** drawer lines,
-    /// each formatted to `width` terminal columns with **2 chrome rows** (1 top tab/status bar
-    /// and 1 bottom combined inspector + key-hint bar) and clean 3-part option rows.
+    /// Returns the exact row height of the interactive Options & Config Panel drawer
+    /// for a given `max_rows` budget.
     #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub fn render_panel_lines(
+    pub fn panel_height(&self, width: usize, max_rows: usize) -> usize {
+        if width < 30 || max_rows < 4 {
+            return 1;
+        }
+        let visible = self.visible_indices();
+        let chrome_rows = 2usize;
+        let list_rows = max_rows
+            .saturating_sub(chrome_rows)
+            .max(1)
+            .min(visible.len().max(1));
+        list_rows + chrome_rows
+    }
+
+    /// Paints the multi-row interactive **Options & Config Panel** drawer directly
+    /// onto `canvas` starting at row `start_y` (occupying [`Self::panel_height`] rows),
+    /// using all semantic `drawer_*` fields from `palette`.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn render_panel_to_canvas(
         &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        start_y: usize,
         current: &ViewOptions,
         saved_baseline: &ViewOptions,
         default_baseline: &ViewOptions,
         target_path: Option<&std::path::Path>,
-        width: usize,
         max_rows: usize,
-    ) -> Vec<String> {
-        if width < 30 || max_rows < 4 {
-            return vec![self.render_line(width)];
-        }
+    ) {
+        use crate::canvas::{CellAttrs, Color, Style, display_width_graphemes};
 
-        let pad_or_trunc = |s: &str, w: usize| -> String {
-            let truncated = tigrs_core::ansi::truncate_display_width(s, w);
-            let cur_w = UnicodeWidthStr::width(truncated);
-            if cur_w < w {
-                format!("{truncated}{}", " ".repeat(w - cur_w))
+        let width = canvas.width();
+        let palette = current.ui_palette();
+        if width < 30 || max_rows < 4 {
+            let line = self.render_line(width);
+            let st = if current.no_color {
+                Style::attrs_only(CellAttrs::REVERSE)
             } else {
-                truncated.to_string()
-            }
-        };
+                palette.status_bar
+            };
+            canvas.fill_row(start_y, st);
+            canvas.put_str(0, start_y, &line, st);
+            return;
+        }
 
         let visible = self.visible_indices();
         let chrome_rows = 2usize;
@@ -601,15 +619,49 @@ impl OptionMenuState {
             .saturating_sub(chrome_rows)
             .max(1)
             .min(visible.len().max(1));
-        let total_rows = list_rows + chrome_rows;
-        let mut out = Vec::with_capacity(total_rows);
 
-        let palette = current.ui_palette();
-        let header_sgr = crate::ui_theme::UiPalette::sgr_for_style(palette.drawer_header);
-        let row_selected_sgr =
-            crate::ui_theme::UiPalette::sgr_for_style(palette.drawer_row_selected);
-        let row_normal_sgr = crate::ui_theme::UiPalette::sgr_for_style(palette.drawer_row_normal);
-        let footer_sgr = crate::ui_theme::UiPalette::sgr_for_style(palette.drawer_footer);
+        let header_style = if current.no_color {
+            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
+        } else {
+            palette.drawer_header
+        };
+        let row_selected_style = if current.no_color {
+            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
+        } else {
+            palette.drawer_row_selected
+        };
+        let row_normal_style = if current.no_color {
+            Style::default()
+        } else {
+            palette.drawer_row_normal
+        };
+        let row_modified_style = if current.no_color {
+            Style::attrs_only(CellAttrs::BOLD)
+        } else {
+            palette.drawer_row_modified
+        };
+        let row_unsaved_style = if current.no_color {
+            Style::attrs_only(CellAttrs::BOLD)
+        } else {
+            palette.drawer_row_unsaved.add_attrs(CellAttrs::BOLD)
+        };
+        let info_style = if current.no_color {
+            Style::attrs_only(CellAttrs::REVERSE)
+        } else {
+            palette.drawer_info_bar
+        };
+        let footer_style = if current.no_color {
+            Style::attrs_only(CellAttrs::REVERSE)
+        } else {
+            palette.drawer_footer
+        };
+        let tab_active_style = if current.no_color {
+            Style::attrs_only(CellAttrs::BOLD | CellAttrs::UNDERLINE)
+        } else if palette.id == tigrs_core::config_enums::UiThemeId::Default {
+            Style::fg_bg(Color::Black, Color::Cyan, CellAttrs::BOLD)
+        } else {
+            palette.drawer_row_selected
+        };
 
         // 1. Top Header Bar: Category Tabs + Save Status / Filter Badge
         let tabs = [
@@ -619,56 +671,7 @@ impl OptionMenuState {
             (Some(OptionCategory::Files), "4:Files & Filters"),
             (None, "5:All"),
         ];
-        let tab_active_sgr = if palette.id == tigrs_core::config_enums::UiThemeId::Default {
-            "\x1b[0;1;30;46m".to_string()
-        } else {
-            format!(
-                "\x1b[0m{}",
-                crate::ui_theme::UiPalette::sgr_for_style(palette.drawer_row_selected)
-            )
-        };
-        let reset_header = format!("\x1b[0m{header_sgr}");
         let is_filtered = !self.filter_query.trim().is_empty() || self.filter_active;
-        let mut tab_plain = String::from(" Options & Config");
-        let mut tab_styled = String::from(" Options & Config");
-        for (cat, label) in tabs {
-            let count = Self::category_count(cat);
-            if !is_filtered && self.category == cat {
-                let _ = std::fmt::Write::write_fmt(
-                    &mut tab_plain,
-                    format_args!("  {label} ({count}) "),
-                );
-                let _ = std::fmt::Write::write_fmt(
-                    &mut tab_styled,
-                    format_args!(" {tab_active_sgr} {label} ({count}) {reset_header}"),
-                );
-            } else {
-                let _ = std::fmt::Write::write_fmt(&mut tab_plain, format_args!(" {label}"));
-                let _ = std::fmt::Write::write_fmt(&mut tab_styled, format_args!(" {label}"));
-            }
-        }
-        if is_filtered {
-            let cursor = if self.filter_active { "█" } else { "" };
-            let _ = std::fmt::Write::write_fmt(
-                &mut tab_plain,
-                format_args!(
-                    "  /Filter: {}{cursor} ({}) ",
-                    self.filter_query,
-                    visible.len()
-                ),
-            );
-            let _ = std::fmt::Write::write_fmt(
-                &mut tab_styled,
-                format_args!(
-                    " {tab_active_sgr} /Filter: {}{cursor} ({}) {reset_header}",
-                    self.filter_query,
-                    visible.len()
-                ),
-            );
-        } else {
-            tab_plain.push(' ');
-            tab_styled.push(' ');
-        }
 
         let unsaved_count = current.count_modified_from(saved_baseline);
         let default_count = current.count_modified_from(default_baseline);
@@ -678,45 +681,66 @@ impl OptionMenuState {
         } else {
             format!(" ✓ Saved ({default_count} custom, M:{mode_tag}) ")
         };
-
-        let header_left_w = UnicodeWidthStr::width(tab_plain.as_str());
-        let header_right_w = UnicodeWidthStr::width(right_badge.as_str());
-        let header_line = if header_left_w + header_right_w <= width {
-            format!(
-                "{header_sgr}{tab_styled}{}{right_badge}\x1b[0m",
-                "─".repeat(width - header_left_w - header_right_w)
-            )
+        let short_badge = if unsaved_count > 0 {
+            format!(" ● {unsaved_count} unsaved ")
         } else {
-            let short_badge = if unsaved_count > 0 {
-                format!(" ● {unsaved_count} unsaved ")
-            } else {
-                format!(" ✓ Saved ({default_count}) ")
-            };
-            let short_w = UnicodeWidthStr::width(short_badge.as_str());
-            if header_left_w + short_w <= width {
-                format!(
-                    "{header_sgr}{tab_styled}{}{short_badge}\x1b[0m",
-                    "─".repeat(width - header_left_w - short_w)
-                )
-            } else {
-                format!("{header_sgr}{}\x1b[0m", pad_or_trunc(&tab_plain, width))
-            }
+            format!(" ✓ Saved ({default_count}) ")
         };
-        out.push(header_line);
 
-        // 2. Clean 3-Part Option Rows (Title + Value Pill + Description + Right-Aligned View Shortcut)
+        canvas.fill_row(start_y, header_style);
+        let mut hcol = canvas.put_str(0, start_y, " Options & Config", header_style);
+        for (cat, label) in tabs {
+            if hcol >= width {
+                break;
+            }
+            let count = Self::category_count(cat);
+            if !is_filtered && self.category == cat {
+                hcol += canvas.put_char(hcol, start_y, ' ', header_style);
+                let pill = format!(" {label} ({count}) ");
+                hcol += canvas.put_str(hcol, start_y, &pill, tab_active_style);
+            } else {
+                hcol += canvas.put_char(hcol, start_y, ' ', header_style);
+                hcol += canvas.put_str(hcol, start_y, label, header_style);
+            }
+        }
+        if is_filtered && hcol < width {
+            let cursor = if self.filter_active { "█" } else { "" };
+            hcol += canvas.put_char(hcol, start_y, ' ', header_style);
+            let pill = format!(
+                " /Filter: {}{cursor} ({}) ",
+                self.filter_query,
+                visible.len()
+            );
+            hcol += canvas.put_str(hcol, start_y, &pill, tab_active_style);
+        } else if hcol < width {
+            hcol += canvas.put_char(hcol, start_y, ' ', header_style);
+        }
+
+        let right_w = display_width_graphemes(&right_badge);
+        let short_w = display_width_graphemes(&short_badge);
+        if hcol + right_w <= width {
+            let fill_w = width - hcol - right_w;
+            canvas.fill_rect(hcol, start_y, fill_w, 1, '─', header_style);
+            canvas.put_str(width - right_w, start_y, &right_badge, header_style);
+        } else if hcol + short_w <= width {
+            let fill_w = width - hcol - short_w;
+            canvas.fill_rect(hcol, start_y, fill_w, 1, '─', header_style);
+            canvas.put_str(width - short_w, start_y, &short_badge, header_style);
+        }
+
+        // 2. Clean 3-Part Option Rows
         let setting_col_w: usize = 26;
         let value_col_w: usize = 28;
+        let list_start_y = start_y + 1;
 
         if visible.is_empty() {
+            let y = list_start_y;
+            canvas.fill_row(y, row_normal_style);
             let empty_msg = format!(
                 "   No options matching '{}' — press Backspace or Esc to clear filter",
                 self.filter_query
             );
-            out.push(format!(
-                "{row_normal_sgr}\x1b[2m{}\x1b[0m",
-                pad_or_trunc(&empty_msg, width)
-            ));
+            canvas.put_str(0, y, &empty_msg, row_normal_style.add_attrs(CellAttrs::DIM));
         } else {
             let sel_pos = visible
                 .iter()
@@ -736,8 +760,9 @@ impl OptionMenuState {
                 .unwrap_or(0);
 
             for row_i in 0..list_rows {
+                let y = list_start_y + row_i;
                 let Some(&item_idx) = visible.get(scroll_top + row_i) else {
-                    out.push(format!("{row_normal_sgr}{}\x1b[0m", " ".repeat(width)));
+                    canvas.fill_row(y, row_normal_style);
                     continue;
                 };
                 let item = &TOGGLE_MENU_ITEMS[item_idx];
@@ -768,25 +793,24 @@ impl OptionMenuState {
                 };
 
                 let usable_w = width.saturating_sub(1);
-                let title_padded = pad_or_trunc(human_title, setting_col_w);
-                // Prefix columns: " ▸ ● " (5) + setting_col_w (26) + " " (1) + value_col_w (28) + " " (1) = 61 cols
                 let prefix_cols = 5 + setting_col_w + 1 + value_col_w + 1;
                 let desc_total_avail = usable_w.saturating_sub(prefix_cols);
                 let badge_w = if shortcut_badge.is_empty() || desc_total_avail < 12 {
                     0
                 } else {
-                    UnicodeWidthStr::width(shortcut_badge) + 1
+                    display_width_graphemes(shortcut_badge) + 1
                 }
                 .min(desc_total_avail);
                 let desc_avail = desc_total_avail.saturating_sub(badge_w);
-                let desc_padded = pad_or_trunc(desc_str, desc_avail);
-                let badge_suffix = if badge_w > 0 {
-                    format!(" {shortcut_badge}")
-                } else {
-                    String::new()
-                };
 
-                if is_selected {
+                let base = if is_selected {
+                    row_selected_style
+                } else {
+                    row_normal_style
+                };
+                canvas.fill_row(y, base);
+
+                let mut col = if is_selected {
                     let mod_ch = if is_unsaved {
                         '●'
                     } else if is_non_default {
@@ -794,68 +818,96 @@ impl OptionMenuState {
                     } else {
                         ' '
                     };
-                    let widget_styled = current.format_option_widget_styled(
-                        item.action,
-                        &row_selected_sgr,
-                        value_col_w,
-                    );
-                    let tail_plain = format!(" {desc_padded}{badge_suffix}");
-                    let tail_padded = pad_or_trunc(&tail_plain, usable_w.saturating_sub(60));
-                    out.push(format!(
-                        "{row_selected_sgr} ▸ {mod_ch} {title_padded} {widget_styled}{tail_padded}{scroll_ch}\x1b[0m"
-                    ));
+                    let mut c = canvas.put_str(0, y, " ▸ ", base);
+                    c += canvas.put_char(c, y, mod_ch, base);
+                    c + canvas.put_char(c, y, ' ', base)
                 } else {
-                    let reset_base = format!("\x1b[0m{row_normal_sgr}");
-                    let key_sgr = format!("{row_normal_sgr}\x1b[1;36m");
-                    let dim_sgr = format!("{row_normal_sgr}\x1b[2m");
-                    let warn_sgr = format!("{row_normal_sgr}\x1b[1;33m");
-                    let cust_sgr = format!("{row_normal_sgr}\x1b[36m");
-
-                    let lead_marker = if is_unsaved {
-                        format!("{warn_sgr}●{reset_base}")
+                    let mut c = canvas.put_str(0, y, "   ", base);
+                    if is_unsaved {
+                        c += canvas.put_char(c, y, '●', row_unsaved_style);
                     } else if is_non_default {
-                        format!("{cust_sgr}•{reset_base}")
+                        c += canvas.put_char(c, y, '•', row_modified_style);
                     } else {
-                        " ".to_string()
-                    };
+                        c += canvas.put_char(c, y, ' ', base);
+                    }
+                    c + canvas.put_char(c, y, ' ', base)
+                };
 
-                    let widget_styled = current.format_option_widget_styled(
-                        item.action,
-                        &row_normal_sgr,
-                        value_col_w,
-                    );
-                    let badge_styled = if badge_w > 0 {
-                        format!(" {key_sgr}{shortcut_badge}{reset_base}")
-                    } else {
-                        String::new()
-                    };
-
-                    let row_str = format!(
-                        "{row_normal_sgr}   {lead_marker} {title_padded} {widget_styled} {dim_sgr}{desc_padded}{reset_base}{badge_styled}{dim_sgr}{scroll_ch}\x1b[0m"
-                    );
-                    out.push(row_str);
+                let title_style = if is_selected {
+                    base
+                } else if is_unsaved {
+                    row_unsaved_style
+                } else if is_non_default {
+                    row_modified_style
+                } else {
+                    base
+                };
+                col += canvas.put_str_padded(col, y, human_title, setting_col_w, title_style);
+                col += canvas.put_char(col, y, ' ', base);
+                col += current.render_option_widget_to_canvas(
+                    canvas,
+                    col,
+                    y,
+                    item.action,
+                    base,
+                    &palette,
+                    value_col_w,
+                );
+                if col < usable_w {
+                    col += canvas.put_char(col, y, ' ', base);
                 }
+                if desc_avail > 0 && col < usable_w {
+                    let desc_style = if is_selected {
+                        base
+                    } else {
+                        base.add_attrs(CellAttrs::DIM)
+                    };
+                    col += canvas.put_str_padded(
+                        col,
+                        y,
+                        desc_str,
+                        desc_avail.min(usable_w - col),
+                        desc_style,
+                    );
+                }
+                if badge_w > 0 && col < usable_w {
+                    col += canvas.put_char(col, y, ' ', base);
+                    let badge_style = if is_selected {
+                        base
+                    } else {
+                        row_modified_style.add_attrs(CellAttrs::BOLD)
+                    };
+                    canvas.put_str_max(col, y, shortcut_badge, usable_w - col, badge_style);
+                }
+                let scroll_style = if is_selected {
+                    base
+                } else {
+                    base.add_attrs(CellAttrs::DIM)
+                };
+                canvas.put_char(usable_w, y, scroll_ch, scroll_style);
             }
         }
 
-        // 3. Unified Bottom Bar: Selected Option Command/TOML Inspector + Concise Key Hints
+        // 3. Unified Bottom Bar: Selected Option Command/TOML Inspector + Key Hints
+        let footer_y = list_start_y + list_rows;
         if let Some(ref input) = self.save_as_input {
             let prompt_line =
                 format!(" Save TOML Config As: {input}█   (Enter: Save to file, Esc: Cancel)");
-            out.push(format!(
-                "\x1b[1;30;43m{}\x1b[0m",
-                pad_or_trunc(&prompt_line, width)
-            ));
+            let prompt_style = if current.no_color {
+                Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
+            } else {
+                Style::fg_bg(Color::Black, Color::Yellow, CellAttrs::BOLD)
+            };
+            canvas.fill_row(footer_y, prompt_style);
+            canvas.put_str(0, footer_y, &prompt_line, prompt_style);
         } else if self.filter_active {
             let filter_line = format!(
                 " / Filter options: {}█   ({} match(es) — Enter/↑↓: Select, Esc: Clear)",
                 self.filter_query,
                 visible.len()
             );
-            out.push(format!(
-                "{footer_sgr}{}\x1b[0m",
-                pad_or_trunc(&filter_line, width)
-            ));
+            canvas.fill_row(footer_y, footer_style);
+            canvas.put_str(0, footer_y, &filter_line, footer_style);
         } else {
             let path_display = target_path.map_or_else(
                 || "~/.config/tigrs/config.toml".to_string(),
@@ -888,28 +940,62 @@ impl OptionMenuState {
             let left_inspector = format!(" ▸ {set_cmd}  (TOML: {toml_path} → {path_display})");
             let right_hints =
                 " │ ↑↓:Move  Space/←→:Change  Tab/1-5:Tab  /:Search  p:Save  r:Reset  q:Close ";
-            let left_w = UnicodeWidthStr::width(left_inspector.as_str());
-            let right_w = UnicodeWidthStr::width(right_hints);
-            let footer_plain = if left_w + right_w <= width {
-                format!(
-                    "{left_inspector}{}{right_hints}",
-                    " ".repeat(width - left_w - right_w)
-                )
+            let left_w = display_width_graphemes(&left_inspector);
+            let right_w = display_width_graphemes(right_hints);
+            canvas.fill_row(footer_y, footer_style);
+            if left_w + right_w <= width {
+                canvas.put_str(0, footer_y, &left_inspector, info_style);
+                canvas.put_str(width - right_w, footer_y, right_hints, footer_style);
             } else {
                 let compact_left = format!(" ▸ {set_cmd} (TOML: {toml_path})");
-                let compact_w = UnicodeWidthStr::width(compact_left.as_str());
+                let compact_w = display_width_graphemes(&compact_left);
                 if compact_w + right_w <= width {
-                    format!(
-                        "{compact_left}{}{right_hints}",
-                        " ".repeat(width - compact_w - right_w)
-                    )
+                    canvas.put_str(0, footer_y, &compact_left, info_style);
+                    canvas.put_str(width - right_w, footer_y, right_hints, footer_style);
                 } else {
-                    pad_or_trunc(&format!("{compact_left}{right_hints}"), width)
+                    let combined = format!("{compact_left}{right_hints}");
+                    canvas.put_str(0, footer_y, &combined, footer_style);
                 }
-            };
-            out.push(format!("{footer_sgr}{footer_plain}\x1b[0m"));
+            }
         }
+    }
 
+    /// Renders the interactive Options & Config Panel drawer to formatted ANSI lines
+    /// via [`Self::render_panel_to_canvas`].
+    #[must_use]
+    pub fn render_panel_lines(
+        &self,
+        current: &ViewOptions,
+        saved_baseline: &ViewOptions,
+        default_baseline: &ViewOptions,
+        target_path: Option<&std::path::Path>,
+        width: usize,
+        max_rows: usize,
+    ) -> Vec<String> {
+        let total_rows = self.panel_height(width, max_rows);
+        let mut grid = crate::canvas::ScreenGrid::new(width, total_rows);
+        let mut graphemes = crate::canvas::GraphemeTable::new();
+        {
+            let mut canvas = crate::canvas::Canvas::new(&mut grid, &mut graphemes);
+            self.render_panel_to_canvas(
+                &mut canvas,
+                0,
+                current,
+                saved_baseline,
+                default_baseline,
+                target_path,
+                max_rows,
+            );
+        }
+        let mut out = Vec::with_capacity(total_rows);
+        let mut spool = Vec::with_capacity(width * 2 + 32);
+        for y in 0..total_rows {
+            spool.clear();
+            if let Some(row) = grid.row(y) {
+                crate::canvas::write_row_to_spool(row, &graphemes, y + 1, &mut spool);
+            }
+            out.push(String::from_utf8_lossy(&spool).into_owned());
+        }
         out
     }
 }
@@ -1002,20 +1088,12 @@ mod tests {
         current.diff_sticky_header = false; // 1 unsaved change vs baseline
 
         let lines = menu.render_panel_lines(&current, &baseline, &baseline, None, 120, 14);
-        let raw = lines.join("\n");
-        let mut joined = String::with_capacity(raw.len());
-        let mut in_esc = false;
-        for ch in raw.chars() {
-            if ch == '\x1b' {
-                in_esc = true;
-            } else if in_esc {
-                if ch.is_ascii_alphabetic() {
-                    in_esc = false;
-                }
-            } else {
-                joined.push(ch);
-            }
+        let mut term = crate::headless::HeadlessTerminal::new(120, lines.len() as u16);
+        for line in &lines {
+            use std::io::Write as _;
+            term.write_all(line.as_bytes()).unwrap();
         }
+        let joined = term.screen_text();
 
         // Verify boolean pills, category header, unsaved count badge, and unified bottom inspector bar
         assert!(
@@ -1030,14 +1108,28 @@ mod tests {
             joined.contains("◀  unified  · side-by-side ▶"),
             "Panel rows must render active choice without [] brackets, got:\n{joined}"
         );
-        // Verify full-rectangle background highlight SGR sequences are emitted for active tab, active enum, and ON/OFF pills
-        assert!(
-            raw.contains("\x1b[0;1;30;46m 2:Diff & Code (13) ")
-                && raw.contains("\x1b[0;1;30;46m unified ")
-                && raw.contains("\x1b[0;1;30;42m ● ON  ")
-                && raw.contains("\x1b[0;2;37;40m ○ OFF "),
-            "Panel must emit full-rectangle background SGR highlights for selected tab and values"
-        );
+        // Verify full-rectangle background highlight cell styles on active tab, active enum, and ON/OFF pills
+        let (tab_x, tab_y) = term.find_text(" 2:Diff & Code (13) ").unwrap();
+        let tab_cell = term.cell(tab_x + 1, tab_y).unwrap();
+        assert_eq!(tab_cell.fg, Some(crate::canvas::Color::Black));
+        assert_eq!(tab_cell.bg, Some(crate::canvas::Color::Cyan));
+        assert!(tab_cell.attrs.contains(crate::canvas::CellAttrs::BOLD));
+
+        let (uni_x, uni_y) = term.find_text(" unified ").unwrap();
+        let uni_cell = term.cell(uni_x + 1, uni_y).unwrap();
+        assert_eq!(uni_cell.fg, Some(crate::canvas::Color::Black));
+        assert_eq!(uni_cell.bg, Some(crate::canvas::Color::Cyan));
+
+        let (on_x, on_y) = term.find_text(" ● ON  ").unwrap();
+        let on_cell = term.cell(on_x + 1, on_y).unwrap();
+        assert_eq!(on_cell.fg, Some(crate::canvas::Color::Black));
+        assert_eq!(on_cell.bg, Some(crate::canvas::Color::Green));
+
+        let (off_x, off_y) = term.find_text(" ○ OFF ").unwrap();
+        let off_cell = term.cell(off_x + 1, off_y).unwrap();
+        assert_eq!(off_cell.fg, Some(crate::canvas::Color::White));
+        assert_eq!(off_cell.bg, Some(crate::canvas::Color::Black));
+        assert!(off_cell.attrs.contains(crate::canvas::CellAttrs::DIM));
         assert!(
             joined.contains("TOML: [view].") && joined.contains("● 1 unsaved"),
             "Panel must show TOML key path and unsaved badge, got:\n{joined}"

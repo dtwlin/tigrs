@@ -3971,7 +3971,8 @@ fn test_view_ref_view_mut_and_clear_view_all_13_kinds() {
         let _ = vref.line_count();
         let _ = vref.selected_commit_id();
         let mut buf = Vec::new();
-        vref.render(&mut buf, 80, 24, &app.options).unwrap();
+        crate::canvas::render_view_to_writer(vref, &mut buf, 80, 24, &app.options, &app.caps)
+            .unwrap();
 
         // 2. ViewMut motions
         if let Some(vmut) = app.view_mut(kind) {

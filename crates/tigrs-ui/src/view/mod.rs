@@ -53,14 +53,18 @@ pub trait View {
     /// Returns the view's cursor and scroll viewport mutably.
     fn nav_mut(&mut self) -> &mut ViewportCursor;
 
-    /// Renders the view into `writer` within a `width` x `height` pane.
+    /// Renders the view directly onto `canvas` using the resolved theme and options in `ctx`.
     fn render(
         &self,
-        writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()>;
+        canvas: &mut crate::canvas::Canvas<'_>,
+        ctx: &crate::canvas::RenderContext<'_>,
+    );
+
+    /// Returns `true` if the view performed a frame-budgeted incremental step (such as
+    /// lazy syntax highlighting) and requests a follow-up render frame.
+    fn needs_followup_render(&self) -> bool {
+        false
+    }
 
     /// Current zero-based cursor index.
     fn cursor(&self) -> usize {
@@ -157,77 +161,64 @@ pub trait View {
     fn populate_macro_context(&self, _ctx: &mut tigrs_core::macro_ctx::MacroContext) {}
 }
 
-/// Renders an empty-state placeholder message on the first content row and clears the remaining
-/// viewport rows using EL (`\x1b[K`).
-pub(crate) fn render_empty_list_placeholder<W: std::io::Write>(
-    w: &mut W,
-    width: usize,
+/// Renders an empty-state placeholder message on content row `1` and fills remaining
+/// viewport rows (`1..=content_height`) with the base canvas style.
+pub(crate) fn render_empty_list_placeholder(
+    canvas: &mut crate::canvas::Canvas<'_>,
+    ctx: &crate::canvas::RenderContext<'_>,
     content_height: usize,
     empty_msg: &str,
-) -> std::io::Result<()> {
-    use crossterm::{cursor::MoveTo, queue};
-    use unicode_width::UnicodeWidthStr;
-
+) {
+    let base = ctx.base_style();
     for row_idx in 0..content_height {
-        queue!(w, MoveTo(0, (row_idx + 1) as u16))?;
+        let y = row_idx + 1;
+        canvas.fill_row(y, base);
         if row_idx == 0 {
-            let msg_trunc = tigrs_core::ansi::truncate_display_width(empty_msg, width);
-            write!(w, "{msg_trunc}")?;
-            let msg_w = UnicodeWidthStr::width(msg_trunc);
-            write_line_el_or_pad(w, width.saturating_sub(msg_w), false)?;
-        } else {
-            write_line_el_or_pad(w, width, false)?;
+            canvas.put_str(0, y, empty_msg, base);
         }
     }
-    Ok(())
 }
 
-/// Helper to clear the remainder of a line using spaces (if reverse/background active)
-/// or EL (`\x1b[K`) if default terminal background.
-///
-/// Avoids heap allocations from `" ".repeat(...)` and reduces terminal frame bandwidth.
-#[inline]
-pub(crate) fn write_line_el_or_pad<W: std::io::Write>(
-    w: &mut W,
-    remaining_cols: usize,
-    pad_with_spaces: bool,
-) -> std::io::Result<()> {
-    static SPACES: &[u8; 256] = &[b' '; 256];
-    if pad_with_spaces {
-        let mut rem = remaining_cols;
-        while rem > 0 {
-            let chunk = rem.min(SPACES.len());
-            w.write_all(&SPACES[..chunk])?;
-            rem -= chunk;
-        }
-    } else {
-        w.write_all(b"\x1b[K")?;
+/// Paints the `[RO]` read-only indicator badge at the right edge of Row 0 when
+/// read-only mode is active and the pane is wide enough.
+pub(crate) fn render_read_only_badge(
+    canvas: &mut crate::canvas::Canvas<'_>,
+    ctx: &crate::canvas::RenderContext<'_>,
+) {
+    let w = canvas.width();
+    if ctx.options.read_only && w >= 40 && canvas.height() >= 1 {
+        let badge = "[RO] ";
+        let col = w.saturating_sub(badge.len());
+        canvas.put_str(col, 0, badge, ctx.read_only_badge_style());
     }
-    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::{Canvas, GraphemeTable, RenderContext, ScreenGrid};
+    use crate::options::ViewOptions;
+    use crate::term_cap::TerminalCapabilities;
 
     #[test]
-    fn test_render_empty_list_placeholder_and_line_clearing() {
-        let mut out = Vec::new();
-        render_empty_list_placeholder(&mut out, 40, 4, "No entries available.").unwrap();
-        let text = String::from_utf8(out).unwrap();
-        assert!(text.contains("No entries available."));
-        assert!(text.contains("\x1b[K"));
-    }
-
-    #[test]
-    fn test_write_line_el_or_pad_modes() {
-        let mut el_buf = Vec::new();
-        write_line_el_or_pad(&mut el_buf, 20, false).unwrap();
-        assert_eq!(el_buf, b"\x1b[K");
-
-        let mut pad_buf = Vec::new();
-        write_line_el_or_pad(&mut pad_buf, 300, true).unwrap();
-        assert_eq!(pad_buf.len(), 300);
-        assert!(pad_buf.iter().all(|&b| b == b' '));
+    fn test_render_empty_list_placeholder_on_canvas() {
+        let mut grid = ScreenGrid::new(40, 6);
+        let mut graphemes = GraphemeTable::new();
+        let options = ViewOptions::default();
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let diff_theme = options.diff_theme(&caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &diff_theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+        render_empty_list_placeholder(&mut canvas, &ctx, 4, "No entries available.");
+        let row1: String = grid.row(1).unwrap().iter().map(|c| c.ch).collect();
+        assert!(row1.starts_with("No entries available."));
+        assert_eq!(grid.row(2).unwrap()[0].ch, ' ');
     }
 }

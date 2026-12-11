@@ -4,12 +4,9 @@
 //! Interactive grep search view for repository text searches.
 
 use super::ViewportCursor;
-use crossterm::cursor::MoveTo;
-use crossterm::queue;
-use crossterm::style::{Attribute, Color, ResetColor, SetAttribute, SetForegroundColor};
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
 use std::io::Write;
 use tigrs_core::error::Result;
-use unicode_width::UnicodeWidthStr;
 
 pub use tigrs_git::GrepMatch;
 
@@ -119,71 +116,75 @@ impl GrepView {
         height: usize,
         options: &crate::options::ViewOptions,
     ) -> Result<()> {
+        crate::canvas::render_view_to_writer(
+            self,
+            w,
+            width.min(u16::MAX as usize) as u16,
+            height.min(u16::MAX as usize) as u16,
+            options,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+    }
+
+    /// Renders the grep view into the writer using default options.
+    pub fn render<W: Write>(&self, w: &mut W, width: usize, height: usize) -> Result<()> {
+        self.render_with_options(w, width, height, &crate::options::ViewOptions::default())
+    }
+
+    fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let width = canvas.width();
+        let height = canvas.height();
+        if width == 0 || height == 0 {
+            return;
+        }
         let content_height = height.saturating_sub(2);
         let start = self.nav.scroll_offset();
         let end = (start + content_height).min(self.matches.len());
 
         if self.matches.is_empty() {
             let msg = format!("  No grep matches found for '{}'.", self.pattern);
-            super::render_empty_list_placeholder(w, width, content_height, &msg)?;
-            return Ok(());
+            super::render_empty_list_placeholder(canvas, ctx, content_height, &msg);
+            return;
         }
 
         let mut loc_buf = String::with_capacity(64);
+        let base_style = ctx.base_style();
+
         for row_idx in 0..content_height {
+            let y = row_idx + 1;
             let item_idx = start + row_idx;
-            queue!(w, MoveTo(0, (row_idx + 1) as u16))?;
 
             if item_idx < end {
                 let m = &self.matches[item_idx];
                 let is_selected = item_idx == self.nav.cursor();
-
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reverse))?;
-                }
+                let row_style = ctx.row_style(is_selected);
+                canvas.fill_row(y, row_style);
 
                 loc_buf.clear();
                 let _ = std::fmt::Write::write_fmt(
                     &mut loc_buf,
                     format_args!("{}:{}: ", m.path, m.line_num),
                 );
-                let loc_trunc = tigrs_core::ansi::truncate_display_width(&loc_buf, width);
-                let loc_width = UnicodeWidthStr::width(loc_trunc);
+                let loc_style =
+                    ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::empty(), is_selected);
+                let col = canvas.put_str(0, y, &loc_buf, loc_style);
 
-                if !is_selected {
-                    queue!(w, SetForegroundColor(Color::Yellow))?;
-                }
-                write!(w, "{loc_trunc}")?;
-                if !is_selected {
-                    queue!(w, ResetColor)?;
-                }
-
-                let rem = width.saturating_sub(loc_width);
-                let expanded_content = crate::diff::expand_tabs(&m.content, options.tab_size);
-                let content_col = tigrs_core::ansi::truncate_display_width(&expanded_content, rem);
-
-                let line_width = UnicodeWidthStr::width(content_col);
-                write!(w, "{content_col}")?;
-                super::write_line_el_or_pad(
-                    w,
-                    width.saturating_sub(loc_width + line_width),
-                    is_selected,
-                )?;
-
-                if is_selected {
-                    queue!(w, SetAttribute(Attribute::Reset))?;
+                let rem = width.saturating_sub(col);
+                if rem > 0 {
+                    canvas.put_str_tabs(
+                        col,
+                        y,
+                        &m.content,
+                        ctx.options.tab_size,
+                        0,
+                        rem,
+                        row_style,
+                    );
                 }
             } else {
-                super::write_line_el_or_pad(w, width, false)?;
+                canvas.fill_row(y, base_style);
             }
         }
-
-        Ok(())
-    }
-
-    /// Renders the grep view into the writer using default options.
-    pub fn render<W: Write>(&self, w: &mut W, width: usize, height: usize) -> Result<()> {
-        self.render_with_options(w, width, height, &crate::options::ViewOptions::default())
     }
 }
 
@@ -204,15 +205,8 @@ impl super::View for GrepView {
         &mut self.nav
     }
 
-    fn render(
-        &self,
-        mut writer: &mut dyn std::io::Write,
-        width: u16,
-        height: u16,
-        options: &crate::options::ViewOptions,
-    ) -> tigrs_core::error::Result<()> {
-        self.render_with_options(&mut writer, width as usize, height as usize, options)?;
-        Ok(())
+    fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        self.render_to_canvas(canvas, ctx);
     }
 
     fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
