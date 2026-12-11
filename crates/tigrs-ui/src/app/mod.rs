@@ -3405,15 +3405,13 @@ fn handle_event_impl(
 
             // Global quit via Ctrl-C
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-                app.ui.pending_keys.clear();
-                app.ui.pending_ambiguous = None;
+                app.ui.clear_pending_keymap();
                 return Flow::Quit;
             }
 
             // If user presses Escape while multi-key sequence is pending, cancel the pending sequence
             if key.code == KeyCode::Esc && !app.ui.pending_keys.is_empty() {
-                app.ui.pending_keys.clear();
-                app.ui.pending_ambiguous = None;
+                app.ui.clear_pending_keymap();
                 return Flow::Continue;
             }
 

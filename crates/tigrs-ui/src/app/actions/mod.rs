@@ -314,6 +314,7 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
                             let mut new_status = crate::view::StatusView::new(report);
                             new_status.set_cursor(old_cursor, visible_height);
                             app.views.set_status(new_status);
+                            crate::app::dispatch::sync_split_status_diff_if_open_force(app, true);
                         }
                     }
                     Some(crate::app::layout::ViewKind::Refs) => {

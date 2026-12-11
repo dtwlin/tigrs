@@ -501,8 +501,7 @@ pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
             if let Some(line_num) = line {
                 bv.set_cursor(line_num.saturating_sub(1) as usize, visible_height);
             }
-            app.views.open_blob(bv);
-            app.invalidate_screen();
+            app.open_blob_view(bv, false);
         }
         return Flow::Continue;
     }

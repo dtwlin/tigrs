@@ -482,10 +482,13 @@ pub fn view_cursor_index(app: &AppState, kind: ViewKind) -> Option<usize> {
     app.view_ref(kind).map(View::cursor)
 }
 
-/// Applies `motion` to the parent pane when a split secondary view is focused,
+/// Applies `motion` to the parent pane when an owned split secondary view is focused,
 /// synchronizing the child pane afterward.
 pub fn move_in_parent_view(app: &mut AppState, motion: NavMotion, visible_height: usize) -> Flow {
-    let Some(parent) = app.parent_view() else {
+    let parent = app
+        .split_views()
+        .and_then(|(primary, secondary)| (app.active_view() == Some(secondary)).then_some(primary));
+    let Some(parent) = parent else {
         dispatch_nav_motion(app, motion, visible_height);
         sync_split_views_after_motion(app);
         return Flow::Continue;

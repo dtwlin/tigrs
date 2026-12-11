@@ -83,6 +83,8 @@ macro_rules! view_slot_accessors {
                 self.$field = Some(view);
                 if !self.view_stack.contains(&$kind) {
                     self.push_view($kind);
+                } else if Self::is_split_secondary($kind) {
+                    self.reconcile_split_state();
                 }
             }
 
@@ -266,19 +268,33 @@ impl ViewManager {
     }
 
     /// Returns `true` when `owner` is a valid primary split pane for `secondary`.
+    ///
+    /// For [`ViewKind::Diff`], a live working-tree staging diff (`status_item().is_some()`)
+    /// can only be owned by [`ViewKind::Status`] so commit-list views (`Main`, `Log`, `Refs`,
+    /// `Stash`, `Reflog`, `Blame`) never claim ownership when re-focusing a staging diff.
     #[inline]
-    const fn can_own_secondary(owner: ViewKind, secondary: ViewKind) -> bool {
+    fn can_own_secondary(&self, owner: ViewKind, secondary: ViewKind) -> bool {
         match secondary {
-            ViewKind::Diff => matches!(
-                owner,
-                ViewKind::Main
-                    | ViewKind::Status
-                    | ViewKind::Log
-                    | ViewKind::Refs
-                    | ViewKind::Stash
-                    | ViewKind::Reflog
-                    | ViewKind::Blame
-            ),
+            ViewKind::Diff => {
+                if self
+                    .diff_view
+                    .as_ref()
+                    .is_some_and(|d| d.status_item().is_some())
+                {
+                    owner == ViewKind::Status
+                } else {
+                    matches!(
+                        owner,
+                        ViewKind::Main
+                            | ViewKind::Status
+                            | ViewKind::Log
+                            | ViewKind::Refs
+                            | ViewKind::Stash
+                            | ViewKind::Reflog
+                            | ViewKind::Blame
+                    )
+                }
+            }
             ViewKind::Blob => matches!(
                 owner,
                 ViewKind::Tree
@@ -345,7 +361,7 @@ impl ViewManager {
         if Self::is_split_secondary(kind) && self.active_view() != Some(kind) {
             let owner = self
                 .active_view()
-                .filter(|&v| Self::can_own_secondary(v, kind));
+                .filter(|&v| self.can_own_secondary(v, kind));
             self.set_secondary_owner(kind, owner);
         }
         self.view_stack.retain(|&v| v != kind);
@@ -399,7 +415,9 @@ impl ViewManager {
     /// Reconciles per-secondary split ownership and `maximized` after stack removals or slot clears.
     fn reconcile_split_state(&mut self) {
         if self.diff_owner.is_some_and(|owner| {
-            !self.view_stack.contains(&owner) || !self.view_stack.contains(&ViewKind::Diff)
+            !self.view_stack.contains(&owner)
+                || !self.view_stack.contains(&ViewKind::Diff)
+                || !self.can_own_secondary(owner, ViewKind::Diff)
         }) {
             self.diff_owner = None;
         }

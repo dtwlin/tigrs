@@ -7319,3 +7319,70 @@ fn test_phase5_r2_p0_sibling_sync_guards_and_open_diff_view_cancels_stale_worker
         "open_diff_view must invalidate any prior in-flight diff_task request_id"
     );
 }
+
+#[test]
+fn test_phase5_r3_p0_view_stage_from_main_does_not_rebind_diff_owner_or_clobber_staging_diff() {
+    // Round 3 P0-1: [Main, Status, Diff(status_item)] -> m -> c (ViewStage) must NOT bind
+    // diff_owner to Main, fabricate (Main, Diff) on `O`, or clobber the staging diff on `.`/`J`.
+    let (_tmp, engine) = init_phase5_temp_git_repo();
+    let head = engine.head_commit_id().unwrap();
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    let mut main = MainView::new("main".to_string());
+    main.append_commits(vec![
+        CommitSummary {
+            id: head,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: std::sync::Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("commit 1"),
+        },
+        CommitSummary {
+            id: head,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: std::sync::Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_001,
+            summary: Box::from("commit 2"),
+        },
+    ]);
+    main.set_finished();
+    app.views.open_main(main);
+
+    let item = tigrs_git::StatusItem::new('M', StatusSection::Unstaged, "README.md", None);
+    let report = tigrs_git::StatusReport {
+        unstaged: vec![item.clone()],
+        ..Default::default()
+    };
+    app.views.open_status(StatusView::new(report));
+    let status_diff = app.create_status_diff_view(test_diff(), item.clone());
+    app.open_diff_view(status_diff, false);
+    assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Diff)));
+    assert_eq!(app.active_keymap_scope(), KeymapScope::Stage);
+
+    // Switch to Main (commit row 0), then press `c` (ViewStage) to re-focus staging Diff.
+    handle_event(&key(KeyCode::Char('m')), &mut app, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Main));
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+
+    handle_event(&key(KeyCode::Char('c')), &mut app, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    assert_eq!(app.active_keymap_scope(), KeymapScope::Stage);
+    assert_eq!(
+        app.split_views(),
+        None,
+        "re-focusing a Status staging diff from Main must NOT bind diff_owner to Main"
+    );
+
+    // Pressing `.` or `J` (Action::Next) in Stage scope must NOT step Main or clobber staging diff.
+    handle_event(&key(KeyCode::Char('.')), &mut app, 24);
+    handle_event(&key(KeyCode::Char('J')), &mut app, 24);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+    assert_eq!(
+        app.views.diff().and_then(DiffView::status_item),
+        Some(&item),
+        "staging DiffView must remain intact after Action::Next"
+    );
+
+    // Pressing `O` (Maximize) must NOT fabricate a (Main, Diff) split.
+    handle_event(&key(KeyCode::Char('O')), &mut app, 24);
+    assert_eq!(app.split_views(), None);
+}
