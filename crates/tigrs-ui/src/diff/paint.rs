@@ -871,7 +871,7 @@ fn paint_side_by_side_row(
             if theme.profile != ColorProfile::Monochrome && !is_cursor {
                 if left_is_moved {
                     s.bg = theme.moved_diff_bg(LineMarker::Del);
-                } else if s.bg.is_none() {
+                } else if s.bg.is_none() || s.bg == ctx.palette.canvas_bg {
                     s.bg = theme.sbs_diff_bg(LineMarker::Del);
                 }
                 if is_adaptive_default {
@@ -894,7 +894,7 @@ fn paint_side_by_side_row(
         && !cell.syntax_spans.is_empty()
         && theme.profile != ColorProfile::Monochrome
         && !is_cursor
-        && left_style.bg.is_none()
+        && (left_style.bg.is_none() || left_style.bg == ctx.palette.canvas_bg)
     {
         left_style.bg = theme.sbs_diff_bg(cell.marker);
     }
@@ -904,9 +904,11 @@ fn paint_side_by_side_row(
 
     let mut left_emph_style = theme.del_emphasis;
     if theme.profile != ColorProfile::Monochrome {
+        let has_custom_del_emph = options.colors.contains_key("diff-del-emphasis")
+            || options.colors.contains_key("diff_del_emphasis");
         if left_is_moved {
             left_emph_style.bg = theme.moved_emph_bg(LineMarker::Del);
-        } else if is_adaptive_default || left_emph_style.bg.is_none() {
+        } else if is_adaptive_default || !has_custom_del_emph || left_emph_style.bg.is_none() {
             left_emph_style.bg = theme.sbs_emph_bg(LineMarker::Del);
         }
         if is_adaptive_default {
@@ -995,7 +997,7 @@ fn paint_side_by_side_row(
             if theme.profile != ColorProfile::Monochrome && !is_cursor {
                 if right_is_moved {
                     s.bg = theme.moved_diff_bg(LineMarker::Add);
-                } else if s.bg.is_none() {
+                } else if s.bg.is_none() || s.bg == ctx.palette.canvas_bg {
                     s.bg = theme.sbs_diff_bg(LineMarker::Add);
                 }
                 if is_adaptive_default {
@@ -1018,7 +1020,7 @@ fn paint_side_by_side_row(
         && !cell.syntax_spans.is_empty()
         && theme.profile != ColorProfile::Monochrome
         && !is_cursor
-        && right_style.bg.is_none()
+        && (right_style.bg.is_none() || right_style.bg == ctx.palette.canvas_bg)
     {
         right_style.bg = theme.sbs_diff_bg(cell.marker);
     }
@@ -1028,9 +1030,11 @@ fn paint_side_by_side_row(
 
     let mut right_emph_style = theme.add_emphasis;
     if theme.profile != ColorProfile::Monochrome {
+        let has_custom_add_emph = options.colors.contains_key("diff-add-emphasis")
+            || options.colors.contains_key("diff_add_emphasis");
         if right_is_moved {
             right_emph_style.bg = theme.moved_emph_bg(LineMarker::Add);
-        } else if is_adaptive_default || right_emph_style.bg.is_none() {
+        } else if is_adaptive_default || !has_custom_add_emph || right_emph_style.bg.is_none() {
             right_emph_style.bg = theme.sbs_emph_bg(LineMarker::Add);
         }
         if is_adaptive_default {
@@ -1323,5 +1327,99 @@ mod tests {
             theme.add_emphasis.bg,
             "space before '42' must not receive shifted emphasis"
         );
+    }
+
+    #[test]
+    fn test_side_by_side_named_themes_apply_sbs_row_tints_and_contrasting_emphasis() {
+        use tigrs_core::UiThemeId;
+
+        let mut left_cell = RowCell::new(LineMarker::Del, "let x = old_val;", Some(1));
+        left_cell.emphasis = vec![(8, 15)];
+        let mut right_cell = RowCell::new(LineMarker::Add, "let x = new_val;", Some(1));
+        right_cell.emphasis = vec![(8, 15)];
+
+        let doc = DiffDocument::new(
+            vec![RowPair {
+                left: Some(left_cell),
+                right: Some(right_cell),
+                row_type: DiffLineType::DiffAdd,
+                anchor: None,
+                paired_anchor: None,
+                search_text: std::sync::Arc::from(""),
+            }],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        );
+
+        let caps = TerminalCapabilities::default();
+        for &theme_id in UiThemeId::ALL {
+            let options = ViewOptions {
+                ui_theme: theme_id,
+                diff_layout: DiffLayout::SideBySide,
+                line_number: false,
+                word_diff: true,
+                ..Default::default()
+            };
+            let palette = options.ui_palette();
+            let theme = DiffTheme::from_options(&options, &caps);
+            let ctx = RenderContext {
+                options: &options,
+                palette: &palette,
+                diff_theme: &theme,
+                caps: &caps,
+                is_active_pane: true,
+            };
+            let viewport = DiffViewport {
+                width: 80,
+                height: 6,
+                scroll_offset: 0,
+                col_offset: 0,
+                cursor: 99,
+                is_external_formatter: false,
+            };
+            let mut grid = ScreenGrid::new(80, 6);
+            let mut graphemes = GraphemeTable::new();
+            {
+                let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+                paint_diff(&mut canvas, &doc, &ctx, &viewport);
+            }
+            let row1 = grid.row(1).unwrap();
+            let pos_old = row1
+                .iter()
+                .position(|c| c.ch == 'o')
+                .expect("find 'o' in old_val");
+            let pos_new = row1
+                .iter()
+                .position(|c| c.ch == 'n')
+                .expect("find 'n' in new_val");
+            assert_eq!(
+                row1[0].bg, theme.sbs_del_bg,
+                "Theme {theme_id:?} left SBS deleted row must apply sbs_del_bg"
+            );
+            assert_eq!(
+                row1[pos_old].bg, theme.sbs_del_emph_bg,
+                "Theme {theme_id:?} left SBS emphasis must apply contrasting sbs_del_emph_bg"
+            );
+            assert_ne!(
+                row1[0].bg, row1[pos_old].bg,
+                "Theme {theme_id:?} SBS del emphasis bg must contrast with row bg"
+            );
+            assert_eq!(
+                row1[pos_new - 8].bg,
+                theme.sbs_add_bg,
+                "Theme {theme_id:?} right SBS added row must apply sbs_add_bg"
+            );
+            assert_eq!(
+                row1[pos_new].bg, theme.sbs_add_emph_bg,
+                "Theme {theme_id:?} right SBS emphasis must apply contrasting sbs_add_emph_bg"
+            );
+            assert_ne!(
+                row1[pos_new - 8].bg,
+                row1[pos_new].bg,
+                "Theme {theme_id:?} SBS add emphasis bg must contrast with row bg"
+            );
+        }
     }
 }

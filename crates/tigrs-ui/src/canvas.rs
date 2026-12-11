@@ -1076,12 +1076,32 @@ impl<'a> Canvas<'a> {
         max_cols: usize,
         style: Style,
     ) -> usize {
-        if y >= self.height || x >= self.width || max_cols == 0 || s.is_empty() {
-            return 0;
+        self.put_str_max_checked(x, y, s, max_cols, style).0
+    }
+
+    /// Writes `s` starting at `(x, y)`, clipped to at most `max_cols` columns
+    /// and the canvas right edge, returning `(cols_written, was_truncated)`.
+    ///
+    /// Chained multi-segment painters should check `!was_truncated` before
+    /// emitting subsequent segments so a wide glyph clipped at `max_cols - 1`
+    /// never causes later segments to splice into the leftover single column.
+    pub fn put_str_max_checked(
+        &mut self,
+        x: usize,
+        y: usize,
+        s: &str,
+        max_cols: usize,
+        style: Style,
+    ) -> (usize, bool) {
+        if s.is_empty() {
+            return (0, false);
+        }
+        if y >= self.height || x >= self.width || max_cols == 0 {
+            return (0, true);
         }
         let limit = max_cols.min(self.width.saturating_sub(x));
         if limit == 0 {
-            return 0;
+            return (0, true);
         }
 
         // Fast path for printable ASCII: avoids UAX #29 segmentation and width lookups.
@@ -1110,15 +1130,17 @@ impl<'a> Canvas<'a> {
                     };
                 }
             }
-            return count;
+            return (count, bytes.len() > limit);
         }
 
         let mut col = 0usize;
+        let mut truncated = false;
         for g in s.graphemes(true) {
-            if col >= limit {
-                break;
-            }
             if g == "\t" {
+                if col >= limit {
+                    truncated = true;
+                    break;
+                }
                 let w = self.write_glyph_raw(x + col, y, ' ', 0, 1, style);
                 col += w;
                 continue;
@@ -1133,6 +1155,7 @@ impl<'a> Canvas<'a> {
                     continue;
                 }
                 if col + fw > limit {
+                    truncated = true;
                     break;
                 }
                 self.put_grapheme(x + col, y, &filtered, style)
@@ -1142,16 +1165,18 @@ impl<'a> Canvas<'a> {
                     continue;
                 }
                 if col + gw > limit {
+                    truncated = true;
                     break;
                 }
                 self.put_grapheme(x + col, y, g, style)
             };
             if gw == 0 {
+                truncated = true;
                 break;
             }
             col += gw;
         }
-        col
+        (col, truncated)
     }
 
     /// Writes `s` truncated cleanly to `max_cols` columns (alias of [`Self::put_str_max`]).
@@ -1461,7 +1486,7 @@ impl<'a> Canvas<'a> {
             }
         };
 
-        while i < len && written < limit {
+        'outer: while i < len && written < limit {
             if bytes[i] == 0x1b {
                 let next = parse_or_skip_escape(
                     bytes,
@@ -1483,14 +1508,14 @@ impl<'a> Canvas<'a> {
 
             for g in chunk.graphemes(true) {
                 if written >= limit {
-                    break;
+                    break 'outer;
                 }
                 if g == "\t" {
                     let spaces = tab - (src_col % tab);
                     for _ in 0..spaces {
                         if src_col >= col_offset {
                             if written >= limit {
-                                break;
+                                break 'outer;
                             }
                             self.write_glyph_raw(x + written, y, ' ', 0, 1, style);
                             written += 1;
@@ -1530,11 +1555,11 @@ impl<'a> Canvas<'a> {
                     continue;
                 }
                 if written + gw > limit {
-                    break;
+                    break 'outer;
                 }
                 let adv = self.put_grapheme(x + written, y, clean, style);
                 if adv == 0 {
-                    break;
+                    break 'outer;
                 }
                 written += adv;
                 src_col += gw;
@@ -2401,5 +2426,39 @@ mod tests {
         assert_no_orphans(&grid3, "sub_canvas::wide_clip");
         assert_eq!(grid3.cell(2, 0).unwrap().ch, ' ');
         assert_eq!(grid3.cell(3, 0).unwrap().ch, ' ');
+    }
+
+    #[test]
+    fn test_put_sgr_str_wide_char_clip_does_not_splice_following_sgr_chunks() {
+        let mut grid = ScreenGrid::new(10, 2);
+        let mut table = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            // 7-col clip of "你好世界" (8 cols) followed by SGR reset and ";"
+            let w1 =
+                canvas.put_sgr_str(0, 0, "\x1b[32m你好世界\x1b[0m;", 0, 8, Style::default(), 7);
+            assert_eq!(w1, 6);
+            // 3-col clip of chained wide SGR runs followed by "END"
+            let w2 = canvas.put_sgr_str(
+                0,
+                1,
+                "\x1b[32m零\x1b[31m拷\x1b[33m分\x1b[0mEND",
+                0,
+                8,
+                Style::default(),
+                3,
+            );
+            assert_eq!(w2, 2);
+        }
+        assert_eq!(
+            grid.cell(6, 0).unwrap().ch,
+            ' ',
+            "';' must not splice into col 6"
+        );
+        assert_eq!(
+            grid.cell(2, 1).unwrap().ch,
+            ' ',
+            "'E' must not splice into col 2"
+        );
     }
 }

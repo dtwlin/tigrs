@@ -1714,7 +1714,17 @@ impl MainView {
                 } else {
                     row_base_style
                 };
-                col += canvas.put_str(col, y, badge, badge_style);
+                let (written, truncated) = canvas.put_str_max_checked(
+                    col,
+                    y,
+                    badge,
+                    width.saturating_sub(col),
+                    badge_style,
+                );
+                col += written;
+                if truncated {
+                    return;
+                }
                 if col < width {
                     col += canvas.put_char(col, y, ' ', row_base_style);
                 }
@@ -1958,8 +1968,9 @@ impl MainView {
                     let prefix_end = title.find('!').map_or(title.len(), |i| i + 1);
                     let (prefix, rest) = title.split_at(prefix_end);
                     let p_st = fg_style(palette.title_overflow_fg, CellAttrs::BOLD);
-                    let written = canvas.put_str_max(x, y, prefix, max_width, p_st);
-                    if written < max_width {
+                    let (written, truncated) =
+                        canvas.put_str_max_checked(x, y, prefix, max_width, p_st);
+                    if !truncated && written < max_width {
                         paint_subject_with_issue_tokens(
                             canvas,
                             x + written,
@@ -1979,8 +1990,9 @@ impl MainView {
                     let kw_len = if trimmed.starts_with("Revert") { 6 } else { 7 };
                     let (prefix, rest) = title.split_at((ws_len + kw_len).min(title.len()));
                     let p_st = fg_style(palette.ref_remote_fg, CellAttrs::BOLD);
-                    let written = canvas.put_str_max(x, y, prefix, max_width, p_st);
-                    if written < max_width {
+                    let (written, truncated) =
+                        canvas.put_str_max_checked(x, y, prefix, max_width, p_st);
+                    if !truncated && written < max_width {
                         paint_subject_with_issue_tokens(
                             canvas,
                             x + written,
@@ -2010,8 +2022,9 @@ impl MainView {
                         } else {
                             row_base_style.add_attrs(CellAttrs::BOLD)
                         };
-                        let written = canvas.put_str_max(x, y, prefix, max_width, p_st);
-                        if written < max_width {
+                        let (written, truncated) =
+                            canvas.put_str_max_checked(x, y, prefix, max_width, p_st);
+                        if !truncated && written < max_width {
                             paint_subject_with_issue_tokens(
                                 canvas,
                                 x + written,
@@ -2082,8 +2095,15 @@ fn paint_subject_with_issue_tokens(
     while i < bytes.len() && col < max_width {
         if bytes[i] == b'#' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
             if last < i {
-                col += canvas.put_str_max(x + col, y, &s[last..i], max_width - col, base_style);
-                if col >= max_width {
+                let (written, truncated) = canvas.put_str_max_checked(
+                    x + col,
+                    y,
+                    &s[last..i],
+                    max_width - col,
+                    base_style,
+                );
+                col += written;
+                if truncated || col >= max_width {
                     return;
                 }
             }
@@ -2092,7 +2112,12 @@ fn paint_subject_with_issue_tokens(
             while i < bytes.len() && bytes[i].is_ascii_digit() {
                 i += 1;
             }
-            col += canvas.put_str_max(x + col, y, &s[start..i], max_width - col, issue_style);
+            let (written, truncated) =
+                canvas.put_str_max_checked(x + col, y, &s[start..i], max_width - col, issue_style);
+            col += written;
+            if truncated || col >= max_width {
+                return;
+            }
             last = i;
         } else {
             i += 1;
@@ -3360,5 +3385,66 @@ mod tests {
         assert!(rendered.contains("Revert \"something\""));
         assert!(rendered.contains("revert:"));
         assert!(rendered.contains("undo previous change"));
+    }
+
+    #[test]
+    fn test_subject_wide_char_clip_never_splices_issue_or_conventional_suffix() {
+        let mut grid = crate::canvas::ScreenGrid::new(20, 2);
+        let mut table = crate::canvas::GraphemeTable::new();
+        let opts = crate::options::ViewOptions {
+            main_subject_rules: true,
+            ui_theme: tigrs_core::UiThemeId::Dracula,
+            ..Default::default()
+        };
+        let palette = opts.ui_palette();
+        let base_style = Style::default();
+        let issue_style = Style::fg(Color::Cyan).add_attrs(CellAttrs::UNDERLINE);
+
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            // 1. CJK prefix clipped at 7 cols ("修复内" = 6 cols) must NOT splice '#' from "#42"
+            paint_subject_with_issue_tokens(
+                &mut canvas,
+                0,
+                0,
+                "修复内核内存分配器 #42",
+                7,
+                true,
+                base_style,
+                issue_style,
+            );
+            // 2. Conventional commit with CJK scope clipped at 8 cols ("feat(日" = 7 cols) must NOT splice "fix"
+            let meta = CommitHighlightMeta {
+                author_id: 0,
+                subject_kind: SubjectRuleKind::Conventional,
+                flags: 0,
+            };
+            MainView::paint_styled_subject(
+                &mut canvas,
+                0,
+                1,
+                "feat(日本語):fix",
+                8,
+                &opts,
+                &palette,
+                meta,
+                base_style,
+                false,
+                true,
+                false,
+                false,
+            );
+        }
+
+        assert_eq!(
+            grid.cell(6, 0).unwrap().ch,
+            ' ',
+            "'#' from #42 must not splice into col 6 after wide-char clip"
+        );
+        assert_eq!(
+            grid.cell(7, 1).unwrap().ch,
+            ' ',
+            "'f' from ':fix' must not splice into col 7 after wide-char clip"
+        );
     }
 }

@@ -774,7 +774,11 @@ impl LogView {
                     let before_pipe = &line.raw_text[..pipe_pos];
                     let after_pipe = &line.raw_text[pipe_pos + 1..];
 
-                    let mut col = canvas.put_str(0, y, before_pipe, base);
+                    let (mut col, truncated) =
+                        canvas.put_str_max_checked(0, y, before_pipe, canvas.width(), base);
+                    if truncated || col >= canvas.width() {
+                        return;
+                    }
                     col += canvas.put_char(col, y, '|', ctx.muted_style(false));
 
                     if *is_binary {

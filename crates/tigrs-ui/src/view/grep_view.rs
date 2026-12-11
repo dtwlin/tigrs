@@ -176,10 +176,11 @@ impl GrepView {
                         CellAttrs::empty(),
                         is_selected,
                     );
-                    let col = canvas.put_str(0, y, &loc_buf, loc_style);
+                    let (col, truncated) =
+                        canvas.put_str_max_checked(0, y, &loc_buf, width, loc_style);
 
                     let rem = width.saturating_sub(col);
-                    if rem > 0 {
+                    if !truncated && rem > 0 {
                         canvas.put_str_tabs(
                             col,
                             y,

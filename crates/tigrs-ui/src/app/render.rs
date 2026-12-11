@@ -179,7 +179,7 @@ fn paint_overlay_to_canvas(
             return None;
         }
         let (prompt_text, cursor_x) = prompt.render_line(width);
-        let cursor_col_1based = cursor_x.min(width) + 1;
+        let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
         canvas.fill_row(height - 1, bar_style);
         canvas.put_str(0, height - 1, &prompt_text, bar_style);
         Some(cursor_col_1based)
