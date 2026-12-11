@@ -237,6 +237,13 @@ pub fn unstage_file_os(
         None
     };
 
+    // Validate `HEAD^{tree}` DAG and `.git/index` non-blockingly before `git restore --staged`
+    // or `git reset -q HEAD` can traverse an unvalidated exponential tree-DAG bomb.
+    crate::path_security::verify_head_tree_dag_for_dir_nonblocking(
+        work_dir,
+        &tigrs_core::cancel::CancellationToken::none(),
+    )?;
+
     // 1. Try git restore --staged
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args(["restore", "--staged", "--"])

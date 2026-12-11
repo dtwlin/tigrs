@@ -51,6 +51,8 @@ fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
 /// - `core.useReplaceRefs=false`: disables `refs/replace/*` substitution and FIFO traps.
 /// - `core.multiPackIndex=false`: prevents lying `multi-pack-index` files from masking or
 ///   redirecting packed objects between validators and consumers.
+/// - `core.commitGraph=false`: prevents forged `.git/objects/info/commit-graph` files from
+///   injecting unvalidated parents or `root_tree_id`s across `gix` and C Git.
 /// - `core.disambiguate=none`: prevents untrusted `.git/config` from forcing `peel_to_kind`
 ///   during prefix resolution in `rev_parse_single`.
 /// - `diff.renames=true` / `status.renames=true`: prevents untrusted `.git/config` from enabling
@@ -61,6 +63,7 @@ fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
 const HARDENED_GIX_CONFIG_OVERRIDES: &[&str] = &[
     "core.useReplaceRefs=false",
     "core.multiPackIndex=false",
+    "core.commitGraph=false",
     "core.disambiguate=none",
     "diff.renames=true",
     "status.renames=true",

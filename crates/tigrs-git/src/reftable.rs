@@ -38,7 +38,7 @@ pub struct HeadState {
 /// exactly like one using the files ref backend.
 pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
     let output = crate::path_security::safe_git_command(repo_dir)?
-        .args(["rev-parse", "HEAD", "--abbrev-ref", "HEAD"])
+        .args(["rev-parse", "HEAD^{commit}", "--abbrev-ref", "HEAD"])
         .output()
         .map_err(|err| TigError::Git(format!("Failed to execute 'git rev-parse': {err}")))?;
 

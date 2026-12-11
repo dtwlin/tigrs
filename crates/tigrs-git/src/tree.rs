@@ -343,6 +343,27 @@ pub fn read_blob(repo: &gix::Repository, oid: ObjectId, path: &str) -> Result<Bl
 /// Maximum blob size (16 MiB) decoded for diff context splicing (`]` / `[` / `+`).
 const MAX_DIFF_CONTEXT_BLOB_BYTES: usize = 16 * 1024 * 1024;
 
+/// Maximum line count decoded for diff context splicing (`]` / `[` / `+`).
+/// Prevents a 16 KiB zlib-compressed 16M-`\n` blob from amplifying into >1 GiB of `Vec<Arc<str>>`
+/// heap allocations.
+const MAX_DIFF_CONTEXT_LINES: usize = 100_000;
+
+/// Returns `true` when `data` contains strictly more than `MAX_DIFF_CONTEXT_LINES` lines,
+/// scanning with zero heap allocation and short-circuiting immediately once the limit is crossed.
+fn exceeds_context_line_limit(data: &[u8]) -> bool {
+    let mut lines = 0usize;
+    for _ in memchr::memchr_iter(b'\n', data) {
+        lines += 1;
+        if lines > MAX_DIFF_CONTEXT_LINES {
+            return true;
+        }
+    }
+    if !data.is_empty() && !data.ends_with(b"\n") {
+        lines += 1;
+    }
+    lines > MAX_DIFF_CONTEXT_LINES
+}
+
 /// Reads a blob object by its OID and splits into raw lines matching diff line splitting.
 pub fn read_blob_raw_lines(repo: &gix::Repository, oid: ObjectId) -> Result<Arc<[Arc<str>]>> {
     let Ok(header) = repo.find_header(oid) else {
@@ -361,6 +382,7 @@ pub fn read_blob_raw_lines(repo: &gix::Repository, oid: ObjectId) -> Result<Arc<
     if object.kind != gix::object::Kind::Blob
         || object.data.len() > MAX_DIFF_CONTEXT_BLOB_BYTES
         || is_binary_data(&object.data)
+        || exceeds_context_line_limit(&object.data)
     {
         return Ok(Arc::from([]));
     }
@@ -479,7 +501,10 @@ pub fn read_worktree_raw_lines(work_dir: &Path, path: &str) -> Result<Arc<[Arc<s
     {
         return Ok(Arc::from([]));
     }
-    if data.len() > MAX_DIFF_CONTEXT_BLOB_BYTES || is_binary_data(&data) {
+    if data.len() > MAX_DIFF_CONTEXT_BLOB_BYTES
+        || is_binary_data(&data)
+        || exceeds_context_line_limit(&data)
+    {
         return Ok(Arc::from([]));
     }
     let raw_slices = crate::diff::split_lines(&data);

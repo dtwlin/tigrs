@@ -3306,10 +3306,12 @@ fn for_each_c_config_entry(raw: &[u8], mut f: impl FnMut(&str, bool, &str, Optio
 }
 
 /// Parses a Git config signed integer using Git's exact `git_parse_signed()` grammar
-/// (`strtoimax(..., 0)` supporting decimal, `0x` hex, `0b` binary, `0` octal, plus `k`/`m`/`g`
-/// unit suffixes).
+/// (`strtoimax(..., 0)` skipping all six leading C `isspace()` characters `' '`, `'\t'`, `'\n'`,
+/// `'\r'`, `'\x0b'`, `'\x0c'`, supporting decimal, `0x` hex, `0b` binary, `0` octal, plus
+/// `k`/`m`/`g` unit suffixes, while rejecting trailing whitespace).
 fn parse_git_config_int(s: &str) -> Option<i64> {
-    gix::config::Integer::try_from(s)
+    let trimmed = s.trim_start_matches([' ', '\t', '\n', '\r', '\x0b', '\x0c']);
+    gix::config::Integer::try_from(trimmed)
         .ok()
         .and_then(|i| i.to_decimal())
 }
@@ -3318,7 +3320,7 @@ fn parse_git_config_int(s: &str) -> Option<i64> {
 /// when a repository config contains C-valid bare `\r` bytes rejected by `gix-config`.
 /// Strictly strips `#`/`;` comments outside quotes, ignores subsections (`[extensions "sub"]`),
 /// handles inline `[section] key = val` and backslash line continuations, parses integers via
-/// Git's `git_parse_signed` grammar (`0x1`, `1k`, etc.), and requires
+/// Git's `git_parse_signed` grammar (`0x1`, `1k`, leading C `isspace()`, etc.), and requires
 /// `core.repositoryformatversion >= 1` alongside last-writer-wins
 /// `extensions.objectformat = sha256`.
 fn detect_sha256_in_c_config_bytes(raw: &[u8]) -> bool {
@@ -3331,13 +3333,12 @@ fn detect_sha256_in_c_config_bytes(raw: &[u8]) -> bool {
         let Some(val) = val_opt else {
             return;
         };
-        let trimmed = trim_git_config_ws(val);
         if section == "core" && key.eq_ignore_ascii_case("repositoryformatversion") {
-            if let Some(parsed) = parse_git_config_int(trimmed) {
+            if let Some(parsed) = parse_git_config_int(val) {
                 repo_format_version = parsed;
             }
         } else if section == "extensions" && key.eq_ignore_ascii_case("objectformat") {
-            is_sha256 = trimmed.eq_ignore_ascii_case("sha256");
+            is_sha256 = trim_git_config_ws(val).eq_ignore_ascii_case("sha256");
         }
     });
     repo_format_version >= 1 && is_sha256
@@ -3394,9 +3395,12 @@ fn detect_git_dir_hash_len(git_dir_opt: Option<&Path>) -> std::result::Result<us
                 gix::config::file::init::Options::default(),
             ) {
                 let ver = cfg
-                    .integer("core.repositoryformatversion")
-                    .ok()
-                    .flatten()
+                    .string("core.repositoryformatversion")
+                    .and_then(|s| {
+                        std::str::from_utf8(s.as_ref())
+                            .ok()
+                            .and_then(parse_git_config_int)
+                    })
                     .unwrap_or(0);
                 if ver >= 1
                     && cfg
@@ -3877,6 +3881,34 @@ fn verify_sparse_tree_oids_for_git_dir(git_dir: &Path, sparse_trees: &[String]) 
     Ok(())
 }
 
+/// Non-blocking loose-object check for a batch of 40- or 64-char hex OID strings resolved
+/// against `work_dir`'s object directories and alternates (used before `git cat-file --batch-check`
+/// in CLI status/diff rename pre-checks so planted loose-object FIFOs fail closed immediately).
+pub(crate) fn verify_loose_object_hexes_for_dir_nonblocking(
+    work_dir: &Path,
+    hexes: &[&str],
+) -> Result<()> {
+    if hexes.is_empty() {
+        return Ok(());
+    }
+    let mut sec_err = None;
+    let meta = discover_git_metadata_dirs_with_watched(work_dir, &mut sec_err);
+    if let Some(msg) = sec_err {
+        return Err(TigError::Security(msg));
+    }
+    let Some(git_dir) = meta.primary_repo_dir.clone() else {
+        return Ok(());
+    };
+    let common_dir =
+        resolve_authoritative_common_dir_for_index(&git_dir).map_err(TigError::Security)?;
+    let obj_dirs = verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
+        .map_err(TigError::Security)?;
+    for &hex in hexes {
+        verify_loose_object_hex_nonblocking(&obj_dirs, hex).map_err(TigError::Security)?;
+    }
+    Ok(())
+}
+
 /// Non-blocking loose-object check for an arbitrary 40- or 64-char hex OID string.
 fn verify_loose_object_hex_nonblocking(
     obj_dirs: &[PathBuf],
@@ -3961,6 +3993,7 @@ fn verify_refs_and_reftable_files_nonblocking(
 
     verify_regular_git_metadata_file(&base.join("packed-refs"), Some(MAX_PACKED_REFS_BYTES))?;
     verify_regular_git_metadata_file(&base.join("shallow"), Some(MAX_PACKED_REFS_BYTES))?;
+    verify_regular_git_metadata_file(&base.join("MERGE_HEAD"), Some(MAX_CONFIG_FILE_BYTES))?;
     // Defense-in-depth: validate `.gitattributes` / `.gitignore` directly inside `.git/` so
     // no `WorktreeThenIdMapping` lookup traversing `.git/` can ever block on a planted FIFO.
     verify_regular_git_metadata_file(&base.join(".gitattributes"), Some(MAX_CONFIG_FILE_BYTES))?;
@@ -3973,6 +4006,7 @@ fn verify_refs_and_reftable_files_nonblocking(
     let info_dir = base.join("info");
     verify_regular_git_metadata_file(&info_dir.join("exclude"), Some(MAX_CONFIG_FILE_BYTES))?;
     verify_regular_git_metadata_file(&info_dir.join("attributes"), Some(MAX_CONFIG_FILE_BYTES))?;
+    verify_regular_git_metadata_file(&info_dir.join("grafts"), Some(MAX_CONFIG_FILE_BYTES))?;
     verify_regular_git_metadata_file(
         &info_dir.join("sparse-checkout"),
         Some(MAX_CONFIG_FILE_BYTES),
@@ -4113,6 +4147,10 @@ fn verify_sha256_trees_dag_bounded_nonblocking(
             .env("GIT_INDEX_FILE", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_GRAFT_FILE",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
@@ -8072,6 +8110,137 @@ where
     Ok(Some(out))
 }
 
+/// Validates `HEAD^{tree}`'s tree DAG (plus `.git/index` and `sharedindex.*` sparse-directory
+/// entries) non-blockingly for any repository format (SHA-1 files, reftable, bare-`\r`, SHA-256,
+/// or annotated-tag detached `HEAD`) before C Git commands such as `git status`, `git diff --cached`,
+/// `git restore --staged`, or `git reset -q HEAD` can traverse `HEAD^{tree}`.
+pub(crate) fn verify_head_tree_dag_for_dir_nonblocking(
+    work_dir: &Path,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<()> {
+    cancel.check_cancelled()?;
+    let mut sec_err = None;
+    let meta = discover_git_metadata_dirs_with_watched(work_dir, &mut sec_err);
+    if let Some(msg) = sec_err {
+        return Err(TigError::Security(msg));
+    }
+    let Some(git_dir) = meta.primary_repo_dir.clone() else {
+        return Ok(());
+    };
+    let common_dir =
+        resolve_authoritative_common_dir_for_index(&git_dir).map_err(TigError::Security)?;
+    let obj_dirs = verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
+        .map_err(TigError::Security)?;
+    verify_git_index_and_shared_indexes_nonblocking(&git_dir)?;
+
+    let is_reftable = git_dir.join("reftable").symlink_metadata().is_ok()
+        || common_dir.join("reftable").symlink_metadata().is_ok();
+    if !is_reftable
+        && let Ok(repo) = gix::open_opts(
+            &git_dir,
+            crate::discovery::isolated_hardened_open_options().open_path_as_is(true),
+        )
+    {
+        if let Some(cid) = resolve_head_commit_oid_nonblocking(&repo, &obj_dirs)? {
+            let commit = repo.find_commit(cid).map_err(|e| {
+                TigError::Security(format!(
+                    "Untrusted repository HEAD commit {cid} could not be read safely: {e}"
+                ))
+            })?;
+            let tid = commit
+                .tree_id()
+                .map_err(|e| {
+                    TigError::Security(format!(
+                        "Untrusted repository HEAD commit {cid} is malformed: {e}"
+                    ))
+                })?
+                .detach();
+            verify_tree_dag_bounded_in_repo(&repo, tid, Some(&obj_dirs), cancel)?;
+        }
+        return Ok(());
+    }
+
+    // Reftable, bare-`\r`, or SHA-256 repository: resolve `HEAD^{tree}` via hardened CLI and
+    // validate the tree DAG via hardened SHA-1 fallback ODB or isolated SHA-256 `cat-file`.
+    let mut cmd = safe_git_command(work_dir)?;
+    cmd.args(["rev-parse", "--verify", "-q", "HEAD^{tree}"]);
+    let out = crate::status::run_command_cancellable(&mut cmd, cancel)?;
+    if !out.status.success() {
+        return Ok(());
+    }
+    let hex_str = String::from_utf8_lossy(&out.stdout);
+    let hex = hex_str.trim();
+    if hex.is_empty() {
+        return Ok(());
+    }
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        verify_sha256_trees_dag_bounded_nonblocking(&git_dir, &common_dir, &obj_dirs, &[hex], true)
+    } else if let Ok(tid) = gix::ObjectId::from_hex(hex.as_bytes()) {
+        let odb = open_hardened_fallback_odb(&common_dir.join("objects"), gix::hash::Kind::Sha1)?;
+        let mut memo = TreeDagMemo::new();
+        let mut cum = 0u64;
+        let _ = verify_tree_diff_dag_bounded_with_odb(
+            &odb,
+            None,
+            Some(&obj_dirs),
+            None,
+            Some(tid),
+            &mut memo,
+            &mut cum,
+            cancel,
+        )?;
+        Ok(())
+    } else {
+        Err(TigError::Security(format!(
+            "Untrusted repository HEAD^{{tree}} returned unexpected object id '{hex}'"
+        )))
+    }
+}
+
+/// Non-blockingly parses `<git_dir>/MERGE_HEAD` commit OIDs (used by C Git's
+/// `blame.c:append_merge_parents` on worktree blame), failing closed on FIFOs, oversized files,
+/// excessive parent counts, or malformed hex lines.
+fn read_merge_head_hexes_nonblocking(git_dir: &Path) -> Result<Vec<String>> {
+    const MAX_MERGE_HEAD_PARENTS: usize = 64;
+    let merge_head_path = git_dir.join("MERGE_HEAD");
+    if merge_head_path.symlink_metadata().is_err() {
+        return Ok(Vec::new());
+    }
+    let raw = match read_raw_bytes_checked(&merge_head_path) {
+        ConfigReadOutcome::Bytes(b) => b,
+        ConfigReadOutcome::SecurityViolation(msg) => return Err(TigError::Security(msg)),
+        ConfigReadOutcome::MissingOrSkipped => return Ok(Vec::new()),
+    };
+    let mut out = Vec::new();
+    for raw_line in raw.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+        if line.is_empty() {
+            continue;
+        }
+        let token = line
+            .split(|&b| b == b' ' || b == b'\t')
+            .next()
+            .unwrap_or(line);
+        let Ok(hex) = std::str::from_utf8(token) else {
+            return Err(TigError::Security(
+                "Untrusted repository MERGE_HEAD contains non-UTF-8 entry".to_string(),
+            ));
+        };
+        if (hex.len() != 40 && hex.len() != 64) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TigError::Security(format!(
+                "Untrusted repository MERGE_HEAD contains invalid object id '{hex}'"
+            )));
+        }
+        out.push(hex.to_ascii_lowercase());
+        if out.len() > MAX_MERGE_HEAD_PARENTS {
+            return Err(TigError::Security(format!(
+                "Untrusted repository MERGE_HEAD exceeds maximum safe parent count ({MAX_MERGE_HEAD_PARENTS})"
+            )));
+        }
+    }
+    Ok(out)
+}
+
 /// Validates ancestor tree diffs along `path`'s blame history before spawning Tier-2 CLI
 /// `git blame --porcelain` so ancestor commits, merge parents, rename chains, or direct calls
 /// to [`crate::blame::compute_blame_via_cli`] cannot trigger exponential tree-DAG bomb OOM/hangs
@@ -8152,10 +8321,19 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                 let hex_str = String::from_utf8_lossy(&out.stdout);
                 let hex = hex_str.trim();
                 if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    // SHA-256 repository: walk reachable commit headers (no pathspecs -> zero
-                    // tree expansion) and memoize-validate every reachable tree DAG via isolated
-                    // `git cat-file` before `git blame` runs.
+                    // SHA-256 repository: walk reachable commit headers from HEAD (plus any
+                    // `.git/MERGE_HEAD` parents appended by C Git worktree blame) with no
+                    // pathspecs (zero tree expansion) and memoize-validate every reachable tree
+                    // DAG via isolated `git cat-file` before `git blame` runs.
                     const MAX_SHA256_BLAME_COMMITS: usize = 1_024;
+                    let merge_heads = read_merge_head_hexes_nonblocking(&git_dir)?;
+                    for mh in &merge_heads {
+                        if mh.len() != 64 {
+                            return Err(TigError::Security(format!(
+                                "Untrusted SHA-256 repository MERGE_HEAD contains invalid hash '{mh}'"
+                            )));
+                        }
+                    }
                     let mut rl = safe_git_command(cwd)?;
                     rl.args([
                         "rev-list",
@@ -8163,6 +8341,9 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                         "--format=%T",
                         hex,
                     ]);
+                    for mh in &merge_heads {
+                        rl.arg(mh);
+                    }
                     let rl_out = crate::status::run_command_cancellable(&mut rl, cancel)?;
                     if !rl_out.status.success() {
                         return Err(TigError::Security(
@@ -8359,6 +8540,42 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
     visited.insert(init_state.clone());
     queue.push_back(init_state);
 
+    // Worktree blame (`commit_oid == None`) appends every commit in `<git_dir>/MERGE_HEAD` as an
+    // additional parent of the fake working-tree commit (`blame.c:append_merge_parents`). Validate
+    // each `MERGE_HEAD` tree directly (even if shallow/root) and enqueue wildcard ancestor walks.
+    if commit_oid.is_none() {
+        for mh_hex in read_merge_head_hexes_nonblocking(&git_dir)? {
+            let raw_mh = gix::ObjectId::from_hex(mh_hex.as_bytes()).map_err(|_| {
+                TigError::Security(format!(
+                    "Untrusted SHA-1 repository MERGE_HEAD contains invalid hash '{mh_hex}'"
+                ))
+            })?;
+            let Some(mh_cid) = peel_oid_to_commit_bounded_with_odb(odb, &obj_dirs, raw_mh)? else {
+                continue;
+            };
+            if let Some((mh_tree, mh_parents)) = read_commit_tree_and_parents(mh_cid)? {
+                let mut mh_cum = 0u64;
+                let _ = verify_tree_diff_dag_bounded_with_odb(
+                    odb,
+                    gix_repo.as_ref(),
+                    Some(&obj_dirs),
+                    None,
+                    Some(mh_tree),
+                    &mut memo,
+                    &mut mh_cum,
+                    cancel,
+                )?;
+                if commit_cache.len() < 65_536 {
+                    commit_cache.insert(mh_cid, (mh_tree, mh_parents));
+                }
+                let mh_state = (mh_cid, None);
+                if visited.insert(mh_state.clone()) {
+                    queue.push_back(mh_state);
+                }
+            }
+        }
+    }
+
     while let Some((cid, path_opt)) = queue.pop_front() {
         cancel.check_cancelled()?;
         commits_walked += 1;
@@ -8366,9 +8583,6 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
             return Err(TigError::Security(format!(
                 "Untrusted repository CLI blame history pre-check exceeded safe commit budget ({MAX_CLI_BLAME_COMMITS})"
             )));
-        }
-        if shallow_set.contains(&cid) {
-            continue;
         }
         let (c_tree, parents) = if let Some(cached) = commit_cache.get(&cid) {
             cached.clone()
@@ -8417,8 +8631,8 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                 // `HEAD`) can follow a rename to ANY file deleted between `HEAD` and the worktree
                 // and then follow further renames into ancestor commits. Switch to wildcard
                 // ancestor-diff validation from `start_commit` so every reachable `(P, C)` diff
-                // edge is DAG-validated.
-                if !parents.is_empty() {
+                // edge is DAG-validated (unless `start_commit` is itself a shallow boundary).
+                if !parents.is_empty() && !shallow_set.contains(&cid) {
                     let wildcard = (start_commit, None);
                     if visited.insert(wildcard.clone()) {
                         queue.push_back(wildcard);
@@ -8426,7 +8640,7 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                 }
                 continue;
             }
-            if parents.is_empty() {
+            if parents.is_empty() || shallow_set.contains(&cid) {
                 continue;
             }
 
@@ -8511,6 +8725,9 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                 }
             }
         } else {
+            if parents.is_empty() || shallow_set.contains(&cid) {
+                continue;
+            }
             for pid in parents {
                 let p_tree = if let Some(cached) = commit_cache.get(&pid) {
                     cached.0
@@ -10429,7 +10646,7 @@ impl ConfigSanitizationScanner {
                 && depth == 0
                 && key.eq_ignore_ascii_case("repositoryformatversion")
             {
-                if let Some(v) = parse_git_config_int(val_trimmed)
+                if let Some(v) = parse_git_config_int(&val_buf)
                     && v >= 0
                 {
                     self.repo_format_version = Some(u32::try_from(v).unwrap_or(u32::MAX));
@@ -11336,6 +11553,10 @@ impl ConfigSanitizationScanner {
             .env_remove("GIT_CONFIG_SYSTEM")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env(
+                "GIT_GRAFT_FILE",
+                if cfg!(windows) { "NUL" } else { "/dev/null" },
+            )
             .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_LITERAL_PATHSPECS", "1")
             .env("GIT_NO_LAZY_FETCH", "1")
@@ -11363,7 +11584,10 @@ impl ConfigSanitizationScanner {
             ("core.attributesFile".to_string(), "/dev/null".to_string()),
             ("core.useReplaceRefs".to_string(), "false".to_string()),
             ("core.multiPackIndex".to_string(), "false".to_string()),
+            ("core.commitGraph".to_string(), "false".to_string()),
             ("core.disambiguate".to_string(), "none".to_string()),
+            ("diff.renames".to_string(), "true".to_string()),
+            ("status.renames".to_string(), "true".to_string()),
             ("index.threads".to_string(), "1".to_string()),
             ("grep.threads".to_string(), "1".to_string()),
             ("grep.fallbackToNoIndex".to_string(), "false".to_string()),
@@ -13137,7 +13361,10 @@ impl ConfigSanitizationScanner {
             ("core.attributesFile".to_string(), "/dev/null".to_string()),
             ("core.useReplaceRefs".to_string(), "false".to_string()),
             ("core.multiPackIndex".to_string(), "false".to_string()),
+            ("core.commitGraph".to_string(), "false".to_string()),
             ("core.disambiguate".to_string(), "none".to_string()),
+            ("diff.renames".to_string(), "true".to_string()),
+            ("status.renames".to_string(), "true".to_string()),
             ("index.threads".to_string(), "1".to_string()),
             ("grep.threads".to_string(), "1".to_string()),
             ("grep.fallbackToNoIndex".to_string(), "false".to_string()),
@@ -14314,6 +14541,10 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env(
+            "GIT_GRAFT_FILE",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("GIT_PROTOCOL_FROM_USER", "0")
         .env("GIT_ATTR_SOURCE", plan.empty_tree_hash)
         .env("GIT_ATTR_NOSYSTEM", "1")
@@ -14427,6 +14658,10 @@ pub fn safe_git_command(work_dir: &Path) -> Result<std::process::Command> {
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
         .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env(
+            "GIT_GRAFT_FILE",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
         .env("GIT_PROTOCOL_FROM_USER", "0")
         .env("GIT_ALLOW_PROTOCOL", "")
         .env("GIT_ATTR_SOURCE", plan.empty_tree_hash)
@@ -23406,6 +23641,425 @@ mod tests {
             start_9.elapsed() < std::time::Duration::from_secs(4),
             "R30 P0-9 took {:?}",
             start_9.elapsed()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::similar_names)]
+    fn test_round31_p0_int_ws_grafts_merge_head_commit_graph_shallow_head_dag_cli_rename_and_raw_lines()
+     {
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let cancel = tigrs_core::CancellationToken::none();
+
+        let run_git = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let run_git_stdin = |dir: &Path, args: &[&str], input: &[u8]| -> String {
+            let mut child = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn git stdin");
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let init_repo = |dir: &Path, extra_init_args: &[&str]| {
+            std::fs::create_dir_all(dir).unwrap();
+            let mut init_args = vec!["init", "--initial-branch=main"];
+            init_args.extend_from_slice(extra_init_args);
+            run_git(dir, &init_args);
+            run_git(dir, &["config", "user.name", "Alice Developer"]);
+            run_git(dir, &["config", "user.email", "alice@example.com"]);
+            std::fs::write(dir.join("seed.txt"), "seed\n").unwrap();
+            run_git(dir, &["add", "seed.txt"]);
+            run_git(dir, &["commit", "-m", "init"]);
+        };
+        let decode_hex = |hex: &str| -> Vec<u8> {
+            (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect()
+        };
+        let write_raw_tree = |dir: &Path, entries: &[(&str, &str, &str)]| -> String {
+            let mut payload = Vec::new();
+            for &(mode, name, hex) in entries {
+                payload.extend_from_slice(mode.as_bytes());
+                payload.push(b' ');
+                payload.extend_from_slice(name.as_bytes());
+                payload.push(0);
+                payload.extend_from_slice(&decode_hex(hex));
+            }
+            run_git_stdin(
+                dir,
+                &["hash-object", "-w", "-t", "tree", "--literally", "--stdin"],
+                &payload,
+            )
+        };
+        let build_binary_tree_bomb = |dir: &Path, levels: usize| -> String {
+            let leaf = run_git_stdin(dir, &["hash-object", "-w", "--stdin"], b"x\n");
+            let mut cur = write_raw_tree(dir, &[("100644", "a", &leaf), ("100644", "b", &leaf)]);
+            for _ in 1..levels {
+                cur = write_raw_tree(dir, &[("40000", "a", &cur), ("40000", "b", &cur)]);
+            }
+            cur
+        };
+
+        // 1. R31 P0-1: Leading C isspace() (`" 1"`, `"\n1"`, `\x0b1`, `\x0c1`) in
+        //    `core.repositoryformatversion` must detect SHA-256 hash_len=32 and empty tree hash.
+        for (idx, cfg_bytes) in [
+            b"[core]\n\trepositoryformatversion = \" 1\"\n[extensions]\n\tobjectformat = sha256\n"
+                .as_slice(),
+            b"[core]\n\trepositoryformatversion = \"\\n1\"\n[extensions]\n\tobjectformat = sha256\n"
+                .as_slice(),
+            b"[core]\n\trepositoryformatversion = \x0b1\n[extensions]\n\tobjectformat = sha256\n"
+                .as_slice(),
+            b"[core]\r\trepositoryformatversion = \x0c1\n[extensions]\n\tobjectformat = sha256\n"
+                .as_slice(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let r_ws = temp.path().join(format!("r31_p0_1_ws_{idx}"));
+            init_repo(&r_ws, &["--object-format=sha256"]);
+            std::fs::write(r_ws.join(".git/config"), cfg_bytes).unwrap();
+            assert_eq!(
+                detect_git_dir_hash_len(Some(&r_ws.join(".git"))).unwrap(),
+                32,
+                "R31 P0-1a[{idx}]: leading C isspace() repositoryformatversion must detect hash_len=32"
+            );
+            let plan = get_or_build_repo_sanitization_plan(&r_ws).expect("plan ws");
+            assert_eq!(
+                plan.empty_tree_hash, SHA256_EMPTY_TREE_HEX,
+                "R31 P0-1b[{idx}]: scanner must select SHA-256 empty tree hash"
+            );
+        }
+        assert_eq!(parse_git_config_int("1 "), None);
+
+        // 2. R31 P0-2: `.git/info/grafts` FIFO fails closed non-blockingly AND regular grafts
+        //    file is ignored by `safe_git_command` (`GIT_GRAFT_FILE=/dev/null`).
+        let r_graft = temp.path().join("r31_p0_2_grafts");
+        init_repo(&r_graft, &[]);
+        let head_graft = run_git(&r_graft, &["rev-parse", "HEAD"]);
+        let bomb_graft = build_binary_tree_bomb(&r_graft, 27);
+        let commit_bomb_graft =
+            run_git(&r_graft, &["commit-tree", &bomb_graft, "-m", "graft bomb"]);
+        std::fs::create_dir_all(r_graft.join(".git/info")).unwrap();
+        std::fs::write(
+            r_graft.join(".git/info/grafts"),
+            format!("{head_graft} {commit_bomb_graft}\n"),
+        )
+        .unwrap();
+        let mut rl_graft = safe_git_command(&r_graft).expect("safe cmd graft");
+        rl_graft.args(["rev-list", "--count", "HEAD"]);
+        let rl_graft_out = rl_graft.output().expect("rev-list graft");
+        assert_eq!(
+            String::from_utf8_lossy(&rl_graft_out.stdout).trim(),
+            "1",
+            "R31 P0-2a: safe_git_command must ignore .git/info/grafts via GIT_GRAFT_FILE=/dev/null"
+        );
+        #[cfg(unix)]
+        {
+            let grafts_path = r_graft.join(".git/info/grafts");
+            std::fs::remove_file(&grafts_path).unwrap();
+            assert!(
+                std::process::Command::new("mkfifo")
+                    .arg(&grafts_path)
+                    .status()
+                    .expect("mkfifo")
+                    .success()
+            );
+            let t_g = std::time::Instant::now();
+            assert!(
+                matches!(
+                    verify_discovery_metadata_nonblocking(&r_graft),
+                    Err(TigError::Security(_))
+                ),
+                "R31 P0-2b: FIFO at .git/info/grafts must fail closed in discovery"
+            );
+            assert!(
+                t_g.elapsed() < std::time::Duration::from_secs(2),
+                "R31 P0-2 FIFO took {:?}",
+                t_g.elapsed()
+            );
+        }
+
+        // 3. R31 P0-3: `.git/MERGE_HEAD` pointing to a T_27 bomb commit must fail closed on
+        //    worktree CLI blame pre-check on BOTH SHA-1 and SHA-256 repositories.
+        for (label, extra_args) in [
+            ("sha1", &[][..]),
+            ("sha256", &["--object-format=sha256"][..]),
+        ] {
+            let r_mh = temp.path().join(format!("r31_p0_3_merge_head_{label}"));
+            init_repo(&r_mh, extra_args);
+            let bomb_mh = build_binary_tree_bomb(&r_mh, 27);
+            let c_bomb_mh = run_git(&r_mh, &["commit-tree", &bomb_mh, "-m", "mh bomb"]);
+            std::fs::write(r_mh.join(".git/MERGE_HEAD"), format!("{c_bomb_mh}\n")).unwrap();
+            let t_mh = std::time::Instant::now();
+            assert!(
+                matches!(
+                    verify_blame_cli_history_tree_dags_nonblocking(
+                        &r_mh, None, "seed.txt", &cancel
+                    ),
+                    Err(TigError::Security(_))
+                ),
+                "R31 P0-3 ({label}): worktree CLI blame must reject T_27 bomb reachable via MERGE_HEAD"
+            );
+            assert!(
+                t_mh.elapsed() < std::time::Duration::from_secs(3),
+                "R31 P0-3 ({label}) took {:?}",
+                t_mh.elapsed()
+            );
+        }
+
+        // 4. R31 P0-4: `core.commitGraph=false` must be pinned across `gix` and `safe_git_command`.
+        let r_cg = temp.path().join("r31_p0_4_commit_graph");
+        init_repo(&r_cg, &[]);
+        run_git(&r_cg, &["config", "core.commitGraph", "true"]);
+        let eng_cg = crate::engine::GitEngine::open(Some(&r_cg)).expect("open cg");
+        assert_eq!(
+            eng_cg
+                .repository()
+                .config_snapshot()
+                .boolean("core.commitGraph"),
+            Some(false),
+            "R31 P0-4a: harden_open_options must pin core.commitGraph=false"
+        );
+        let plan_cg = get_or_build_repo_sanitization_plan(&r_cg).expect("plan cg");
+        assert!(
+            plan_cg
+                .env_config_pairs
+                .iter()
+                .any(|(k, v)| k == "core.commitGraph" && v == "false"),
+            "R31 P0-4b: safe_git_command must pin core.commitGraph=false"
+        );
+
+        // 5. R31 P0-5: `.git/shallow` listing HEAD must NOT skip HEAD^{tree} DAG validation on
+        //    worktree CLI blame (`commit_oid == None`).
+        let r_sh = temp.path().join("r31_p0_5_shallow_head_blame");
+        init_repo(&r_sh, &[]);
+        let bomb_sh = build_binary_tree_bomb(&r_sh, 27);
+        let c_bomb_sh = run_git(&r_sh, &["commit-tree", &bomb_sh, "-m", "shallow bomb head"]);
+        run_git(&r_sh, &["update-ref", "refs/heads/main", &c_bomb_sh]);
+        std::fs::write(r_sh.join(".git/shallow"), format!("{c_bomb_sh}\n")).unwrap();
+        std::fs::write(r_sh.join("new.txt"), "brand new\n").unwrap();
+        let t_sh = std::time::Instant::now();
+        assert!(
+            matches!(
+                verify_blame_cli_history_tree_dags_nonblocking(&r_sh, None, "new.txt", &cancel),
+                Err(TigError::Security(_))
+            ),
+            "R31 P0-5: shallow HEAD must still validate HEAD^{{tree}} DAG on worktree blame"
+        );
+        assert!(
+            t_sh.elapsed() < std::time::Duration::from_secs(3),
+            "R31 P0-5 took {:?}",
+            t_sh.elapsed()
+        );
+
+        // 6. R31 P0-6: Reftable annotated-tag HEAD peeling + staged diff / unstage on T_27 HEAD.
+        let r_rt = temp.path().join("r31_p0_6a_reftable_tag_head");
+        init_repo(&r_rt, &["--ref-format=reftable"]);
+        let clean_c_rt = run_git(&r_rt, &["rev-parse", "HEAD"]);
+        let clean_tag_rt = run_git_stdin(
+            &r_rt,
+            &["hash-object", "-w", "-t", "tag", "--stdin"],
+            format!(
+                "object {clean_c_rt}\ntype commit\ntag v0\ntagger Alice Developer <alice@example.com> 1700000000 +0000\n\nclean tag\n"
+            )
+            .as_bytes(),
+        );
+        run_git(&r_rt, &["update-ref", "refs/tags/v0", &clean_tag_rt]);
+        run_git(&r_rt, &["symbolic-ref", "HEAD", "refs/tags/v0"]);
+        let hs_rt = crate::reftable::resolve_head_state_via_cli(&r_rt).expect("resolve rt head");
+        assert_eq!(
+            hs_rt.commit.map(|id| id.to_hex().to_string()).as_deref(),
+            Some(clean_c_rt.as_str()),
+            "R31 P0-6a: resolve_head_state_via_cli must peel annotated-tag HEAD to commit"
+        );
+        // Now open engine before planting T_27 bomb tag so we verify post-open load_status,
+        // staged section/item diffs, and unstage_file all fail closed on T_27 HEAD^{tree}.
+        let eng_rt = crate::engine::GitEngine::open(Some(&r_rt)).expect("open rt");
+        let bomb_rt = build_binary_tree_bomb(&r_rt, 27);
+        let c_bomb_rt = run_git(&r_rt, &["commit-tree", &bomb_rt, "-m", "rt bomb"]);
+        let tag_rt = run_git_stdin(
+            &r_rt,
+            &["hash-object", "-w", "-t", "tag", "--stdin"],
+            format!(
+                "object {c_bomb_rt}\ntype commit\ntag v1\ntagger Alice Developer <alice@example.com> 1700000000 +0000\n\nbomb tag\n"
+            )
+            .as_bytes(),
+        );
+        run_git(&r_rt, &["update-ref", "refs/tags/v1", &tag_rt]);
+        run_git(&r_rt, &["symbolic-ref", "HEAD", "refs/tags/v1"]);
+        let t_rt = std::time::Instant::now();
+        assert!(
+            matches!(eng_rt.load_status(&cancel), Err(TigError::Security(_))),
+            "R31 P0-6b: reftable annotated-tag HEAD with T_27 must fail closed in load_status"
+        );
+        assert!(
+            matches!(
+                crate::status::compute_status_section_diff_cancellable(
+                    &r_rt,
+                    crate::status::StatusSection::Staged,
+                    &[],
+                    &cancel,
+                ),
+                Err(TigError::Security(_))
+            ),
+            "R31 P0-6c: Staged section diff must validate HEAD^{{tree}} DAG"
+        );
+        assert!(
+            matches!(
+                crate::status::compute_status_item_diff_cancellable(
+                    &r_rt,
+                    &crate::status::StatusItem::new(
+                        'M',
+                        crate::status::StatusSection::Staged,
+                        "seed.txt",
+                        None,
+                    ),
+                    &cancel,
+                ),
+                Err(TigError::Security(_))
+            ),
+            "R31 P0-6d: Staged item diff must validate HEAD^{{tree}} DAG"
+        );
+        assert!(
+            matches!(
+                crate::stage::unstage_file(&r_rt, "seed.txt", None),
+                Err(TigError::Security(_))
+            ),
+            "R31 P0-6e: unstage_file must validate HEAD^{{tree}} DAG"
+        );
+        assert!(
+            t_rt.elapsed() < std::time::Duration::from_secs(4),
+            "R31 P0-6 took {:?}",
+            t_rt.elapsed()
+        );
+
+        // 7. R31 P0-7: CLI status/diff rename-similarity bomb (>256 pairs of ~120 KiB near-identical
+        //    blobs) completes swiftly with exact-OID folding, and run_command_cancellable kills
+        //    >50 MiB stdout producers immediately without draining.
+        let r_cli_ren = temp.path().join("r31_p0_7_cli_rename_bomb");
+        init_repo(&r_cli_ren, &[]);
+        let mut payload_one = Vec::with_capacity(120 * 1024);
+        for line_k in 0..3000usize {
+            payload_one.extend_from_slice(
+                format!("cli-ren-line-{line_k:05}-padding-0123456789\n").as_bytes(),
+            );
+        }
+        let mut payload_two = payload_one.clone();
+        payload_two[0] = b'Z';
+        let oid_one = run_git_stdin(&r_cli_ren, &["hash-object", "-w", "--stdin"], &payload_one);
+        let oid_two = run_git_stdin(&r_cli_ren, &["hash-object", "-w", "--stdin"], &payload_two);
+        let exact_oid = run_git_stdin(
+            &r_cli_ren,
+            &["hash-object", "-w", "--stdin"],
+            b"exact-rename-content\n",
+        );
+        let mut entries_old: Vec<(String, String)> =
+            vec![("exact_old.txt".to_string(), exact_oid.clone())];
+        let mut entries_new: Vec<(String, String)> = vec![("exact_new.txt".to_string(), exact_oid)];
+        for idx in 0..270usize {
+            entries_old.push((format!("f{idx:04}.txt"), oid_one.clone()));
+            entries_new.push((format!("f{idx:04}.txt"), oid_two.clone()));
+        }
+        entries_old.sort_by(|a, b| a.0.cmp(&b.0));
+        entries_new.sort_by(|a, b| a.0.cmp(&b.0));
+        let old_refs: Vec<(&str, &str, &str)> = entries_old
+            .iter()
+            .map(|(n, h)| ("100644", n.as_str(), h.as_str()))
+            .collect();
+        let new_refs: Vec<(&str, &str, &str)> = entries_new
+            .iter()
+            .map(|(n, h)| ("100644", n.as_str(), h.as_str()))
+            .collect();
+        let sub_old = write_raw_tree(&r_cli_ren, &old_refs);
+        let sub_new = write_raw_tree(&r_cli_ren, &new_refs);
+        let root_old = write_raw_tree(&r_cli_ren, &[("40000", "a", &sub_old)]);
+        let root_new = write_raw_tree(&r_cli_ren, &[("40000", "b", &sub_new)]);
+        let c_old = run_git(&r_cli_ren, &["commit-tree", &root_old, "-m", "old"]);
+        run_git(&r_cli_ren, &["update-ref", "refs/heads/main", &c_old]);
+        run_git(&r_cli_ren, &["read-tree", &root_new]);
+        let t_cli = std::time::Instant::now();
+        let (cli_staged, _, _, _) =
+            crate::status::scan_status_cli(&r_cli_ren, &cancel).expect("bounded scan_status_cli");
+        assert!(
+            cli_staged.iter().any(|it| it.status_code == 'R'
+                && it.path == "b/exact_new.txt"
+                && it.old_path.as_deref() == Some("a/exact_old.txt")),
+            "R31 P0-7a: exact-OID staged rename must still fold to 'R' when similarity is skipped"
+        );
+        let cli_diff = crate::status::compute_status_section_diff_cancellable(
+            &r_cli_ren,
+            crate::status::StatusSection::Staged,
+            &cli_staged,
+            &cancel,
+        );
+        // Either succeeds swiftly with -M100% or fails closed cleanly on >50 MiB stdout cap.
+        assert!(
+            cli_diff.is_ok() || matches!(cli_diff, Err(TigError::Security(_))),
+            "R31 P0-7b: Staged section diff must complete cleanly or hit 50 MiB cap: {cli_diff:?}"
+        );
+        assert!(
+            t_cli.elapsed() < std::time::Duration::from_secs(5),
+            "R31 P0-7 CLI rename bomb took {:?}",
+            t_cli.elapsed()
+        );
+
+        // 8. R31 P0-8: 200k-newline blob / worktree file must be rejected by `read_blob_raw_lines`
+        //    and `read_worktree_raw_lines` without allocating `Vec<Arc<str>>`.
+        let r_raw = temp.path().join("r31_p0_8_raw_lines_amp");
+        init_repo(&r_raw, &[]);
+        let big_nl = vec![b'\n'; 200_000];
+        let big_nl_hex = run_git_stdin(&r_raw, &["hash-object", "-w", "--stdin"], &big_nl);
+        let big_nl_oid = gix::ObjectId::from_hex(big_nl_hex.as_bytes()).unwrap();
+        std::fs::write(r_raw.join("big_nl.txt"), &big_nl).unwrap();
+        let eng_raw = crate::engine::GitEngine::open(Some(&r_raw)).expect("open raw");
+        let t_raw = std::time::Instant::now();
+        let blob_lines =
+            crate::tree::read_blob_raw_lines(eng_raw.repository(), big_nl_oid).expect("blob lines");
+        assert!(
+            blob_lines.is_empty(),
+            "R31 P0-8a: read_blob_raw_lines must reject >100k-line blobs without allocating"
+        );
+        let wt_lines =
+            crate::tree::read_worktree_raw_lines(&r_raw, "big_nl.txt").expect("wt lines");
+        assert!(
+            wt_lines.is_empty(),
+            "R31 P0-8b: read_worktree_raw_lines must reject >100k-line worktree files without allocating"
+        );
+        assert!(
+            t_raw.elapsed() < std::time::Duration::from_secs(2),
+            "R31 P0-8 took {:?}",
+            t_raw.elapsed()
         );
     }
 }

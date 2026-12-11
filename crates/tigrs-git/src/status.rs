@@ -215,16 +215,22 @@ pub fn scan_status(
         if let Some(ref i) = idx {
             crate::path_security::verify_index_sparse_trees_bounded_in_repo(repo, i, None, cancel)?;
         }
-        if let Some(cid) = head_commit
-            && let Ok(head_commit_obj) = repo.find_commit(cid)
-            && let Ok(tid) = head_commit_obj.tree_id()
-        {
-            crate::path_security::verify_tree_dag_bounded_in_repo(
+        if let Some(cid) = head_commit {
+            let commit_obj = crate::path_security::peel_object_to_kind_bounded(
                 repo,
-                tid.detach(),
-                None,
-                cancel,
+                cid,
+                gix::objs::Kind::Commit,
             )?;
+            if let Ok(head_commit_obj) = commit_obj.try_into_commit()
+                && let Ok(tid) = head_commit_obj.tree_id()
+            {
+                crate::path_security::verify_tree_dag_bounded_in_repo(
+                    repo,
+                    tid.detach(),
+                    None,
+                    cancel,
+                )?;
+            }
         }
         scan_status_cli(work_dir, cancel)?
     } else {
@@ -715,27 +721,43 @@ pub(crate) fn run_command_cancellable(
         try_set_pipe_size_1mb(pipe);
     }
 
+    let stdout_overflowed = std::sync::atomic::AtomicBool::new(false);
+    let overflow_ref = &stdout_overflowed;
     std::thread::scope(|s| {
         let stderr_handle = s.spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut err) = stderr_pipe {
                 let mut bounded = std::io::Read::take(&mut err, 65_536);
                 let _ = std::io::Read::read_to_end(&mut bounded, &mut buf);
-                let _ = std::io::copy(&mut err, &mut std::io::sink());
+                // Drop `err` immediately instead of draining unbounded stderr into a sink.
             }
             buf
         });
 
+        let max_stdout = crate::diff::MAX_DIFF_BLOB_BYTES;
+
         // Fast path: when the token cannot be cancelled by any external source,
         // read stdout directly on the caller thread and reap via `child.wait()`
         // (woken immediately by the kernel on SIGCHLD with zero polling delay).
+        // If stdout exceeds `MAX_DIFF_BLOB_BYTES`, immediately drop the pipe and
+        // kill the child process group instead of draining gigabytes to a sink.
         if cancel.is_never_cancelled() {
             let mut stdout = Vec::new();
+            let mut overflowed = false;
             if let Some(mut out) = stdout_pipe {
-                let mut bounded =
-                    std::io::Read::take(&mut out, crate::diff::MAX_DIFF_BLOB_BYTES as u64);
+                let mut bounded = std::io::Read::take(&mut out, max_stdout as u64 + 1);
                 let _ = std::io::Read::read_to_end(&mut bounded, &mut stdout);
-                let _ = std::io::copy(&mut out, &mut std::io::sink());
+                if stdout.len() > max_stdout {
+                    stdout.truncate(max_stdout);
+                    overflowed = true;
+                }
+            }
+            if overflowed {
+                kill_child_pgrp(&mut child);
+                let _ = stderr_handle.join();
+                return Err(TigError::Security(format!(
+                    "Git subprocess output exceeded maximum safe limit ({max_stdout} bytes)"
+                )));
             }
             let stderr = stderr_handle.join().unwrap_or_default();
             let status = child
@@ -751,10 +773,12 @@ pub(crate) fn run_command_cancellable(
         let stdout_handle = s.spawn(move || {
             let mut buf = Vec::new();
             if let Some(mut out) = stdout_pipe {
-                let mut bounded =
-                    std::io::Read::take(&mut out, crate::diff::MAX_DIFF_BLOB_BYTES as u64);
+                let mut bounded = std::io::Read::take(&mut out, max_stdout as u64 + 1);
                 let _ = std::io::Read::read_to_end(&mut bounded, &mut buf);
-                let _ = std::io::copy(&mut out, &mut std::io::sink());
+                if buf.len() > max_stdout {
+                    buf.truncate(max_stdout);
+                    overflow_ref.store(true, std::sync::atomic::Ordering::Release);
+                }
             }
             buf
         });
@@ -764,6 +788,12 @@ pub(crate) fn run_command_cancellable(
             if cancel.is_cancelled() {
                 kill_child_pgrp(&mut child);
                 break Err(TigError::Cancelled);
+            }
+            if stdout_overflowed.load(std::sync::atomic::Ordering::Acquire) {
+                kill_child_pgrp(&mut child);
+                break Err(TigError::Security(format!(
+                    "Git subprocess output exceeded maximum safe limit ({max_stdout} bytes)"
+                )));
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
@@ -782,6 +812,11 @@ pub(crate) fn run_command_cancellable(
 
         let stdout = stdout_handle.join().unwrap_or_default();
         let stderr = stderr_handle.join().unwrap_or_default();
+        if stdout_overflowed.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(TigError::Security(format!(
+                "Git subprocess output exceeded maximum safe limit ({max_stdout} bytes)"
+            )));
+        }
 
         wait_res.map(|status| std::process::Output {
             status,
@@ -791,18 +826,257 @@ pub(crate) fn run_command_cancellable(
     })
 }
 
-/// Scans repository status via Git CLI `git status --porcelain=v2 -z -uall`.
+/// Checks whether a set of C Git CLI rename candidates (ODB hex OIDs and/or worktree relative
+/// paths) fits within our strict similarity rename budget (`MAX_SIMILARITY_RENAME_ITEMS = 256`,
+/// `MAX_SIMILARITY_SINGLE_BLOB_BYTES = 2 MiB`, `MAX_SIMILARITY_TOTAL_BLOB_BYTES = 16 MiB`) so
+/// `git status --renames` and `git diff -M` cannot allocate multi-GiB `spanhash_table` matrices.
+fn cli_candidates_within_similarity_budget(
+    work_dir: &Path,
+    oids: &[String],
+    worktree_paths: &[Vec<u8>],
+    cancel: &CancellationToken,
+) -> Result<bool> {
+    use std::io::Write as _;
+    cancel.check_cancelled()?;
+    let total_candidates = oids.len().saturating_add(worktree_paths.len());
+    if total_candidates == 0 {
+        return Ok(false);
+    }
+    if total_candidates > crate::diff::MAX_SIMILARITY_RENAME_ITEMS {
+        return Ok(false);
+    }
+    let mut total_bytes = 0u64;
+    for raw_rel in worktree_paths {
+        let Ok(clean) = crate::path_security::RepoRelOsPath::from_bytes(raw_rel) else {
+            return Ok(false);
+        };
+        if clean.verify_parent_in_worktree(work_dir).is_err() {
+            return Ok(false);
+        }
+        let Ok(meta) = std::fs::symlink_metadata(work_dir.join(clean.as_path())) else {
+            return Ok(false);
+        };
+        if !meta.is_file() || meta.len() > crate::diff::MAX_SIMILARITY_SINGLE_BLOB_BYTES {
+            return Ok(false);
+        }
+        total_bytes = total_bytes.saturating_add(meta.len());
+        if total_bytes > crate::diff::MAX_SIMILARITY_TOTAL_BLOB_BYTES {
+            return Ok(false);
+        }
+    }
+    if oids.is_empty() {
+        return Ok(true);
+    }
+
+    // Query at most 256 OIDs in a single `git cat-file --batch-check`. The stdin payload is at
+    // most 256 * 65 = 16,640 bytes, well below POSIX's 64 KiB pipe buffer, so writing and
+    // closing stdin before waiting cannot deadlock.
+    let mut unique_oids: Vec<&str> = Vec::with_capacity(oids.len());
+    let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for oid in oids {
+        if seen.insert(oid.as_str()) {
+            unique_oids.push(oid.as_str());
+        }
+    }
+    crate::path_security::verify_loose_object_hexes_for_dir_nonblocking(work_dir, &unique_oids)?;
+    let mut input = String::with_capacity(unique_oids.len() * 65);
+    for oid in &unique_oids {
+        input.push_str(oid);
+        input.push('\n');
+    }
+    let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+    cmd.args(["cat-file", "--batch-check=%(objecttype) %(objectsize)"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut child = cmd.spawn().map_err(|err| {
+        TigError::Git(format!("Failed to spawn git cat-file --batch-check: {err}"))
+    })?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let mut stdout = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let mut bounded = std::io::Read::take(&mut out, 65_536);
+        let _ = std::io::Read::read_to_end(&mut bounded, &mut stdout);
+    }
+    let status = child.wait().map_err(|err| {
+        TigError::Git(format!(
+            "Failed waiting for git cat-file --batch-check: {err}"
+        ))
+    })?;
+    if !status.success() {
+        return Ok(false);
+    }
+    let mut sizes: std::collections::HashMap<&str, u64> =
+        std::collections::HashMap::with_capacity(unique_oids.len());
+    let stdout_str = String::from_utf8_lossy(&stdout);
+    let mut lines = stdout_str.lines();
+    for oid in &unique_oids {
+        let Some(line) = lines.next() else {
+            return Ok(false);
+        };
+        let mut parts = line.split_ascii_whitespace();
+        let Some(kind) = parts.next() else {
+            return Ok(false);
+        };
+        let Some(sz_str) = parts.next() else {
+            return Ok(false);
+        };
+        if kind != "blob" {
+            return Ok(false);
+        }
+        let Ok(sz) = sz_str.parse::<u64>() else {
+            return Ok(false);
+        };
+        if sz > crate::diff::MAX_SIMILARITY_SINGLE_BLOB_BYTES {
+            return Ok(false);
+        }
+        sizes.insert(*oid, sz);
+    }
+    // Bill every candidate path occurrence (C Git allocates a `spanhash_table` per path item).
+    for oid in oids {
+        let Some(&sz) = sizes.get(oid.as_str()) else {
+            return Ok(false);
+        };
+        total_bytes = total_bytes.saturating_add(sz);
+        if total_bytes > crate::diff::MAX_SIMILARITY_TOTAL_BLOB_BYTES {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Folds 100%-identical exact-OID staged `(D, A)` pairs into `R` items in `O(N)` when similarity
+/// rename scoring is skipped due to budget caps.
+fn fold_exact_oid_staged_renames(no_rename_porcelain: &[u8], staged: &mut Vec<StatusItem>) {
+    let mut deleted_by_oid: std::collections::HashMap<
+        Vec<u8>,
+        std::collections::VecDeque<Vec<u8>>,
+    > = std::collections::HashMap::new();
+    let mut added_oid_by_path: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+        std::collections::HashMap::new();
+
+    for record in no_rename_porcelain.split(|&b| b == 0) {
+        if record.first() != Some(&b'1') {
+            continue;
+        }
+        if let Some(meta) = parse_ordinary_staged_meta(record) {
+            if meta.x == b'D'
+                && (meta.mode_head == b"100644" || meta.mode_head == b"100755")
+                && meta.oid_head.iter().any(|&b| b != b'0')
+            {
+                deleted_by_oid
+                    .entry(meta.oid_head.to_vec())
+                    .or_default()
+                    .push_back(meta.path.to_vec());
+            } else if meta.x == b'A'
+                && (meta.mode_index == b"100644" || meta.mode_index == b"100755")
+                && meta.oid_index.iter().any(|&b| b != b'0')
+            {
+                added_oid_by_path.insert(meta.path.to_vec(), meta.oid_index.to_vec());
+            }
+        }
+    }
+    if deleted_by_oid.is_empty() || added_oid_by_path.is_empty() {
+        return;
+    }
+
+    let mut matched_deleted: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut renamed_added: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+        std::collections::HashMap::new();
+    for item in staged.iter() {
+        if item.status_code == 'A'
+            && let Some(oid) = added_oid_by_path.get(&item.raw_path)
+            && let Some(queue) = deleted_by_oid.get_mut(oid)
+            && let Some(old_path) = queue.pop_front()
+        {
+            matched_deleted.insert(old_path.clone());
+            renamed_added.insert(item.raw_path.clone(), old_path);
+        }
+    }
+    if renamed_added.is_empty() {
+        return;
+    }
+    let old_items = std::mem::take(staged);
+    for item in old_items {
+        if item.status_code == 'D' && matched_deleted.contains(&item.raw_path) {
+            continue;
+        }
+        if item.status_code == 'A'
+            && let Some(old_path) = renamed_added.remove(&item.raw_path)
+        {
+            staged.push(StatusItem::from_raw_bytes(
+                'R',
+                StatusSection::Staged,
+                item.raw_path,
+                Some(old_path),
+            ));
+            continue;
+        }
+        staged.push(item);
+    }
+}
+
+struct OrdinaryStagedMeta<'a> {
+    x: u8,
+    mode_head: &'a [u8],
+    mode_index: &'a [u8],
+    oid_head: &'a [u8],
+    oid_index: &'a [u8],
+    path: &'a [u8],
+}
+
+/// Extracts staged status, modes, OIDs, and path from a porcelain v2 ordinary (`1 ...`) record.
+fn parse_ordinary_staged_meta(record: &[u8]) -> Option<OrdinaryStagedMeta<'_>> {
+    let mut sp = [0usize; 8];
+    let mut found = 0usize;
+    for (idx, &b) in record.iter().enumerate() {
+        if b == b' ' {
+            sp[found] = idx;
+            found += 1;
+            if found == 8 {
+                break;
+            }
+        }
+    }
+    if found < 8 {
+        return None;
+    }
+    let xy = &record[sp[0] + 1..sp[1]];
+    if xy.len() < 2 {
+        return None;
+    }
+    Some(OrdinaryStagedMeta {
+        x: xy[0],
+        mode_head: &record[sp[2] + 1..sp[3]],
+        mode_index: &record[sp[3] + 1..sp[4]],
+        oid_head: &record[sp[5] + 1..sp[6]],
+        oid_index: &record[sp[6] + 1..sp[7]],
+        path: &record[sp[7] + 1..],
+    })
+}
+
+/// Scans repository status via Git CLI `git status --porcelain=v2 -z -uall`, validating
+/// `HEAD^{tree}` DAG bounds up front and bounding rename similarity checks to prevent C Git
+/// `diffcore_rename` multi-GiB `spanhash_table` OOM bombs.
 pub(crate) fn scan_status_cli(
     work_dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<StatusBuckets> {
+    crate::path_security::verify_head_tree_dag_for_dir_nonblocking(work_dir, cancel)?;
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args([
         "status",
         "--porcelain=v2",
         "-z",
         "-uall",
-        "--renames",
+        "--no-renames",
         "--ignore-submodules=dirty",
     ]);
     let output = run_command_cancellable(&mut cmd, cancel)?;
@@ -814,6 +1088,69 @@ pub(crate) fn scan_status_cli(
     }
 
     cancel.check_cancelled()?;
+
+    let mut del_count = 0usize;
+    let mut add_count = 0usize;
+    let mut cand_oids: Vec<String> = Vec::new();
+    for record in output.stdout.split(|&b| b == 0) {
+        if record.first() != Some(&b'1') {
+            continue;
+        }
+        if let Some(meta) = parse_ordinary_staged_meta(record) {
+            if meta.x == b'D' && (meta.mode_head == b"100644" || meta.mode_head == b"100755") {
+                del_count += 1;
+                if cand_oids.len() <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                    && meta.oid_head.iter().any(|&b| b != b'0')
+                    && let Ok(s) = std::str::from_utf8(meta.oid_head)
+                {
+                    cand_oids.push(s.to_string());
+                }
+            } else if meta.x == b'A'
+                && (meta.mode_index == b"100644" || meta.mode_index == b"100755")
+            {
+                add_count += 1;
+                if cand_oids.len() <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                    && meta.oid_index.iter().any(|&b| b != b'0')
+                    && let Ok(s) = std::str::from_utf8(meta.oid_index)
+                {
+                    cand_oids.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    if del_count > 0 && add_count > 0 {
+        if del_count.saturating_add(add_count) <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+            && cli_candidates_within_similarity_budget(work_dir, &cand_oids, &[], cancel)?
+        {
+            let mut ren_cmd = crate::path_security::safe_git_command(work_dir)?;
+            ren_cmd.args([
+                "-c",
+                &format!(
+                    "status.renameLimit={}",
+                    crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                ),
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "-uall",
+                "--renames",
+                "--ignore-submodules=dirty",
+            ]);
+            let ren_out = run_command_cancellable(&mut ren_cmd, cancel)?;
+            if !ren_out.status.success() {
+                let stderr_raw = String::from_utf8_lossy(&ren_out.stderr);
+                let stderr = tigrs_core::ansi::strip_control_chars(&stderr_raw).into_owned();
+                return Err(TigError::Git(format!("git status failed: {stderr}")));
+            }
+            cancel.check_cancelled()?;
+            return Ok(parse_porcelain_v2(&ren_out.stdout));
+        }
+        let mut buckets = parse_porcelain_v2(&output.stdout);
+        fold_exact_oid_staged_renames(&output.stdout, &mut buckets.0);
+        return Ok(buckets);
+    }
+
     Ok(parse_porcelain_v2(&output.stdout))
 }
 
@@ -988,8 +1325,19 @@ pub fn compute_status_item_diff_cancellable(
 
     match item.section {
         StatusSection::Staged => {
+            crate::path_security::verify_head_tree_dag_for_dir_nonblocking(work_dir, cancel)?;
             let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+            let rename_arg = if clean_old.is_some() {
+                "-M"
+            } else {
+                "--no-renames"
+            };
             cmd.args([
+                "-c",
+                &format!(
+                    "diff.renameLimit={}",
+                    crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                ),
                 "diff",
                 "-O/dev/null",
                 "-U3",
@@ -1000,7 +1348,7 @@ pub fn compute_status_item_diff_cancellable(
                 "--no-textconv",
                 "--no-color",
                 "--full-index",
-                "-M",
+                rename_arg,
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
                 "--cached",
@@ -1013,6 +1361,7 @@ pub fn compute_status_item_diff_cancellable(
             }
             let output = run_command_cancellable(&mut cmd, cancel).map_err(|err| match err {
                 TigError::Cancelled => TigError::Cancelled,
+                TigError::Security(msg) => TigError::Security(msg),
                 other => TigError::Git(format!("Failed to run git diff --cached: {other}")),
             })?;
             if !output.status.success() {
@@ -1059,6 +1408,7 @@ pub fn compute_status_item_diff_cancellable(
             }
             let output = run_command_cancellable(&mut cmd, cancel).map_err(|err| match err {
                 TigError::Cancelled => TigError::Cancelled,
+                TigError::Security(msg) => TigError::Security(msg),
                 other => TigError::Git(format!("Failed to run git diff: {other}")),
             })?;
             if !output.status.success() {
@@ -1328,7 +1678,100 @@ pub fn compute_status_section_diff_cancellable(
         }
         StatusSection::Staged | StatusSection::Unstaged | StatusSection::Unmerged => {
             let staged = section == StatusSection::Staged;
+            if staged {
+                crate::path_security::verify_head_tree_dag_for_dir_nonblocking(work_dir, cancel)?;
+            }
+
+            // Pre-check candidate additions/deletions via zero-blob-inflation `--raw --no-renames`
+            // so `git diff -M` only enables similarity scoring when candidate counts and blob sizes
+            // stay within R30 P0-2's strict memory/CPU budget (degrading to `-M100%` exact-OID
+            // matching otherwise).
+            let mut raw_cmd = crate::path_security::safe_git_command(work_dir)?;
+            raw_cmd.args([
+                "diff",
+                "--raw",
+                "--no-renames",
+                "-z",
+                "--ignore-submodules=dirty",
+            ]);
+            if staged {
+                raw_cmd.arg("--cached");
+            }
+            let raw_out = run_command_cancellable(&mut raw_cmd, cancel)?;
+            let rename_flag = if raw_out.status.success() {
+                let mut del_count = 0usize;
+                let mut add_count = 0usize;
+                let mut cand_oids: Vec<String> = Vec::new();
+                let mut cand_wt_paths: Vec<Vec<u8>> = Vec::new();
+                let mut tokens = raw_out.stdout.split(|&b| b == 0);
+                while let Some(meta_tok) = tokens.next() {
+                    if meta_tok.is_empty() {
+                        continue;
+                    }
+                    let Some(path_tok) = tokens.next() else {
+                        break;
+                    };
+                    if let Some(rest) = meta_tok.strip_prefix(b":") {
+                        let fields: Vec<&[u8]> = rest.split(|&b| b == b' ' || b == b'\t').collect();
+                        if fields.len() >= 5 {
+                            let old_mode = fields[0];
+                            let new_mode = fields[1];
+                            let old_oid = fields[2];
+                            let new_oid = fields[3];
+                            let st = fields[4];
+                            if st == b"D" && (old_mode == b"100644" || old_mode == b"100755") {
+                                del_count += 1;
+                                if cand_oids.len() + cand_wt_paths.len()
+                                    <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                                    && old_oid.iter().any(|&b| b != b'0')
+                                    && let Ok(s) = std::str::from_utf8(old_oid)
+                                {
+                                    cand_oids.push(s.to_string());
+                                }
+                            } else if st == b"A" && (new_mode == b"100644" || new_mode == b"100755")
+                            {
+                                add_count += 1;
+                                if cand_oids.len() + cand_wt_paths.len()
+                                    <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                                {
+                                    if new_oid.iter().any(|&b| b != b'0')
+                                        && let Ok(s) = std::str::from_utf8(new_oid)
+                                    {
+                                        cand_oids.push(s.to_string());
+                                    } else {
+                                        cand_wt_paths.push(path_tok.to_vec());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if del_count == 0 || add_count == 0 {
+                    "--no-renames"
+                } else if del_count.saturating_add(add_count)
+                    <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+                    && cli_candidates_within_similarity_budget(
+                        work_dir,
+                        &cand_oids,
+                        &cand_wt_paths,
+                        cancel,
+                    )?
+                {
+                    "-M"
+                } else {
+                    "-M100%"
+                }
+            } else {
+                "-M100%"
+            };
+
+            let limit_cfg = format!(
+                "diff.renameLimit={}",
+                crate::diff::MAX_SIMILARITY_RENAME_ITEMS
+            );
             let mut args = vec![
+                "-c",
+                limit_cfg.as_str(),
                 "diff",
                 "-O/dev/null",
                 "-U3",
@@ -1339,7 +1782,7 @@ pub fn compute_status_section_diff_cancellable(
                 "--no-textconv",
                 "--no-color",
                 "--full-index",
-                "-M",
+                rename_flag,
                 "--src-prefix=a/",
                 "--dst-prefix=b/",
             ];
