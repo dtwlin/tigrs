@@ -1124,10 +1124,7 @@ impl DiffView {
             "[diff]{} {}{} - {}",
             ext_indicator, short_id, breadcrumb, self.diff.title
         );
-        let title_style = ctx.title_style();
-        canvas.fill_row(0, title_style);
-        canvas.put_str(0, 0, &title_raw, title_style);
-        super::render_read_only_badge(canvas, ctx);
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         // 2. Viewport body (Rows 1 .. height - 1)
         let is_narrow_fallback = options.diff_layout == crate::options::DiffLayout::SideBySide
@@ -1307,9 +1304,7 @@ impl DiffView {
                     options.side_by_side_min_width
                 );
             }
-            let status_style = ctx.status_bar_style();
-            canvas.fill_row(h - 1, status_style);
-            canvas.put_str(0, h - 1, &status_left, status_style);
+            super::chrome::render_status_bar(canvas, ctx, &status_left, None);
         }
     }
 

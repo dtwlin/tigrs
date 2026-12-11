@@ -128,86 +128,99 @@ impl RefsView {
         if width == 0 || height == 0 {
             return;
         }
+        let total = self.refs.len();
+        let title_raw = format!("[refs] {total} {}", if total == 1 { "ref" } else { "refs" });
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
+
         let content_height = height.saturating_sub(2);
         let start = self.scroll_offset();
-        let end = (start + content_height).min(self.refs.len());
+        let end = (start + content_height).min(total);
 
         if self.refs.is_empty() {
-            super::render_empty_list_placeholder(
+            super::chrome::render_empty_placeholder(
                 canvas,
                 ctx,
                 content_height,
                 "  No references found.",
             );
-            return;
-        }
+        } else {
+            let mut badge_buf = String::with_capacity(32);
+            let base_style = ctx.base_style();
 
-        let mut badge_buf = String::with_capacity(32);
-        let base_style = ctx.base_style();
+            for row_idx in 0..content_height {
+                let y = row_idx + 1;
+                let item_idx = start + row_idx;
 
-        for row_idx in 0..content_height {
-            let y = row_idx + 1;
-            let item_idx = start + row_idx;
+                if item_idx < end {
+                    let r = &self.refs[item_idx];
+                    let is_selected = item_idx == self.cursor();
+                    let row_style = ctx.row_style(is_selected);
+                    canvas.fill_row(y, row_style);
 
-            if item_idx < end {
-                let r = &self.refs[item_idx];
-                let is_selected = item_idx == self.cursor();
-                let row_style = ctx.row_style(is_selected);
-                canvas.fill_row(y, row_style);
-
-                badge_buf.clear();
-                match r.kind {
-                    RefKind::LocalBranch | RefKind::RemoteBranch => {
-                        let _ = write!(badge_buf, "[{}]", r.name);
+                    badge_buf.clear();
+                    match r.kind {
+                        RefKind::LocalBranch | RefKind::RemoteBranch => {
+                            let _ = write!(badge_buf, "[{}]", r.name);
+                        }
+                        RefKind::Tag => {
+                            let _ = write!(badge_buf, "<{}>", r.name);
+                        }
+                        RefKind::Stash => {
+                            badge_buf.push_str("{stash}");
+                        }
+                        RefKind::Other => {
+                            let _ = write!(badge_buf, "({})", r.name);
+                        }
                     }
-                    RefKind::Tag => {
-                        let _ = write!(badge_buf, "<{}>", r.name);
-                    }
-                    RefKind::Stash => {
-                        badge_buf.push_str("{stash}");
-                    }
-                    RefKind::Other => {
-                        let _ = write!(badge_buf, "({})", r.name);
-                    }
-                }
 
-                let fg = match r.kind {
-                    RefKind::LocalBranch => ctx.palette.ref_branch_fg,
-                    RefKind::RemoteBranch => ctx.palette.ref_remote_fg,
-                    RefKind::Tag => ctx.palette.ref_tag_fg,
-                    RefKind::Stash => ctx.palette.ref_stash_fg,
-                    RefKind::Other => ctx.palette.ref_head_fg,
-                };
-                let badge_style = ctx.semantic_style(fg, CellAttrs::empty(), is_selected);
-                let badge_max = 23.min(width);
-                let badge_target = 24.min(width);
-                let written = canvas.put_str_max(0, y, &badge_buf, badge_max, badge_style);
-                if written < badge_target {
-                    canvas.fill_rect(written, y, badge_target - written, 1, ' ', badge_style);
-                }
-                let mut col = badge_target;
+                    let fg = match r.kind {
+                        RefKind::LocalBranch => ctx.palette.ref_branch_fg,
+                        RefKind::RemoteBranch => ctx.palette.ref_remote_fg,
+                        RefKind::Tag => ctx.palette.ref_tag_fg,
+                        RefKind::Stash => ctx.palette.ref_stash_fg,
+                        RefKind::Other => ctx.palette.ref_head_fg,
+                    };
+                    let badge_style = ctx.semantic_style(fg, CellAttrs::empty(), is_selected);
+                    let badge_max = 23.min(width);
+                    let badge_target = 24.min(width);
+                    let written = canvas.put_str_max(0, y, &badge_buf, badge_max, badge_style);
+                    if written < badge_target {
+                        canvas.fill_rect(written, y, badge_target - written, 1, ' ', badge_style);
+                    }
+                    let mut col = badge_target;
 
-                if col < width {
-                    let short_oid = r.commit_id.to_hex_with_len(7);
-                    col +=
-                        canvas.put_str_right_aligned(col, y, &short_oid.to_string(), 7, row_style);
+                    if col < width {
+                        let short_oid = r.commit_id.to_hex_with_len(7);
+                        col += canvas.put_str_right_aligned(
+                            col,
+                            y,
+                            &short_oid.to_string(),
+                            7,
+                            row_style,
+                        );
+                    }
+                    if col < width {
+                        col += canvas.put_char(col, y, ' ', row_style);
+                    }
+                    if col < width {
+                        col += canvas.put_str_padded(col, y, &r.author_name, 16, row_style);
+                    }
+                    if col < width {
+                        col += canvas.put_char(col, y, ' ', row_style);
+                    }
+                    if col < width {
+                        canvas.put_str(col, y, &r.summary, row_style);
+                    }
+                } else {
+                    canvas.fill_row(y, base_style);
                 }
-                if col < width {
-                    col += canvas.put_char(col, y, ' ', row_style);
-                }
-                if col < width {
-                    col += canvas.put_str_padded(col, y, &r.author_name, 16, row_style);
-                }
-                if col < width {
-                    col += canvas.put_char(col, y, ' ', row_style);
-                }
-                if col < width {
-                    canvas.put_str(col, y, &r.summary, row_style);
-                }
-            } else {
-                canvas.fill_row(y, base_style);
             }
         }
+
+        let (current, pct) = super::chrome::format_position_pct(self.cursor(), total);
+        let status_left =
+            format!("[refs] line {current} of {total} ({pct}%) [Enter: diff, q: close]");
+        super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
 

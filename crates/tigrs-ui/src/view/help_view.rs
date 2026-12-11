@@ -4,7 +4,7 @@
 //! Interactive help view displaying active keybindings and commands.
 
 use super::ViewportCursor;
-use crate::canvas::{Canvas, CellAttrs, RenderContext, display_width_graphemes};
+use crate::canvas::{Canvas, CellAttrs, RenderContext};
 use crate::options::{LineGraphics, ViewOptions};
 use std::io::Write;
 use tigrs_core::error::Result;
@@ -632,10 +632,7 @@ impl HelpView {
         let ver = tigrs_core::APP_VERSION;
         let title_left = format!("[help] tigrs {ver} - Keybindings & Commands Reference");
         let title_right = " /:Search  o:Options  q:Close ";
-        let title_style = ctx.title_style();
-        canvas.fill_row(0, title_style);
-        draw_bar_with_right_hint(canvas, 0, &title_left, title_right, title_style);
-        super::render_read_only_badge(canvas, ctx);
+        super::chrome::render_title_bar(canvas, ctx, &title_left, Some(title_right));
 
         let content_height = height.saturating_sub(2);
         let start = self.scroll_offset();
@@ -721,37 +718,11 @@ impl HelpView {
             }
         }
 
-        if height >= 2 {
-            let row_total = self.rows.len();
-            let current = if row_total == 0 { 0 } else { self.cursor() + 1 };
-            let pct = (current * 100).checked_div(row_total).unwrap_or(100);
-            let status_left =
-                format!("[help] tigrs {ver} - line {current} of {row_total} ({pct}%)");
-            let status_right = " j/k:Move  Space/-:Page  /:Search  n/N:Match  q:Close ";
-            let status_style = ctx.status_bar_style();
-            canvas.fill_row(height - 1, status_style);
-            draw_bar_with_right_hint(canvas, height - 1, &status_left, status_right, status_style);
-        }
-    }
-}
-
-/// Paints a full-width title or status bar with an optional right-aligned hint
-/// suffix when `canvas.width()` has enough room for both without colliding.
-fn draw_bar_with_right_hint(
-    canvas: &mut Canvas<'_>,
-    y: usize,
-    left: &str,
-    right: &str,
-    style: crate::canvas::Style,
-) {
-    let width = canvas.width();
-    let left_w = display_width_graphemes(left);
-    let right_w = display_width_graphemes(right);
-    if left_w + right_w + 2 <= width {
-        canvas.put_str(0, y, left, style);
-        canvas.put_str(width - right_w, y, right, style);
-    } else {
-        canvas.put_str(0, y, left, style);
+        let row_total = self.rows.len();
+        let (current, pct) = super::chrome::format_position_pct(self.cursor(), row_total);
+        let status_left = format!("[help] tigrs {ver} - line {current} of {row_total} ({pct}%)");
+        let status_right = " j/k:Move  Space/-:Page  /:Search  n/N:Match  q:Close ";
+        super::chrome::render_status_bar(canvas, ctx, &status_left, Some(status_right));
     }
 }
 
@@ -784,6 +755,7 @@ impl super::View for HelpView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::display_width_graphemes;
 
     #[test]
     fn test_help_view_navigation_and_render() {

@@ -352,10 +352,7 @@ impl StatusView {
         let total = self.report.total_count();
         let change_str = if total == 1 { "change" } else { "changes" };
         let title_raw = format!("[status] {branch_clean} - {total} {change_str}");
-        let title_style = ctx.title_style();
-        canvas.fill_row(0, title_style);
-        canvas.put_str(0, 0, &title_raw, title_style);
-        super::render_read_only_badge(canvas, ctx);
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         // 2. Viewport body (Rows 1 .. height - 1)
         let base_style = ctx.base_style();
@@ -406,9 +403,7 @@ impl StatusView {
                 format!("[status] line {current} of {row_total} ({pct}%)")
             };
 
-            let status_style = ctx.status_bar_style();
-            canvas.fill_row(h - 1, status_style);
-            canvas.put_str(0, h - 1, &status_left, status_style);
+            super::chrome::render_status_bar(canvas, ctx, &status_left, None);
         }
     }
 }

@@ -457,7 +457,7 @@ impl BlameView {
         let w = canvas.width();
         let h = canvas.height();
 
-        if h < 3 || w < 10 {
+        if w == 0 || h == 0 {
             return;
         }
 
@@ -475,15 +475,12 @@ impl BlameView {
                 self.path
             )
         };
-        let title_style = ctx.title_style();
-        canvas.fill_row(0, title_style);
-        canvas.put_str(0, 0, &title_raw, title_style);
-        super::render_read_only_badge(canvas, ctx);
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         let base_style = ctx.base_style();
 
         // 2. Body rows (Row 1 .. height - 1)
-        if self.result.is_binary {
+        if visible_height > 0 && self.result.is_binary {
             canvas.fill_row(1, base_style);
             let warn_style =
                 ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::empty(), false);
@@ -498,7 +495,7 @@ impl BlameView {
                 canvas.fill_row(y, base_style);
                 canvas.put_char(0, y, '~', base_style);
             }
-        } else if self.result.lines.is_empty() {
+        } else if visible_height > 0 && self.result.lines.is_empty() {
             let msg = if self.is_loading {
                 "  Loading blame annotations..."
             } else {
@@ -511,7 +508,7 @@ impl BlameView {
                 canvas.fill_row(y, base_style);
                 canvas.put_char(0, y, '~', base_style);
             }
-        } else {
+        } else if visible_height > 0 {
             let gutter_w = total_lines.to_string().len().max(3);
             let sep = if ctx.is_ascii() { '|' } else { '│' };
             let meta_style = ctx.semantic_style(ctx.palette.author_fg, CellAttrs::empty(), false);
@@ -630,9 +627,7 @@ impl BlameView {
             }
         };
 
-        let status_style = ctx.status_bar_style();
-        canvas.fill_row(h - 1, status_style);
-        canvas.put_str(0, h - 1, &status_left, status_style);
+        super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
 

@@ -139,9 +139,17 @@ impl PagerView {
         if width == 0 || height == 0 {
             return;
         }
+        let total = self.lines.len();
+        let title_raw = format!(
+            "[pager] {} - {total} {}",
+            self.title,
+            if total == 1 { "line" } else { "lines" }
+        );
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
+
         let content_height = height.saturating_sub(2);
         let start = self.scroll_offset();
-        let end = (start + content_height).min(self.lines.len());
+        let end = (start + content_height).min(total);
         let mut num_buf = String::with_capacity(16);
         let base_style = ctx.base_style();
 
@@ -174,6 +182,11 @@ impl PagerView {
                 canvas.fill_row(y, base_style);
             }
         }
+
+        let (current, pct) = super::chrome::format_position_pct(self.cursor(), total);
+        let status_left =
+            format!("[pager] line {current} of {total} ({pct}%) [j/k: move, /: search, q: close]");
+        super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
 

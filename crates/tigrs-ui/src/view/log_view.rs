@@ -626,7 +626,7 @@ impl LogView {
     fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         let width = canvas.width();
         let height = canvas.height();
-        if height < 3 || width < 10 {
+        if width == 0 || height == 0 {
             return;
         }
 
@@ -655,15 +655,12 @@ impl LogView {
             }
             None => format!(" [log] {} - 0 commits", self.branch_name),
         };
-        let title_style = ctx.title_style();
-        canvas.fill_row(0, title_style);
-        canvas.put_str(0, 0, &title_raw, title_style);
-        super::render_read_only_badge(canvas, ctx);
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         // 2. Viewport Content (Rows 1 .. height - 1)
         let base_style = ctx.base_style();
         if self.lines.is_empty() {
-            super::render_empty_list_placeholder(
+            super::chrome::render_empty_placeholder(
                 canvas,
                 ctx,
                 content_height,
@@ -707,9 +704,7 @@ impl LogView {
                 self.branch_name
             )
         };
-        let status_style = ctx.status_bar_style();
-        canvas.fill_row(height - 1, status_style);
-        canvas.put_str(0, height - 1, &status_left, status_style);
+        super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 
     /// Renders a single non-selected line directly onto `canvas` using `UiPalette` colors.

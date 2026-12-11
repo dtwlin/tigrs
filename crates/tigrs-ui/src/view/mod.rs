@@ -5,6 +5,7 @@
 
 pub mod blame_view;
 pub mod blob_view;
+pub(crate) mod chrome;
 pub mod cursor;
 pub mod diff_view;
 pub mod grep_view;
@@ -161,38 +162,6 @@ pub trait View {
     fn populate_macro_context(&self, _ctx: &mut tigrs_core::macro_ctx::MacroContext) {}
 }
 
-/// Renders an empty-state placeholder message on content row `1` and fills remaining
-/// viewport rows (`1..=content_height`) with the base canvas style.
-pub(crate) fn render_empty_list_placeholder(
-    canvas: &mut crate::canvas::Canvas<'_>,
-    ctx: &crate::canvas::RenderContext<'_>,
-    content_height: usize,
-    empty_msg: &str,
-) {
-    let base = ctx.base_style();
-    for row_idx in 0..content_height {
-        let y = row_idx + 1;
-        canvas.fill_row(y, base);
-        if row_idx == 0 {
-            canvas.put_str(0, y, empty_msg, base);
-        }
-    }
-}
-
-/// Paints the `[RO]` read-only indicator badge at the right edge of Row 0 when
-/// read-only mode is active and the pane is wide enough.
-pub(crate) fn render_read_only_badge(
-    canvas: &mut crate::canvas::Canvas<'_>,
-    ctx: &crate::canvas::RenderContext<'_>,
-) {
-    let w = canvas.width();
-    if ctx.options.read_only && w >= 40 && canvas.height() >= 1 {
-        let badge = "[RO] ";
-        let col = w.saturating_sub(badge.len());
-        canvas.put_str(col, 0, badge, ctx.read_only_badge_style());
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,7 +185,7 @@ mod tests {
             is_active_pane: true,
         };
         let mut canvas = Canvas::new(&mut grid, &mut graphemes);
-        render_empty_list_placeholder(&mut canvas, &ctx, 4, "No entries available.");
+        chrome::render_empty_placeholder(&mut canvas, &ctx, 4, "No entries available.");
         let row1: String = grid.row(1).unwrap().iter().map(|c| c.ch).collect();
         assert!(row1.starts_with("No entries available."));
         assert_eq!(grid.row(2).unwrap()[0].ch, ' ');

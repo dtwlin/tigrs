@@ -137,54 +137,69 @@ impl GrepView {
         if width == 0 || height == 0 {
             return;
         }
+        let total = self.matches.len();
+        let title_raw = format!(
+            "[grep] '{}' - {total} {}",
+            self.pattern,
+            if total == 1 { "match" } else { "matches" }
+        );
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
+
         let content_height = height.saturating_sub(2);
         let start = self.nav.scroll_offset();
-        let end = (start + content_height).min(self.matches.len());
+        let end = (start + content_height).min(total);
 
         if self.matches.is_empty() {
             let msg = format!("  No grep matches found for '{}'.", self.pattern);
-            super::render_empty_list_placeholder(canvas, ctx, content_height, &msg);
-            return;
-        }
+            super::chrome::render_empty_placeholder(canvas, ctx, content_height, &msg);
+        } else {
+            let mut loc_buf = String::with_capacity(64);
+            let base_style = ctx.base_style();
 
-        let mut loc_buf = String::with_capacity(64);
-        let base_style = ctx.base_style();
+            for row_idx in 0..content_height {
+                let y = row_idx + 1;
+                let item_idx = start + row_idx;
 
-        for row_idx in 0..content_height {
-            let y = row_idx + 1;
-            let item_idx = start + row_idx;
+                if item_idx < end {
+                    let m = &self.matches[item_idx];
+                    let is_selected = item_idx == self.nav.cursor();
+                    let row_style = ctx.row_style(is_selected);
+                    canvas.fill_row(y, row_style);
 
-            if item_idx < end {
-                let m = &self.matches[item_idx];
-                let is_selected = item_idx == self.nav.cursor();
-                let row_style = ctx.row_style(is_selected);
-                canvas.fill_row(y, row_style);
-
-                loc_buf.clear();
-                let _ = std::fmt::Write::write_fmt(
-                    &mut loc_buf,
-                    format_args!("{}:{}: ", m.path, m.line_num),
-                );
-                let loc_style =
-                    ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::empty(), is_selected);
-                let col = canvas.put_str(0, y, &loc_buf, loc_style);
-
-                let rem = width.saturating_sub(col);
-                if rem > 0 {
-                    canvas.put_str_tabs(
-                        col,
-                        y,
-                        &m.content,
-                        ctx.options.tab_size,
-                        0,
-                        rem,
-                        row_style,
+                    loc_buf.clear();
+                    let _ = std::fmt::Write::write_fmt(
+                        &mut loc_buf,
+                        format_args!("{}:{}: ", m.path, m.line_num),
                     );
+                    let loc_style = ctx.semantic_style(
+                        ctx.palette.commit_id_fg,
+                        CellAttrs::empty(),
+                        is_selected,
+                    );
+                    let col = canvas.put_str(0, y, &loc_buf, loc_style);
+
+                    let rem = width.saturating_sub(col);
+                    if rem > 0 {
+                        canvas.put_str_tabs(
+                            col,
+                            y,
+                            &m.content,
+                            ctx.options.tab_size,
+                            0,
+                            rem,
+                            row_style,
+                        );
+                    }
+                } else {
+                    canvas.fill_row(y, base_style);
                 }
-            } else {
-                canvas.fill_row(y, base_style);
             }
         }
+
+        let (current, pct) = super::chrome::format_position_pct(self.nav.cursor(), total);
+        let status_left =
+            format!("[grep] line {current} of {total} ({pct}%) [Enter: open, e: edit, q: close]");
+        super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
 

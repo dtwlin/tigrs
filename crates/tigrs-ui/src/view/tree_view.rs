@@ -239,7 +239,7 @@ impl TreeView {
         let w = canvas.width();
         let h = canvas.height();
 
-        if h < 3 || w < 10 {
+        if w == 0 || h == 0 {
             return;
         }
 
@@ -265,10 +265,7 @@ impl TreeView {
                 "entries"
             }
         );
-        let title_style = ctx.title_style();
-        canvas.fill_row(0, title_style);
-        canvas.put_str(0, 0, &title_raw, title_style);
-        super::render_read_only_badge(canvas, ctx);
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         // 2. Body rows (Row 1 .. height - 1)
         let mut formatted_name = String::with_capacity(64);
@@ -395,9 +392,7 @@ impl TreeView {
             )
         };
 
-        let status_style = ctx.status_bar_style();
-        canvas.fill_row(h - 1, status_style);
-        canvas.put_str(0, h - 1, &status_left, status_style);
+        super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
 

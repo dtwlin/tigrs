@@ -666,13 +666,20 @@ pub fn handle_toggle_diff_file_details(app: &mut AppState) -> Flow {
 }
 
 /// Handles the `YankDiffText` (`y`) action in `DiffView`, copying the canonical
-/// `diff --git` or `@@` header when on a file banner or hunk separator.
+/// `diff --git` or `@@` header when on a file banner or hunk separator, and queuing
+/// a bounded (64 KiB) OSC 52 clipboard payload for emission on the next render flush.
 pub fn handle_yank_diff_text(app: &mut AppState) -> Flow {
     if let Some(ref diff_view) = app.views.diff_view
         && let Some(yanked) = diff_view.yank_text_at_cursor()
     {
-        let first_line = yanked.lines().next().unwrap_or(&yanked);
-        app.status_message = Some(format!("Copied: {first_line}"));
+        let (bounded, truncated) = crate::canvas::bound_osc52_payload(&yanked);
+        *app.pending_clipboard_yank.borrow_mut() = Some(bounded.to_string());
+        let first_line = bounded.lines().next().unwrap_or(bounded);
+        app.status_message = Some(if truncated {
+            format!("Copied (truncated to 64 KiB): {first_line}")
+        } else {
+            format!("Copied: {first_line}")
+        });
     }
     Flow::Continue
 }

@@ -122,52 +122,66 @@ impl StashView {
         if width == 0 || height == 0 {
             return;
         }
+        let total = self.stashes.len();
+        let title_raw = format!(
+            "[stash] {total} {}",
+            if total == 1 { "stash" } else { "stashes" }
+        );
+        super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
+
         let content_height = height.saturating_sub(2);
         let start = self.scroll_offset();
-        let end = (start + content_height).min(self.stashes.len());
+        let end = (start + content_height).min(total);
 
         if self.stashes.is_empty() {
-            super::render_empty_list_placeholder(
+            super::chrome::render_empty_placeholder(
                 canvas,
                 ctx,
                 content_height,
                 "  No stashes found.",
             );
-            return;
-        }
+        } else {
+            let mut tag_buf = String::with_capacity(16);
+            let mut line_buf = String::with_capacity(128);
+            let base_style = ctx.base_style();
 
-        let mut tag_buf = String::with_capacity(16);
-        let mut line_buf = String::with_capacity(128);
-        let base_style = ctx.base_style();
+            for row_idx in 0..content_height {
+                let y = row_idx + 1;
+                let item_idx = start + row_idx;
 
-        for row_idx in 0..content_height {
-            let y = row_idx + 1;
-            let item_idx = start + row_idx;
+                if item_idx < end {
+                    let s = &self.stashes[item_idx];
+                    let is_selected = item_idx == self.cursor();
+                    let row_style = ctx.row_style(is_selected);
+                    canvas.fill_row(y, row_style);
 
-            if item_idx < end {
-                let s = &self.stashes[item_idx];
-                let is_selected = item_idx == self.cursor();
-                let row_style = ctx.row_style(is_selected);
-                canvas.fill_row(y, row_style);
+                    tag_buf.clear();
+                    let _ = write!(tag_buf, "stash@{{{}}}", s.index);
+                    let tag_style = ctx.semantic_style(
+                        ctx.palette.ref_stash_fg,
+                        CellAttrs::empty(),
+                        is_selected,
+                    );
+                    let tag_target = 14.min(width);
+                    let col = canvas.put_str_padded(0, y, &tag_buf, tag_target, tag_style);
 
-                tag_buf.clear();
-                let _ = write!(tag_buf, "stash@{{{}}}", s.index);
-                let tag_style =
-                    ctx.semantic_style(ctx.palette.ref_stash_fg, CellAttrs::empty(), is_selected);
-                let tag_target = 14.min(width);
-                let col = canvas.put_str_padded(0, y, &tag_buf, tag_target, tag_style);
-
-                let rem_after_tag = width.saturating_sub(col);
-                if rem_after_tag > 0 {
-                    let short_oid = s.commit_id.to_hex_with_len(7);
-                    line_buf.clear();
-                    let _ = write!(line_buf, "{short_oid:>7} {}", s.summary);
-                    canvas.put_str_max(col, y, &line_buf, rem_after_tag, row_style);
+                    let rem_after_tag = width.saturating_sub(col);
+                    if rem_after_tag > 0 {
+                        let short_oid = s.commit_id.to_hex_with_len(7);
+                        line_buf.clear();
+                        let _ = write!(line_buf, "{short_oid:>7} {}", s.summary);
+                        canvas.put_str_max(col, y, &line_buf, rem_after_tag, row_style);
+                    }
+                } else {
+                    canvas.fill_row(y, base_style);
                 }
-            } else {
-                canvas.fill_row(y, base_style);
             }
         }
+
+        let (current, pct) = super::chrome::format_position_pct(self.cursor(), total);
+        let status_left =
+            format!("[stash] line {current} of {total} ({pct}%) [Enter: diff, q: close]");
+        super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
 

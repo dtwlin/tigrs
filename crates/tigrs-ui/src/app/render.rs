@@ -254,10 +254,18 @@ fn flush_rendered_frame<W: Write>(
         renderer.frame_spool.extend_from_slice(b"\x1b[?25l");
         renderer.cursor_visible = false;
     }
+    let pending_yank = app.pending_clipboard_yank.borrow_mut().take();
     if renderer.frame_spool.len() > prefix_len {
         if sync {
             renderer.frame_spool.extend_from_slice(b"\x1b[?2026l");
         }
+        if let Some(ref payload) = pending_yank {
+            crate::canvas::write_osc52_clipboard_to_spool(payload, &mut renderer.frame_spool);
+        }
+        writer.write_all(&renderer.frame_spool)?;
+    } else if let Some(ref payload) = pending_yank {
+        renderer.frame_spool.clear();
+        crate::canvas::write_osc52_clipboard_to_spool(payload, &mut renderer.frame_spool);
         writer.write_all(&renderer.frame_spool)?;
     } else {
         renderer.frame_spool.clear();
@@ -272,6 +280,11 @@ pub(crate) fn render_active_direct<W: Write>(
     height: u16,
 ) -> Result<()> {
     if width == 0 || height == 0 {
+        if let Some(payload) = app.pending_clipboard_yank.borrow_mut().take() {
+            let mut osc = Vec::new();
+            crate::canvas::write_osc52_clipboard_to_spool(&payload, &mut osc);
+            writer.write_all(&osc)?;
+        }
         return Ok(());
     }
 

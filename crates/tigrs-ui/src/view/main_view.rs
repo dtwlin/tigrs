@@ -1270,7 +1270,7 @@ impl MainView {
     fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         let width = canvas.width();
         let height = canvas.height();
-        if width < 10 || height < 3 {
+        if width == 0 || height == 0 {
             return;
         }
 
@@ -1289,10 +1289,7 @@ impl MainView {
                 if self.is_loading { " (loading...)" } else { "" }
             )
         };
-        let title_style = ctx.title_style();
-        canvas.fill_row(0, title_style);
-        canvas.put_str(0, 0, &header_text, title_style);
-        super::render_read_only_badge(canvas, ctx);
+        super::chrome::render_title_bar(canvas, ctx, &header_text, None);
 
         // Precompute spotlight state (`P2`)
         let selected_commit_idx = self.commit_index(self.nav.cursor);
@@ -1316,7 +1313,7 @@ impl MainView {
             } else {
                 "  No commits found."
             };
-            super::render_empty_list_placeholder(canvas, ctx, content_height, msg);
+            super::chrome::render_empty_placeholder(canvas, ctx, content_height, msg);
         } else {
             for row in 0..content_height {
                 let y = row + 1;
@@ -1381,9 +1378,7 @@ impl MainView {
             status_pct,
             spotlight_suffix
         );
-        let status_style = ctx.status_bar_style();
-        canvas.fill_row(height - 1, status_style);
-        canvas.put_str(0, height - 1, &status_text, status_style);
+        super::chrome::render_status_bar(canvas, ctx, &status_text, None);
         let _ = palette;
     }
 

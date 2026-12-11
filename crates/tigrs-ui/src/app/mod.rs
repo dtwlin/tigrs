@@ -165,6 +165,9 @@ pub struct AppState {
     pub async_history_reload: bool,
     /// Cancellation handle for any in-flight history reload worker spawned by the event loop.
     pub history_reload_cancel: Option<CancellationSource>,
+    /// Queued UTF-8 clipboard payload awaiting emission as a bounded OSC 52 sequence
+    /// (`\x1b]52;c;<base64>\x07`) on the next renderer flush.
+    pub pending_clipboard_yank: std::cell::RefCell<Option<String>>,
 }
 
 /// Status bar warning displayed when the user attempts a repository-modifying action in Read-Only Mode.
