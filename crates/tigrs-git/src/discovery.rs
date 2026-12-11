@@ -60,6 +60,8 @@ fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
 /// - `gitoxide.objects.allocLimit=134217728`: bounds per-object/index/pack allocation to 128 MiB.
 /// - `index.threads=1`: eliminates `IEOT` multi-threaded index parser differentials.
 /// - `{diff,status,merge}.renameLimit=1000`: bounds rename matrices against untrusted `= 0`.
+/// - `status.showUntrackedFiles=all`: ensures Tier-1 `gix` status matches Tier-2 CLI `-uall`
+///   even when user `~/.gitconfig` or repo `.git/config` sets `status.showUntrackedFiles=no`.
 const HARDENED_GIX_CONFIG_OVERRIDES: &[&str] = &[
     "core.useReplaceRefs=false",
     "core.multiPackIndex=false",
@@ -67,6 +69,7 @@ const HARDENED_GIX_CONFIG_OVERRIDES: &[&str] = &[
     "core.disambiguate=none",
     "diff.renames=true",
     "status.renames=true",
+    "status.showUntrackedFiles=all",
     "gitoxide.objects.allocLimit=134217728",
     "index.threads=1",
     "diff.renameLimit=1000",

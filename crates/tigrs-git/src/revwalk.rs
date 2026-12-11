@@ -205,7 +205,7 @@ fn pathspec_changed_merkle(
     let mut comps = norm.split('/').peekable();
 
     while let Some(comp) = comps.next() {
-        if comp.is_empty() {
+        if comp.is_empty() || comp == "." {
             continue;
         }
         // Merkle DAG short-circuit: if both trees have the exact same subtree ObjectId
@@ -1727,5 +1727,19 @@ mod tests {
             vec!["chmod_script", "base"],
             "mode-only chmod +x commit must not be dropped by pathspec filter"
         );
+
+        // 3. Interior `.` segments in pathspec (`./a.txt`, `dir/./file`) must match cleanly.
+        let spec_dot = RevwalkSpec {
+            included: vec![head],
+            pathspecs: vec!["././a.txt".to_string()],
+            ..Default::default()
+        };
+        let dot_summaries: Vec<String> =
+            stream_commit_chunks_with_spec(&repo, spec_dot, 16, CancellationToken::none())
+                .unwrap()
+                .flat_map(|r| r.unwrap())
+                .map(|c| c.summary.into_string())
+                .collect();
+        assert_eq!(dot_summaries, vec!["edit_a", "base"]);
     }
 }

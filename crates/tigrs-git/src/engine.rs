@@ -613,6 +613,7 @@ impl GitEngine {
         {
             return Ok(oid);
         }
+        let effective_rev = if rev == "-" { "@{-1}" } else { rev };
         crate::path_security::verify_git_refs_and_logs_nonblocking(
             &self.info.git_dir,
             &self.info.common_dir,
@@ -620,26 +621,26 @@ impl GitEngine {
         crate::path_security::verify_single_ref_spec_nonblocking(
             &self.info.git_dir,
             &self.info.common_dir,
-            rev,
+            effective_rev,
         )?;
-        if rev.contains(':') {
+        if effective_rev.contains(':') {
             crate::path_security::verify_git_index_and_shared_indexes_nonblocking(
                 &self.info.git_dir,
             )?;
         }
         if self.info.is_reftable
             || rev == "-"
-            || rev.contains(['^', '~', ':', '@', '{'])
-            || rev.contains("..")
+            || effective_rev.contains(['^', '~', ':', '@', '{'])
+            || effective_rev.contains("..")
         {
             // Route reftable repos and revspecs containing peel/path/ancestry/range operators
             // through hardened `git rev-parse --verify` so untrusted cyclic tags or malformed
             // commits cannot trigger `gix::Object::peel_to_kind`'s unbounded loop or `.expect()`.
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
-            crate::reftable::resolve_rev_via_cli(dir, rev)
+            crate::reftable::resolve_rev_via_cli(dir, effective_rev)
         } else {
             self.repo
-                .rev_parse_single(rev)
+                .rev_parse_single(effective_rev)
                 .map(gix::Id::detach)
                 .map_err(|err| TigError::Git(format!("Failed to resolve revision '{rev}': {err}")))
         }
@@ -2714,5 +2715,48 @@ mod tests {
             walked_same.is_empty(),
             "v2.0...HEAD pointing to the same commit must yield 0 commits, got {walked_same:?}"
         );
+    }
+
+    #[test]
+    fn test_resolve_revision_dash_translates_to_previous_branch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("a.txt"), "main\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-m", "main"]);
+
+        run(&["checkout", "-b", "prev"]);
+        std::fs::write(path.join("b.txt"), "prev\n").unwrap();
+        run(&["add", "b.txt"]);
+        run(&["commit", "-m", "prev"]);
+
+        run(&["checkout", "main"]);
+
+        let eng = GitEngine::open(Some(path)).unwrap();
+        let prev_oid = eng.resolve_revision("prev").unwrap();
+        let dash_oid = eng
+            .resolve_revision("-")
+            .expect("resolve_revision(\"-\") must resolve previous branch @{-1}");
+        assert_eq!(dash_oid, prev_oid);
     }
 }

@@ -676,6 +676,11 @@ pub(crate) fn scan_status_gix(
             ignore: gix::submodule::config::Ignore::Dirty,
             check_dirty: true,
         })
+        .index_worktree_options_mut(|opts| {
+            if opts.dirwalk_options.is_none() {
+                opts.dirwalk_options = repo.dirwalk_options().ok();
+            }
+        })
         .untracked_files(gix::status::UntrackedFiles::Files)
         .should_interrupt_owned(cancel.clone_flag());
 
@@ -1405,10 +1410,11 @@ pub fn compute_status_item_diff_cancellable(
                     stderr.trim()
                 )));
             }
-            let files = parse_unified_diff_bytes(
+            let files = parse_unified_diff_bytes_inner(
                 &output.stdout,
                 &clean_raw_bytes,
                 &FileChangeStatus::Modified,
+                false,
             );
             Ok(wrap_status_diff(
                 format!("Changes to be committed: {}", item.path),
@@ -1449,10 +1455,11 @@ pub fn compute_status_item_diff_cancellable(
                         .into_owned();
                 return Err(TigError::Git(format!("git diff failed: {}", stderr.trim())));
             }
-            let files = parse_unified_diff_bytes(
+            let files = parse_unified_diff_bytes_inner(
                 &output.stdout,
                 &clean_raw_bytes,
                 &FileChangeStatus::Modified,
+                item.section == StatusSection::Unmerged,
             );
             let title = if item.section == StatusSection::Unmerged {
                 format!("Unmerged path: {}", item.path)
@@ -1750,7 +1757,12 @@ pub fn compute_status_section_diff_cancellable(
             let files = if output.stdout.iter().all(u8::is_ascii_whitespace) {
                 Vec::new()
             } else {
-                parse_unified_diff_bytes(&output.stdout, b"", &FileChangeStatus::Modified)
+                parse_unified_diff_bytes_inner(
+                    &output.stdout,
+                    b"",
+                    &FileChangeStatus::Modified,
+                    true,
+                )
             };
             Ok(wrap_status_diff("Unmerged paths".to_string(), files))
         }
@@ -1773,7 +1785,7 @@ pub fn compute_status_section_diff_cancellable(
                 "--ignore-submodules=dirty",
             ]);
             if staged {
-                raw_cmd.arg("--cached");
+                raw_cmd.args(["--cached", "--diff-filter=u"]);
             }
             let raw_out = run_command_cancellable(&mut raw_cmd, cancel)?;
             let rename_flag = if raw_out.status.success() {
@@ -1867,6 +1879,7 @@ pub fn compute_status_section_diff_cancellable(
             ];
             if staged {
                 args.push("--cached");
+                args.push("--diff-filter=u");
             }
             let mut cmd = crate::path_security::safe_git_command(work_dir)?;
             cmd.args(&args);
@@ -1884,9 +1897,14 @@ pub fn compute_status_section_diff_cancellable(
                 // whole section that placeholder would be a phantom file.
                 Vec::new()
             } else {
-                // The real path comes from each `diff --git` header; the default
-                // only applies to malformed output.
-                parse_unified_diff_bytes(&output.stdout, b"", &FileChangeStatus::Modified)
+                // Exclude unmerged combined diffs (`diff --cc` / `* Unmerged path `) from
+                // `Staged` and `Unstaged` section views; conflicts belong under `Unmerged`.
+                parse_unified_diff_bytes_inner(
+                    &output.stdout,
+                    b"",
+                    &FileChangeStatus::Modified,
+                    false,
+                )
             };
 
             let title = if staged {
@@ -2012,11 +2030,27 @@ fn parse_diff_git_b_path(rest: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Parses raw unified diff bytes into a list of [`FileDiff`] entries while recording raw hunk line bytes.
+#[cfg(test)]
 pub(crate) fn parse_unified_diff_bytes(
     diff_bytes: &[u8],
     default_path_bytes: &[u8],
     default_status: &FileChangeStatus,
 ) -> Vec<FileDiff> {
+    parse_unified_diff_bytes_inner(diff_bytes, default_path_bytes, default_status, true)
+}
+
+fn parse_unified_diff_bytes_inner(
+    diff_bytes: &[u8],
+    default_path_bytes: &[u8],
+    default_status: &FileChangeStatus,
+    include_combined: bool,
+) -> Vec<FileDiff> {
+    enum HeaderAction {
+        Unified(Option<Vec<u8>>),
+        Combined(Vec<u8>),
+        SkipCombined,
+    }
+
     let mut files = Vec::new();
     let mut current_hunks = Vec::new();
     let default_path =
@@ -2035,6 +2069,7 @@ pub(crate) fn parse_unified_diff_bytes(
     let mut is_binary = false;
     let mut in_hunk = false;
     let mut combined_prefix_cols: usize = 0;
+    let mut skipping_combined = false;
     let mut has_file = false;
     let mut current_hunk: Option<DiffHunk> = None;
 
@@ -2046,21 +2081,34 @@ pub(crate) fn parse_unified_diff_bytes(
         .take(MAX_STATUS_DIFF_LINES)
     {
         let header_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        let new_file_header: Option<Option<Vec<u8>>> =
+        let header_action: Option<HeaderAction> =
             if let Some(rest) = header_bytes.strip_prefix(b"diff --git ") {
-                Some(parse_diff_git_b_path(rest))
+                Some(HeaderAction::Unified(parse_diff_git_b_path(rest)))
             } else if let Some(rest) = header_bytes
                 .strip_prefix(b"diff --cc ")
                 .or_else(|| header_bytes.strip_prefix(b"diff --combined "))
             {
-                Some(Some(crate::patch::unquote_c_path_bytes(rest, false)))
+                if include_combined {
+                    Some(HeaderAction::Combined(crate::patch::unquote_c_path_bytes(
+                        rest, false,
+                    )))
+                } else {
+                    Some(HeaderAction::SkipCombined)
+                }
+            } else if let Some(rest) = header_bytes.strip_prefix(b"* Unmerged path ") {
+                // C Git emits `* Unmerged path <raw>` verbatim without C-quoting regardless of
+                // `core.quotePath`, so do not run `unquote_c_path_bytes` (which splits on `\t`
+                // and strips surrounding quotes).
+                if include_combined {
+                    Some(HeaderAction::Combined(rest.to_vec()))
+                } else {
+                    Some(HeaderAction::SkipCombined)
+                }
             } else {
-                header_bytes
-                    .strip_prefix(b"* Unmerged path ")
-                    .map(|rest| Some(crate::patch::unquote_c_path_bytes(rest, false)))
+                None
             };
 
-        if let Some(parsed_path_opt) = new_file_header {
+        if let Some(action) = header_action {
             if let Some(hunk) = current_hunk.take() {
                 current_hunks.push(hunk);
             }
@@ -2103,15 +2151,8 @@ pub(crate) fn parse_unified_diff_bytes(
                     hunks: std::mem::take(&mut current_hunks),
                 });
             }
-            has_file = true;
             current_raw_old_path = None;
             current_minus_raw = None;
-            if let Some(parsed_b) = parsed_path_opt {
-                current_raw_path.clone_from(&parsed_b);
-                current_path =
-                    tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&parsed_b))
-                        .into_owned();
-            }
             current_status = default_status.clone();
             current_old_id = None;
             current_new_id = None;
@@ -2121,6 +2162,33 @@ pub(crate) fn parse_unified_diff_bytes(
             in_hunk = false;
             combined_prefix_cols = 0;
             is_binary = false;
+            match action {
+                HeaderAction::SkipCombined => {
+                    has_file = false;
+                    skipping_combined = true;
+                }
+                HeaderAction::Unified(parsed_path_opt) => {
+                    has_file = true;
+                    skipping_combined = false;
+                    if let Some(parsed_b) = parsed_path_opt {
+                        current_raw_path.clone_from(&parsed_b);
+                        current_path = tigrs_core::ansi::strip_control_chars(
+                            &String::from_utf8_lossy(&parsed_b),
+                        )
+                        .into_owned();
+                    }
+                }
+                HeaderAction::Combined(parsed_b) => {
+                    has_file = true;
+                    skipping_combined = false;
+                    current_raw_path.clone_from(&parsed_b);
+                    current_path =
+                        tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&parsed_b))
+                            .into_owned();
+                }
+            }
+        } else if skipping_combined {
+            // Skip combined/unmerged sections when parsing Staged or Unstaged diffs.
         } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"new file mode ") {
             current_status = FileChangeStatus::Added;
             current_new_mode = std::str::from_utf8(mode_bytes)
@@ -3475,6 +3543,87 @@ mode 100644,100644,100644..100644
         assert_eq!(parsed[0].hunks[0].lines[2].kind, DiffLineKind::Remove);
         assert_eq!(parsed[0].hunks[0].lines[2].content, "removed_all");
         assert_eq!(parsed[1].path, "del_mod.txt");
+
+        // `* Unmerged path ` lines are emitted raw/unquoted by C Git (preserving `\t` and `"`).
+        let raw_unmerged = b"* Unmerged path has\ttab del.txt\n* Unmerged path \"quoted\"\n";
+        let raw_parsed = parse_unified_diff_bytes(raw_unmerged, b"", &FileChangeStatus::Modified);
+        assert_eq!(raw_parsed.len(), 2);
+        assert_eq!(raw_parsed[0].raw_path_bytes(), b"has\ttab del.txt");
+        assert_eq!(raw_parsed[1].path, "\"quoted\"");
+        assert_eq!(raw_parsed[1].raw_path_bytes(), b"\"quoted\"");
+
+        // Staged and Unstaged section diffs must NOT be polluted by unmerged conflicts.
+        let staged_empty = compute_status_section_diff(path, StatusSection::Staged, &[]).unwrap();
+        assert!(
+            staged_empty.files.is_empty(),
+            "Staged section diff must exclude unmerged conflicts, got: {:?}",
+            staged_empty.files
+        );
+        let unstaged_only =
+            compute_status_section_diff(path, StatusSection::Unstaged, &report.unstaged).unwrap();
+        assert_eq!(
+            unstaged_only.files.len(),
+            1,
+            "Unstaged section diff must contain only other.txt (not conflict.txt), got: {:?}",
+            unstaged_only.files
+        );
+        assert_eq!(unstaged_only.files[0].path, "other.txt");
+    }
+
+    #[test]
+    fn test_tier1_status_lists_untracked_files_despite_show_untracked_files_no() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("tracked.txt"), "base\n").unwrap();
+        run(&["add", "tracked.txt"]);
+        run(&["commit", "-m", "init"]);
+        run(&["config", "status.showUntrackedFiles", "no"]);
+
+        std::fs::write(path.join("untracked_a.txt"), "a\n").unwrap();
+        std::fs::create_dir_all(path.join("untracked_dir")).unwrap();
+        std::fs::write(path.join("untracked_dir/b.txt"), "b\n").unwrap();
+
+        let cancel = CancellationToken::none();
+        // 1. Hardened `GitEngine::open` path
+        let eng = crate::engine::GitEngine::open(Some(path)).unwrap();
+        let report = eng.load_status(&cancel).unwrap();
+        let paths: Vec<&str> = report.untracked.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["untracked_a.txt", "untracked_dir/b.txt"],
+            "GitEngine::load_status must list untracked files despite status.showUntrackedFiles=no"
+        );
+
+        // 2. Direct raw `gix::open` -> `scan_status_gix` path
+        let raw_repo = gix::open(path).unwrap();
+        let (_, _, raw_untracked, _) = scan_status_gix(&raw_repo, &cancel).unwrap();
+        let mut raw_paths: Vec<&str> = raw_untracked.iter().map(|i| i.path.as_str()).collect();
+        raw_paths.sort_unstable();
+        assert_eq!(
+            raw_paths,
+            vec!["untracked_a.txt", "untracked_dir/b.txt"],
+            "scan_status_gix must populate dirwalk_options even when repo config sets status.showUntrackedFiles=no"
+        );
     }
 
     #[cfg(unix)]

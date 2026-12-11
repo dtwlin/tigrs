@@ -751,9 +751,15 @@ pub fn compute_commit_diff_cancellable(
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<CommitDiff> {
     cancel.check_cancelled()?;
-    let commit = repo
-        .find_commit(commit_id)
+    let commit_obj = crate::path_security::peel_object_to_kind_bounded(
+        repo,
+        commit_id,
+        gix::objs::Kind::Commit,
+    )?;
+    let commit = commit_obj
+        .try_into_commit()
         .map_err(|e| TigError::Git(format!("Commit {commit_id} not found: {e}")))?;
+    let commit_id = commit.id;
 
     let raw_message = commit
         .message_raw()
@@ -2796,5 +2802,49 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         assert_eq!(collector.hunks[0].lines.len(), 2);
         assert_eq!(collector.hunks[0].old_len, 2);
         assert_eq!(collector.hunks[0].new_len, 1);
+    }
+
+    #[test]
+    fn test_compute_commit_diff_peels_annotated_tag_oids() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("release.txt"), "v1.0\n").unwrap();
+        run(&["add", "release.txt"]);
+        run(&["commit", "-m", "release v1.0"]);
+        run(&["tag", "-a", "v1.0", "-m", "Annotated v1.0 tag"]);
+
+        let eng = crate::engine::GitEngine::open(Some(path)).unwrap();
+        let head_oid = eng.head_commit_id().unwrap();
+        let tag_oid = eng.resolve_revision("v1.0").unwrap();
+        assert_ne!(tag_oid, head_oid, "v1.0 must resolve to annotated tag OID");
+
+        let diff = eng
+            .compute_commit_diff(tag_oid)
+            .expect("commit_diff on annotated tag OID must peel to commit");
+        assert_eq!(diff.commit_id, head_oid);
+        assert_eq!(diff.title.as_ref(), "release v1.0");
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].path, "release.txt");
     }
 }

@@ -7856,6 +7856,7 @@ pub(crate) fn verify_index_sparse_trees_bounded_in_repo(
 fn lookup_path_in_tree_nonblocking<O>(
     odb: &O,
     obj_dirs: &[PathBuf],
+    has_loose_bucket: &[bool; 256],
     root_tree: gix::ObjectId,
     rel_path: &[u8],
 ) -> Result<Option<(gix::objs::tree::EntryMode, gix::ObjectId)>>
@@ -7872,7 +7873,9 @@ where
     let mut cur_tree = root_tree;
     let mut scratch = Vec::new();
     for (idx, &comp) in parts.iter().enumerate() {
-        verify_loose_object_nonblocking(obj_dirs, cur_tree).map_err(TigError::Security)?;
+        if has_loose_bucket[usize::from(cur_tree.as_bytes()[0])] {
+            verify_loose_object_nonblocking(obj_dirs, cur_tree).map_err(TigError::Security)?;
+        }
         match odb.try_header(&cur_tree) {
             Ok(Some(hdr)) if hdr.kind == gix::objs::Kind::Tree => {
                 if hdr.size > MAX_SINGLE_TREE_OBJECT_BYTES {
@@ -8436,36 +8439,14 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
         return Ok(());
     };
 
-    let commit_graph = gix_repo
-        .as_ref()
-        .and_then(|r| r.commit_graph_if_enabled().ok().flatten());
+    let has_loose_bucket = crate::blame::scan_loose_object_buckets(&obj_dirs);
 
     let read_commit_tree_and_parents =
         |cid: gix::ObjectId| -> Result<Option<(gix::ObjectId, Vec<gix::ObjectId>)>> {
             use gix::objs::{Find as _, FindHeader as _};
-            if let Some(ref cg) = commit_graph
-                && let Some(c) = cg.commit_by_id(cid)
-            {
-                let tree_id = c.root_tree_id().to_owned();
-                let mut parents = Vec::new();
-                for parent_res in c.iter_parents() {
-                    if let Ok(pos) = parent_res {
-                        parents.push(cg.commit_at(pos).id().to_owned());
-                        if parents.len() > 256 {
-                            return Err(TigError::Security(format!(
-                                "Untrusted repository commit {cid} exceeds maximum safe parent count (256)"
-                            )));
-                        }
-                    } else {
-                        parents.clear();
-                        break;
-                    }
-                }
-                if !parents.is_empty() || c.iter_parents().next().is_none() {
-                    return Ok(Some((tree_id, parents)));
-                }
+            if has_loose_bucket[usize::from(cid.as_bytes()[0])] {
+                verify_loose_object_nonblocking(&obj_dirs, cid).map_err(TigError::Security)?;
             }
-            verify_loose_object_nonblocking(&obj_dirs, cid).map_err(TigError::Security)?;
             match odb.try_header(&cid) {
                 Ok(Some(hdr)) if hdr.kind == gix::objs::Kind::Commit => {
                     if hdr.size > MAX_COMMIT_OBJ_BYTES {
@@ -8634,15 +8615,26 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                 if let Some(&cached) = primary_path_entry_cache.get(&c_tree) {
                     cached
                 } else {
-                    let looked =
-                        lookup_path_in_tree_nonblocking(odb, &obj_dirs, c_tree, &cur_path)?;
+                    let looked = lookup_path_in_tree_nonblocking(
+                        odb,
+                        &obj_dirs,
+                        &has_loose_bucket,
+                        c_tree,
+                        &cur_path,
+                    )?;
                     if primary_path_entry_cache.len() < 250_000 {
                         primary_path_entry_cache.insert(c_tree, looked);
                     }
                     looked
                 }
             } else {
-                lookup_path_in_tree_nonblocking(odb, &obj_dirs, c_tree, &cur_path)?
+                lookup_path_in_tree_nonblocking(
+                    odb,
+                    &obj_dirs,
+                    &has_loose_bucket,
+                    c_tree,
+                    &cur_path,
+                )?
             };
             let start_head_incompatible = cid == start_commit
                 && match entry_c {
@@ -8711,15 +8703,26 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                     if let Some(&cached) = primary_path_entry_cache.get(&p_tree) {
                         cached
                     } else {
-                        let looked =
-                            lookup_path_in_tree_nonblocking(odb, &obj_dirs, p_tree, &cur_path)?;
+                        let looked = lookup_path_in_tree_nonblocking(
+                            odb,
+                            &obj_dirs,
+                            &has_loose_bucket,
+                            p_tree,
+                            &cur_path,
+                        )?;
                         if primary_path_entry_cache.len() < 250_000 {
                             primary_path_entry_cache.insert(p_tree, looked);
                         }
                         looked
                     }
                 } else {
-                    lookup_path_in_tree_nonblocking(odb, &obj_dirs, p_tree, &cur_path)?
+                    lookup_path_in_tree_nonblocking(
+                        odb,
+                        &obj_dirs,
+                        &has_loose_bucket,
+                        p_tree,
+                        &cur_path,
+                    )?
                 };
                 let entry_p = compatible_blame_entry(entry_c, raw_entry_p);
                 if entry_c.is_some_and(|(m, _)| is_blameable_file_mode(m))

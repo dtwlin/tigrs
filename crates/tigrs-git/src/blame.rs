@@ -137,9 +137,17 @@ pub fn compute_blame_gix(
 }
 
 /// Maximum total tree object fetches permitted inside a single `gix::blame::file` traversal.
-const MAX_BLAME_TREE_FETCHES: usize = 250_000;
-/// Maximum cumulative raw tree object bytes served inside a single `gix::blame::file` traversal.
-const MAX_BLAME_TREE_BYTES_SERVED: u64 = 128 * 1024 * 1024;
+/// Sized to accommodate multi-million-commit monorepos (e.g., Linux kernel deep subdirectories)
+/// while per-step budgets bound individual tree-diff steps.
+const MAX_BLAME_TREE_FETCHES: usize = 20_000_000;
+/// Maximum cumulative raw tree object bytes served across an entire `gix::blame::file` traversal
+/// (32 GiB of transient reused decode-buffer reads; `gix-blame` does not retain historical trees).
+const MAX_BLAME_TREE_BYTES_SERVED: u64 = 32 * 1024 * 1024 * 1024;
+/// Maximum tree object fetches permitted within a single blame commit step (reset on every
+/// `Commit` or depth-0 root tree lookup).
+const MAX_BLAME_STEP_TREE_FETCHES: usize = 65_536;
+/// Maximum cumulative raw tree bytes served within a single blame commit step (64 MiB).
+const MAX_BLAME_STEP_TREE_BYTES: u64 = 64 * 1024 * 1024;
 /// Upper cap on `dag_memo` and `tree_depth` entries before clearing at a root-tree boundary so
 /// 100k-commit legitimate blame walks stay bounded in RAM.
 const BLAME_DAG_MEMO_MAX_ENTRIES: usize = 250_000;
@@ -163,6 +171,8 @@ const MAX_BLAME_BLOB_LINES: usize = 500_000;
 struct BlameOdbGuardState {
     tree_fetches: usize,
     total_tree_bytes: u64,
+    per_step_tree_fetches: usize,
+    per_step_tree_bytes: u64,
     /// Maps known child subtree OIDs (`depth >= 1`) to `(depth, path_bytes)` observed along
     /// traversed parent trees so deep non-repeated chains are caught in O(1) without expanding
     /// unrelated sibling subtrees.
@@ -190,6 +200,8 @@ impl BlameOdbGuardState {
         Self {
             tree_fetches: 0,
             total_tree_bytes: 0,
+            per_step_tree_fetches: 0,
+            per_step_tree_bytes: 0,
             tree_depth: HashMap::new(),
             step_seen_subtrees: std::collections::HashSet::new(),
             scratch_child_trees: std::collections::HashSet::new(),
@@ -224,7 +236,7 @@ struct CancellableOdb<'a, O> {
 /// Scans `obj_dirs` once to determine which two-hex-digit loose-object fanout directories
 /// (`00`..`ff`) exist on disk. If `obj_dirs` is empty or unreadable, conservatively marks all
 /// 256 buckets present so every lookup still performs loose-object checks.
-fn scan_loose_object_buckets(obj_dirs: &[std::path::PathBuf]) -> [bool; 256] {
+pub(crate) fn scan_loose_object_buckets(obj_dirs: &[std::path::PathBuf]) -> [bool; 256] {
     if obj_dirs.is_empty() {
         return [true; 256];
     }
@@ -372,6 +384,8 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                     guard.per_step_blob_finds = 0;
                     guard.per_step_blob_bytes = 0;
                     guard.per_step_header_calls = 0;
+                    guard.per_step_tree_fetches = 0;
+                    guard.per_step_tree_bytes = 0;
                     guard.step_seen_subtrees.clear();
                 }
                 gix::objs::Kind::Blob => {
@@ -440,6 +454,8 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
 
             let mut to_validate: Vec<ObjectId> = Vec::new();
             if depth == 0 {
+                guard.per_step_tree_fetches = 0;
+                guard.per_step_tree_bytes = 0;
                 guard.step_seen_subtrees.clear();
                 if guard.tree_depth.len() > BLAME_DAG_MEMO_MAX_ENTRIES {
                     guard.tree_depth.clear();
@@ -448,6 +464,18 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                 // Same child subtree visited more than once inside a single step: validate
                 // this subtree's DAG (targeted, never expanding unrelated root siblings).
                 to_validate.push(oid);
+            }
+
+            guard.per_step_tree_fetches = guard.per_step_tree_fetches.saturating_add(1);
+            guard.per_step_tree_bytes = guard.per_step_tree_bytes.saturating_add(len);
+            if guard.per_step_tree_fetches > MAX_BLAME_STEP_TREE_FETCHES
+                || guard.per_step_tree_bytes > MAX_BLAME_STEP_TREE_BYTES
+            {
+                let msg = format!(
+                    "Untrusted repository blame single-step tree traversal exceeded safe budget ({MAX_BLAME_STEP_TREE_FETCHES} trees / {MAX_BLAME_STEP_TREE_BYTES} bytes)"
+                );
+                guard.security_error = Some(msg);
+                return Err(gix::error::message("blame security violation").into());
             }
 
             guard.scratch_child_trees.clear();
@@ -1034,7 +1062,8 @@ pub fn parse_line_porcelain_blame(
             meta.parent_id = pid;
             current_parent_id = pid;
         } else if let Some(fname) = line.strip_prefix("filename ") {
-            let clean_fname = strip_control_chars(fname.trim()).into_owned();
+            let fname_no_cr = fname.strip_suffix('\r').unwrap_or(fname);
+            let clean_fname = strip_control_chars(fname_no_cr).into_owned();
             meta.source_path = Some(clean_fname.clone());
             current_source_path = Some(clean_fname);
         }
@@ -1859,5 +1888,18 @@ filename current_file.txt\n\
             "diamond tree-DAG bomb check took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn test_parse_line_porcelain_preserves_leading_and_trailing_spaces_in_filename() {
+        let sha = "1111111111111111111111111111111111111111";
+        let porcelain = format!(
+            "{sha} 1 1 1\nauthor Alice\nauthor-time 1700000000\nsummary init\nfilename  padded .txt \n\thello\n"
+        );
+        let fallback = ObjectId::from_hex(sha.as_bytes()).unwrap();
+        let res =
+            parse_line_porcelain_blame(porcelain.as_bytes(), fallback, " padded .txt ").unwrap();
+        assert_eq!(res.lines.len(), 1);
+        assert_eq!(res.lines[0].source_path.as_deref(), Some(" padded .txt "));
     }
 }
