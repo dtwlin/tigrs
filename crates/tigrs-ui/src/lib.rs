@@ -41,7 +41,6 @@ pub use graph::{
     CompactGraphRow, GRAPH_PALETTE_ANSI, GraphGlyph, GraphRowBuilder, MAX_GRAPH_LANES,
 };
 pub use headless::HeadlessTerminal;
-pub use highlight::highlight_code_with_profile;
 pub use keymap::{
     Action, Key, KeySequence, KeymapEngine, KeymapLookupResult, KeymapScope, ParseKeyError,
     RunCommand, RunFlags,
@@ -65,7 +64,7 @@ pub use tty::{
 pub use ui_theme::{ThemeCategory, UiPalette};
 pub use view::{
     BlameHistoryEntry, BlameView, BlobView, ChangesKind, ChangesRow, DiffLineType, DiffView,
-    DiffViewLine, GrepMatch, GrepView, HelpRow, HelpView, LogLine, LogLineKind, LogView, MainRow,
-    MainView, PagerView, ReflogView, RefsView, SelectedFileTarget, StashView, StatusRow,
-    StatusView, TreeRow, TreeView,
+    GrepMatch, GrepView, HelpRow, HelpView, LogLine, LogLineKind, LogView, MainRow, MainView,
+    PagerView, ReflogView, RefsView, SelectedFileTarget, StashView, StatusRow, StatusView, TreeRow,
+    TreeView,
 };

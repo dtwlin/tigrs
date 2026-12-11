@@ -580,26 +580,6 @@ pub fn highlight_code_with_theme(path: &str, lines: &[String], theme_name: &str)
     out_lines
 }
 
-/// Highlights lines of source code and downgrades ANSI colors to match the target color profile.
-pub fn highlight_code_with_profile(
-    path: &str,
-    lines: &[String],
-    profile: crate::term_cap::ColorProfile,
-) -> Vec<String> {
-    if profile == crate::term_cap::ColorProfile::Monochrome {
-        return lines.to_vec();
-    }
-    let highlighted = highlight_code(path, lines);
-    if profile == crate::term_cap::ColorProfile::TrueColor {
-        highlighted
-    } else {
-        highlighted
-            .into_iter()
-            .map(|l| crate::term_cap::downgrade_ansi(&l, profile))
-            .collect()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,26 +602,6 @@ mod tests {
         let code = vec!["just plain text".to_string()];
         let highlighted = highlight_code("test.unknown_extension_xyz", &code);
         assert_eq!(highlighted.len(), 1);
-    }
-
-    #[test]
-    fn test_highlight_code_with_profile() {
-        use crate::term_cap::ColorProfile;
-
-        let code = vec!["pub fn test() -> bool { true }".to_string()];
-
-        // Monochrome returns plain lines without ANSI escapes
-        let mono = highlight_code_with_profile("test.rs", &code, ColorProfile::Monochrome);
-        assert_eq!(mono, code);
-        assert!(!mono[0].contains("\x1b["));
-
-        // TrueColor contains 24-bit escape codes
-        let truecolor = highlight_code_with_profile("test.rs", &code, ColorProfile::TrueColor);
-        assert!(truecolor[0].contains("\x1b[38;2;"));
-
-        // Ansi256 downgrades from TrueColor
-        let ansi256 = highlight_code_with_profile("test.rs", &code, ColorProfile::Ansi256);
-        assert!(!ansi256[0].contains("\x1b[38;2;"));
     }
 
     #[test]
@@ -790,21 +750,10 @@ mod tests {
     }
 
     #[test]
-    fn test_highlight_code_with_profiles_and_large_files() {
-        use crate::term_cap::ColorProfile;
-        let lines = vec!["fn main() { let x = 42; }".to_string()];
-        let ansi256 = highlight_code_with_profile("main.rs", &lines, ColorProfile::Ansi256);
-        assert!(ansi256[0].contains("\x1b[38;5;"));
-
-        let ansi16 = highlight_code_with_profile("main.rs", &lines, ColorProfile::Ansi16);
-        assert!(ansi16[0].contains("\x1b["));
-
-        let mono = highlight_code_with_profile("main.rs", &lines, ColorProfile::Monochrome);
-        assert_eq!(mono[0], lines[0]);
-
+    fn test_highlight_large_file_skips_highlighting() {
         // Files exceeding MAX_HIGHLIGHT_LINES return unhighlighted clone immediately
         let huge: Vec<String> = vec!["let a = 1;".to_string(); MAX_HIGHLIGHT_LINES + 1];
-        let huge_out = highlight_code_with_profile("main.rs", &huge, ColorProfile::TrueColor);
+        let huge_out = highlight_code("main.rs", &huge);
         assert_eq!(huge_out.len(), MAX_HIGHLIGHT_LINES + 1);
         assert_eq!(huge_out[0], "let a = 1;");
     }

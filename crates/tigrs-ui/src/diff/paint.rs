@@ -207,6 +207,87 @@ fn has_custom_emphasis_color(options: &ViewOptions, is_add: bool) -> bool {
     })
 }
 
+/// Computed horizontal column geometry shared by side-by-side height calculation,
+/// soft-wrap slicing, and dual-pane row painting.
+#[derive(Debug, Clone, Copy)]
+struct SbsGeometry {
+    num_w: usize,
+    gutter_w: usize,
+    left_w: usize,
+    right_w: usize,
+    show_signs: bool,
+    left_content_w: usize,
+    right_content_w: usize,
+}
+
+impl SbsGeometry {
+    fn compute(
+        width: usize,
+        lineno_digits: usize,
+        options: &ViewOptions,
+        theme: &DiffTheme,
+    ) -> Self {
+        let num_w = lineno_digits.max(4);
+        let gutter_w = if options.line_number { num_w + 1 } else { 0 };
+        let sep_w = 1;
+        let avail = width.saturating_sub(gutter_w * 2 + sep_w);
+        let left_w = avail / 2;
+        let right_w = avail.saturating_sub(left_w);
+        let show_signs = theme.profile == ColorProfile::Monochrome
+            || options.diff_indicator == crate::options::DiffIndicator::Yes;
+        let sign_w = usize::from(show_signs);
+        Self {
+            num_w,
+            gutter_w,
+            left_w,
+            right_w,
+            show_signs,
+            left_content_w: left_w.saturating_sub(sign_w).max(1),
+            right_content_w: right_w.saturating_sub(sign_w).max(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SbsSide {
+    Left,
+    Right,
+}
+
+impl SbsSide {
+    const fn primary_marker(self) -> LineMarker {
+        match self {
+            Self::Left => LineMarker::Del,
+            Self::Right => LineMarker::Add,
+        }
+    }
+
+    const fn is_add(self) -> bool {
+        matches!(self, Self::Right)
+    }
+
+    const fn pane_width(self, geom: SbsGeometry) -> usize {
+        match self {
+            Self::Left => geom.left_w,
+            Self::Right => geom.right_w,
+        }
+    }
+
+    const fn diff_style(self, theme: &DiffTheme) -> DiffStyle {
+        match self {
+            Self::Left => theme.del,
+            Self::Right => theme.add,
+        }
+    }
+
+    const fn emph_style(self, theme: &DiffTheme) -> DiffStyle {
+        match self {
+            Self::Left => theme.del_emphasis,
+            Self::Right => theme.add_emphasis,
+        }
+    }
+}
+
 fn wrapped_row_height(
     row: &RowPair,
     is_side_by_side: bool,
@@ -219,23 +300,12 @@ fn wrapped_row_height(
         return 1;
     }
     if is_side_by_side {
-        let num_w = lineno_digits.max(4);
-        let gutter_w = if options.line_number { num_w + 1 } else { 0 };
-        let sep_w = 1;
-        let avail = w.saturating_sub(gutter_w * 2 + sep_w);
-        let left_w = avail / 2;
-        let right_w = avail.saturating_sub(left_w);
-        let sign_w = usize::from(
-            theme.profile == ColorProfile::Monochrome
-                || options.diff_indicator == crate::options::DiffIndicator::Yes,
-        );
-        let left_content_w = left_w.saturating_sub(sign_w).max(1);
-        let right_content_w = right_w.saturating_sub(sign_w).max(1);
+        let geom = SbsGeometry::compute(w, lineno_digits, options, theme);
         let left_len = row.left.as_ref().map_or(0, |c| {
-            count_wrap_slices(&c.text, left_content_w, left_content_w)
+            count_wrap_slices(&c.text, geom.left_content_w, geom.left_content_w)
         });
         let right_len = row.right.as_ref().map_or(0, |c| {
-            count_wrap_slices(&c.text, right_content_w, right_content_w)
+            count_wrap_slices(&c.text, geom.right_content_w, geom.right_content_w)
         });
         left_len.max(right_len).max(1)
     } else {
@@ -319,28 +389,17 @@ pub fn paint_diff(
             let is_cursor = line_idx == viewport.cursor;
 
             if is_side_by_side && is_content_row(row.row_type) {
-                let num_w = lineno_digits.max(4);
-                let gutter_w = if options.line_number { num_w + 1 } else { 0 };
-                let sep_w = 1;
-                let avail = w.saturating_sub(gutter_w * 2 + sep_w);
-                let left_w = avail / 2;
-                let right_w = avail.saturating_sub(left_w);
-                let sign_w = usize::from(
-                    theme.profile == ColorProfile::Monochrome
-                        || options.diff_indicator == crate::options::DiffIndicator::Yes,
-                );
-                let left_content_w = left_w.saturating_sub(sign_w).max(1);
-                let right_content_w = right_w.saturating_sub(sign_w).max(1);
+                let geom = SbsGeometry::compute(w, lineno_digits, options, theme);
 
                 let left_slices = row
                     .left
                     .as_ref()
-                    .map(|c| split_wrap_slices(&c.text, left_content_w, left_content_w))
+                    .map(|c| split_wrap_slices(&c.text, geom.left_content_w, geom.left_content_w))
                     .unwrap_or_default();
                 let right_slices = row
                     .right
                     .as_ref()
-                    .map(|c| split_wrap_slices(&c.text, right_content_w, right_content_w))
+                    .map(|c| split_wrap_slices(&c.text, geom.right_content_w, geom.right_content_w))
                     .unwrap_or_default();
                 let total_chunks = left_slices.len().max(right_slices.len()).max(1);
 
@@ -854,6 +913,140 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
 
 type SbsWrapSlice<'a> = (usize, Option<WrapSliceRef<'a>>, Option<WrapSliceRef<'a>>);
 
+struct SbsPaneParams<'a> {
+    side: SbsSide,
+    cell: Option<&'a RowCell>,
+    wrap_slice: Option<WrapSliceRef<'a>>,
+    geom: SbsGeometry,
+    ctx: &'a RenderContext<'a>,
+    col_offset: usize,
+    is_cursor: bool,
+    is_continuation: bool,
+    is_adaptive_default: bool,
+    cont_marker: char,
+}
+
+/// Paints one side (left or right) of a dual-pane side-by-side row, returning
+/// the new horizontal cursor column `x` after the pane.
+fn paint_sbs_pane(canvas: &mut Canvas<'_>, mut x: usize, y: usize, p: &SbsPaneParams<'_>) -> usize {
+    use std::fmt::Write as _;
+
+    let theme = p.ctx.diff_theme;
+    let options = p.ctx.options;
+    let primary_marker = p.side.primary_marker();
+
+    let is_moved = options.color_moved
+        && p.cell.is_some_and(|c| c.is_moved)
+        && theme.profile != ColorProfile::Monochrome;
+    let mut pane_style = match p.cell.map(|c| c.marker) {
+        Some(marker) if marker == primary_marker => {
+            let mut s = p.side.diff_style(theme);
+            if theme.profile != ColorProfile::Monochrome && !p.is_cursor {
+                if is_moved {
+                    s.bg = theme.moved_diff_bg(primary_marker);
+                } else if s.bg.is_none() || s.bg == p.ctx.palette.canvas_bg {
+                    s.bg = theme.sbs_diff_bg(primary_marker);
+                }
+                if p.is_adaptive_default {
+                    s.fg = None;
+                }
+            }
+            s
+        }
+        Some(LineMarker::Context) => theme.context,
+        _ => {
+            let mut s = theme.context;
+            if theme.profile != ColorProfile::Monochrome && !p.is_cursor {
+                s.bg = theme.sbs_filler_bg;
+            }
+            s
+        }
+    };
+    if let Some(cell) = p.cell
+        && options.syntax_highlighting
+        && !cell.syntax_spans.is_empty()
+        && theme.profile != ColorProfile::Monochrome
+        && !p.is_cursor
+        && (pane_style.bg.is_none() || pane_style.bg == p.ctx.palette.canvas_bg)
+    {
+        pane_style.bg = theme.sbs_diff_bg(cell.marker);
+    }
+    if !options.no_color && pane_style.bg.is_none() {
+        pane_style.bg = p.ctx.palette.canvas_bg;
+    }
+
+    let mut emph_style = p.side.emph_style(theme);
+    if theme.profile != ColorProfile::Monochrome {
+        let has_custom_emph = has_custom_emphasis_color(options, p.side.is_add());
+        if is_moved {
+            emph_style.bg = theme.moved_emph_bg(primary_marker);
+        } else if p.is_adaptive_default || !has_custom_emph || emph_style.bg.is_none() {
+            emph_style.bg = theme.sbs_emph_bg(primary_marker);
+        }
+        if p.is_adaptive_default {
+            emph_style.fg = None;
+        }
+    }
+
+    let paint_style = resolve_cursor_aware(pane_style, p.is_cursor, p.ctx);
+
+    // Line-number gutter
+    if options.line_number {
+        let mut gutter_style = theme.gutter;
+        if pane_style.bg.is_some() {
+            gutter_style.bg = pane_style.bg;
+        }
+        let g_style = resolve_cursor_aware(gutter_style, p.is_cursor, p.ctx);
+        let mut buf = String::with_capacity(p.geom.gutter_w);
+        let num_w = p.geom.num_w;
+        if p.is_continuation {
+            if p.wrap_slice.is_some() {
+                let _ = write!(buf, "{:>num_w$} ", p.cont_marker);
+            }
+        } else if let Some(num) = p.cell.and_then(|c| c.lineno) {
+            let _ = write!(buf, "{num:>num_w$} ");
+        }
+        x += canvas.put_str_padded(x, y, &buf, p.geom.gutter_w, g_style);
+    }
+
+    // Optional diff sign column
+    let mut sign_used = 0usize;
+    if p.geom.show_signs {
+        let m_char = if p.is_continuation {
+            ' '
+        } else {
+            p.cell.and_then(|c| c.marker.as_char()).unwrap_or(' ')
+        };
+        x += canvas.put_char(x, y, m_char, paint_style);
+        sign_used += 1;
+    }
+
+    // Pane text content
+    let content_w = p.side.pane_width(p.geom).saturating_sub(sign_used);
+    if let Some(cell) = p.cell {
+        if p.is_continuation && p.wrap_slice.is_none() {
+            canvas.fill_rect(x, y, content_w, 1, ' ', paint_style);
+        } else {
+            let params = CellContentParams {
+                base_style: &paint_style,
+                emph_style: &emph_style,
+                theme,
+                target_width: content_w,
+                col_offset: p.col_offset,
+                is_cursor: p.is_cursor,
+                profile: theme.profile,
+                wrap_slice: p.wrap_slice,
+            };
+            paint_cell_content(canvas, x, y, cell, options, &params);
+        }
+        x += content_w;
+    } else if content_w > 0 {
+        canvas.fill_rect(x, y, content_w, 1, ' ', paint_style);
+        x += content_w;
+    }
+    x
+}
+
 /// Paints a single dual-pane side-by-side row directly onto `canvas` at row `y`
 /// using Gerrit-style row background highlighting.
 #[allow(clippy::too_many_arguments)]
@@ -868,20 +1061,11 @@ fn paint_side_by_side_row(
     lineno_digits: usize,
     wrap_slices: Option<SbsWrapSlice<'_>>,
 ) {
-    use std::fmt::Write as _;
-
     let theme = ctx.diff_theme;
     let options = ctx.options;
-    let num_w = lineno_digits.max(4);
-    let gutter_w = if options.line_number { num_w + 1 } else { 0 };
-    let sep_w = 1;
-    let avail = width.saturating_sub(gutter_w * 2 + sep_w);
-    let left_w = avail / 2;
-    let right_w = avail.saturating_sub(left_w);
+    let geom = SbsGeometry::compute(width, lineno_digits, options, theme);
     let is_adaptive_default =
         options.ui_theme == tigrs_core::UiThemeId::Default && options.colors.is_empty();
-    let show_sbs_signs = theme.profile == ColorProfile::Monochrome
-        || options.diff_indicator == crate::options::DiffIndicator::Yes;
     let is_continuation = wrap_slices.is_some_and(|(chunk_idx, _, _)| chunk_idx > 0);
     let cont_marker = if options.line_graphics == LineGraphics::Ascii {
         '\\'
@@ -898,119 +1082,24 @@ fn paint_side_by_side_row(
         },
     );
 
-    let mut x = 0usize;
-
     // --- LEFT PANE (Old / Removed) ---
-    let left_cell = row.left.as_ref();
-    let left_is_moved = options.color_moved
-        && left_cell.is_some_and(|c| c.is_moved)
-        && theme.profile != ColorProfile::Monochrome;
-    let mut left_style = match left_cell.map(|c| c.marker) {
-        Some(LineMarker::Del) => {
-            let mut s = theme.del;
-            if theme.profile != ColorProfile::Monochrome && !is_cursor {
-                if left_is_moved {
-                    s.bg = theme.moved_diff_bg(LineMarker::Del);
-                } else if s.bg.is_none() || s.bg == ctx.palette.canvas_bg {
-                    s.bg = theme.sbs_diff_bg(LineMarker::Del);
-                }
-                if is_adaptive_default {
-                    s.fg = None;
-                }
-            }
-            s
-        }
-        Some(LineMarker::Context) => theme.context,
-        _ => {
-            let mut s = theme.context;
-            if theme.profile != ColorProfile::Monochrome && !is_cursor {
-                s.bg = theme.sbs_filler_bg;
-            }
-            s
-        }
-    };
-    if let Some(cell) = left_cell
-        && options.syntax_highlighting
-        && !cell.syntax_spans.is_empty()
-        && theme.profile != ColorProfile::Monochrome
-        && !is_cursor
-        && (left_style.bg.is_none() || left_style.bg == ctx.palette.canvas_bg)
-    {
-        left_style.bg = theme.sbs_diff_bg(cell.marker);
-    }
-    if !options.no_color && left_style.bg.is_none() {
-        left_style.bg = ctx.palette.canvas_bg;
-    }
-
-    let mut left_emph_style = theme.del_emphasis;
-    if theme.profile != ColorProfile::Monochrome {
-        let has_custom_del_emph = has_custom_emphasis_color(options, false);
-        if left_is_moved {
-            left_emph_style.bg = theme.moved_emph_bg(LineMarker::Del);
-        } else if is_adaptive_default || !has_custom_del_emph || left_emph_style.bg.is_none() {
-            left_emph_style.bg = theme.sbs_emph_bg(LineMarker::Del);
-        }
-        if is_adaptive_default {
-            left_emph_style.fg = None;
-        }
-    }
-
-    let left_paint_style = resolve_cursor_aware(left_style, is_cursor, ctx);
-
-    // Left line-number gutter
-    if options.line_number {
-        let mut left_gutter_style = theme.gutter;
-        if left_style.bg.is_some() {
-            left_gutter_style.bg = left_style.bg;
-        }
-        let g_style = resolve_cursor_aware(left_gutter_style, is_cursor, ctx);
-        let mut buf = String::with_capacity(gutter_w);
-        if is_continuation {
-            if wrap_slices.is_some_and(|(_, l_s, _)| l_s.is_some()) {
-                let _ = write!(buf, "{cont_marker:>num_w$} ");
-            }
-        } else if let Some(num) = left_cell.and_then(|c| c.lineno) {
-            let _ = write!(buf, "{num:>num_w$} ");
-        }
-        x += canvas.put_str_padded(x, y, &buf, gutter_w, g_style);
-    }
-
-    // Left text
-    let mut left_used = 0usize;
-    if show_sbs_signs {
-        let m_char = if is_continuation {
-            ' '
-        } else {
-            left_cell.and_then(|c| c.marker.as_char()).unwrap_or(' ')
-        };
-        x += canvas.put_char(x, y, m_char, left_paint_style);
-        left_used += 1;
-    }
-
-    let left_content_w = left_w.saturating_sub(left_used);
-    if let Some(cell) = left_cell {
-        let left_wrap_slice = wrap_slices.and_then(|(_, l_s, _)| l_s);
-        if is_continuation && left_wrap_slice.is_none() {
-            canvas.fill_rect(x, y, left_content_w, 1, ' ', left_paint_style);
-            x += left_content_w;
-        } else {
-            let params = CellContentParams {
-                base_style: &left_paint_style,
-                emph_style: &left_emph_style,
-                theme,
-                target_width: left_content_w,
-                col_offset,
-                is_cursor,
-                profile: theme.profile,
-                wrap_slice: left_wrap_slice,
-            };
-            paint_cell_content(canvas, x, y, cell, options, &params);
-            x += left_content_w;
-        }
-    } else if left_content_w > 0 {
-        canvas.fill_rect(x, y, left_content_w, 1, ' ', left_paint_style);
-        x += left_content_w;
-    }
+    let mut x = paint_sbs_pane(
+        canvas,
+        0,
+        y,
+        &SbsPaneParams {
+            side: SbsSide::Left,
+            cell: row.left.as_ref(),
+            wrap_slice: wrap_slices.and_then(|(_, l_s, _)| l_s),
+            geom,
+            ctx,
+            col_offset,
+            is_cursor,
+            is_continuation,
+            is_adaptive_default,
+            cont_marker,
+        },
+    );
 
     // --- SEPARATOR ---
     let sep_char = if options.line_graphics == LineGraphics::Ascii {
@@ -1026,113 +1115,23 @@ fn paint_side_by_side_row(
     x += canvas.put_char(x, y, sep_char, sep_paint_style);
 
     // --- RIGHT PANE (New / Added) ---
-    let right_cell = row.right.as_ref();
-    let right_is_moved = options.color_moved
-        && right_cell.is_some_and(|c| c.is_moved)
-        && theme.profile != ColorProfile::Monochrome;
-    let mut right_style = match right_cell.map(|c| c.marker) {
-        Some(LineMarker::Add) => {
-            let mut s = theme.add;
-            if theme.profile != ColorProfile::Monochrome && !is_cursor {
-                if right_is_moved {
-                    s.bg = theme.moved_diff_bg(LineMarker::Add);
-                } else if s.bg.is_none() || s.bg == ctx.palette.canvas_bg {
-                    s.bg = theme.sbs_diff_bg(LineMarker::Add);
-                }
-                if is_adaptive_default {
-                    s.fg = None;
-                }
-            }
-            s
-        }
-        Some(LineMarker::Context) => theme.context,
-        _ => {
-            let mut s = theme.context;
-            if theme.profile != ColorProfile::Monochrome && !is_cursor {
-                s.bg = theme.sbs_filler_bg;
-            }
-            s
-        }
-    };
-    if let Some(cell) = right_cell
-        && options.syntax_highlighting
-        && !cell.syntax_spans.is_empty()
-        && theme.profile != ColorProfile::Monochrome
-        && !is_cursor
-        && (right_style.bg.is_none() || right_style.bg == ctx.palette.canvas_bg)
-    {
-        right_style.bg = theme.sbs_diff_bg(cell.marker);
-    }
-    if !options.no_color && right_style.bg.is_none() {
-        right_style.bg = ctx.palette.canvas_bg;
-    }
-
-    let mut right_emph_style = theme.add_emphasis;
-    if theme.profile != ColorProfile::Monochrome {
-        let has_custom_add_emph = has_custom_emphasis_color(options, true);
-        if right_is_moved {
-            right_emph_style.bg = theme.moved_emph_bg(LineMarker::Add);
-        } else if is_adaptive_default || !has_custom_add_emph || right_emph_style.bg.is_none() {
-            right_emph_style.bg = theme.sbs_emph_bg(LineMarker::Add);
-        }
-        if is_adaptive_default {
-            right_emph_style.fg = None;
-        }
-    }
-
-    let right_paint_style = resolve_cursor_aware(right_style, is_cursor, ctx);
-
-    // Right line-number gutter
-    if options.line_number {
-        let mut right_gutter_style = theme.gutter;
-        if right_style.bg.is_some() {
-            right_gutter_style.bg = right_style.bg;
-        }
-        let g_style = resolve_cursor_aware(right_gutter_style, is_cursor, ctx);
-        let mut buf = String::with_capacity(gutter_w);
-        if is_continuation {
-            if wrap_slices.is_some_and(|(_, _, r_s)| r_s.is_some()) {
-                let _ = write!(buf, "{cont_marker:>num_w$} ");
-            }
-        } else if let Some(num) = right_cell.and_then(|c| c.lineno) {
-            let _ = write!(buf, "{num:>num_w$} ");
-        }
-        x += canvas.put_str_padded(x, y, &buf, gutter_w, g_style);
-    }
-
-    // Right text
-    let mut right_used = 0usize;
-    if show_sbs_signs {
-        let m_char = if is_continuation {
-            ' '
-        } else {
-            right_cell.and_then(|c| c.marker.as_char()).unwrap_or(' ')
-        };
-        x += canvas.put_char(x, y, m_char, right_paint_style);
-        right_used += 1;
-    }
-
-    let right_content_w = right_w.saturating_sub(right_used);
-    if let Some(cell) = right_cell {
-        let right_wrap_slice = wrap_slices.and_then(|(_, _, r_s)| r_s);
-        if is_continuation && right_wrap_slice.is_none() {
-            canvas.fill_rect(x, y, right_content_w, 1, ' ', right_paint_style);
-        } else {
-            let params = CellContentParams {
-                base_style: &right_paint_style,
-                emph_style: &right_emph_style,
-                theme,
-                target_width: right_content_w,
-                col_offset,
-                is_cursor,
-                profile: theme.profile,
-                wrap_slice: right_wrap_slice,
-            };
-            paint_cell_content(canvas, x, y, cell, options, &params);
-        }
-    } else if right_content_w > 0 {
-        canvas.fill_rect(x, y, right_content_w, 1, ' ', right_paint_style);
-    }
+    let _ = paint_sbs_pane(
+        canvas,
+        x,
+        y,
+        &SbsPaneParams {
+            side: SbsSide::Right,
+            cell: row.right.as_ref(),
+            wrap_slice: wrap_slices.and_then(|(_, _, r_s)| r_s),
+            geom,
+            ctx,
+            col_offset,
+            is_cursor,
+            is_continuation,
+            is_adaptive_default,
+            cont_marker,
+        },
+    );
 }
 
 /// Helper to render a cell's text onto `canvas`, applying syntax highlighting,

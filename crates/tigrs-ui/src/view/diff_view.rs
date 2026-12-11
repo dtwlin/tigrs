@@ -13,19 +13,6 @@ use crate::options::ViewOptions;
 use crate::term_cap::TerminalCapabilities;
 use crate::view::ViewportCursor;
 
-/// A pre-formatted display line in the diff view.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DiffViewLine {
-    /// Classification for syntax coloring.
-    pub kind: DiffLineType,
-    /// Raw textual content without newline.
-    pub text: String,
-    /// Character ranges within `text` that differ from the paired line on the
-    /// other side of the change, used to emphasise intra-line (word-level)
-    /// edits.
-    pub emphasis: Vec<(u32, u32)>,
-}
-
 type CachedBlobMap = std::collections::HashMap<ObjectId, std::sync::Arc<[std::sync::Arc<str>]>>;
 
 /// Tracks whether `DiffView::folded_files` still reflects the automatic defaults for

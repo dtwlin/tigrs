@@ -94,11 +94,15 @@ pub struct LogLine {
 /// Interactive log view displaying rich commit history and diffstat summary changes.
 #[derive(Debug)]
 pub struct LogView {
-    lines: Vec<LogLine>,
+    /// Per-commit line blocks so [`Self::fill_commit_diff`] replaces a commit block in
+    /// $O(1)$ without splicing a flat `Vec<LogLine>`.
+    blocks: Vec<Vec<LogLine>>,
+    /// Total number of logical lines across all blocks.
+    total_lines: usize,
     nav: ViewportCursor,
-    /// Indices into `lines` where each commit header begins.
+    /// Starting line index for each commit block in `blocks`.
     commit_indices: Vec<usize>,
-    /// Fast O(1) lookup from commit OID to index within `commit_indices`.
+    /// Fast O(1) lookup from commit OID to index within `blocks` / `commit_indices`.
     commit_pos_by_id: std::collections::HashMap<ObjectId, usize>,
     branch_name: String,
 }
@@ -108,7 +112,8 @@ impl LogView {
     pub fn new(branch_name: impl Into<String>) -> Self {
         let raw_branch = branch_name.into();
         Self {
-            lines: Vec::new(),
+            blocks: Vec::new(),
+            total_lines: 0,
             nav: ViewportCursor::new(),
             commit_indices: Vec::new(),
             commit_pos_by_id: std::collections::HashMap::new(),
@@ -123,12 +128,12 @@ impl LogView {
 
     /// Total number of lines.
     pub fn line_count(&self) -> usize {
-        self.lines.len()
+        self.total_lines
     }
 
     /// Whether the log view contains any lines.
     pub fn is_empty(&self) -> bool {
-        self.lines.is_empty()
+        self.total_lines == 0
     }
 
     /// Currently selected row index.
@@ -141,9 +146,27 @@ impl LogView {
         self.nav.scroll_offset()
     }
 
+    /// Returns the logical line at `index` in $O(\log C)$ time via commit block offsets.
+    pub fn line_at(&self, index: usize) -> Option<&LogLine> {
+        if index >= self.total_lines || self.blocks.is_empty() {
+            return None;
+        }
+        let block_pos = self
+            .commit_indices
+            .partition_point(|&start| start <= index)
+            .saturating_sub(1);
+        let start = *self.commit_indices.get(block_pos)?;
+        self.blocks.get(block_pos)?.get(index.checked_sub(start)?)
+    }
+
+    /// Iterates over all logical lines across all commit blocks in display order.
+    pub fn iter_lines(&self) -> impl Iterator<Item = &LogLine> {
+        self.blocks.iter().flat_map(|block| block.iter())
+    }
+
     /// Returns the currently selected line, if any.
     pub fn selected_line(&self) -> Option<&LogLine> {
-        self.lines.get(self.nav.cursor())
+        self.line_at(self.nav.cursor())
     }
 
     /// Returns the commit ID associated with the current cursor position.
@@ -164,7 +187,8 @@ impl LogView {
 
     /// Clears all lines and resets the cursor.
     pub fn clear(&mut self) {
-        self.lines.clear();
+        self.blocks.clear();
+        self.total_lines = 0;
         self.commit_indices.clear();
         self.commit_pos_by_id.clear();
         self.nav.reset();
@@ -175,8 +199,8 @@ impl LogView {
     /// `commit_indices` is updated immediately so `jump_to_commit` works before
     /// diffstats are streamed in via [`Self::fill_commit_diff`].
     pub fn append_commit_placeholder(&mut self, commit_id: ObjectId, ref_names: Option<&[String]>) {
-        let start_idx = self.lines.len();
-        let commit_pos = self.commit_indices.len();
+        let start_idx = self.total_lines;
+        let commit_pos = self.blocks.len();
         self.commit_indices.push(start_idx);
         self.commit_pos_by_id.insert(commit_id, commit_pos);
 
@@ -188,27 +212,32 @@ impl LogView {
             _ => String::new(),
         };
         let commit_text = format!("commit {commit_id}{refs_str}");
-        self.lines.push(LogLine {
-            commit_id,
-            kind: LogLineKind::Commit {
-                oid: commit_id,
-                refs: refs_str,
+        let block = vec![
+            LogLine {
+                commit_id,
+                kind: LogLineKind::Commit {
+                    oid: commit_id,
+                    refs: refs_str,
+                },
+                file_path: None,
+                raw_text: commit_text,
             },
-            file_path: None,
-            raw_text: commit_text,
-        });
-        self.lines.push(LogLine {
-            commit_id,
-            kind: LogLineKind::Empty,
-            file_path: None,
-            raw_text: String::new(),
-        });
+            LogLine {
+                commit_id,
+                kind: LogLineKind::Empty,
+                file_path: None,
+                raw_text: String::new(),
+            },
+        ];
+        self.total_lines += block.len();
+        self.blocks.push(block);
     }
 
     /// Replaces a placeholder commit block (or updates an existing block) with full diffstat lines.
     ///
-    /// Adjusts subsequent `commit_indices` and shifts `cursor`/`scroll_offset` if the updated
-    /// commit lies above the active cursor position so the viewport remains anchored.
+    /// Swaps the commit's line block in place without splicing a flat line buffer, updates
+    /// subsequent `commit_indices`, and shifts `cursor`/`scroll_offset` when the updated
+    /// commit lies above the active cursor so the viewport remains anchored.
     pub fn fill_commit_diff(&mut self, diff: &CommitDiff, ref_names: Option<&[String]>) -> bool {
         let commit_id = diff.commit_id;
         let Some(&commit_pos) = self.commit_pos_by_id.get(&commit_id) else {
@@ -217,16 +246,16 @@ impl LogView {
         };
 
         let start_idx = self.commit_indices[commit_pos];
-        let end_idx = if commit_pos + 1 < self.commit_indices.len() {
-            self.commit_indices[commit_pos + 1]
-        } else {
-            self.lines.len()
-        };
-        let old_len = end_idx.saturating_sub(start_idx);
+        let old_len = self.blocks[commit_pos].len();
+        let end_idx = start_idx + old_len;
         let new_lines = Self::build_commit_lines(diff, ref_names);
         let new_len = new_lines.len();
 
-        self.lines.splice(start_idx..end_idx, new_lines);
+        self.blocks[commit_pos] = new_lines;
+        self.total_lines = self
+            .total_lines
+            .saturating_sub(old_len)
+            .saturating_add(new_len);
 
         let delta = new_len as isize - old_len as isize;
         if delta != 0 {
@@ -241,10 +270,18 @@ impl LogView {
                     .max(0)
                     .min(self.nav.cursor as isize)
                     as usize;
+            } else if start_idx <= self.nav.cursor() && self.nav.cursor() < end_idx {
+                let block_last = start_idx + new_len.saturating_sub(1);
+                if self.nav.cursor > block_last {
+                    self.nav.cursor = block_last;
+                }
+                if self.nav.scroll_offset > self.nav.cursor {
+                    self.nav.scroll_offset = self.nav.cursor;
+                }
             } else if end_idx <= self.nav.scroll_offset() {
                 self.nav.scroll_offset = (self.nav.scroll_offset as isize + delta).max(0) as usize;
-            } else if !self.lines.is_empty() {
-                let max_idx = self.lines.len() - 1;
+            } else if self.total_lines > 0 {
+                let max_idx = self.total_lines - 1;
                 if self.nav.cursor > max_idx {
                     self.nav.cursor = max_idx;
                 }
@@ -258,11 +295,13 @@ impl LogView {
 
     /// Appends a commit diff and its diffstat summary changes to the log view.
     pub fn append_commit_diff(&mut self, diff: &CommitDiff, ref_names: Option<&[String]>) {
-        let start_idx = self.lines.len();
-        let commit_pos = self.commit_indices.len();
+        let start_idx = self.total_lines;
+        let commit_pos = self.blocks.len();
         self.commit_indices.push(start_idx);
         self.commit_pos_by_id.insert(diff.commit_id, commit_pos);
-        self.lines.extend(Self::build_commit_lines(diff, ref_names));
+        let block = Self::build_commit_lines(diff, ref_names);
+        self.total_lines += block.len();
+        self.blocks.push(block);
     }
 
     fn build_commit_lines(diff: &CommitDiff, ref_names: Option<&[String]>) -> Vec<LogLine> {
@@ -541,7 +580,7 @@ impl LogView {
 
     /// Moves cursor down by `n` lines.
     pub fn move_down(&mut self, n: usize, visible_height: usize) {
-        self.nav.move_down_by(n, self.lines.len(), visible_height);
+        self.nav.move_down_by(n, self.total_lines, visible_height);
     }
 
     /// Moves cursor up by `n` lines.
@@ -551,7 +590,7 @@ impl LogView {
 
     /// Moves cursor page down.
     pub fn page_down(&mut self, visible_height: usize) {
-        self.nav.page_down(self.lines.len(), visible_height);
+        self.nav.page_down(self.total_lines, visible_height);
     }
 
     /// Moves cursor page up.
@@ -566,18 +605,18 @@ impl LogView {
 
     /// Scrolls to the very end.
     pub fn end(&mut self, visible_height: usize) {
-        self.nav.scroll_bottom(self.lines.len(), visible_height);
+        self.nav.scroll_bottom(self.total_lines, visible_height);
     }
 
     /// Sets cursor to a specific line index.
     pub fn set_cursor(&mut self, pos: usize, visible_height: usize) {
-        self.nav.set_cursor(pos, self.lines.len(), visible_height);
+        self.nav.set_cursor(pos, self.total_lines, visible_height);
     }
 
     /// Scrolls viewport down by `n` lines while keeping cursor inside viewport.
     pub fn scroll_line_down(&mut self, n: usize, visible_height: usize) {
         self.nav
-            .scroll_line_down(n, self.lines.len(), visible_height);
+            .scroll_line_down(n, self.total_lines, visible_height);
     }
 
     /// Scrolls viewport up by `n` lines while keeping cursor inside viewport.
@@ -589,26 +628,25 @@ impl LogView {
     /// the commit header near the top of the viewport so its message and diffstat
     /// are immediately visible.
     pub fn jump_to_commit(&mut self, id: &ObjectId, visible_height: usize) -> bool {
-        for &idx in &self.commit_indices {
-            if let Some(line) = self.lines.get(idx)
-                && line.commit_id == *id
-            {
-                self.nav.cursor = idx;
-                self.nav.scroll_offset = if visible_height > 0 {
-                    idx.min(self.lines.len().saturating_sub(visible_height))
-                } else {
-                    idx
-                };
-                self.nav.adjust_scroll(visible_height);
-                return true;
-            }
-        }
-        false
+        let Some(&commit_pos) = self.commit_pos_by_id.get(id) else {
+            return false;
+        };
+        let Some(&idx) = self.commit_indices.get(commit_pos) else {
+            return false;
+        };
+        self.nav.cursor = idx;
+        self.nav.scroll_offset = if visible_height > 0 {
+            idx.min(self.total_lines.saturating_sub(visible_height))
+        } else {
+            idx
+        };
+        self.nav.adjust_scroll(visible_height);
+        true
     }
 
     /// Returns searchable text for a line index.
     pub fn row_text(&self, idx: usize) -> Option<String> {
-        self.lines.get(idx).map(|l| l.raw_text.clone())
+        self.line_at(idx).map(|l| l.raw_text.clone())
     }
 
     /// Renders the log view with title bar, content lines, and status bar.
@@ -632,7 +670,7 @@ impl LogView {
 
         let content_height = height.saturating_sub(2);
         let start = self.scroll_offset();
-        let end = (start + content_height).min(self.lines.len());
+        let end = (start + content_height).min(self.total_lines);
 
         // 1. Title bar (Row 0)
         let selected_short_oid = self.selected_commit_id().map(|oid| {
@@ -645,12 +683,12 @@ impl LogView {
                     " [log] {} - commit {} (line {} of {})",
                     self.branch_name,
                     short_oid,
-                    if self.lines.is_empty() {
+                    if self.total_lines == 0 {
                         0
                     } else {
                         self.cursor() + 1
                     },
-                    self.lines.len()
+                    self.total_lines
                 )
             }
             None => format!(" [log] {} - 0 commits", self.branch_name),
@@ -659,7 +697,7 @@ impl LogView {
 
         // 2. Viewport Content (Rows 1 .. height - 1)
         let base_style = ctx.base_style();
-        if self.lines.is_empty() {
+        if self.total_lines == 0 {
             super::chrome::render_empty_placeholder(
                 canvas,
                 ctx,
@@ -667,22 +705,39 @@ impl LogView {
                 "  No commits found.",
             );
         } else {
+            let mut block_pos = self
+                .commit_indices
+                .partition_point(|&s| s <= start)
+                .saturating_sub(1);
+            let mut in_block = self
+                .commit_indices
+                .get(block_pos)
+                .map_or(0, |&s| start.saturating_sub(s));
+
             for row_idx in 0..content_height {
                 let y = row_idx + 1;
                 let item_idx = start + row_idx;
 
                 if item_idx < end {
-                    let line = &self.lines[item_idx];
-                    let is_selected = item_idx == self.cursor();
-
-                    if is_selected {
-                        let cur_style = ctx.cursor_style();
-                        canvas.fill_row(y, cur_style);
-                        canvas.put_str(0, y, &line.raw_text, cur_style);
+                    while block_pos < self.blocks.len() && in_block >= self.blocks[block_pos].len()
+                    {
+                        block_pos += 1;
+                        in_block = 0;
+                    }
+                    if let Some(line) = self.blocks.get(block_pos).and_then(|b| b.get(in_block)) {
+                        let is_selected = item_idx == self.cursor();
+                        if is_selected {
+                            let cur_style = ctx.cursor_style();
+                            canvas.fill_row(y, cur_style);
+                            canvas.put_str(0, y, &line.raw_text, cur_style);
+                        } else {
+                            canvas.fill_row(y, base_style);
+                            Self::render_styled_line(canvas, y, line, ctx);
+                        }
                     } else {
                         canvas.fill_row(y, base_style);
-                        Self::render_styled_line(canvas, y, line, ctx);
                     }
+                    in_block += 1;
                 } else {
                     canvas.fill_row(y, base_style);
                 }
@@ -690,7 +745,7 @@ impl LogView {
         }
 
         // 3. Status bar (Row height - 1)
-        let total = self.lines.len();
+        let total = self.total_lines;
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
         let status_left = if let Some((file, _)) = self.selected_file() {
@@ -983,38 +1038,33 @@ mod tests {
         assert_eq!(view.selected_commit_id(), Some(diff.commit_id));
 
         // Check header line
-        let first_line = &view.lines[0];
+        let first_line = view.line_at(0).unwrap();
         assert!(first_line.raw_text.contains("commit 1111111"));
         assert!(first_line.raw_text.contains("(HEAD, main)"));
 
         // Check author and date
         assert!(
-            view.lines
-                .iter()
+            view.iter_lines()
                 .any(|l| l.raw_text.contains("Author: Alice Developer"))
         );
         assert!(
-            view.lines
-                .iter()
+            view.iter_lines()
                 .any(|l| l.raw_text.contains("Date:   Mon Jan 1"))
         );
 
         // Check subject and body
         assert!(
-            view.lines
-                .iter()
+            view.iter_lines()
                 .any(|l| l.raw_text.contains("feat(core): implement log view"))
         );
         assert!(
-            view.lines
-                .iter()
+            view.iter_lines()
                 .any(|l| l.raw_text.contains("This commit adds full summary"))
         );
 
         // Check diffstat file lines
         let stat_file = view
-            .lines
-            .iter()
+            .iter_lines()
             .find(|l| l.file_path.as_deref() == Some("src/log.rs"))
             .unwrap();
         assert!(stat_file.raw_text.contains("src/log.rs"));
@@ -1025,8 +1075,7 @@ mod tests {
 
         // Check binary file line
         let bin_file = view
-            .lines
-            .iter()
+            .iter_lines()
             .find(|l| l.file_path.as_deref() == Some("images/logo.png"))
             .unwrap();
         assert!(bin_file.raw_text.contains("images/logo.png"));
@@ -1034,8 +1083,7 @@ mod tests {
 
         // Check diffstat summary line
         let summary_line = view
-            .lines
-            .iter()
+            .iter_lines()
             .find(|l| matches!(l.kind, LogLineKind::DiffStatSummary(_)))
             .unwrap();
         assert!(
@@ -1068,8 +1116,7 @@ mod tests {
 
         // Selected file when resting on a diffstat line
         let stat_idx = view
-            .lines
-            .iter()
+            .iter_lines()
             .position(|l| l.file_path.as_deref() == Some("src/log.rs"))
             .unwrap();
         view.set_cursor(stat_idx, 20);
@@ -1151,7 +1198,7 @@ mod tests {
         );
         view.append_commit_diff(&diff, None);
 
-        assert!(view.lines.iter().any(|l| {
+        assert!(view.iter_lines().any(|l| {
             matches!(&l.kind, LogLineKind::Body(s) if s == "Note: this body line is not a trailer.")
         }));
         for expected_trailer in [
@@ -1161,7 +1208,7 @@ mod tests {
             "Signed-off-by: Alice Developer <alice@example.com>",
         ] {
             assert!(
-                view.lines.iter().any(|l| {
+                view.iter_lines().any(|l| {
                     matches!(&l.kind, LogLineKind::Trailer(s) if s == expected_trailer)
                 }),
                 "Expected trailer line {expected_trailer:?} to be classified as LogLineKind::Trailer"
@@ -1281,5 +1328,48 @@ mod tests {
             view.scroll_offset() <= new_shallow_start
                 && new_shallow_start < view.scroll_offset() + visible_height
         );
+    }
+
+    #[test]
+    fn test_log_view_block_storage_streaming_and_shrink_clamp() {
+        let mut view = LogView::new("main");
+        let mut oids = Vec::new();
+        for i in 0u8..50 {
+            let mut bytes = [0u8; 20];
+            bytes[0] = i + 1;
+            let oid = ObjectId::from_bytes_or_panic(&bytes);
+            oids.push(oid);
+            view.append_commit_placeholder(oid, None);
+        }
+        assert_eq!(view.line_count(), 100);
+
+        // Jump to middle commit and expand commits both above and below it.
+        assert!(view.jump_to_commit(&oids[25], 20));
+        for &oid in &oids {
+            let mut full = sample_commit_diff();
+            full.commit_id = oid;
+            view.fill_commit_diff(&full, None);
+        }
+        assert_eq!(view.selected_commit_id(), Some(oids[25]));
+        assert_eq!(view.cursor(), view.commit_indices()[25]);
+        assert_eq!(view.line_count(), view.iter_lines().count());
+
+        // Move cursor to the last line of commit 25, then replace commit 25 with a shorter diff.
+        let block_start = view.commit_indices()[25];
+        let block_end = view.commit_indices()[26];
+        view.set_cursor(block_end - 1, 20);
+        assert_eq!(view.selected_commit_id(), Some(oids[25]));
+
+        let mut shorter = sample_commit_diff();
+        shorter.commit_id = oids[25];
+        shorter.body = None;
+        shorter.files.clear();
+        view.fill_commit_diff(&shorter, None);
+        assert_eq!(
+            view.selected_commit_id(),
+            Some(oids[25]),
+            "shrinking the active commit block must keep cursor clamped inside that commit"
+        );
+        assert!(view.cursor() >= block_start && view.cursor() < view.commit_indices()[26]);
     }
 }

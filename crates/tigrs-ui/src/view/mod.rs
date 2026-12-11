@@ -22,7 +22,7 @@ pub mod tree_view;
 pub use blame_view::{BlameHistoryEntry, BlameView};
 pub use blob_view::BlobView;
 pub use cursor::ViewportCursor;
-pub use diff_view::{DiffLineType, DiffView, DiffViewLine};
+pub use diff_view::{DiffLineType, DiffView};
 pub use grep_view::{GrepMatch, GrepView};
 pub use help_view::{HelpRow, HelpView};
 pub use log_view::{LogLine, LogLineKind, LogView};
