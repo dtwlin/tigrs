@@ -24,13 +24,11 @@ pub mod ui_theme;
 pub mod view;
 
 pub use app::{
-    AppState, Flow, GrepWorkerResponse, KEY_AMBIGUOUS_TIMEOUT, PaneLayout, PendingAmbiguous,
-    RefreshWorkerPayload, RefreshWorkerResponse, SessionConfig, TaskCoordinator, UiSession,
-    ViewKind, ViewLayout, ViewManager, execute_parsed_command, flush_pending_ambiguous,
-    handle_event, handle_event_with_dimensions, parse_git_grep_output, render_active, run_app,
-    run_app_with_spec, run_blame_app, run_blob_app, run_diff_app, run_git_grep, run_grep_app,
-    run_help_app, run_log_app, run_log_app_with_spec, run_pager_app, run_reflog_app, run_refs_app,
-    run_stash_app, run_status_app, run_tree_app, set_debug_frame_stats,
+    AppLaunchSpec, AppState, Flow, GrepWorkerResponse, InitialView, KEY_AMBIGUOUS_TIMEOUT,
+    PaneLayout, PendingAmbiguous, RefreshWorkerPayload, RefreshWorkerResponse, RefsWorkerResponse,
+    SessionConfig, TaskCoordinator, UiSession, ViewKind, ViewLayout, ViewManager,
+    execute_parsed_command, flush_pending_ambiguous, handle_event, handle_event_with_dimensions,
+    parse_git_grep_output, render_active, run_app, run_git_grep, set_debug_frame_stats,
 };
 pub use canvas::{Canvas, Cell, CellAttrs, Color, GraphemeTable, RenderContext, ScreenGrid, Style};
 pub use editor::{

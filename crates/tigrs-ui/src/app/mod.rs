@@ -1314,207 +1314,128 @@ pub enum Flow {
     Quit,
 }
 
-fn run_standalone_view(app: AppState, cancel_source: &CancellationSource) -> Result<()> {
+/// Initial view opened when launching the interactive TUI via [`run_app`].
+#[allow(clippy::large_enum_variant)]
+pub enum InitialView {
+    /// Main commit history view with streaming revwalk commits.
+    Main {
+        /// Initialized main view instance.
+        view: MainView,
+        /// Channel receiving streamed commit batches from the initial revwalk worker.
+        commit_rx: Receiver<Vec<CommitSummary>>,
+        /// Cancellation source for the initial revwalk worker, aborted if history reloads early.
+        walk_cancel: Option<CancellationSource>,
+    },
+    /// Standalone commit or range diff view.
+    Diff(DiffView),
+    /// Working tree status view.
+    Status(StatusView),
+    /// Repository directory tree view.
+    Tree(TreeView),
+    /// Single file blob viewer.
+    Blob(BlobView),
+    /// File line-annotation blame view.
+    Blame(BlameView),
+    /// Branches, remotes, and tags view.
+    Refs(RefsView),
+    /// Stash entries list view.
+    Stash(StashView),
+    /// Reference log entries view.
+    Reflog(ReflogView),
+    /// Rich commit log with diffstats view.
+    Log(LogView),
+    /// Repository grep results view.
+    Grep(GrepView),
+    /// Keybinding quick-reference help view.
+    Help(HelpView),
+    /// Piped or command output pager view.
+    Pager(PagerView),
+}
+
+/// Complete launch specification for running the interactive `tigrs` TUI via [`run_app`].
+pub struct AppLaunchSpec<'a> {
+    /// Initial view to display on startup.
+    pub initial_view: InitialView,
+    /// Cooperative application-wide cancellation source.
+    pub cancel_source: &'a CancellationSource,
+    /// Optional opened Git repository engine (`None` for stdin pager mode).
+    pub engine: Option<GitEngine>,
+    /// Optional loaded user configuration.
+    pub config: Option<&'a tigrs_core::Config>,
+    /// Optional active revision walk spec preserved across runtime `commit-order` changes.
+    pub active_spec: Option<tigrs_git::RevwalkSpec>,
+}
+
+/// Runs the interactive `tigrs` TUI event loop from a unified [`AppLaunchSpec`].
+pub fn run_app(spec: AppLaunchSpec<'_>) -> Result<()> {
+    let mut app = AppState::with_engine_and_config(spec.engine, spec.config);
+    app.config.active_revwalk_spec = spec.active_spec;
+
     let never_rx = crossbeam_channel::never::<Vec<CommitSummary>>();
-    run_app_with_state(app, &never_rx, cancel_source)
-}
+    let commit_rx = match spec.initial_view {
+        InitialView::Main {
+            view,
+            commit_rx,
+            walk_cancel,
+        } => {
+            app.tasks.history_reload_cancel = walk_cancel;
+            app.views.open_main(view);
+            commit_rx
+        }
+        InitialView::Diff(view) => {
+            app.config.caps = crate::term_cap::TerminalCapabilities::detect();
+            app.config.options = app.config.options.with_capabilities(&app.config.caps);
+            app.views.open_diff(view);
+            app.refresh_diff_view();
+            never_rx
+        }
+        InitialView::Status(view) => {
+            app.views.open_status(view);
+            never_rx
+        }
+        InitialView::Tree(view) => {
+            app.views.open_tree(view);
+            never_rx
+        }
+        InitialView::Blob(view) => {
+            app.views.open_blob(view);
+            never_rx
+        }
+        InitialView::Blame(view) => {
+            app.views.open_blame(view);
+            never_rx
+        }
+        InitialView::Refs(view) => {
+            app.views.open_refs(view);
+            never_rx
+        }
+        InitialView::Stash(view) => {
+            app.views.open_stash(view);
+            never_rx
+        }
+        InitialView::Reflog(view) => {
+            app.views.open_reflog(view);
+            never_rx
+        }
+        InitialView::Log(view) => {
+            app.views.open_log(view);
+            never_rx
+        }
+        InitialView::Grep(view) => {
+            app.views.open_grep(view);
+            never_rx
+        }
+        InitialView::Help(view) => {
+            app.views.open_help(view);
+            never_rx
+        }
+        InitialView::Pager(view) => {
+            app.views.open_pager(view);
+            never_rx
+        }
+    };
 
-/// Runs the interactive main view application loop until the user exits.
-pub fn run_app(
-    main_view: MainView,
-    commit_rx: &Receiver<Vec<CommitSummary>>,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    run_app_with_spec(
-        main_view,
-        commit_rx,
-        cancel_source,
-        engine,
-        config,
-        None,
-        None,
-    )
-}
-
-/// Runs the interactive main view application loop, retaining `active_spec` so runtime
-/// `commit-order` changes preserve the initial revision range and pathspecs, and cancelling
-/// `initial_walk_cancel` immediately if the user reloads history before startup streaming finishes.
-pub fn run_app_with_spec(
-    main_view: MainView,
-    commit_rx: &Receiver<Vec<CommitSummary>>,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-    active_spec: Option<tigrs_git::RevwalkSpec>,
-    initial_walk_cancel: Option<CancellationSource>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.config.active_revwalk_spec = active_spec;
-    app.tasks.history_reload_cancel = initial_walk_cancel;
-    app.views.open_main(main_view);
-    run_app_with_state(app, commit_rx, cancel_source)
-}
-
-/// Runs the interactive standalone diff view loop for a single commit.
-pub fn run_diff_app(
-    diff_view: DiffView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.config.caps = crate::term_cap::TerminalCapabilities::detect();
-    app.config.options = app.config.options.with_capabilities(&app.config.caps);
-    app.views.open_diff(diff_view);
-    app.refresh_diff_view();
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone status view loop for working tree inspection.
-pub fn run_status_app(
-    status_view: StatusView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_status(status_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone tree view loop for repository directory inspection.
-pub fn run_tree_app(
-    tree_view: TreeView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_tree(tree_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone blob view loop for inspecting file content.
-pub fn run_blob_app(
-    blob_view: BlobView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_blob(blob_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone blame view loop for inspecting file annotations.
-pub fn run_blame_app(
-    blame_view: BlameView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_blame(blame_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone references view loop.
-pub fn run_refs_app(
-    refs_view: RefsView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_refs(refs_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone stash view loop.
-pub fn run_stash_app(
-    stash_view: StashView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_stash(stash_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone reflog view loop.
-pub fn run_reflog_app(
-    reflog_view: ReflogView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_reflog(reflog_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone log view loop.
-pub fn run_log_app(
-    log_view: LogView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    run_log_app_with_spec(log_view, cancel_source, engine, config, None)
-}
-
-/// Runs the interactive standalone log view loop while preserving `active_spec` across
-/// runtime `commit-order` changes and switches to `MainView`.
-pub fn run_log_app_with_spec(
-    log_view: LogView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-    active_spec: Option<tigrs_git::RevwalkSpec>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.config.active_revwalk_spec = active_spec;
-    app.views.open_log(log_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone grep view loop.
-pub fn run_grep_app(
-    grep_view: GrepView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_grep(grep_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone help view loop.
-pub fn run_help_app(
-    help_view: HelpView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_help(help_view);
-    run_standalone_view(app, cancel_source)
-}
-
-/// Runs the interactive standalone pager view loop.
-pub fn run_pager_app(
-    pager_view: PagerView,
-    cancel_source: &CancellationSource,
-    engine: Option<GitEngine>,
-    config: Option<&tigrs_core::Config>,
-) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(engine, config);
-    app.views.open_pager(pager_view);
-    run_standalone_view(app, cancel_source)
+    run_app_with_state(app, &commit_rx, spec.cancel_source)
 }
 
 /// The terminal-side collaborators the event loop needs when an event turns

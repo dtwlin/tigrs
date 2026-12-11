@@ -36,13 +36,28 @@ pub struct RevwalkSpec {
     pub order: CommitOrder,
 }
 
-/// Counts the commits a walk over `spec` will yield via `git rev-list --count`.
+/// Counts the commits a walk over `spec` will yield without streaming commit payloads.
 ///
 /// # Errors
 ///
 /// Returns [`TigError::Git`] or [`TigError::Security`] if the hardened `git rev-list`
 /// invocation fails or returns unparseable output.
 pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usize> {
+    count_commits_for_spec_cancellable(work_dir, spec, &CancellationToken::none())
+}
+
+/// Cooperatively cancellable variant of [`count_commits_for_spec`].
+///
+/// # Errors
+///
+/// Returns [`TigError::Cancelled`] if `cancel` is triggered before completion, or
+/// [`TigError::Git`] / [`TigError::Security`] if counting fails.
+pub fn count_commits_for_spec_cancellable(
+    work_dir: &Path,
+    spec: &RevwalkSpec,
+    cancel: &CancellationToken,
+) -> Result<usize> {
+    cancel.check_cancelled()?;
     // An empty tip list walks nothing, and `git rev-list` with no revision
     // arguments is an error rather than an empty walk.
     if spec.included.is_empty() {
@@ -66,7 +81,7 @@ pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usi
             ))
         })?
         .into();
-        return count_commits_with_pathspecs_in_repo(&repo, spec);
+        return count_commits_with_pathspecs_in_repo_cancellable(&repo, spec, cancel);
     }
 
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
@@ -78,9 +93,7 @@ pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usi
         cmd.arg(format!("^{id}"));
     }
 
-    let output = cmd
-        .output()
-        .map_err(|e| TigError::Git(format!("Failed to run 'git rev-list --count': {e}")))?;
+    let output = crate::status::run_command_cancellable(&mut cmd, cancel)?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -97,17 +110,17 @@ pub fn count_commits_for_spec(work_dir: &Path, spec: &RevwalkSpec) -> Result<usi
 
 /// Counts commits matching a pathspec-filtered [`RevwalkSpec`] in-process using the
 /// $O(\text{depth})$ Merkle pathspec matcher without expanding subtrees.
-pub(crate) fn count_commits_with_pathspecs_in_repo(
+pub(crate) fn count_commits_with_pathspecs_in_repo_cancellable(
     repo: &gix::Repository,
     spec: &RevwalkSpec,
+    cancel: &CancellationToken,
 ) -> Result<usize> {
+    cancel.check_cancelled()?;
     if spec.included.is_empty() {
         return Ok(0);
     }
     let mut total = 0usize;
-    for batch in
-        stream_commit_chunks_with_spec(repo, spec.clone(), 4096, CancellationToken::none())?
-    {
+    for batch in stream_commit_chunks_with_spec(repo, spec.clone(), 4096, cancel.clone())? {
         total = total.saturating_add(batch?.len());
     }
     Ok(total)

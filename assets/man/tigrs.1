@@ -4,7 +4,7 @@
 .SH NAME
 tigrs \- Fast, memory\-safe text\-mode interface for Git written in pure Rust
 .SH SYNOPSIS
-\fBtigrs\fR [\fB\-v\fR|\fB\-\-version\fR] [\fB\-C\fR|\fB\-\-directory\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-s\fR|\fB\-\-shell\fR] [\fB\-\-read\-only\fR] [\fB\-\-update\-mode\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fISUBCOMMAND\fR] [\fIREV_ARGS\fR] 
+\fBtigrs\fR [\fB\-v\fR|\fB\-\-version\fR] [\fB\-C\fR|\fB\-\-directory\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-read\-only\fR] [\fB\-\-update\-mode\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Fast, memory\-safe text\-mode interface for Git written in pure Rust
 .SH OPTIONS
@@ -18,9 +18,6 @@ Run as if tigrs was started in `<directory>` instead of the current working dire
 \fB\-c\fR, \fB\-\-config\fR \fI<CONFIG>\fR
 Optional configuration file path (defaults to ~/.config/tigrs/config.toml)
 .TP
-\fB\-s\fR, \fB\-\-shell\fR \fI<SHELL>\fR
-Target shell for `completions` subcommand (bash, zsh, fish, elvish, powershell)
-.TP
 \fB\-\-read\-only\fR
 Launch in read\-only mode (disables staging, reverting, editor, and shell mutations)
 .TP
@@ -29,29 +26,53 @@ Launch with repository update mode enabled (default; overrides general.read_only
 .TP
 \fB\-h\fR, \fB\-\-help\fR
 Print help
+.SH SUBCOMMANDS
 .TP
-[\fISUBCOMMAND\fR]
-Subcommand or view mode (see Subcommands below)
+tigrs\-main(1)
+Browse commit history with DAG graph and split diff pane (default)
 .TP
-[\fIREV_ARGS\fR]
-Git revision, branch, or commit range arguments
+tigrs\-log(1)
+Browse commit log with full messages and diffstats
+.TP
+tigrs\-status(1)
+Inspect working tree status; stage, unstage, or discard changes
+.TP
+tigrs\-show(1)
+Display commit header, diffstat, and patch (defaults to HEAD)
+.TP
+tigrs\-blame(1)
+Annotate file lines with originating commit, author, and date
+.TP
+tigrs\-tree(1)
+Browse repository directory tree at a revision (defaults to HEAD)
+.TP
+tigrs\-blob(1)
+View syntax\-highlighted file contents at a revision
+.TP
+tigrs\-refs(1)
+Browse branches, remote\-tracking refs, and tags
+.TP
+tigrs\-stash(1)
+Browse and inspect Git stash entries
+.TP
+tigrs\-reflog(1)
+Browse reference log entries (defaults to HEAD)
+.TP
+tigrs\-grep(1)
+Search tracked files in the working tree for a pattern
+.TP
+tigrs\-completions(1)
+Generate shell completions (bash, zsh, fish, elvish, powershell)
+.TP
+tigrs\-man(1)
+Generate the UNIX manual page (tigrs.1) in roff format to stdout
+.TP
+tigrs\-version(1)
+Print version information
+.TP
+tigrs\-help(1)
+Print this message or the help of the given subcommand(s)
 .SH EXTRA
-Subcommands:
-  main [rev_args...] [\-\- path...]  Browse commit history with DAG graph and split diff pane (default)
-  log [rev_args...] [\-\- path...]   Browse commit log with full messages and diffstats
-  status                           Inspect working tree status; stage, unstage, or discard changes
-  show [rev]                       Display commit header, diffstat, and patch (defaults to HEAD)
-  blame [rev] <path>               Annotate file lines with originating commit, author, and date
-  tree [rev] [path]                Browse repository directory tree at a revision (defaults to HEAD)
-  blob [rev] <path>                View syntax\-highlighted file contents at a revision
-  refs                             Browse branches, remote\-tracking refs, and tags
-  stash                            Browse and inspect Git stash entries
-  reflog [ref]                     Browse reference log entries (defaults to HEAD)
-  grep [pattern]                   Search tracked files in the working tree for a pattern
-  completions <shell>              Generate shell completions (bash, zsh, fish, elvish, powershell)
-  man                              Generate the UNIX manual page (tigrs.1) in roff format to stdout
-  version                          Print version information
-
 Piped Mode:
   git diff | tigrs                 Read piped diff or log output from stdin in the interactive pager
 .SH VERSION

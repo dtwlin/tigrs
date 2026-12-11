@@ -11,28 +11,26 @@ static GLOBAL: std::alloc::System = std::alloc::System;
 
 mod args;
 
-use crate::args::CliArgs;
+use crate::args::{CliArgs, CliCommand};
 use clap::Parser;
 use crossbeam_channel::{SendTimeoutError, bounded};
 use gix::ObjectId;
 use rustix::termios::isatty;
 use std::io::BufRead;
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tigrs_core::ansi::filter_sgr_only;
-use tigrs_core::cancel::CancellationToken;
+use tigrs_core::cancel::{CancellationSource, CancellationToken};
 use tigrs_core::error::TigError;
 #[cfg(test)]
 use tigrs_git::parse_git_grep_output;
-use tigrs_git::{CommitSummary, GitEngine};
+use tigrs_git::{CommitSummary, GitEngine, RevwalkSpec};
 #[cfg(test)]
 use tigrs_git::{GrepMatch, run_git_grep};
 use tigrs_ui::{
-    BlameView, BlobView, DiffView, GrepView, LogView, MainView, PagerView, ReflogView, RefsView,
-    StashView, StatusView, TreeView, run_app_with_spec, run_blame_app, run_blob_app, run_diff_app,
-    run_grep_app, run_log_app_with_spec, run_pager_app, run_reflog_app, run_refs_app,
-    run_stash_app, run_status_app, run_tree_app,
+    AppLaunchSpec, BlameView, BlobView, DiffView, GrepView, InitialView, LogView, MainView,
+    PagerView, ReflogView, RefsView, StashView, StatusView, TreeView, run_app,
 };
 
 #[cfg(test)]
@@ -50,6 +48,20 @@ const CHANNEL_DEPTH: usize = 64;
 /// How long a blocked send waits before re-checking the cancellation flag.
 const SEND_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Background main-view revwalk handle joined and checked after `run_app` exits.
+struct MainWalkHandle {
+    walk_cancel_src: CancellationSource,
+    worker: JoinHandle<()>,
+    walk_error: Arc<Mutex<Option<String>>>,
+}
+
+/// Prepared startup state handed to the unified [`tigrs_ui::run_app`] entry point.
+struct PreparedLaunch {
+    initial_view: InitialView,
+    active_spec: Option<RevwalkSpec>,
+    walk_handle: Option<MainWalkHandle>,
+}
+
 fn main() -> ! {
     // Install panic hook immediately so terminal raw mode and alternate screen
     // are cleanly restored on any unexpected panic or abort.
@@ -57,19 +69,21 @@ fn main() -> ! {
 
     let args = CliArgs::parse();
 
-    // Version display subcommand: `tigrs version`
-    if args.subcommand == "version" {
-        std::process::exit(run_version());
-    }
-
-    // Shell completions generation: `tigrs completions [shell]`
-    if args.subcommand == "completions" {
-        std::process::exit(run_completions(&args));
-    }
-
-    // UNIX man page generation: `tigrs man`
-    if args.subcommand == "man" {
-        std::process::exit(run_man());
+    // Non-TUI utility subcommands
+    match &args.command {
+        Some(CliCommand::Version) => std::process::exit(run_version()),
+        Some(CliCommand::Completions {
+            shell,
+            positional_shell,
+        }) => {
+            let shell_name = shell
+                .as_deref()
+                .or(positional_shell.as_deref())
+                .unwrap_or("bash");
+            std::process::exit(run_completions(shell_name));
+        }
+        Some(CliCommand::Man) => std::process::exit(run_man()),
+        _ => {}
     }
 
     if args.debug_frame_stats {
@@ -77,11 +91,9 @@ fn main() -> ! {
     }
 
     // Dual-Stream TTY: a non-terminal stdin with default arguments (and no
-    // explicit subcommand like `tigrs log`) means we were handed piped data to
-    // page (e.g. `git diff | tigrs`) rather than an explicit repository view.
-    let explicit_subcommand = CliArgs::is_explicit_subcommand_from(std::env::args_os());
-    let is_piped = should_use_piped_mode(isatty(std::io::stdin()), explicit_subcommand, &args);
-    let code = if is_piped {
+    // explicit subcommand like `tigrs log` or `-C <dir>`) means we were handed
+    // piped data to page (e.g. `git diff | tigrs`) rather than a repository view.
+    let code = if should_use_piped_mode(isatty(std::io::stdin()), &args) {
         run_piped_mode(&args)
     } else {
         run_repository_mode(&args)
@@ -151,12 +163,8 @@ fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
 
 /// Returns `true` when `tigrs` should read piped stdin in pager mode rather
 /// than opening a Git repository view.
-fn should_use_piped_mode(stdin_is_tty: bool, explicit_subcommand: bool, args: &CliArgs) -> bool {
-    !stdin_is_tty
-        && !explicit_subcommand
-        && args.directory.is_none()
-        && args.subcommand == "log"
-        && args.rev_args.is_empty()
+fn should_use_piped_mode(stdin_is_tty: bool, args: &CliArgs) -> bool {
+    !stdin_is_tty && args.command.is_none() && args.directory.is_none()
 }
 
 /// Prints version information to stdout, exiting cleanly on `BrokenPipe`.
@@ -184,415 +192,39 @@ fn open_configured_engine(
     Ok(engine)
 }
 
-/// Browses a Git repository interactively.
-fn run_repository_mode(args: &CliArgs) -> i32 {
-    let config = match load_cli_config(args) {
-        Ok(cfg) => cfg,
-        Err(err) => {
-            eprintln!("tigrs: {err}");
-            return 1;
-        }
-    };
-
-    let engine = match open_configured_engine(args, &config) {
-        Ok(engine) => engine,
-        Err(err) => {
-            eprintln!("tigrs: {err}");
-            return 1;
-        }
-    };
-
-    // Direct status view mode: `tigrs status`
-    if args.subcommand == "status" {
-        let (_, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let (cancel_src, token) = CancellationToken::new();
-        let report = match engine.load_status(&token) {
-            Ok(report) => report,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-
-        let mut view = StatusView::new(report);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        let result = run_status_app(view, &cancel_src, Some(engine), Some(&config));
-        return match result {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
+/// Resolves `[rev] <path>` arguments for `blob` and `blame` subcommands.
+fn split_rev_and_required_path<'a>(
+    rev_args: &'a [String],
+    view_name: &str,
+) -> tigrs_core::error::Result<(&'a str, &'a str)> {
+    if rev_args.len() >= 2 {
+        Ok((rev_args[0].as_str(), rev_args[1].as_str()))
+    } else if let Some(path) = rev_args.first() {
+        Ok(("HEAD", path.as_str()))
+    } else {
+        Err(TigError::Git(format!(
+            "missing file path for {view_name} view"
+        )))
     }
+}
 
-    // Direct diff view mode: `tigrs show [rev]`
-    if args.subcommand == "show" {
-        let (rev_args, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let rev_target = rev_args.first().map_or("HEAD", String::as_str);
-        let commit_id = match engine.resolve_revision(rev_target) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
+/// Prepares the initial [`MainView`] and spawns its streaming revwalk worker and
+/// cooperatively cancellable commit-count estimator on [`tigrs_core::global_compute_pool`].
+fn prepare_main_launch(
+    raw_args: &[String],
+    config: &tigrs_core::Config,
+    engine: &GitEngine,
+) -> tigrs_core::error::Result<PreparedLaunch> {
+    let (raw_args, initial_line) = extract_plus_line_arg(raw_args);
 
-        let diff = match engine.compute_commit_diff(commit_id) {
-            Ok(diff) => diff,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut view = DiffView::new_deferred(diff);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        let result = run_diff_app(view, &cancel_src, Some(engine), Some(&config));
-        return match result {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct tree view mode: `tigrs tree [rev] [path]`
-    if args.subcommand == "tree" {
-        let (rev_args, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let (rev_target, path_target) = if rev_args.len() >= 2 {
-            (rev_args[0].as_str(), rev_args[1].as_str())
-        } else if let Some(candidate) = rev_args.first() {
-            if engine.resolve_revision(candidate).is_ok() {
-                (candidate.as_str(), "")
-            } else {
-                ("HEAD", candidate.as_str())
-            }
-        } else {
-            ("HEAD", "")
-        };
-        let commit_id = match engine.resolve_revision(rev_target) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-        let listing = match engine.read_tree(commit_id, path_target) {
-            Ok(listing) => listing,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut view = TreeView::new(listing);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        return match run_tree_app(view, &cancel_src, Some(engine), Some(&config)) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct blob view mode: `tigrs blob [rev] <path>`
-    if args.subcommand == "blob" {
-        let (rev_args, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let (rev_target, path_target) = if rev_args.len() >= 2 {
-            (rev_args[0].as_str(), rev_args[1].as_str())
-        } else if let Some(path) = rev_args.first() {
-            ("HEAD", path.as_str())
-        } else {
-            eprintln!("tigrs: missing file path for blob view");
-            return 1;
-        };
-        let commit_id = match engine.resolve_revision(rev_target) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-        let blob = match engine.read_blob_at_commit_path(commit_id, path_target) {
-            Ok(blob) => blob,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut opts = tigrs_ui::ViewOptions::default();
-        opts.apply_config(&config);
-        let mut view = BlobView::new_with_options(commit_id, blob, &opts);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        return match run_blob_app(view, &cancel_src, Some(engine), Some(&config)) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct blame view mode: `tigrs blame [rev] <path>`
-    if args.subcommand == "blame" {
-        let (rev_args, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let (rev_target, path_target) = if rev_args.len() >= 2 {
-            (rev_args[0].as_str(), rev_args[1].as_str())
-        } else if let Some(path) = rev_args.first() {
-            ("HEAD", path.as_str())
-        } else {
-            eprintln!("tigrs: missing file path for blame view");
-            return 1;
-        };
-
-        let commit_id = match engine.resolve_revision(rev_target) {
-            Ok(id) => id,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-
-        let blob = match engine.read_blob_at_commit_path(commit_id, path_target) {
-            Ok(blob) => blob,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut view = BlameView::from_blob(commit_id, blob);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        return match run_blame_app(view, &cancel_src, Some(engine), Some(&config)) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct refs view mode: `tigrs refs`
-    if args.subcommand == "refs" {
-        let (_, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let refs = match engine.list_refs() {
-            Ok(refs) => refs,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut view = RefsView::new(refs);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        return match run_refs_app(view, &cancel_src, Some(engine), Some(&config)) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct stash view mode: `tigrs stash`
-    if args.subcommand == "stash" {
-        let (_, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let stashes = match engine.list_stashes() {
-            Ok(stashes) => stashes,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut view = StashView::new(stashes);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        return match run_stash_app(view, &cancel_src, Some(engine), Some(&config)) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct reflog view mode: `tigrs reflog [ref]`
-    if args.subcommand == "reflog" {
-        let (rev_args, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let target_ref = rev_args.first().map_or("HEAD", String::as_str);
-        let entries = match engine.read_reflog(target_ref) {
-            Ok(entries) => entries,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut view = ReflogView::new(target_ref.to_string(), entries);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        return match run_reflog_app(view, &cancel_src, Some(engine), Some(&config)) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct grep view mode: `tigrs grep [pattern]`
-    if args.subcommand == "grep" {
-        let (rev_args, initial_line) = extract_plus_line_arg(&args.rev_args);
-        let pattern = rev_args.first().cloned().unwrap_or_default();
-        let matches = match engine.grep(&pattern) {
-            Ok(m) => m,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-        let (cancel_src, _token) = CancellationToken::new();
-        let mut view = GrepView::new(pattern, matches);
-        if let Some(line_no) = initial_line {
-            view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-        return match run_grep_app(view, &cancel_src, Some(engine), Some(&config)) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    // Direct log view mode: `tigrs log [rev_args...]`
-    if args.subcommand == "log" && CliArgs::is_explicit_subcommand_from(std::env::args_os()) {
-        let (raw_args, initial_line) = extract_plus_line_arg(&args.rev_args);
-
-        let mut spec = match engine.parse_rev_args(&raw_args) {
-            Ok(spec) => spec,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-        spec.order = config.view.commit_order;
-        let spec = match engine.resolve_spec_tips(spec) {
-            Ok(spec) => spec,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                return 1;
-            }
-        };
-
-        let branch_name = if raw_args.is_empty() {
-            engine
-                .current_branch()
-                .unwrap_or_else(|_| "HEAD".to_string())
-        } else {
-            raw_args.join(" ")
-        };
-
-        let (cancel_src, token) = CancellationToken::new();
-        let mut log_view = LogView::new(branch_name);
-
-        let refs_list = engine.list_refs().ok().unwrap_or_default();
-        let mut refs_by_commit: std::collections::HashMap<ObjectId, Vec<String>> =
-            std::collections::HashMap::new();
-        for r in refs_list {
-            refs_by_commit.entry(r.commit_id).or_default().push(r.name);
-        }
-        let spec_for_log = spec.clone();
-        let mut loaded = 0usize;
-        if let Ok(stream) = engine.stream_commits_spec(spec, Some(20), token) {
-            for batch in stream {
-                let Ok(commits) = batch else { break };
-                for c in commits {
-                    if loaded >= 20 {
-                        break;
-                    }
-                    let ref_names = refs_by_commit.get(&c.id).map(Vec::as_slice);
-                    if let Ok(diff) = engine.compute_commit_diff(c.id) {
-                        log_view.append_commit_diff(&diff, ref_names);
-                    } else {
-                        log_view.append_commit_placeholder(c.id, ref_names);
-                    }
-                    loaded += 1;
-                }
-                if loaded >= 20 {
-                    break;
-                }
-            }
-        }
-        if let Some(line_no) = initial_line {
-            log_view.set_cursor(line_no.saturating_sub(1), 24);
-        }
-
-        return match run_log_app_with_spec(
-            log_view,
-            &cancel_src,
-            Some(engine),
-            Some(&config),
-            Some(spec_for_log),
-        ) {
-            Ok(()) => 0,
-            Err(err) => {
-                eprintln!("tigrs: {err}");
-                1
-            }
-        };
-    }
-
-    let mut raw_args = Vec::new();
-    if args.subcommand != "log" && args.subcommand != "main" {
-        raw_args.push(args.subcommand.clone());
-    }
-    raw_args.extend(args.rev_args.iter().cloned());
-    let (raw_args, initial_line) = extract_plus_line_arg(&raw_args);
-
-    let mut spec = match engine.parse_rev_args(&raw_args) {
-        Ok(spec) => spec,
-        Err(err) => {
-            eprintln!("tigrs: {err}");
-            return 1;
-        }
-    };
+    let mut spec = engine.parse_rev_args(&raw_args)?;
     spec.order = config.view.commit_order;
 
     // Resolve the implicit HEAD tip before the TUI takes over the terminal, so a
     // repository whose HEAD cannot be read reports why instead of rendering an
     // empty log. A repository with no commits yet resolves to no tips and is
     // rendered as an empty history, matching `git log` on a fresh repository.
-    let spec = match engine.resolve_spec_tips(spec) {
-        Ok(spec) => spec,
-        Err(err) => {
-            eprintln!("tigrs: {err}");
-            return 1;
-        }
-    };
+    let spec = engine.resolve_spec_tips(spec)?;
 
     let branch_name = if raw_args.is_empty() {
         engine
@@ -602,7 +234,6 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         raw_args.join(" ")
     };
 
-    let (cancel_src, _app_token) = CancellationToken::new();
     let (walk_cancel_src, token) = CancellationToken::new();
     let (tx, rx) = bounded::<Vec<CommitSummary>>(CHANNEL_DEPTH);
     let mut view = MainView::new(branch_name);
@@ -610,13 +241,18 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         view.set_initial_target_line(line_no.saturating_sub(1));
     }
 
-    // Spawn the commit count estimator on a background thread so neither commit-graph
-    // mapping nor pack index sampling delays spawning the primary revwalk worker or TTFF.
+    // Run the commit count estimator on the shared ComputePool with cooperative cancellation
+    // so neither commit-graph mapping nor pack index sampling delays TTFF, and quitting or
+    // reloading history immediately aborts any in-flight `git rev-list --count`.
     {
         let total_handle = view.total_commits_handle();
         let counting_engine = engine.clone();
         let counting_spec = spec.clone();
-        thread::spawn(move || {
+        let count_token = token.clone();
+        tigrs_core::global_compute_pool().spawn(move || {
+            if count_token.is_cancelled() {
+                return;
+            }
             if counting_spec.is_full_history()
                 && let Some(est) = counting_engine.fast_commit_count_estimate()
             {
@@ -625,7 +261,10 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
                     return;
                 }
             }
-            if let Ok(total) = counting_engine.count_commits_for_spec(&counting_spec) {
+            if let Ok(total) =
+                counting_engine.count_commits_for_spec_cancellable(&counting_spec, &count_token)
+                && !count_token.is_cancelled()
+            {
                 total_handle.store(total, std::sync::atomic::Ordering::Relaxed);
             }
         });
@@ -681,27 +320,294 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         }
     });
 
-    let result = run_app_with_spec(
-        view,
-        &rx,
-        &cancel_src,
-        Some(engine),
-        Some(&config),
-        Some(spec_for_ui),
-        Some(walk_cancel_src.clone()),
-    );
+    Ok(PreparedLaunch {
+        initial_view: InitialView::Main {
+            view,
+            commit_rx: rx,
+            walk_cancel: Some(walk_cancel_src.clone()),
+        },
+        active_spec: Some(spec_for_ui),
+        walk_handle: Some(MainWalkHandle {
+            walk_cancel_src,
+            worker,
+            walk_error,
+        }),
+    })
+}
 
-    // Order matters: cancel first, then hang up the channel so any parked send
-    // fails immediately rather than waiting out its poll interval.
-    walk_cancel_src.cancel();
+/// Prepares the initial [`LogView`] seeded with the first page of commits and diffstats.
+fn prepare_log_launch(
+    raw_args: &[String],
+    config: &tigrs_core::Config,
+    engine: &GitEngine,
+) -> tigrs_core::error::Result<PreparedLaunch> {
+    let (raw_args, initial_line) = extract_plus_line_arg(raw_args);
+
+    let mut spec = engine.parse_rev_args(&raw_args)?;
+    spec.order = config.view.commit_order;
+    let spec = engine.resolve_spec_tips(spec)?;
+
+    let branch_name = if raw_args.is_empty() {
+        engine
+            .current_branch()
+            .unwrap_or_else(|_| "HEAD".to_string())
+    } else {
+        raw_args.join(" ")
+    };
+
+    let (_cancel_src, token) = CancellationToken::new();
+    let mut log_view = LogView::new(branch_name);
+
+    let refs_list = engine.list_refs().ok().unwrap_or_default();
+    let mut refs_by_commit: std::collections::HashMap<ObjectId, Vec<String>> =
+        std::collections::HashMap::new();
+    for r in refs_list {
+        refs_by_commit.entry(r.commit_id).or_default().push(r.name);
+    }
+
+    let spec_for_log = spec.clone();
+    let mut loaded = 0usize;
+    if let Ok(stream) = engine.stream_commits_spec(spec, Some(20), token) {
+        for batch in stream {
+            let Ok(commits) = batch else { break };
+            for c in commits {
+                if loaded >= 20 {
+                    break;
+                }
+                let ref_names = refs_by_commit.get(&c.id).map(Vec::as_slice);
+                if let Ok(diff) = engine.compute_commit_diff(c.id) {
+                    log_view.append_commit_diff(&diff, ref_names);
+                } else {
+                    log_view.append_commit_placeholder(c.id, ref_names);
+                }
+                loaded += 1;
+            }
+            if loaded >= 20 {
+                break;
+            }
+        }
+    }
+    if let Some(line_no) = initial_line {
+        log_view.set_cursor(line_no.saturating_sub(1), 24);
+    }
+
+    Ok(PreparedLaunch {
+        initial_view: InitialView::Log(log_view),
+        active_spec: Some(spec_for_log),
+        walk_handle: None,
+    })
+}
+
+/// Builds the initial view and optional background walker for any repository CLI invocation.
+fn prepare_repository_launch(
+    args: &CliArgs,
+    config: &tigrs_core::Config,
+    engine: &GitEngine,
+) -> tigrs_core::error::Result<PreparedLaunch> {
+    match &args.command {
+        None => prepare_main_launch(&[], config, engine),
+        Some(CliCommand::Main { rev_args } | CliCommand::BareRevArgs(rev_args)) => {
+            prepare_main_launch(rev_args, config, engine)
+        }
+        Some(CliCommand::Log { rev_args }) => prepare_log_launch(rev_args, config, engine),
+        Some(CliCommand::Status { args: sub_args }) => {
+            let (_, initial_line) = extract_plus_line_arg(sub_args);
+            let (_cancel_src, token) = CancellationToken::new();
+            let report = engine.load_status(&token)?;
+            let mut view = StatusView::new(report);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Status(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Show { args: sub_args }) => {
+            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
+            let rev_target = rev_args.first().map_or("HEAD", String::as_str);
+            let commit_id = engine.resolve_revision(rev_target)?;
+            let diff = engine.compute_commit_diff(commit_id)?;
+            let mut view = DiffView::new_deferred(diff);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Diff(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Tree { args: sub_args }) => {
+            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
+            let (rev_target, path_target) = if rev_args.len() >= 2 {
+                (rev_args[0].as_str(), rev_args[1].as_str())
+            } else if let Some(candidate) = rev_args.first() {
+                if engine.resolve_revision(candidate).is_ok() {
+                    (candidate.as_str(), "")
+                } else {
+                    ("HEAD", candidate.as_str())
+                }
+            } else {
+                ("HEAD", "")
+            };
+            let commit_id = engine.resolve_revision(rev_target)?;
+            let listing = engine.read_tree(commit_id, path_target)?;
+            let mut view = TreeView::new(listing);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Tree(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Blob { args: sub_args }) => {
+            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
+            let (rev_target, path_target) = split_rev_and_required_path(&rev_args, "blob")?;
+            let commit_id = engine.resolve_revision(rev_target)?;
+            let blob = engine.read_blob_at_commit_path(commit_id, path_target)?;
+            let mut opts = tigrs_ui::ViewOptions::default();
+            opts.apply_config(config);
+            let mut view = BlobView::new_with_options(commit_id, blob, &opts);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Blob(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Blame { args: sub_args }) => {
+            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
+            let (rev_target, path_target) = split_rev_and_required_path(&rev_args, "blame")?;
+            let commit_id = engine.resolve_revision(rev_target)?;
+            let blob = engine.read_blob_at_commit_path(commit_id, path_target)?;
+            let mut view = BlameView::from_blob(commit_id, blob);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Blame(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Refs { args: sub_args }) => {
+            let (_, initial_line) = extract_plus_line_arg(sub_args);
+            let refs = engine.list_refs()?;
+            let mut view = RefsView::new(refs);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Refs(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Stash { args: sub_args }) => {
+            let (_, initial_line) = extract_plus_line_arg(sub_args);
+            let stashes = engine.list_stashes()?;
+            let mut view = StashView::new(stashes);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Stash(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Reflog { args: sub_args }) => {
+            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
+            let target_ref = rev_args.first().map_or("HEAD", String::as_str);
+            let entries = engine.read_reflog(target_ref)?;
+            let mut view = ReflogView::new(target_ref.to_string(), entries);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Reflog(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Grep { args: sub_args }) => {
+            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
+            let pattern = rev_args.first().cloned().unwrap_or_default();
+            let matches = engine.grep(&pattern)?;
+            let mut view = GrepView::new(pattern, matches);
+            if let Some(line_no) = initial_line {
+                view.set_cursor(line_no.saturating_sub(1), 24);
+            }
+            Ok(PreparedLaunch {
+                initial_view: InitialView::Grep(view),
+                active_spec: None,
+                walk_handle: None,
+            })
+        }
+        Some(CliCommand::Completions { .. } | CliCommand::Man | CliCommand::Version) => {
+            unreachable!("utility subcommands exit before repository mode")
+        }
+    }
+}
+
+/// Browses a Git repository interactively via the unified [`tigrs_ui::run_app`] launch path.
+fn run_repository_mode(args: &CliArgs) -> i32 {
+    let config = match load_cli_config(args) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("tigrs: {err}");
+            return 1;
+        }
+    };
+
+    let engine = match open_configured_engine(args, &config) {
+        Ok(engine) => engine,
+        Err(err) => {
+            eprintln!("tigrs: {err}");
+            return 1;
+        }
+    };
+
+    let prepared = match prepare_repository_launch(args, &config, &engine) {
+        Ok(prepared) => prepared,
+        Err(err) => {
+            eprintln!("tigrs: {err}");
+            return 1;
+        }
+    };
+
+    let (cancel_src, _app_token) = CancellationToken::new();
+    let result = run_app(AppLaunchSpec {
+        initial_view: prepared.initial_view,
+        cancel_source: &cancel_src,
+        engine: Some(engine),
+        config: Some(&config),
+        active_spec: prepared.active_spec,
+    });
+
     cancel_src.cancel();
-    drop(rx);
-    let _ = worker.join();
 
-    let had_walk_error = if let Some(err) = walk_error.lock().ok().and_then(|mut slot| slot.take())
-    {
-        eprintln!("tigrs: {err}");
-        true
+    let had_walk_error = if let Some(handle) = prepared.walk_handle {
+        // Cancel before joining so any still-running revwalk or commit-counter exits promptly.
+        handle.walk_cancel_src.cancel();
+        let _ = handle.worker.join();
+        if let Some(err) = handle
+            .walk_error
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            eprintln!("tigrs: {err}");
+            true
+        } else {
+            false
+        }
     } else {
         false
     };
@@ -803,7 +709,13 @@ fn run_piped_mode(args: &CliArgs) -> i32 {
     let view = PagerView::new("stdin".to_string(), lines);
     let (cancel_src, _token) = CancellationToken::new();
 
-    if let Err(err) = run_pager_app(view, &cancel_src, None, Some(&config)) {
+    if let Err(err) = run_app(AppLaunchSpec {
+        initial_view: InitialView::Pager(view),
+        cancel_source: &cancel_src,
+        engine: None,
+        config: Some(&config),
+        active_spec: None,
+    }) {
         eprintln!("tigrs: {err}");
         return 1;
     }
@@ -818,16 +730,10 @@ fn generate_completions<W: std::io::Write>(shell: clap_complete::Shell, writer: 
 }
 
 /// Generates shell completion scripts for supported shells (bash, zsh, fish, elvish, powershell).
-fn run_completions(args: &CliArgs) -> i32 {
+fn run_completions(shell_name: &str) -> i32 {
     use clap_complete::Shell;
     use std::io::Write;
     use std::str::FromStr;
-
-    let shell_name = args
-        .shell
-        .as_deref()
-        .or_else(|| args.rev_args.first().map(String::as_str))
-        .unwrap_or("bash");
 
     let Ok(shell) = Shell::from_str(shell_name) else {
         eprintln!(
@@ -870,6 +776,7 @@ fn run_man() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::ALL_SUBCOMMANDS;
     use clap_complete::Shell;
 
     #[test]
@@ -898,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_completions_all_supported_shells() {
+    fn test_generate_completions_all_supported_shells_include_all_subcommands() {
         let shells = [
             Shell::Bash,
             Shell::Zsh,
@@ -919,6 +826,12 @@ mod tests {
                 output.contains("tigrs"),
                 "Completions for {shell:?} must reference tigrs"
             );
+            for subcmd in ALL_SUBCOMMANDS {
+                assert!(
+                    output.contains(subcmd),
+                    "Completions for {shell:?} must include subcommand '{subcmd}'"
+                );
+            }
         }
     }
 
@@ -955,24 +868,86 @@ only/path/and/line.rs:99
     #[test]
     fn test_run_completions_cli() {
         let valid_args = CliArgs::try_parse_from(["tigrs", "completions", "-s", "zsh"]).unwrap();
-        assert_eq!(run_completions(&valid_args), 0);
+        let Some(CliCommand::Completions {
+            shell,
+            positional_shell,
+        }) = valid_args.command
+        else {
+            panic!("expected completions subcommand");
+        };
+        assert_eq!(
+            run_completions(shell.as_deref().or(positional_shell.as_deref()).unwrap()),
+            0
+        );
 
         let positional_args = CliArgs::try_parse_from(["tigrs", "completions", "fish"]).unwrap();
-        assert_eq!(run_completions(&positional_args), 0);
+        let Some(CliCommand::Completions {
+            shell,
+            positional_shell,
+        }) = positional_args.command
+        else {
+            panic!("expected completions subcommand");
+        };
+        assert_eq!(
+            run_completions(shell.as_deref().or(positional_shell.as_deref()).unwrap()),
+            0
+        );
 
-        let invalid_args =
-            CliArgs::try_parse_from(["tigrs", "completions", "-s", "invalid_shell"]).unwrap();
-        assert_eq!(run_completions(&invalid_args), 1);
+        assert_eq!(run_completions("invalid_shell"), 1);
     }
 
     #[test]
-    fn test_generate_man_page() {
+    fn test_generate_man_page_includes_all_subcommands() {
         let mut buf = Vec::new();
         generate_man_page(&mut buf).expect("render man page");
         assert!(!buf.is_empty());
         let output = String::from_utf8_lossy(&buf);
         assert!(output.contains(".TH") || output.contains("tigrs"));
         assert!(output.contains("SYNOPSIS") || output.contains("DESCRIPTION"));
+        assert!(output.contains("SUBCOMMANDS"));
+        for subcmd in ALL_SUBCOMMANDS {
+            assert!(
+                output.contains(subcmd),
+                "Generated man page must document subcommand '{subcmd}'"
+            );
+        }
+    }
+
+    #[test]
+    fn test_committed_assets_match_clap_definition() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+
+        let completion_assets = [
+            (Shell::Bash, "assets/completions/tigrs.bash"),
+            (Shell::Zsh, "assets/completions/_tigrs"),
+            (Shell::Fish, "assets/completions/tigrs.fish"),
+            (Shell::Elvish, "assets/completions/tigrs.elv"),
+            (Shell::PowerShell, "assets/completions/_tigrs.ps1"),
+        ];
+        for (shell, rel_path) in completion_assets {
+            let mut generated = Vec::new();
+            generate_completions(shell, &mut generated);
+            let committed = std::fs::read(root.join(rel_path))
+                .unwrap_or_else(|e| panic!("failed to read {rel_path}: {e}"));
+            assert_eq!(
+                String::from_utf8_lossy(&committed),
+                String::from_utf8_lossy(&generated),
+                "Committed {rel_path} is out of sync with Clap definition"
+            );
+        }
+
+        let mut generated_man = Vec::new();
+        generate_man_page(&mut generated_man).expect("render man page");
+        let committed_man = std::fs::read(root.join("assets/man/tigrs.1"))
+            .expect("failed to read assets/man/tigrs.1");
+        assert_eq!(
+            String::from_utf8_lossy(&committed_man),
+            String::from_utf8_lossy(&generated_man),
+            "Committed assets/man/tigrs.1 is out of sync with Clap definition"
+        );
     }
 
     #[test]
@@ -1011,7 +986,6 @@ only/path/and/line.rs:99
         let temp_dir = tempfile::tempdir().expect("tempdir");
         let repo_path = temp_dir.path();
 
-        // Initialize git repo using command line
         let init_res = std::process::Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -1030,7 +1004,6 @@ only/path/and/line.rs:99
             )
             .expect("write target");
 
-            // git add
             let _ = std::process::Command::new("git")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
                 .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -1045,7 +1018,6 @@ only/path/and/line.rs:99
             assert_eq!(matches[0].line_num, 2);
             assert!(matches[0].content.contains("needle: found on line 2"));
 
-            // Grep with no matches should return empty vec, not error
             let no_matches =
                 run_cli_grep("nonexistent_needle_token", Some(repo_path)).expect("grep no match");
             assert!(no_matches.is_empty());
@@ -1157,18 +1129,15 @@ only/path/and/line.rs:99
         .unwrap();
         assert_eq!(run_repository_mode(&bad_blame_args), 1);
 
-        // blob missing path
         let blob_missing_path =
             CliArgs::try_parse_from(["tigrs", "-C", repo_path.to_str().unwrap(), "blob", "HEAD"])
                 .unwrap();
         assert_eq!(run_repository_mode(&blob_missing_path), 1);
 
-        // blame missing path
         let blame_missing_path =
             CliArgs::try_parse_from(["tigrs", "-C", repo_path.to_str().unwrap(), "blame"]).unwrap();
         assert_eq!(run_repository_mode(&blame_missing_path), 1);
 
-        // blame with explicit rev and nonexistent file
         let blame_bad_file_with_rev = CliArgs::try_parse_from([
             "tigrs",
             "-C",
@@ -1180,7 +1149,6 @@ only/path/and/line.rs:99
         .unwrap();
         assert_eq!(run_repository_mode(&blame_bad_file_with_rev), 1);
 
-        // tree nonexistent path
         let tree_bad_path = CliArgs::try_parse_from([
             "tigrs",
             "-C",
@@ -1192,7 +1160,6 @@ only/path/and/line.rs:99
         .unwrap();
         assert_eq!(run_repository_mode(&tree_bad_path), 1);
 
-        // log with invalid revision
         let log_bad_rev = CliArgs::try_parse_from([
             "tigrs",
             "-C",
@@ -1206,16 +1173,9 @@ only/path/and/line.rs:99
 
     #[test]
     fn test_run_completions_and_man() {
-        let bad_shell = CliArgs::try_parse_from(["tigrs", "completions", "unknown_shell"]).unwrap();
-        assert_eq!(run_completions(&bad_shell), 1);
-
-        let good_shell = CliArgs::try_parse_from(["tigrs", "completions", "bash"]).unwrap();
-        assert_eq!(run_completions(&good_shell), 0);
-
-        let shell_flag =
-            CliArgs::try_parse_from(["tigrs", "completions", "--shell", "zsh"]).unwrap();
-        assert_eq!(run_completions(&shell_flag), 0);
-
+        assert_eq!(run_completions("unknown_shell"), 1);
+        assert_eq!(run_completions("bash"), 0);
+        assert_eq!(run_completions("zsh"), 0);
         assert_eq!(run_man(), 0);
     }
 
@@ -1248,18 +1208,18 @@ only/path/and/line.rs:99
     #[test]
     fn test_should_use_piped_mode_respects_explicit_log() {
         let default_args = CliArgs::try_parse_from(["tigrs"]).unwrap();
-        assert!(should_use_piped_mode(false, false, &default_args));
-        assert!(!should_use_piped_mode(true, false, &default_args));
+        assert!(should_use_piped_mode(false, &default_args));
+        assert!(!should_use_piped_mode(true, &default_args));
 
         let explicit_log = CliArgs::try_parse_from(["tigrs", "log"]).unwrap();
-        assert!(!should_use_piped_mode(false, true, &explicit_log));
+        assert!(!should_use_piped_mode(false, &explicit_log));
 
-        let with_rev = CliArgs::try_parse_from(["tigrs", "log", "HEAD"]).unwrap();
-        assert!(!should_use_piped_mode(false, false, &with_rev));
+        let with_rev = CliArgs::try_parse_from(["tigrs", "HEAD"]).unwrap();
+        assert!(!should_use_piped_mode(false, &with_rev));
 
         let with_dir = CliArgs::try_parse_from(["tigrs", "-C", "/tmp/repo"]).unwrap();
         assert!(
-            !should_use_piped_mode(false, false, &with_dir),
+            !should_use_piped_mode(false, &with_dir),
             "explicit -C <dir> must open repository mode rather than piped stdin pager"
         );
     }

@@ -33,7 +33,7 @@ A blazing-fast, security-hardened Git TUI inspired by [**tig**](https://jonas.gi
 
 * **Instant on Any Repository**: Opens a 1.3-million-commit monorepo (like the Linux kernel) in **~45 milliseconds**—rendering the first screen immediately while streaming the remaining history in the background with live `%` progress.
 * **Spot History Patterns at a Glance**: Automatically color-codes authors (**`a`**), marks your own commits (**`●`**) and unpushed local commits (**`↑`**), merges synced branch badges (**`[main ⇄ origin]`**), and lets you press **`*`** on any commit to **spotlight every commit by that author or along that branch's ancestry**.
-* **Side-by-Side & Unified Code Review in the Terminal**: Press **`v`** to switch between **Unified** and **Side-by-Side** diffs with sticky file banners and intraline word-change highlights. Press **`+`** to reveal more surrounding code on the fly, **`za`** to fold reviewed or generated files, **`M`** to highlight moved code blocks, **`i`** to inspect file metadata, or **`y`** to copy raw Git headers.
+* **Side-by-Side & Unified Code Review in the Terminal**: Press **`v`** to switch between **Unified** and **Side-by-Side** diffs with sticky file banners and intraline word-change highlights. Press **`+`** to reveal more surrounding code on the fly, **`za`** to fold reviewed or generated files, **`M`** to highlight moved code blocks, **`i`** to inspect file metadata, or **`y`** to copy commit SHAs, raw Git headers, or diff lines to your system clipboard via OSC 52.
 * **Commit Only What You Intend**: Stage an entire file (**`u`**), a single hunk (**`u`**), or **one individual line** (**`1`**) so stray debug edits never sneak into your commits. Spot an issue while reviewing? Press **`e`** to jump straight to that exact file and line in your `$EDITOR`.
 * **Live Settings & Theme Drawer (`o`)**: Press **`o`** from any screen to open the interactive Settings Menu. Preview **14 built-in color themes** (*Tokyo Night*, *Dracula*, *Catppuccin*, *GitHub Dark/Light*, *Solarized*, *Gruvbox*, *Nord*, and more), filter 44 options live with **`/`**, and press **`p`** to save your setup to `~/.config/tigrs/config.toml`.
 * **Safe by Default on Cloned Code**: Automatically neutralizes repository-local hooks, custom diff/filter drivers, and malicious terminal escape sequences so inspecting an unfamiliar repo never executes untrusted code.
@@ -230,12 +230,12 @@ Press **`o`** and hit **`t`** (or run `:set ui-theme = <name>`) to switch themes
 | `zM` / `zR` | Diff / Stage | Fold all files (`zM`) or unfold all files (`zR`) |
 | `zW` | Diff / Stage | Toggle soft line wrapping for long lines |
 | `M` | Diff / Stage | Highlight moved or refactored blocks of code |
-| `y` | Main / Diff | Copy commit SHA (or copy raw `git diff` commit/file/hunk header on Diff header rows) |
+| `y` | Main / Diff | Copy commit SHA, raw `git diff` commit/file/hunk header, or selected diff line to the system clipboard via OSC 52 (bounded to 64 KiB) |
 | `e` | Any file view | Open the current file and line in your `$EDITOR` |
 | `,` | Blame / Diff | Step backward to the parent commit |
 | `:ro` / `:rw` | Command prompt (`:`) | Lock into Read-Only Mode (`[RO]`) or unlock into Update Mode |
 
-Settings saved with **`p`** inside the **`o`** menu are stored in `~/.config/tigrs/config.toml`. See [`config.toml.example`](config.toml.example) for a commented template.
+Settings saved with **`p`** inside the **`o`** menu are stored in `~/.config/tigrs/config.toml` (and command/search history in `~/.local/share/tigrs/history`, or `$TIGRS_HISTORY` / `$XDG_DATA_HOME/tigrs/history`). See [`config.toml.example`](config.toml.example) for a commented template.
 
 </details>
 

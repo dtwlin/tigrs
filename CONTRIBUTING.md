@@ -37,8 +37,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 # 3. Public API Rustdoc validation
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 
-# 4. Unit, differential, and headless TUI integration test suite
-cargo test --workspace
+# 4. Unit, differential, headless TUI, and doc test suites
+cargo test --workspace --all-targets
+cargo test --workspace --doc
+
+# 5. Concurrency model-checking (loom) for cooperative cancellation
+cargo test -p tigrs-core --features loom --test loom_cancel
 ```
 
 ---

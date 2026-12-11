@@ -403,10 +403,21 @@ impl GitEngine {
     /// commit-graph it costs a full history traversal. Run it on a background
     /// thread and let the result arrive whenever it is ready.
     pub fn count_commits_for_spec(&self, spec: &crate::RevwalkSpec) -> Result<usize> {
+        self.count_commits_for_spec_cancellable(spec, &CancellationToken::none())
+    }
+
+    /// Cooperatively cancellable variant of [`Self::count_commits_for_spec`].
+    pub fn count_commits_for_spec_cancellable(
+        &self,
+        spec: &crate::RevwalkSpec,
+        cancel: &CancellationToken,
+    ) -> Result<usize> {
         if !spec.pathspecs.is_empty() {
-            return crate::revwalk::count_commits_with_pathspecs_in_repo(&self.repo, spec);
+            return crate::revwalk::count_commits_with_pathspecs_in_repo_cancellable(
+                &self.repo, spec, cancel,
+            );
         }
-        crate::revwalk::count_commits_for_spec(self.work_dir(), spec)
+        crate::revwalk::count_commits_for_spec_cancellable(self.work_dir(), spec, cancel)
     }
 
     /// Returns how many commits the commit-graph holds, if one is in use.
@@ -1273,6 +1284,29 @@ mod tests {
             streamed
         );
         assert_eq!(streamed, 2);
+    }
+
+    #[test]
+    fn test_count_commits_for_spec_cancellable_honours_cancel() {
+        let repo_dir = create_test_repo();
+        let engine = GitEngine::open(Some(repo_dir.path())).expect("failed to open test repo");
+        let spec = engine
+            .resolve_spec_tips(crate::RevwalkSpec::default())
+            .expect("resolve tips");
+
+        let (src, token) = CancellationToken::new();
+        src.cancel();
+        assert!(matches!(
+            engine.count_commits_for_spec_cancellable(&spec, &token),
+            Err(TigError::Cancelled)
+        ));
+
+        let mut pathspec = spec;
+        pathspec.pathspecs.push("file1.txt".to_string());
+        assert!(matches!(
+            engine.count_commits_for_spec_cancellable(&pathspec, &token),
+            Err(TigError::Cancelled)
+        ));
     }
 
     #[test]

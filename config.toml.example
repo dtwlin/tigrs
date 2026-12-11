@@ -36,6 +36,7 @@ split_view_width = "50%"
 editor_line_number = true
 
 # Maximum number of prompt and search history entries retained across sessions (default: 500)
+# Stored in $TIGRS_HISTORY, $XDG_DATA_HOME/tigrs/history, or ~/.local/share/tigrs/history (skipped in read-only mode)
 history_size = 500
 
 # Read-only repository protection (default: false).
@@ -45,8 +46,8 @@ history_size = 500
 read_only = false
 
 [view]
-# Commit ordering in main log view: "auto", "date", "reverse", "topo"
-commit_order = "auto"
+# Commit ordering in main/log views: "default" ("auto"), "date", "author-date", "topo", "reverse"
+commit_order = "default"
 
 # Show added/deleted line prefix indicators in diff view: "auto", "yes", "no" (or boolean)
 diff_indicator = "auto"
@@ -97,7 +98,7 @@ ignore_space = false
 line_number = false
 
 # Main and blame view column formatting options:
-date = "default"
+date = "relative"
 author = "full"
 committer = false
 commit_title_graph = "v2"
@@ -106,8 +107,8 @@ commit_title_overflow = 0
 id = false
 file_name = "always"
 file_size = "default"
-file_filter = true
-rev_filter = true
+file_filter = false
+rev_filter = false
 
 # Main view author coloring mode: "hash" (default 10-hue deterministic palette), "me" (only current user), or "off" (cycle with 'a')
 main_author_color = "hash"
@@ -173,7 +174,8 @@ memory_profile = "greedy"
 
 # ==============================================================================
 # Custom Keybindings
-# Supported keymaps: generic, main, diff, status, stage, blame, tree, blob
+# Supported keymaps: generic, main, diff, status, stage, blame, tree, blob, refs, stash, reflog, log, grep, pager, help, search
+# Multi-modifier chords such as "<Ctrl-Shift-X>" or "<Alt-Tab>" and multi-key sequences (e.g. "gg") are supported.
 # Actions match canonical tig action names or custom external shell commands.
 # ==============================================================================
 [keybindings]

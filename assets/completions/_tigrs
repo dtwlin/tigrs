@@ -19,24 +19,485 @@ _tigrs() {
 '--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
 '-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
 '--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
-'-s+[Target shell for \`completions\` subcommand (bash, zsh, fish, elvish, powershell)]:SHELL:_default' \
-'--shell=[Target shell for \`completions\` subcommand (bash, zsh, fish, elvish, powershell)]:SHELL:_default' \
 '-v[Print version]' \
 '--version[Print version]' \
-'--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
-'--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
 '--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
 '-h[Print help]' \
 '--help[Print help]' \
-'::subcommand -- Subcommand or view mode (see Subcommands below):_default' \
-'*::rev_args -- Git revision, branch, or commit range arguments:_default' \
+":: :_tigrs_commands" \
+"*::: :->tigrs" \
 && ret=0
+    case $state in
+    (tigrs)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:tigrs-command-$line[1]:"
+        case $line[1] in
+            (main)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::rev_args -- Git revision, range, flags, or `-- <path>...` arguments:_default' \
+&& ret=0
+;;
+(log)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::rev_args -- Git revision, range, flags, or `-- <path>...` arguments:_default' \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- Optional initial `+line` jump argument:_default' \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- Optional revision and/or `+line` argument (defaults to HEAD):_default' \
+&& ret=0
+;;
+(blame)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- `\[rev\] <path>` (and optional `+line`) arguments:_default' \
+&& ret=0
+;;
+(tree)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- Optional `\[rev\] \[path\]` (and optional `+line`) arguments:_default' \
+&& ret=0
+;;
+(blob)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- `\[rev\] <path>` (and optional `+line`) arguments:_default' \
+&& ret=0
+;;
+(refs)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- Optional initial `+line` jump argument:_default' \
+&& ret=0
+;;
+(stash)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- Optional initial `+line` jump argument:_default' \
+&& ret=0
+;;
+(reflog)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- Optional reference name and/or `+line` argument (defaults to HEAD):_default' \
+&& ret=0
+;;
+(grep)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'*::args -- Search pattern (and optional `+line` argument):_default' \
+&& ret=0
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+'()-s+[Target shell (bash, zsh, fish, elvish, powershell)]:SHELL:_default' \
+'()--shell=[Target shell (bash, zsh, fish, elvish, powershell)]:SHELL:_default' \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+'::positional_shell -- Target shell as a positional argument (bash, zsh, fish, elvish, powershell):_default' \
+&& ret=0
+;;
+(man)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+'-C+[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'--directory=[Run as if tigrs was started in \`<directory>\` instead of the current working directory]:DIRECTORY:_files' \
+'-c+[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'--config=[Optional configuration file path (defaults to ~/.config/tigrs/config.toml)]:CONFIG:_files' \
+'(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
+'(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
+'-h[Print help]' \
+'--help[Print help]' \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+":: :_tigrs__subcmd__help_commands" \
+"*::: :->help" \
+&& ret=0
+
+    case $state in
+    (help)
+        words=($line[1] "${words[@]}")
+        (( CURRENT += 1 ))
+        curcontext="${curcontext%:*:*}:tigrs-help-command-$line[1]:"
+        case $line[1] in
+            (main)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(log)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(status)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(show)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(blame)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(tree)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(blob)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(refs)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(stash)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(reflog)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(grep)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(completions)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(man)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(version)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+(help)
+_arguments "${_arguments_options[@]}" : \
+&& ret=0
+;;
+        esac
+    ;;
+esac
+;;
+        esac
+    ;;
+esac
 }
 
 (( $+functions[_tigrs_commands] )) ||
 _tigrs_commands() {
-    local commands; commands=()
+    local commands; commands=(
+'main:Browse commit history with DAG graph and split diff pane (default)' \
+'log:Browse commit log with full messages and diffstats' \
+'status:Inspect working tree status; stage, unstage, or discard changes' \
+'show:Display commit header, diffstat, and patch (defaults to HEAD)' \
+'blame:Annotate file lines with originating commit, author, and date' \
+'tree:Browse repository directory tree at a revision (defaults to HEAD)' \
+'blob:View syntax-highlighted file contents at a revision' \
+'refs:Browse branches, remote-tracking refs, and tags' \
+'stash:Browse and inspect Git stash entries' \
+'reflog:Browse reference log entries (defaults to HEAD)' \
+'grep:Search tracked files in the working tree for a pattern' \
+'completions:Generate shell completions (bash, zsh, fish, elvish, powershell)' \
+'man:Generate the UNIX manual page (tigrs.1) in roff format to stdout' \
+'version:Print version information' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
     _describe -t commands 'tigrs commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__blame_commands] )) ||
+_tigrs__subcmd__blame_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs blame commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__blob_commands] )) ||
+_tigrs__subcmd__blob_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs blob commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__completions_commands] )) ||
+_tigrs__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs completions commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__grep_commands] )) ||
+_tigrs__subcmd__grep_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs grep commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help_commands] )) ||
+_tigrs__subcmd__help_commands() {
+    local commands; commands=(
+'main:Browse commit history with DAG graph and split diff pane (default)' \
+'log:Browse commit log with full messages and diffstats' \
+'status:Inspect working tree status; stage, unstage, or discard changes' \
+'show:Display commit header, diffstat, and patch (defaults to HEAD)' \
+'blame:Annotate file lines with originating commit, author, and date' \
+'tree:Browse repository directory tree at a revision (defaults to HEAD)' \
+'blob:View syntax-highlighted file contents at a revision' \
+'refs:Browse branches, remote-tracking refs, and tags' \
+'stash:Browse and inspect Git stash entries' \
+'reflog:Browse reference log entries (defaults to HEAD)' \
+'grep:Search tracked files in the working tree for a pattern' \
+'completions:Generate shell completions (bash, zsh, fish, elvish, powershell)' \
+'man:Generate the UNIX manual page (tigrs.1) in roff format to stdout' \
+'version:Print version information' \
+'help:Print this message or the help of the given subcommand(s)' \
+    )
+    _describe -t commands 'tigrs help commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__blame_commands] )) ||
+_tigrs__subcmd__help__subcmd__blame_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help blame commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__blob_commands] )) ||
+_tigrs__subcmd__help__subcmd__blob_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help blob commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__completions_commands] )) ||
+_tigrs__subcmd__help__subcmd__completions_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help completions commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__grep_commands] )) ||
+_tigrs__subcmd__help__subcmd__grep_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help grep commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__help_commands] )) ||
+_tigrs__subcmd__help__subcmd__help_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help help commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__log_commands] )) ||
+_tigrs__subcmd__help__subcmd__log_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help log commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__main_commands] )) ||
+_tigrs__subcmd__help__subcmd__main_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help main commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__man_commands] )) ||
+_tigrs__subcmd__help__subcmd__man_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help man commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__reflog_commands] )) ||
+_tigrs__subcmd__help__subcmd__reflog_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help reflog commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__refs_commands] )) ||
+_tigrs__subcmd__help__subcmd__refs_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help refs commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__show_commands] )) ||
+_tigrs__subcmd__help__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help show commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__stash_commands] )) ||
+_tigrs__subcmd__help__subcmd__stash_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help stash commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__status_commands] )) ||
+_tigrs__subcmd__help__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help status commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__tree_commands] )) ||
+_tigrs__subcmd__help__subcmd__tree_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help tree commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__help__subcmd__version_commands] )) ||
+_tigrs__subcmd__help__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs help version commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__log_commands] )) ||
+_tigrs__subcmd__log_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs log commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__main_commands] )) ||
+_tigrs__subcmd__main_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs main commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__man_commands] )) ||
+_tigrs__subcmd__man_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs man commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__reflog_commands] )) ||
+_tigrs__subcmd__reflog_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs reflog commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__refs_commands] )) ||
+_tigrs__subcmd__refs_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs refs commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__show_commands] )) ||
+_tigrs__subcmd__show_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs show commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__stash_commands] )) ||
+_tigrs__subcmd__stash_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs stash commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__status_commands] )) ||
+_tigrs__subcmd__status_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs status commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__tree_commands] )) ||
+_tigrs__subcmd__tree_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs tree commands' commands "$@"
+}
+(( $+functions[_tigrs__subcmd__version_commands] )) ||
+_tigrs__subcmd__version_commands() {
+    local commands; commands=()
+    _describe -t commands 'tigrs version commands' commands "$@"
 }
 
 if [ "$funcstack[1]" = "_tigrs" ]; then

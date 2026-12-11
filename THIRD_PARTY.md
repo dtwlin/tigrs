@@ -9,7 +9,7 @@
 `tigrs` is built in 100% safe Rust (`#![forbid(unsafe_code)]`) with zero C dependencies and links against pure-Rust crates from the Rust community under compatible open-source licenses:
 
 - **MIT OR Apache-2.0**: `gix` (`gitoxide` suite), `gix-commitgraph`, `crossterm`, `clap`, `clap_complete`, `clap_mangen`, `syntect`, `two-face`, `rustix`, `signal-hook`, `rayon`, `crossbeam-channel`, `regex`, `thiserror`, `unicode-segmentation`, `unicode-width`, `toml`, `toml_edit`, `serde`, `parking_lot`, `hashbrown`, `indexmap`, `smallvec`, `arrayvec`, `bitflags`, `itoa`, `memchr`, `scopeguard`, `tempfile`.
-- **MIT**: `clru`.
+- **MIT**: `clru`, `loom` (optional concurrency model-checking dev-dependency for `tigrs-core`).
 - **CC0-1.0**: `notify` (cross-platform filesystem watcher).
 - **MPL-2.0**: `uluru` (transitive dependency via `gix-pack`).
 - **Zlib**: `zlib-rs` (pure-Rust DEFLATE decompression via `gix`), `foldhash` (transitive fast hashing).
