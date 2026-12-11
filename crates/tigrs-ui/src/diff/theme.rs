@@ -234,6 +234,8 @@ impl DiffTheme {
                 "diff-header" | "diff_header" => self.header = style,
                 "diff-add" | "diff_add" => self.add = style,
                 "diff-del" | "diff_del" => self.del = style,
+                "diff-add-emphasis" | "diff_add_emphasis" => self.add_emphasis = style,
+                "diff-del-emphasis" | "diff_del_emphasis" => self.del_emphasis = style,
                 "diff-stat" | "diff_stat" => {
                     self.stat_file = style;
                     self.stat_summary = style;

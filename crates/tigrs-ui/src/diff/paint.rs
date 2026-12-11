@@ -97,20 +97,29 @@ fn cluster_width(g: &str) -> usize {
 
 /// Splits `text` into display-width-bounded grapheme slices `(char_offset, clusters, display_width)`
 /// for soft line wrapping without ever splitting combining marks or ZWJ sequences.
-fn split_wrap_slices(text: &str, max_width: usize) -> Vec<WrapChunk<'_>> {
-    if text.is_empty() || max_width == 0 {
+///
+/// The first visual chunk is bounded to `first_max_width` columns and every
+/// continuation chunk (`chunk_idx > 0`) to `cont_max_width` columns.
+fn split_wrap_slices(
+    text: &str,
+    first_max_width: usize,
+    cont_max_width: usize,
+) -> Vec<WrapChunk<'_>> {
+    if text.is_empty() || first_max_width == 0 {
         return vec![(0, Vec::new(), 0)];
     }
+    let cont_limit = cont_max_width.max(1);
     let mut slices = Vec::new();
     let mut cur_clusters: Vec<&str> = Vec::new();
     let mut cur_width = 0usize;
     let mut chunk_start_char = 0usize;
     let mut char_idx = 0usize;
+    let mut cur_limit = first_max_width;
 
     for g in text.graphemes(true) {
         let cw = cluster_width(g);
         let g_chars = g.chars().count();
-        if cur_width + cw > max_width && !cur_clusters.is_empty() {
+        if cur_width + cw > cur_limit && !cur_clusters.is_empty() {
             slices.push((
                 chunk_start_char,
                 std::mem::take(&mut cur_clusters),
@@ -118,6 +127,7 @@ fn split_wrap_slices(text: &str, max_width: usize) -> Vec<WrapChunk<'_>> {
             ));
             chunk_start_char = char_idx;
             cur_width = 0;
+            cur_limit = cont_limit;
         }
         cur_clusters.push(g);
         cur_width += cw;
@@ -130,24 +140,71 @@ fn split_wrap_slices(text: &str, max_width: usize) -> Vec<WrapChunk<'_>> {
 }
 
 /// Counts display-width-bounded soft-wrapped lines for `text` without heap allocation.
-fn count_wrap_slices(text: &str, max_width: usize) -> usize {
-    if text.is_empty() || max_width == 0 {
+fn count_wrap_slices(text: &str, first_max_width: usize, cont_max_width: usize) -> usize {
+    if text.is_empty() || first_max_width == 0 {
         return 1;
     }
+    let cont_limit = cont_max_width.max(1);
     let mut count = 1usize;
     let mut cur_width = 0usize;
     let mut has_clusters_in_chunk = false;
+    let mut cur_limit = first_max_width;
 
     for g in text.graphemes(true) {
         let cw = cluster_width(g);
-        if cur_width + cw > max_width && has_clusters_in_chunk {
+        if cur_width + cw > cur_limit && has_clusters_in_chunk {
             count += 1;
             cur_width = 0;
+            cur_limit = cont_limit;
         }
         has_clusters_in_chunk = true;
         cur_width += cw;
     }
     count
+}
+
+/// Computes `(first_chunk_width, continuation_chunk_width)` for a soft-wrapped
+/// unified content row so continuation rows that emit `cont_marker` (`↪` / `\`)
+/// at column 0 never clip trailing glyphs.
+fn unified_wrap_widths(
+    cell_opt: Option<&RowCell>,
+    theme: &DiffTheme,
+    options: &ViewOptions,
+    w: usize,
+    lineno_digits: usize,
+) -> (usize, usize) {
+    let mut gutter_cols = 0usize;
+    if options.line_number
+        && let Some(num) = cell_opt.and_then(|c| c.lineno).map(|n| n as usize)
+    {
+        let num_w = lineno_digits
+            .max(num.checked_ilog10().map_or(1, |d| d as usize + 1))
+            .max(4);
+        gutter_cols += num_w + 1;
+    }
+    let has_sign_col = !theme.strip_signs && cell_opt.and_then(|c| c.marker.as_char()).is_some();
+    if has_sign_col {
+        gutter_cols += 1;
+    }
+    let first_w = w.saturating_sub(gutter_cols).max(1);
+    let cont_w = if !has_sign_col && !options.line_number && w >= 2 {
+        w.saturating_sub(1).max(1)
+    } else {
+        first_w
+    };
+    (first_w, cont_w)
+}
+
+/// Returns `true` if `options.colors` contains an explicit custom emphasis override.
+fn has_custom_emphasis_color(options: &ViewOptions, is_add: bool) -> bool {
+    options.colors.keys().any(|k| {
+        let low = k.trim().to_ascii_lowercase();
+        if is_add {
+            low == "diff-add-emphasis" || low == "diff_add_emphasis"
+        } else {
+            low == "diff-del-emphasis" || low == "diff_del_emphasis"
+        }
+    })
 }
 
 fn wrapped_row_height(
@@ -174,32 +231,18 @@ fn wrapped_row_height(
         );
         let left_content_w = left_w.saturating_sub(sign_w).max(1);
         let right_content_w = right_w.saturating_sub(sign_w).max(1);
-        let left_len = row
-            .left
-            .as_ref()
-            .map_or(0, |c| count_wrap_slices(&c.text, left_content_w));
-        let right_len = row
-            .right
-            .as_ref()
-            .map_or(0, |c| count_wrap_slices(&c.text, right_content_w));
+        let left_len = row.left.as_ref().map_or(0, |c| {
+            count_wrap_slices(&c.text, left_content_w, left_content_w)
+        });
+        let right_len = row.right.as_ref().map_or(0, |c| {
+            count_wrap_slices(&c.text, right_content_w, right_content_w)
+        });
         left_len.max(right_len).max(1)
     } else {
         let cell_opt = row.left.as_ref().or(row.right.as_ref());
-        let mut gutter_cols = 0usize;
-        if options.line_number
-            && let Some(num) = cell_opt.and_then(|c| c.lineno).map(|n| n as usize)
-        {
-            let num_w = lineno_digits
-                .max(num.checked_ilog10().map_or(1, |d| d as usize + 1))
-                .max(4);
-            gutter_cols += num_w + 1;
-        }
-        if !theme.strip_signs && cell_opt.and_then(|c| c.marker.as_char()).is_some() {
-            gutter_cols += 1;
-        }
-        let code_w = w.saturating_sub(gutter_cols).max(1);
+        let (first_w, cont_w) = unified_wrap_widths(cell_opt, theme, options, w, lineno_digits);
         cell_opt
-            .map_or(1, |c| count_wrap_slices(&c.text, code_w))
+            .map_or(1, |c| count_wrap_slices(&c.text, first_w, cont_w))
             .max(1)
     }
 }
@@ -292,12 +335,12 @@ pub fn paint_diff(
                 let left_slices = row
                     .left
                     .as_ref()
-                    .map(|c| split_wrap_slices(&c.text, left_content_w))
+                    .map(|c| split_wrap_slices(&c.text, left_content_w, left_content_w))
                     .unwrap_or_default();
                 let right_slices = row
                     .right
                     .as_ref()
-                    .map(|c| split_wrap_slices(&c.text, right_content_w))
+                    .map(|c| split_wrap_slices(&c.text, right_content_w, right_content_w))
                     .unwrap_or_default();
                 let total_chunks = left_slices.len().max(right_slices.len()).max(1);
 
@@ -327,22 +370,11 @@ pub fn paint_diff(
                 }
             } else if is_content_row(row.row_type) {
                 let cell_opt = row.left.as_ref().or(row.right.as_ref());
-                let mut gutter_cols = 0usize;
-                if options.line_number
-                    && let Some(num) = cell_opt.and_then(|c| c.lineno).map(|n| n as usize)
-                {
-                    let num_w = lineno_digits
-                        .max(num.checked_ilog10().map_or(1, |d| d as usize + 1))
-                        .max(4);
-                    gutter_cols += num_w + 1;
-                }
-                if !theme.strip_signs && cell_opt.and_then(|c| c.marker.as_char()).is_some() {
-                    gutter_cols += 1;
-                }
-                let code_w = w.saturating_sub(gutter_cols).max(1);
+                let (first_w, cont_w) =
+                    unified_wrap_widths(cell_opt, theme, options, w, lineno_digits);
                 let slices = cell_opt.map_or_else(
                     || vec![(0, Vec::new(), 0)],
-                    |c| split_wrap_slices(&c.text, code_w),
+                    |c| split_wrap_slices(&c.text, first_w, cont_w),
                 );
 
                 for (chunk_idx, (char_off, chs, dw)) in slices.iter().enumerate() {
@@ -616,6 +648,7 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
     let has_syntax = options.syntax_highlighting
         && !cell.syntax_spans.is_empty()
         && theme.profile != ColorProfile::Monochrome;
+    let mut applied_syntax_tint = false;
     if is_moved_line && !params.is_cursor {
         base_style.bg = theme.moved_diff_bg(cell.marker);
     } else if has_syntax
@@ -624,6 +657,7 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
         && let Some(tint) = theme.syntax_diff_bg(cell.marker)
     {
         base_style.bg = Some(tint);
+        applied_syntax_tint = true;
     }
 
     let row_paint_style = resolve_cursor_aware(base_style, params.is_cursor, params.ctx);
@@ -686,7 +720,7 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
             m
         };
         used_cols += canvas.put_char(used_cols, y, m_disp, row_paint_style);
-    } else if is_continuation && !options.line_number {
+    } else if is_continuation && !options.line_number && params.width >= 2 {
         used_cols += canvas.put_char(used_cols, y, cont_marker, row_paint_style);
     }
 
@@ -761,13 +795,19 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
 
     let has_emph = options.word_diff && !cell.emphasis.is_empty();
     if (has_syntax || has_emph) && !params.is_cursor {
-        let mut emph_style = if params.row.row_type == DiffLineType::DiffAdd {
+        let is_add = params.row.row_type == DiffLineType::DiffAdd;
+        let mut emph_style = if is_add {
             theme.add_emphasis
         } else {
             theme.del_emphasis
         };
         if is_moved_line {
             emph_style.bg = theme.moved_emph_bg(cell.marker);
+        } else if applied_syntax_tint
+            && options.ui_theme != tigrs_core::UiThemeId::Default
+            && !has_custom_emphasis_color(options, is_add)
+        {
+            emph_style.bg = theme.sbs_emph_bg(cell.marker);
         }
         paint_styled_clusters(
             canvas,
@@ -904,8 +944,7 @@ fn paint_side_by_side_row(
 
     let mut left_emph_style = theme.del_emphasis;
     if theme.profile != ColorProfile::Monochrome {
-        let has_custom_del_emph = options.colors.contains_key("diff-del-emphasis")
-            || options.colors.contains_key("diff_del_emphasis");
+        let has_custom_del_emph = has_custom_emphasis_color(options, false);
         if left_is_moved {
             left_emph_style.bg = theme.moved_emph_bg(LineMarker::Del);
         } else if is_adaptive_default || !has_custom_del_emph || left_emph_style.bg.is_none() {
@@ -1030,8 +1069,7 @@ fn paint_side_by_side_row(
 
     let mut right_emph_style = theme.add_emphasis;
     if theme.profile != ColorProfile::Monochrome {
-        let has_custom_add_emph = options.colors.contains_key("diff-add-emphasis")
-            || options.colors.contains_key("diff_add_emphasis");
+        let has_custom_add_emph = has_custom_emphasis_color(options, true);
         if right_is_moved {
             right_emph_style.bg = theme.moved_emph_bg(LineMarker::Add);
         } else if is_adaptive_default || !has_custom_add_emph || right_emph_style.bg.is_none() {
@@ -1180,7 +1218,7 @@ fn paint_cell_content(
     };
     let end_x = x + written;
 
-    if is_truncated {
+    if is_truncated && avail_width > 0 {
         let trunc_style = if params.is_cursor {
             *params.base_style
         } else {
@@ -1421,5 +1459,175 @@ mod tests {
                 "Theme {theme_id:?} SBS add emphasis bg must contrast with row bg"
             );
         }
+    }
+
+    #[test]
+    fn test_unified_syntax_plus_word_diff_emphasis_contrasts_across_all_14_themes() {
+        use tigrs_core::UiThemeId;
+
+        let mut add_cell = RowCell::new(LineMarker::Add, "let x = new_val;", Some(1));
+        add_cell.syntax_spans = vec![crate::highlight::SyntaxSpan {
+            start: 0,
+            end: 16,
+            fg: crate::canvas::Color::Rgb(100, 180, 220),
+            bold: false,
+            italic: false,
+        }]
+        .into();
+        add_cell.emphasis = vec![(8, 15)];
+
+        let mut del_cell = RowCell::new(LineMarker::Del, "let x = old_val;", Some(1));
+        del_cell.syntax_spans = vec![crate::highlight::SyntaxSpan {
+            start: 0,
+            end: 16,
+            fg: crate::canvas::Color::Rgb(100, 180, 220),
+            bold: false,
+            italic: false,
+        }]
+        .into();
+        del_cell.emphasis = vec![(8, 15)];
+
+        let doc = DiffDocument::new(
+            vec![
+                RowPair::unified(del_cell, None, DiffLineType::DiffDel),
+                RowPair::unified(add_cell, None, DiffLineType::DiffAdd),
+            ],
+            vec![],
+            vec![],
+            vec![Some(0), Some(0)],
+            vec![None, None],
+        );
+
+        let caps = TerminalCapabilities::default();
+        for &theme_id in UiThemeId::ALL {
+            let options = ViewOptions {
+                ui_theme: theme_id,
+                diff_layout: DiffLayout::Unified,
+                line_number: false,
+                syntax_highlighting: true,
+                word_diff: true,
+                ..Default::default()
+            };
+            let palette = options.ui_palette();
+            let theme = DiffTheme::from_options(&options, &caps);
+            let ctx = RenderContext {
+                options: &options,
+                palette: &palette,
+                diff_theme: &theme,
+                caps: &caps,
+                is_active_pane: true,
+            };
+            let viewport = DiffViewport {
+                width: 60,
+                height: 6,
+                scroll_offset: 0,
+                col_offset: 0,
+                cursor: 99,
+                is_external_formatter: false,
+            };
+            let mut grid = ScreenGrid::new(60, 6);
+            let mut graphemes = GraphemeTable::new();
+            {
+                let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+                paint_diff(&mut canvas, &doc, &ctx, &viewport);
+            }
+
+            let del_row = grid.row(1).unwrap();
+            let pos_old = del_row.iter().position(|c| c.ch == 'o').expect("find 'o'");
+            let del_base_bg = del_row[pos_old - 2].bg;
+            let del_emph_bg = del_row[pos_old].bg;
+            assert_eq!(del_base_bg, theme.syntax_del_bg);
+            assert_ne!(
+                del_base_bg, del_emph_bg,
+                "Theme {theme_id:?} unified syntax+word-diff del emphasis bg must differ from row bg"
+            );
+
+            let add_row = grid.row(2).unwrap();
+            let pos_new = add_row.iter().position(|c| c.ch == 'n').expect("find 'n'");
+            let add_base_bg = add_row[pos_new - 2].bg;
+            let add_emph_bg = add_row[pos_new].bg;
+            assert_eq!(add_base_bg, theme.syntax_add_bg);
+            assert_ne!(
+                add_base_bg, add_emph_bg,
+                "Theme {theme_id:?} unified syntax+word-diff add emphasis bg must differ from row bg"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unified_soft_wrap_strip_signs_no_line_number_preserves_every_char() {
+        let source = "01234567890123456789ABCDEFGHIJKLMNOPQRSTU零拷";
+        let cell = RowCell::new(LineMarker::Add, source, Some(1));
+        let doc = DiffDocument::new(
+            vec![RowPair::unified(cell, None, DiffLineType::DiffAdd)],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        );
+
+        let options = ViewOptions {
+            diff_presentation: crate::options::DiffPresentation::Fancy,
+            diff_indicator: crate::options::DiffIndicator::No,
+            line_number: false,
+            wrap_lines: true,
+            syntax_highlighting: false,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        assert!(theme.strip_signs);
+
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let viewport = DiffViewport {
+            width: 20,
+            height: 8,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        let mut grid = ScreenGrid::new(20, 8);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(&mut canvas, &doc, &ctx, &viewport);
+        }
+
+        // Collect all rendered characters across body rows, stripping leading `↪` on continuation rows.
+        let mut reconstructed = String::new();
+        for y in 1..7 {
+            let row_str: String = grid
+                .row(y)
+                .unwrap()
+                .iter()
+                .filter(|c| c.ch != '\0')
+                .map(|c| c.ch)
+                .collect();
+            let trimmed = row_str.trim_end();
+            if trimmed.is_empty() || trimmed == "~" {
+                break;
+            }
+            if y == 1 {
+                reconstructed.push_str(trimmed);
+            } else {
+                assert!(
+                    trimmed.starts_with('↪'),
+                    "continuation row {y} must start with '↪': {trimmed:?}"
+                );
+                reconstructed.push_str(trimmed.strip_prefix('↪').unwrap());
+            }
+        }
+        assert_eq!(
+            reconstructed, source,
+            "Unified soft-wrap with strip_signs && !line_number must preserve 100% of characters"
+        );
     }
 }
