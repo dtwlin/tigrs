@@ -228,6 +228,7 @@ impl BlobView {
         let h = canvas.height();
 
         if w == 0 || h == 0 {
+            self.syntax_cache.clear_pending();
             return;
         }
 
@@ -250,6 +251,9 @@ impl BlobView {
         let base_style = ctx.base_style();
 
         // 2. Body rows (Row 1 .. height - 1)
+        if visible_height == 0 || self.blob.is_binary || !ctx.options.syntax_highlighting {
+            self.syntax_cache.clear_pending();
+        }
         if visible_height > 0 && self.blob.is_binary {
             canvas.fill_row(1, base_style);
             let warn_style =
@@ -637,6 +641,53 @@ mod tests {
         assert!(
             frames <= 5,
             "expected convergence in <= 5 frames, took {frames}"
+        );
+    }
+
+    #[test]
+    fn test_blob_view_scroll_up_or_tiny_height_clears_pending_syntax_followup() {
+        use crate::view::View as _;
+
+        let commit_oid = ObjectId::from_hex(b"0011223344556677889900112233445566778899").unwrap();
+        let lines: Vec<String> = (0..3000)
+            .map(|i| format!("pub fn line_{i}() -> usize {{ {i} + 1 }}"))
+            .collect();
+        let blob = BlobContent {
+            oid: commit_oid,
+            path: "src/huge.rs".to_string(),
+            size: 120_000,
+            is_binary: false,
+            lines: lines.into(),
+        };
+
+        let mut view = BlobView::new(commit_oid, blob);
+        let mut buf = Vec::new();
+
+        // Jump to bottom -> Frame 1 stops at budget, leaving pending follow-up work
+        view.move_to_bottom(24);
+        view.render(&mut buf, 80, 24).unwrap();
+        assert!(view.needs_followup_render());
+
+        // Scroll back to top (already highlighted) -> must clear pending follow-up (no busy-spin)
+        view.scroll_top();
+        buf.clear();
+        view.render(&mut buf, 80, 24).unwrap();
+        assert!(
+            !view.needs_followup_render(),
+            "scrolling back into already-highlighted lines must clear pending follow-up work"
+        );
+
+        // Jump to bottom again, then shrink height to 2 (visible_height == 0) -> must clear pending
+        view.move_to_bottom(24);
+        buf.clear();
+        view.render(&mut buf, 80, 24).unwrap();
+        assert!(view.needs_followup_render());
+
+        buf.clear();
+        view.render(&mut buf, 80, 2).unwrap();
+        assert!(
+            !view.needs_followup_render(),
+            "zero-body viewport must clear pending syntax follow-up work"
         );
     }
 }

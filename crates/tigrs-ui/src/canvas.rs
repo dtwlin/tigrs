@@ -862,10 +862,18 @@ impl<'a> Canvas<'a> {
             return;
         }
         let abs_y = self.origin_y + y;
-        let start = self.origin_x;
-        let end = start + self.width;
+        let abs_start = self.origin_x;
+        let abs_end = abs_start + self.width;
         if let Some(row) = self.grid.row_mut(abs_y) {
-            row[start..end].fill(Cell::new(' ', style));
+            if abs_start > 0 && row[abs_start].ch == '\0' {
+                row[abs_start - 1].ch = ' ';
+                row[abs_start - 1].grapheme_id = 0;
+            }
+            if abs_end < row.len() && row[abs_end].ch == '\0' {
+                row[abs_end].ch = ' ';
+                row[abs_end].grapheme_id = 0;
+            }
+            row[abs_start..abs_end].fill(Cell::new(' ', style));
         }
     }
 
@@ -875,15 +883,19 @@ impl<'a> Canvas<'a> {
             return;
         }
         let abs_y = self.origin_y + y;
-        let abs_x = self.origin_x + x;
-        let end = self.origin_x + self.width;
+        let abs_start = self.origin_x + x;
+        let abs_end = self.origin_x + self.width;
         if let Some(row) = self.grid.row_mut(abs_y) {
-            // If `x` lands on the trailing continuation half of a wide glyph, clear the orphan head.
-            if x > 0 && row[abs_x].ch == '\0' {
-                row[abs_x - 1].ch = ' ';
-                row[abs_x - 1].grapheme_id = 0;
+            // Clear any orphaned wide glyph head on the left or continuation cell on the right.
+            if abs_start > 0 && row[abs_start].ch == '\0' {
+                row[abs_start - 1].ch = ' ';
+                row[abs_start - 1].grapheme_id = 0;
             }
-            row[abs_x..end].fill(Cell::new(' ', style));
+            if abs_end < row.len() && row[abs_end].ch == '\0' {
+                row[abs_end].ch = ' ';
+                row[abs_end].grapheme_id = 0;
+            }
+            row[abs_start..abs_end].fill(Cell::new(' ', style));
         }
     }
 
@@ -905,11 +917,11 @@ impl<'a> Canvas<'a> {
             let abs_start = self.origin_x + x;
             let abs_end = self.origin_x + end_x;
             if let Some(row) = self.grid.row_mut(abs_y) {
-                if x > 0 && row[abs_start].ch == '\0' {
+                if abs_start > 0 && row[abs_start].ch == '\0' {
                     row[abs_start - 1].ch = ' ';
                     row[abs_start - 1].grapheme_id = 0;
                 }
-                if end_x < self.width && row[abs_end].ch == '\0' {
+                if abs_end < row.len() && row[abs_end].ch == '\0' {
                     row[abs_end].ch = ' ';
                     row[abs_end].grapheme_id = 0;
                 }
@@ -940,19 +952,24 @@ impl<'a> Canvas<'a> {
         };
 
         // Clear orphaned leading half if overwriting the continuation cell of a previous wide glyph.
-        if x > 0 && row[abs_x].ch == '\0' {
+        if abs_x > 0 && row[abs_x].ch == '\0' {
             row[abs_x - 1].ch = ' ';
             row[abs_x - 1].grapheme_id = 0;
         }
 
         if cell_width > 1 {
             if x + 1 >= self.width {
-                // Wide glyph does not fit in the final column: pad cleanly with a styled space.
+                // Wide glyph does not fit in the final column: clear any right-edge continuation
+                // beyond this sub-canvas and pad cleanly with a styled space.
+                if abs_x + 1 < row.len() && row[abs_x + 1].ch == '\0' {
+                    row[abs_x + 1].ch = ' ';
+                    row[abs_x + 1].grapheme_id = 0;
+                }
                 row[abs_x] = Cell::new(' ', style);
                 return 0;
             }
             // If the second column was the leading half of a previously wide glyph, clear its tail.
-            if x + 2 < self.width && row[abs_x + 1].ch != '\0' && row[abs_x + 2].ch == '\0' {
+            if abs_x + 2 < row.len() && row[abs_x + 1].ch != '\0' && row[abs_x + 2].ch == '\0' {
                 row[abs_x + 2].ch = ' ';
                 row[abs_x + 2].grapheme_id = 0;
             }
@@ -967,7 +984,7 @@ impl<'a> Canvas<'a> {
             2
         } else {
             // Overwriting the leading half of a previous wide glyph: clear its orphaned continuation cell.
-            if x + 1 < self.width && row[abs_x + 1].ch == '\0' {
+            if abs_x + 1 < row.len() && row[abs_x + 1].ch == '\0' {
                 row[abs_x + 1].ch = ' ';
                 row[abs_x + 1].grapheme_id = 0;
             }
@@ -1001,6 +1018,9 @@ impl<'a> Canvas<'a> {
         if y >= self.height || x >= self.width || cluster.is_empty() {
             return 0;
         }
+        if cluster == "\t" {
+            return self.write_glyph_raw(x, y, ' ', 0, 1, style);
+        }
         let mut filtered_buf = String::new();
         let clean: &str = if cluster.chars().any(is_disallowed_cell_char) {
             for c in cluster.chars() {
@@ -1016,7 +1036,7 @@ impl<'a> Canvas<'a> {
             cluster
         };
 
-        let w = grapheme_display_width(clean);
+        let mut w = grapheme_display_width(clean);
         if w == 0 {
             return 0;
         }
@@ -1030,6 +1050,10 @@ impl<'a> Canvas<'a> {
         } else {
             0
         };
+        if is_multi && gid == 0 {
+            // Table saturated at `u16::MAX`; fall back cleanly to the base scalar's width.
+            w = UnicodeWidthChar::width(first).unwrap_or(1).clamp(1, 2);
+        }
         self.write_glyph_raw(x, y, first, gid, w, style)
     }
 
@@ -1067,14 +1091,14 @@ impl<'a> Canvas<'a> {
             let abs_y = self.origin_y + y;
             let abs_x = self.origin_x + x;
             if let Some(row) = self.grid.row_mut(abs_y) {
-                if x > 0 && row[abs_x].ch == '\0' {
+                if abs_x > 0 && row[abs_x].ch == '\0' {
                     row[abs_x - 1].ch = ' ';
                     row[abs_x - 1].grapheme_id = 0;
                 }
-                let end_rel = x + count;
-                if end_rel < self.width && row[abs_x + count].ch == '\0' {
-                    row[abs_x + count].ch = ' ';
-                    row[abs_x + count].grapheme_id = 0;
+                let abs_end = abs_x + count;
+                if abs_end < row.len() && row[abs_end].ch == '\0' {
+                    row[abs_end].ch = ' ';
+                    row[abs_end].grapheme_id = 0;
                 }
                 for (i, &b) in bytes[..count].iter().enumerate() {
                     row[abs_x + i] = Cell {
@@ -1624,7 +1648,21 @@ fn parse_or_skip_escape(
             }
             len
         }
-        _ => (start + 2).min(len),
+        0x20..=0x2f => {
+            // nF escape sequence (e.g. ISO-2022 charset switch `\x1b(B`):
+            // intermediate bytes `0x20..=0x2f` followed by optional final `0x30..=0x7e`.
+            let mut j = start + 2;
+            while j < len && (0x20..=0x2f).contains(&bytes[j]) {
+                j += 1;
+            }
+            if j < len && (0x30..=0x7e).contains(&bytes[j]) {
+                j + 1
+            } else {
+                j
+            }
+        }
+        0x30..=0x7e => start + 2,
+        _ => start + 1,
     }
 }
 
@@ -1908,14 +1946,24 @@ pub(crate) fn write_row_to_spool(
         if cell.grapheme_id != 0
             && let Some(cluster) = graphemes.get(cell.grapheme_id)
         {
-            spool.extend_from_slice(cluster.as_bytes());
-            // Re-synchronize cursor column after multi-codepoint clusters because
-            // terminal emulators disagree on ZWJ/VS16/flag visual advance widths.
             let advance = if col + 1 < row.len() && row[col + 1].ch == '\0' {
                 2
             } else {
                 1
             };
+            if advance == 2 {
+                // Pre-clear both cells with active `cell_pen` before drawing the 2-col
+                // cluster so narrow-rendering terminals never retain stale glyphs/styles
+                // in column `col + 1` on incremental updates.
+                spool.extend_from_slice(b"  \x1b[");
+                spool.extend_from_slice(num_buf.format(term_row).as_bytes());
+                spool.push(b';');
+                spool.extend_from_slice(num_buf.format(col + 1).as_bytes());
+                spool.push(b'H');
+            }
+            spool.extend_from_slice(cluster.as_bytes());
+            // Re-synchronize cursor column after multi-codepoint clusters because
+            // terminal emulators disagree on ZWJ/VS16/flag visual advance widths.
             let next_col = col + advance;
             if next_col < row.len() {
                 spool.extend_from_slice(b"\x1b[");
@@ -2233,5 +2281,125 @@ mod tests {
         assert!(bounded.len() <= MAX_OSC52_BYTES);
         assert_eq!(bounded.len() % 4, 0);
         assert!(std::str::from_utf8(bounded.as_bytes()).is_ok());
+    }
+
+    #[test]
+    fn test_put_sgr_str_esc_followed_by_multibyte_utf8_and_iso2022_no_panic() {
+        let mut grid = ScreenGrid::new(30, 2);
+        let mut table = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            let s = "\x1b\u{00e9} \x1b零 \x1b🚀 \x1b(Bhello";
+            let written = canvas.put_sgr_str(0, 0, s, 0, 8, Style::default(), 30);
+            assert!(written > 0);
+        }
+        let row0: String = grid
+            .row(0)
+            .unwrap()
+            .iter()
+            .filter(|c| c.ch != '\0')
+            .map(|c| c.ch)
+            .collect();
+        assert!(
+            row0.starts_with("é 零 🚀 hello"),
+            "ESC + multibyte UTF-8 and ISO-2022 nF escape must not panic or leak 'B': {row0:?}"
+        );
+    }
+
+    #[test]
+    fn test_incremental_vs16_cluster_over_ascii_clears_stale_second_column() {
+        let mut grid1 = ScreenGrid::new(12, 1);
+        let mut grid2 = ScreenGrid::new(12, 1);
+        let mut table = GraphemeTable::new();
+        {
+            let mut c1 = Canvas::new(&mut grid1, &mut table);
+            c1.put_str(0, 0, "ABCDEF", Style::fg(Color::Red));
+        }
+        {
+            let mut c2 = Canvas::new(&mut grid2, &mut table);
+            c2.put_str(0, 0, "❤\u{FE0F}XYZ", Style::fg(Color::Green));
+        }
+
+        let mut f1 = Vec::new();
+        write_screen_grid_to_spool(&grid1, None, &table, &mut f1);
+        let mut f2_inc = Vec::new();
+        write_screen_grid_to_spool(&grid2, Some(&grid1), &table, &mut f2_inc);
+        let mut f2_cold = Vec::new();
+        write_screen_grid_to_spool(&grid2, None, &table, &mut f2_cold);
+
+        let mut term_inc = crate::headless::HeadlessTerminal::new(12, 1);
+        term_inc.write_all(&f1).unwrap();
+        term_inc.write_all(&f2_inc).unwrap();
+
+        let mut term_cold = crate::headless::HeadlessTerminal::new(12, 1);
+        term_cold.write_all(&f2_cold).unwrap();
+
+        assert_eq!(
+            term_inc.line_cells(0),
+            term_cold.line_cells(0),
+            "Incremental VS16 cluster must clear stale col 1 and match cold full repaint"
+        );
+        assert_ne!(term_inc.cell(1, 0).unwrap().ch, 'B');
+        assert_eq!(term_inc.cell(2, 0).unwrap().ch, 'X');
+    }
+
+    #[test]
+    fn test_sub_canvas_wide_char_boundary_overwrite_hygiene() {
+        let assert_no_orphans = |grid: &ScreenGrid, label: &str| {
+            let row = grid.row(0).unwrap();
+            for x in 0..row.len() {
+                if row[x].ch == '\0' {
+                    assert!(
+                        x > 0 && UnicodeWidthChar::width(row[x - 1].ch).unwrap_or(0) > 1,
+                        "{label}: orphaned continuation cell at col {x}: {row:?}"
+                    );
+                } else if UnicodeWidthChar::width(row[x].ch).unwrap_or(0) > 1 {
+                    assert!(
+                        x + 1 < row.len() && row[x + 1].ch == '\0',
+                        "{label}: orphaned wide leading cell {:?} at col {x}: {row:?}",
+                        row[x].ch
+                    );
+                }
+            }
+        };
+
+        // 1. fill_row on a sub_canvas spanning (1..4) across wide glyphs at (0..2), (2..4), (4..6)
+        let mut grid = ScreenGrid::new(6, 1);
+        let mut table = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            canvas.put_str(0, 0, "零拷分", Style::default());
+            let mut sub = canvas.sub_canvas(1, 0, 2, 1);
+            sub.fill_row(0, Style::default());
+        }
+        assert_no_orphans(&grid, "sub_canvas::fill_row");
+        assert_eq!(grid.cell(0, 0).unwrap().ch, ' ');
+        assert_eq!(grid.cell(3, 0).unwrap().ch, ' ');
+
+        // 2. ASCII fast path put_str_max on sub_canvas straddling both edges
+        let mut grid2 = ScreenGrid::new(6, 1);
+        {
+            let mut canvas = Canvas::new(&mut grid2, &mut table);
+            canvas.put_str(0, 0, "零拷分", Style::default());
+            let mut sub = canvas.sub_canvas(1, 0, 2, 1);
+            sub.put_str(0, 0, "AB", Style::default());
+        }
+        assert_no_orphans(&grid2, "sub_canvas::put_str ASCII");
+        assert_eq!(grid2.cell(0, 0).unwrap().ch, ' ');
+        assert_eq!(grid2.cell(1, 0).unwrap().ch, 'A');
+        assert_eq!(grid2.cell(2, 0).unwrap().ch, 'B');
+        assert_eq!(grid2.cell(3, 0).unwrap().ch, ' ');
+
+        // 3. Wide-clip at sub_canvas right edge overlapping wide head at col 2
+        let mut grid3 = ScreenGrid::new(6, 1);
+        {
+            let mut canvas = Canvas::new(&mut grid3, &mut table);
+            canvas.put_str(0, 0, "零拷分", Style::default());
+            let mut sub = canvas.sub_canvas(2, 0, 1, 1);
+            assert_eq!(sub.put_char(0, 0, '中', Style::default()), 0);
+        }
+        assert_no_orphans(&grid3, "sub_canvas::wide_clip");
+        assert_eq!(grid3.cell(2, 0).unwrap().ch, ' ');
+        assert_eq!(grid3.cell(3, 0).unwrap().ch, ' ');
     }
 }

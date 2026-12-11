@@ -458,6 +458,7 @@ impl BlameView {
         let h = canvas.height();
 
         if w == 0 || h == 0 {
+            self.syntax_cache.clear_pending();
             return;
         }
 
@@ -480,6 +481,13 @@ impl BlameView {
         let base_style = ctx.base_style();
 
         // 2. Body rows (Row 1 .. height - 1)
+        if visible_height == 0
+            || self.result.is_binary
+            || self.result.lines.is_empty()
+            || !ctx.options.syntax_highlighting
+        {
+            self.syntax_cache.clear_pending();
+        }
         if visible_height > 0 && self.result.is_binary {
             canvas.fill_row(1, base_style);
             let warn_style =

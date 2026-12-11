@@ -540,11 +540,15 @@ fn paint_styled_clusters(
 }
 
 /// Slices visible grapheme clusters starting at `col_offset` characters up to `max_cols`.
+///
+/// Returns `(clusters, actual_char_offset, display_width, truncated)`, where
+/// `actual_char_offset` is the exact scalar index of `clusters[0]` (which may exceed
+/// `col_offset` when a multi-codepoint cluster straddles `col_offset`).
 fn slice_visible_clusters<'a>(
     text: &'a str,
     col_offset: usize,
     max_cols: usize,
-) -> (Vec<&'a str>, usize, bool) {
+) -> (Vec<&'a str>, usize, usize, bool) {
     let mut clusters: Vec<&'a str> = Vec::new();
     let mut dw = 0usize;
     let mut truncated = false;
@@ -564,7 +568,7 @@ fn slice_visible_clusters<'a>(
         clusters.push(g);
         dw += cw;
     }
-    (clusters, dw, truncated)
+    (clusters, skipped_chars, dw, truncated)
 }
 
 /// Paints a single unified row directly onto `canvas` at row `y`.
@@ -750,8 +754,9 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
     let (char_offset, visible_clusters) = if let Some((_, char_off, chs, _)) = params.wrap_chunk {
         (char_off, chs.to_vec())
     } else {
-        let (clusters, _, _) = slice_visible_clusters(raw_text, params.col_offset, content_avail);
-        (params.col_offset, clusters)
+        let (clusters, skipped_chars, _, _) =
+            slice_visible_clusters(raw_text, params.col_offset, content_avail);
+        (skipped_chars, clusters)
     };
 
     let has_emph = options.word_diff && !cell.emphasis.is_empty();
@@ -1126,7 +1131,7 @@ fn paint_cell_content(
         if let Some((off, chs, dw)) = params.wrap_slice {
             (off, chs.to_vec(), dw, false)
         } else {
-            let (mut clusters, mut dw, trunc) =
+            let (mut clusters, skipped_chars, mut dw, trunc) =
                 slice_visible_clusters(&cell.text, params.col_offset, avail_width);
             if trunc && avail_width > 0 {
                 while let Some(&last_g) = clusters.last() {
@@ -1139,7 +1144,7 @@ fn paint_cell_content(
                     }
                 }
             }
-            (params.col_offset, clusters, dw, trunc)
+            (skipped_chars, clusters, dw, trunc)
         };
 
     let has_syntax = options.syntax_highlighting
@@ -1254,5 +1259,69 @@ mod tests {
         write_screen_grid_to_spool(&grid, None, &graphemes, &mut out);
         let rendered = String::from_utf8_lossy(&out);
         assert!(rendered.contains("fn added() {}"));
+    }
+
+    #[test]
+    fn test_horizontal_scroll_past_multibyte_cluster_preserves_emphasis_alignment() {
+        // "// " (3 chars) + ZWJ family emoji (7 scalars!) + " let x = 42;"
+        let line = "// 👨\u{200D}👩\u{200D}👧\u{200D}👦 let x = 42;";
+        let (clusters, skipped_chars, _, _) = slice_visible_clusters(line, 4, 40);
+        // Skipping across the 7-scalar ZWJ cluster lands at scalar index 3 + 7 = 10 (" let x = 42;")
+        assert_eq!(skipped_chars, 10);
+        assert_eq!(clusters.concat(), " let x = 42;");
+
+        // Paint with word-diff emphasis on "42" (scalar indices 19..21) scrolled to col_offset = 4
+        let mut row_cell = RowCell::new(LineMarker::Add, line, None);
+        row_cell.emphasis = vec![(19, 21)];
+        let doc = DiffDocument::new(
+            vec![RowPair::unified(row_cell, None, DiffLineType::DiffAdd)],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        );
+
+        let options = ViewOptions {
+            line_number: false,
+            syntax_highlighting: false,
+            word_diff: true,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let viewport = DiffViewport {
+            width: 40,
+            height: 6,
+            scroll_offset: 0,
+            col_offset: 4,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        let mut grid = ScreenGrid::new(40, 6);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(&mut canvas, &doc, &ctx, &viewport);
+        }
+
+        // Locate '4' and '2' on row 1 and verify emphasis style landed exactly on "42" (not shifted left!)
+        let row1 = grid.row(1).unwrap();
+        let pos_4 = row1.iter().position(|c| c.ch == '4').expect("find '4'");
+        assert_eq!(row1[pos_4 + 1].ch, '2');
+        assert_eq!(row1[pos_4].bg, theme.add_emphasis.bg);
+        assert_eq!(row1[pos_4 + 1].bg, theme.add_emphasis.bg);
+        assert_ne!(
+            row1[pos_4 - 1].bg,
+            theme.add_emphasis.bg,
+            "space before '42' must not receive shifted emphasis"
+        );
     }
 }

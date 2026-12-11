@@ -462,9 +462,7 @@ impl LazySyntaxCache {
         let target = target_line.min(total_lines);
         let current = guard.spans.len();
         if current >= target {
-            if current >= guard.pending_target {
-                guard.pending_target = 0;
-            }
+            guard.pending_target = 0;
             return;
         }
         let Some(mut highlighter) = guard.highlighter.take() else {
@@ -506,6 +504,16 @@ impl LazySyntaxCache {
             DEFAULT_HIGHLIGHT_FRAME_BUDGET,
             line_at,
         );
+    }
+
+    /// Clears any pending follow-up target (e.g., when highlighting is disabled
+    /// or the viewport has zero visible body rows).
+    pub fn clear_pending(&self) {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.pending_target = 0;
     }
 
     /// Returns `true` if a budgeted frame stopped short of the visible target

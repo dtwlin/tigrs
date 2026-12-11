@@ -311,10 +311,11 @@ impl DiffTheme {
             self.sbs_filler_bg = ds(30, 32, 42);
         }
         // Subtle syntax-diff row tint is TrueColor-only so Ansi256 downsampling
-        // cannot collide with `del_emphasis` (`Ansi256(52)`).
+        // cannot collide with `del_emphasis` (`Ansi256(52)`), and follows the
+        // active light/dark polarity via `sbs_add_bg`/`sbs_del_bg`.
         if profile == ColorProfile::TrueColor {
-            self.syntax_add_bg = Some(Color::Rgb(20, 44, 28));
-            self.syntax_del_bg = Some(Color::Rgb(54, 24, 30));
+            self.syntax_add_bg = self.sbs_add_bg;
+            self.syntax_del_bg = self.sbs_del_bg;
         } else {
             self.syntax_add_bg = None;
             self.syntax_del_bg = None;
@@ -642,5 +643,41 @@ mod tests {
             .for_capabilities(&caps_tc, DiffIndicator::Yes);
         assert!(!classic.strip_signs);
         assert_eq!(classic.gutter, DiffStyle::attrs_only(Attrs::DIM));
+    }
+
+    #[test]
+    fn test_light_ui_themes_use_light_syntax_diff_backgrounds() {
+        use crate::options::ViewOptions;
+        use tigrs_core::UiThemeId;
+
+        let caps_tc = TerminalCapabilities::default();
+        for theme_id in [
+            UiThemeId::GithubLight,
+            UiThemeId::CatppuccinLatte,
+            UiThemeId::SolarizedLight,
+            UiThemeId::GruvboxLight,
+            UiThemeId::HighContrastLight,
+        ] {
+            let opts = ViewOptions {
+                ui_theme: theme_id,
+                ..Default::default()
+            };
+            let theme = DiffTheme::from_options(&opts, &caps_tc);
+            assert!(theme.is_light, "{theme_id:?} must set is_light");
+            let Some(Color::Rgb(ar, ag, ab)) = theme.syntax_add_bg else {
+                panic!("{theme_id:?} expected TrueColor syntax_add_bg");
+            };
+            let Some(Color::Rgb(dr, dg, db)) = theme.syntax_del_bg else {
+                panic!("{theme_id:?} expected TrueColor syntax_del_bg");
+            };
+            assert!(
+                ar > 180 && ag > 200 && ab > 180,
+                "{theme_id:?} syntax_add_bg must be light pastel, got ({ar},{ag},{ab})"
+            );
+            assert!(
+                dr > 200 && dg > 180 && db > 180,
+                "{theme_id:?} syntax_del_bg must be light pastel, got ({dr},{dg},{db})"
+            );
+        }
     }
 }

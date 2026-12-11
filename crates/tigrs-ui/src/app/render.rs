@@ -86,7 +86,8 @@ pub struct TerminalRenderer {
     back_grid: ScreenGrid,
     graphemes: GraphemeTable,
     pub(crate) has_valid_back_grid: bool,
-    cursor_visible: bool,
+    /// Last emitted hardware cursor visibility state (`None` = unknown after invalidation).
+    cursor_visible: Option<bool>,
     frame_spool: Vec<u8>,
 }
 
@@ -97,7 +98,7 @@ impl Default for TerminalRenderer {
             back_grid: ScreenGrid::default(),
             graphemes: GraphemeTable::new(),
             has_valid_back_grid: false,
-            cursor_visible: false,
+            cursor_visible: Some(false),
             frame_spool: Vec::with_capacity(64 * 1024),
         }
     }
@@ -110,10 +111,11 @@ impl TerminalRenderer {
         Self::default()
     }
 
-    /// Invalidates the damage-tracking back buffer so the next frame performs a full repaint.
+    /// Invalidates the damage-tracking back buffer so the next frame performs a full repaint
+    /// and re-synchronizes hardware cursor visibility.
     pub fn invalidate(&mut self) {
         self.has_valid_back_grid = false;
-        self.cursor_visible = false;
+        self.cursor_visible = None;
     }
 
     /// Returns whether a valid back grid is currently cached.
@@ -246,13 +248,13 @@ fn flush_rendered_frame<W: Write>(
     present_frame_to_spool(renderer, effective_profile);
     if let Some(col_1based) = cursor_col {
         let _ = write!(renderer.frame_spool, "\x1b[{height};{col_1based}H");
-        if !renderer.cursor_visible {
+        if renderer.cursor_visible != Some(true) {
             renderer.frame_spool.extend_from_slice(b"\x1b[?25h");
-            renderer.cursor_visible = true;
+            renderer.cursor_visible = Some(true);
         }
-    } else if renderer.cursor_visible {
+    } else if renderer.cursor_visible != Some(false) {
         renderer.frame_spool.extend_from_slice(b"\x1b[?25l");
-        renderer.cursor_visible = false;
+        renderer.cursor_visible = Some(false);
     }
     let pending_yank = app.pending_clipboard_yank.borrow_mut().take();
     if renderer.frame_spool.len() > prefix_len {
@@ -715,5 +717,44 @@ mod tests {
         assert_eq!(term.cell(6, 0).unwrap().ch, '\0');
         assert_eq!(term.cell(8, 0).unwrap().ch, 'o');
         assert_eq!(term.cell(9, 0).unwrap().ch, 'k');
+    }
+
+    #[test]
+    fn test_prompt_close_with_invalidate_screen_emits_cursor_hide() {
+        let mut app = AppState::default();
+        app.views.help_view = Some(crate::view::HelpView::new());
+        app.views
+            .view_stack
+            .push(crate::app::layout::ViewKind::Help);
+
+        // Open `:` command prompt -> must show hardware cursor (`\x1b[?25h`)
+        app.prompt = Some(crate::prompt::PromptState::new(
+            crate::prompt::PromptKind::Command,
+        ));
+        let mut frame_open = Vec::new();
+        render_active(&app, &mut frame_open, 80, 12).unwrap();
+        assert!(
+            String::from_utf8_lossy(&frame_open).contains("\x1b[?25h"),
+            "active prompt must emit cursor-show sequence"
+        );
+
+        // Close prompt AND invalidate screen (as `:set`, `:toggle`, `:source` do) ->
+        // next frame MUST still emit `\x1b[?25l` to hide the hardware cursor!
+        app.prompt = None;
+        app.invalidate_screen();
+        let mut frame_close = Vec::new();
+        render_active(&app, &mut frame_close, 80, 12).unwrap();
+        assert!(
+            String::from_utf8_lossy(&frame_close).contains("\x1b[?25l"),
+            "closing prompt with invalidate_screen() must emit cursor-hide sequence"
+        );
+
+        // Subsequent unchanged frame must emit 0 bytes
+        let mut frame_idle = Vec::new();
+        render_active(&app, &mut frame_idle, 80, 12).unwrap();
+        assert!(
+            frame_idle.is_empty(),
+            "unchanged frame after cursor hide must emit 0 bytes"
+        );
     }
 }
