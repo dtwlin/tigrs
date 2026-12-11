@@ -12,12 +12,13 @@ static GLOBAL: std::alloc::System = std::alloc::System;
 mod args;
 
 use crate::args::{CliArgs, CliCommand};
+#[cfg(test)]
 use clap::Parser;
 use crossbeam_channel::{SendTimeoutError, bounded};
 use gix::ObjectId;
 use rustix::termios::isatty;
 use std::io::BufRead;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 use tigrs_core::ansi::filter_sgr_only;
@@ -48,10 +49,28 @@ const CHANNEL_DEPTH: usize = 64;
 /// How long a blocked send waits before re-checking the cancellation flag.
 const SEND_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Maximum time to wait for a cancelled background commit-count task to reap
+/// its `git rev-list --count` child process group before `std::process::exit`.
+const COUNT_TASK_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// RAII guard that marks a background task done and notifies any waiter on drop.
+struct NotifyOnDrop(Arc<(Mutex<bool>, Condvar)>);
+
+impl Drop for NotifyOnDrop {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        if let Ok(mut done) = lock.lock() {
+            *done = true;
+            cvar.notify_all();
+        }
+    }
+}
+
 /// Background main-view revwalk handle joined and checked after `run_app` exits.
 struct MainWalkHandle {
     walk_cancel_src: CancellationSource,
     worker: JoinHandle<()>,
+    count_done: Arc<(Mutex<bool>, Condvar)>,
     walk_error: Arc<Mutex<Option<String>>>,
 }
 
@@ -67,7 +86,7 @@ fn main() -> ! {
     // are cleanly restored on any unexpected panic or abort.
     tigrs_ui::install_panic_hook();
 
-    let args = CliArgs::parse();
+    let args = CliArgs::parse_cli();
 
     // Non-TUI utility subcommands
     match &args.command {
@@ -119,6 +138,12 @@ fn main() -> ! {
 /// Loads the user [`tigrs_core::Config`] from `-c` / `--config` (or default paths)
 /// and applies `--read-only` / `--update-mode` CLI overrides.
 fn load_cli_config(args: &CliArgs) -> tigrs_core::error::Result<tigrs_core::Config> {
+    if args.read_only && args.update_mode {
+        return Err(TigError::Argument(
+            "cannot pass '--read-only' and '--update-mode' together".to_string(),
+        ));
+    }
+
     let mut config = if let Some(ref path) = args.config {
         tigrs_core::Config::load_from_file(path)?
     } else {
@@ -135,6 +160,15 @@ fn load_cli_config(args: &CliArgs) -> tigrs_core::error::Result<tigrs_core::Conf
     Ok(config)
 }
 
+/// Parses a single `+N` (1-based initial line jump) token.
+fn parse_plus_line_token(arg: &str) -> Option<usize> {
+    let num_str = arg.strip_prefix('+')?;
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num_str.parse::<usize>().ok()
+}
+
 /// Extracts an optional `+N` (1-based initial line jump) argument from a slice of CLI arguments
 /// (ignoring arguments after `--`), returning `(filtered_args, initial_line)`.
 fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
@@ -147,18 +181,99 @@ fn extract_plus_line_arg(args: &[String]) -> (Vec<String>, Option<usize>) {
             filtered.push(arg.clone());
             continue;
         }
-        if !after_double_dash
-            && let Some(num_str) = arg.strip_prefix('+')
-            && !num_str.is_empty()
-            && num_str.bytes().all(|b| b.is_ascii_digit())
-            && let Ok(line_no) = num_str.parse::<usize>()
-        {
+        if !after_double_dash && let Some(line_no) = parse_plus_line_token(arg) {
             initial_line = Some(line_no);
             continue;
         }
         filtered.push(arg.clone());
     }
     (filtered, initial_line)
+}
+
+/// Combines pre-`--` revision arguments and post-`--` pathspecs while extracting
+/// any `+N` line jump strictly from pre-`--` tokens.
+fn combine_rev_args_and_pathspecs(
+    raw_args: &[String],
+    pathspecs: &[String],
+) -> (Vec<String>, Option<usize>) {
+    let (mut combined, initial_line) = extract_plus_line_arg(raw_args);
+    if !pathspecs.is_empty() {
+        if !combined.iter().any(|a| a == "--") {
+            combined.push("--".to_string());
+        }
+        combined.extend(pathspecs.iter().cloned());
+    }
+    (combined, initial_line)
+}
+
+/// Extracts at most one `+N` line jump (before any `--`) and returns all remaining
+/// non-line tokens, rejecting duplicate `+N` tokens rather than silently ignoring them.
+fn extract_strict_plus_line_and_args(
+    args: &[String],
+    view_name: &str,
+) -> tigrs_core::error::Result<(Vec<String>, Option<usize>)> {
+    let mut non_line = Vec::with_capacity(args.len());
+    let mut initial_line = None;
+    let mut after_double_dash = false;
+    for arg in args {
+        if !after_double_dash && arg == "--" {
+            after_double_dash = true;
+            continue;
+        }
+        if !after_double_dash && let Some(line_no) = parse_plus_line_token(arg) {
+            if initial_line.is_some() {
+                return Err(TigError::Argument(format!(
+                    "unexpected extra line jump '{arg}' for {view_name} view"
+                )));
+            }
+            initial_line = Some(line_no);
+        } else {
+            non_line.push(arg.clone());
+        }
+    }
+    Ok((non_line, initial_line))
+}
+
+/// Extracts at most one optional target argument (plus optional `+N` jump) for
+/// single-argument views (`show`, `reflog`, `grep`), treating `literal` (after `--`)
+/// verbatim and rejecting any unexpected extra arguments.
+fn extract_single_optional_arg(
+    args: &[String],
+    literal: Option<&str>,
+    view_name: &str,
+) -> tigrs_core::error::Result<(Option<String>, Option<usize>)> {
+    let (mut targets, initial_line) = extract_strict_plus_line_and_args(args, view_name)?;
+    if let Some(lit) = literal {
+        targets.push(lit.to_string());
+    }
+    if targets.len() > 1 {
+        return Err(TigError::Argument(format!(
+            "unexpected extra argument '{}' for {view_name} view",
+            targets[1]
+        )));
+    }
+    Ok((targets.into_iter().next(), initial_line))
+}
+
+/// Splits `<rev>:<path>` at the first `:` outside `{...}` (e.g. `HEAD:README.md` or
+/// `HEAD@{2026-01-01 12:00:00}:src/main.rs`), returning `None` if no non-empty rev precedes `:`.
+fn split_rev_colon_path(spec: &str) -> Option<(&str, &str)> {
+    let mut brace_depth = 0usize;
+    for (idx, ch) in spec.char_indices() {
+        match ch {
+            '{' => brace_depth += 1,
+            '}' => brace_depth = brace_depth.saturating_sub(1),
+            ':' if brace_depth == 0 => {
+                let (rev, rest) = spec.split_at(idx);
+                if rev.is_empty() {
+                    return None;
+                }
+                return Some((rev, &rest[1..]));
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Returns `true` when `tigrs` should read piped stdin in pager mode rather
@@ -192,19 +307,79 @@ fn open_configured_engine(
     Ok(engine)
 }
 
-/// Resolves `[rev] <path>` arguments for `blob` and `blame` subcommands.
-fn split_rev_and_required_path<'a>(
-    rev_args: &'a [String],
+/// Resolves `[rev] <path>`, `<rev>:<path>`, or `[rev] -- <path>` arguments for `blob` and `blame`.
+fn extract_rev_and_required_path(
+    engine: &GitEngine,
+    args: &[String],
+    literal_path: Option<&str>,
     view_name: &str,
-) -> tigrs_core::error::Result<(&'a str, &'a str)> {
-    if rev_args.len() >= 2 {
-        Ok((rev_args[0].as_str(), rev_args[1].as_str()))
-    } else if let Some(path) = rev_args.first() {
-        Ok(("HEAD", path.as_str()))
-    } else {
-        Err(TigError::Git(format!(
+) -> tigrs_core::error::Result<(String, String, Option<usize>)> {
+    let (non_line, initial_line) = extract_strict_plus_line_and_args(args, view_name)?;
+    if let Some(path) = literal_path {
+        return match non_line.as_slice() {
+            [] => Ok(("HEAD".to_string(), path.to_string(), initial_line)),
+            [rev] => Ok((rev.clone(), path.to_string(), initial_line)),
+            [_, extra, ..] => Err(TigError::Argument(format!(
+                "unexpected extra argument '{extra}' for {view_name} view"
+            ))),
+        };
+    }
+
+    match non_line.as_slice() {
+        [] => Err(TigError::Git(format!(
             "missing file path for {view_name} view"
-        )))
+        ))),
+        [single] => {
+            if let Some((rev, path)) = split_rev_colon_path(single)
+                && !path.is_empty()
+                && engine.resolve_revision(rev).is_ok()
+            {
+                return Ok((rev.to_string(), path.to_string(), initial_line));
+            }
+            Ok(("HEAD".to_string(), single.clone(), initial_line))
+        }
+        [rev, path] => Ok((rev.clone(), path.clone(), initial_line)),
+        [_, _, extra, ..] => Err(TigError::Argument(format!(
+            "unexpected extra argument '{extra}' for {view_name} view"
+        ))),
+    }
+}
+
+/// Resolves `[rev] [path]`, `<rev>:<path>`, or `[rev] -- <path>` arguments for `tree`.
+fn extract_rev_and_optional_path(
+    engine: &GitEngine,
+    args: &[String],
+    literal_path: Option<&str>,
+) -> tigrs_core::error::Result<(String, String, Option<usize>)> {
+    let (non_line, initial_line) = extract_strict_plus_line_and_args(args, "tree")?;
+    if let Some(path) = literal_path {
+        return match non_line.as_slice() {
+            [] => Ok(("HEAD".to_string(), path.to_string(), initial_line)),
+            [rev] => Ok((rev.clone(), path.to_string(), initial_line)),
+            [_, extra, ..] => Err(TigError::Argument(format!(
+                "unexpected extra argument '{extra}' for tree view"
+            ))),
+        };
+    }
+
+    match non_line.as_slice() {
+        [] => Ok(("HEAD".to_string(), String::new(), initial_line)),
+        [single] => {
+            if let Some((rev, path)) = split_rev_colon_path(single)
+                && engine.resolve_revision(rev).is_ok()
+            {
+                return Ok((rev.to_string(), path.to_string(), initial_line));
+            }
+            if engine.resolve_revision(single).is_ok() {
+                Ok((single.clone(), String::new(), initial_line))
+            } else {
+                Ok(("HEAD".to_string(), single.clone(), initial_line))
+            }
+        }
+        [rev, path] => Ok((rev.clone(), path.clone(), initial_line)),
+        [_, _, extra, ..] => Err(TigError::Argument(format!(
+            "unexpected extra argument '{extra}' for tree view"
+        ))),
     }
 }
 
@@ -212,10 +387,11 @@ fn split_rev_and_required_path<'a>(
 /// cooperatively cancellable commit-count estimator on [`tigrs_core::global_compute_pool`].
 fn prepare_main_launch(
     raw_args: &[String],
+    pathspecs: &[String],
     config: &tigrs_core::Config,
     engine: &GitEngine,
 ) -> tigrs_core::error::Result<PreparedLaunch> {
-    let (raw_args, initial_line) = extract_plus_line_arg(raw_args);
+    let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs);
 
     let mut spec = engine.parse_rev_args(&raw_args)?;
     spec.order = config.view.commit_order;
@@ -244,12 +420,15 @@ fn prepare_main_launch(
     // Run the commit count estimator on the shared ComputePool with cooperative cancellation
     // so neither commit-graph mapping nor pack index sampling delays TTFF, and quitting or
     // reloading history immediately aborts any in-flight `git rev-list --count`.
+    let count_done = Arc::new((Mutex::new(false), Condvar::new()));
     {
         let total_handle = view.total_commits_handle();
         let counting_engine = engine.clone();
         let counting_spec = spec.clone();
         let count_token = token.clone();
+        let count_done_worker = Arc::clone(&count_done);
         tigrs_core::global_compute_pool().spawn(move || {
+            let _notify_done = NotifyOnDrop(count_done_worker);
             if count_token.is_cancelled() {
                 return;
             }
@@ -330,6 +509,7 @@ fn prepare_main_launch(
         walk_handle: Some(MainWalkHandle {
             walk_cancel_src,
             worker,
+            count_done,
             walk_error,
         }),
     })
@@ -338,10 +518,11 @@ fn prepare_main_launch(
 /// Prepares the initial [`LogView`] seeded with the first page of commits and diffstats.
 fn prepare_log_launch(
     raw_args: &[String],
+    pathspecs: &[String],
     config: &tigrs_core::Config,
     engine: &GitEngine,
 ) -> tigrs_core::error::Result<PreparedLaunch> {
-    let (raw_args, initial_line) = extract_plus_line_arg(raw_args);
+    let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs);
 
     let mut spec = engine.parse_rev_args(&raw_args)?;
     spec.order = config.view.commit_order;
@@ -405,17 +586,23 @@ fn prepare_repository_launch(
     engine: &GitEngine,
 ) -> tigrs_core::error::Result<PreparedLaunch> {
     match &args.command {
-        None => prepare_main_launch(&[], config, engine),
-        Some(CliCommand::Main { rev_args } | CliCommand::BareRevArgs(rev_args)) => {
-            prepare_main_launch(rev_args, config, engine)
+        None => prepare_main_launch(&[], &[], config, engine),
+        Some(CliCommand::Main {
+            rev_args,
+            pathspecs,
+        }) => prepare_main_launch(rev_args, pathspecs, config, engine),
+        Some(CliCommand::BareRevArgs(rev_args)) => {
+            prepare_main_launch(rev_args, &[], config, engine)
         }
-        Some(CliCommand::Log { rev_args }) => prepare_log_launch(rev_args, config, engine),
-        Some(CliCommand::Status { args: sub_args }) => {
-            let (_, initial_line) = extract_plus_line_arg(sub_args);
+        Some(CliCommand::Log {
+            rev_args,
+            pathspecs,
+        }) => prepare_log_launch(rev_args, pathspecs, config, engine),
+        Some(CliCommand::Status { line: initial_line }) => {
             let (_cancel_src, token) = CancellationToken::new();
             let report = engine.load_status(&token)?;
             let mut view = StatusView::new(report);
-            if let Some(line_no) = initial_line {
+            if let Some(line_no) = *initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
             }
             Ok(PreparedLaunch {
@@ -424,9 +611,13 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Show { args: sub_args }) => {
-            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
-            let rev_target = rev_args.first().map_or("HEAD", String::as_str);
+        Some(CliCommand::Show {
+            args: sub_args,
+            literal_rev,
+        }) => {
+            let (rev_opt, initial_line) =
+                extract_single_optional_arg(sub_args, literal_rev.as_deref(), "show")?;
+            let rev_target = rev_opt.as_deref().unwrap_or("HEAD");
             let commit_id = engine.resolve_revision(rev_target)?;
             let diff = engine.compute_commit_diff(commit_id)?;
             let mut view = DiffView::new_deferred(diff);
@@ -439,21 +630,14 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Tree { args: sub_args }) => {
-            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
-            let (rev_target, path_target) = if rev_args.len() >= 2 {
-                (rev_args[0].as_str(), rev_args[1].as_str())
-            } else if let Some(candidate) = rev_args.first() {
-                if engine.resolve_revision(candidate).is_ok() {
-                    (candidate.as_str(), "")
-                } else {
-                    ("HEAD", candidate.as_str())
-                }
-            } else {
-                ("HEAD", "")
-            };
-            let commit_id = engine.resolve_revision(rev_target)?;
-            let listing = engine.read_tree(commit_id, path_target)?;
+        Some(CliCommand::Tree {
+            args: sub_args,
+            literal_path,
+        }) => {
+            let (rev_target, path_target, initial_line) =
+                extract_rev_and_optional_path(engine, sub_args, literal_path.as_deref())?;
+            let commit_id = engine.resolve_revision(&rev_target)?;
+            let listing = engine.read_tree(commit_id, &path_target)?;
             let mut view = TreeView::new(listing);
             if let Some(line_no) = initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
@@ -464,11 +648,14 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Blob { args: sub_args }) => {
-            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
-            let (rev_target, path_target) = split_rev_and_required_path(&rev_args, "blob")?;
-            let commit_id = engine.resolve_revision(rev_target)?;
-            let blob = engine.read_blob_at_commit_path(commit_id, path_target)?;
+        Some(CliCommand::Blob {
+            args: sub_args,
+            literal_path,
+        }) => {
+            let (rev_target, path_target, initial_line) =
+                extract_rev_and_required_path(engine, sub_args, literal_path.as_deref(), "blob")?;
+            let commit_id = engine.resolve_revision(&rev_target)?;
+            let blob = engine.read_blob_at_commit_path(commit_id, &path_target)?;
             let mut opts = tigrs_ui::ViewOptions::default();
             opts.apply_config(config);
             let mut view = BlobView::new_with_options(commit_id, blob, &opts);
@@ -481,11 +668,14 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Blame { args: sub_args }) => {
-            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
-            let (rev_target, path_target) = split_rev_and_required_path(&rev_args, "blame")?;
-            let commit_id = engine.resolve_revision(rev_target)?;
-            let blob = engine.read_blob_at_commit_path(commit_id, path_target)?;
+        Some(CliCommand::Blame {
+            args: sub_args,
+            literal_path,
+        }) => {
+            let (rev_target, path_target, initial_line) =
+                extract_rev_and_required_path(engine, sub_args, literal_path.as_deref(), "blame")?;
+            let commit_id = engine.resolve_revision(&rev_target)?;
+            let blob = engine.read_blob_at_commit_path(commit_id, &path_target)?;
             let mut view = BlameView::from_blob(commit_id, blob);
             if let Some(line_no) = initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
@@ -496,11 +686,10 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Refs { args: sub_args }) => {
-            let (_, initial_line) = extract_plus_line_arg(sub_args);
+        Some(CliCommand::Refs { line: initial_line }) => {
             let refs = engine.list_refs()?;
             let mut view = RefsView::new(refs);
-            if let Some(line_no) = initial_line {
+            if let Some(line_no) = *initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
             }
             Ok(PreparedLaunch {
@@ -509,11 +698,10 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Stash { args: sub_args }) => {
-            let (_, initial_line) = extract_plus_line_arg(sub_args);
+        Some(CliCommand::Stash { line: initial_line }) => {
             let stashes = engine.list_stashes()?;
             let mut view = StashView::new(stashes);
-            if let Some(line_no) = initial_line {
+            if let Some(line_no) = *initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
             }
             Ok(PreparedLaunch {
@@ -522,9 +710,13 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Reflog { args: sub_args }) => {
-            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
-            let target_ref = rev_args.first().map_or("HEAD", String::as_str);
+        Some(CliCommand::Reflog {
+            args: sub_args,
+            literal_ref,
+        }) => {
+            let (ref_opt, initial_line) =
+                extract_single_optional_arg(sub_args, literal_ref.as_deref(), "reflog")?;
+            let target_ref = ref_opt.as_deref().unwrap_or("HEAD");
             let entries = engine.read_reflog(target_ref)?;
             let mut view = ReflogView::new(target_ref.to_string(), entries);
             if let Some(line_no) = initial_line {
@@ -536,9 +728,13 @@ fn prepare_repository_launch(
                 walk_handle: None,
             })
         }
-        Some(CliCommand::Grep { args: sub_args }) => {
-            let (rev_args, initial_line) = extract_plus_line_arg(sub_args);
-            let pattern = rev_args.first().cloned().unwrap_or_default();
+        Some(CliCommand::Grep {
+            args: sub_args,
+            literal_pattern,
+        }) => {
+            let (pat_opt, initial_line) =
+                extract_single_optional_arg(sub_args, literal_pattern.as_deref(), "grep")?;
+            let pattern = pat_opt.unwrap_or_default();
             let matches = engine.grep(&pattern)?;
             let mut view = GrepView::new(pattern, matches);
             if let Some(line_no) = initial_line {
@@ -594,9 +790,14 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
     cancel_src.cancel();
 
     let had_walk_error = if let Some(handle) = prepared.walk_handle {
-        // Cancel before joining so any still-running revwalk or commit-counter exits promptly.
+        // Cancel before joining so any still-running revwalk or commit-counter exits promptly
+        // and reaps any in-flight `git rev-list --count` child process group before exit.
         handle.walk_cancel_src.cancel();
         let _ = handle.worker.join();
+        let (lock, cvar) = &*handle.count_done;
+        if let Ok(done) = lock.lock() {
+            let _ = cvar.wait_timeout_while(done, COUNT_TASK_JOIN_TIMEOUT, |finished| !*finished);
+        }
         if let Some(err) = handle
             .walk_error
             .lock()
@@ -1322,5 +1523,184 @@ only/path/and/line.rs:99
         let engine = open_configured_engine(&args, &config).expect("open engine");
         assert!(engine.is_read_only());
         assert_eq!(engine.memory_profile(), tigrs_core::MemoryProfile::Lean);
+    }
+
+    #[test]
+    fn test_phase6_double_dash_rev_colon_path_and_extra_arg_rejection() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let repo_path = temp_dir.path();
+        let run_git = |args: &[&str]| {
+            let st = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(repo_path)
+                .status()
+                .unwrap();
+            assert!(st.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Alice Developer"]);
+        run_git(&["config", "user.email", "alice@example.com"]);
+        std::fs::create_dir_all(repo_path.join("subdir")).unwrap();
+        std::fs::write(repo_path.join("README.md"), "# Seed\n--read-only\n+10\n").unwrap();
+        std::fs::write(repo_path.join("subdir/nested.rs"), "fn nested() {}\n").unwrap();
+        std::fs::write(repo_path.join("+10"), "literal plus filename\n").unwrap();
+        std::fs::write(repo_path.join("deleted_file.txt"), "will be deleted\n").unwrap();
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "initial commit"]);
+
+        // Delete `deleted_file.txt` in a second commit so it no longer exists in the working tree.
+        std::fs::remove_file(repo_path.join("deleted_file.txt")).unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "delete file"]);
+
+        let config = tigrs_core::Config::default();
+        let engine = GitEngine::open(Some(repo_path)).expect("open engine");
+
+        // Helper to cleanly stop any spawned main walk handle after testing launch preparation.
+        let stop_walk = |prepared: PreparedLaunch| {
+            if let Some(handle) = prepared.walk_handle {
+                handle.walk_cancel_src.cancel();
+                let _ = handle.worker.join();
+                let (lock, cvar) = &*handle.count_done;
+                if let Ok(done) = lock.lock() {
+                    let _ = cvar
+                        .wait_timeout_while(done, COUNT_TASK_JOIN_TIMEOUT, |finished| !*finished);
+                }
+            }
+        };
+
+        // 1. Leading `--` pathspecs work on `tigrs main -- <deleted>`, `tigrs log -- main`, and `tigrs -- <deleted>`.
+        let main_deleted = CliArgs::try_parse_from(["tigrs", "main", "--", "deleted_file.txt"])
+            .expect("parse main -- deleted_file.txt");
+        let prep_main = prepare_repository_launch(&main_deleted, &config, &engine)
+            .expect("prepare main -- deleted_file.txt");
+        assert_eq!(
+            prep_main
+                .active_spec
+                .as_ref()
+                .map(|s| s.pathspecs.as_slice()),
+            Some(&["deleted_file.txt".to_string()][..])
+        );
+        stop_walk(prep_main);
+
+        let bare_deleted = CliArgs::try_parse_cli_from(["tigrs", "--", "deleted_file.txt"])
+            .expect("parse -- deleted_file.txt");
+        assert!(!should_use_piped_mode(false, &bare_deleted));
+        let prep_bare = prepare_repository_launch(&bare_deleted, &config, &engine)
+            .expect("prepare -- deleted_file.txt");
+        assert_eq!(
+            prep_bare
+                .active_spec
+                .as_ref()
+                .map(|s| s.pathspecs.as_slice()),
+            Some(&["deleted_file.txt".to_string()][..])
+        );
+        stop_walk(prep_bare);
+
+        let log_path_named_main =
+            CliArgs::try_parse_from(["tigrs", "log", "--", "main"]).expect("parse log -- main");
+        let prep_log = prepare_repository_launch(&log_path_named_main, &config, &engine)
+            .expect("prepare log -- main");
+        assert_eq!(
+            prep_log
+                .active_spec
+                .as_ref()
+                .map(|s| s.pathspecs.as_slice()),
+            Some(&["main".to_string()][..])
+        );
+
+        // 2. `<rev>:<path>` works on both `blob` and `tree`.
+        let blob_colon = CliArgs::try_parse_from(["tigrs", "blob", "HEAD:README.md"])
+            .expect("parse blob HEAD:README.md");
+        assert!(matches!(
+            prepare_repository_launch(&blob_colon, &config, &engine)
+                .expect("blob HEAD:README.md")
+                .initial_view,
+            InitialView::Blob(_)
+        ));
+
+        let tree_colon = CliArgs::try_parse_from(["tigrs", "tree", "HEAD:subdir"])
+            .expect("parse tree HEAD:subdir");
+        assert!(matches!(
+            prepare_repository_launch(&tree_colon, &config, &engine)
+                .expect("tree HEAD:subdir")
+                .initial_view,
+            InitialView::Tree(_)
+        ));
+
+        // 3. Literal `-- +10` works on `blob`, `blame`, and `grep` without consuming `+10` as a line jump.
+        let blob_plus = CliArgs::try_parse_from(["tigrs", "blob", "--", "+10"]).unwrap();
+        assert!(matches!(
+            prepare_repository_launch(&blob_plus, &config, &engine)
+                .expect("blob -- +10")
+                .initial_view,
+            InitialView::Blob(_)
+        ));
+
+        let blame_plus = CliArgs::try_parse_from(["tigrs", "blame", "--", "+10"]).unwrap();
+        assert!(matches!(
+            prepare_repository_launch(&blame_plus, &config, &engine)
+                .expect("blame -- +10")
+                .initial_view,
+            InitialView::Blame(_)
+        ));
+
+        let grep_plus = CliArgs::try_parse_from(["tigrs", "grep", "--", "+10"]).unwrap();
+        match prepare_repository_launch(&grep_plus, &config, &engine)
+            .expect("grep -- +10")
+            .initial_view
+        {
+            InitialView::Grep(view) => {
+                assert_eq!(view.pattern(), "+10");
+                assert!(view.line_count() > 0);
+            }
+            _ => panic!("expected GrepView"),
+        }
+
+        let grep_line_and_plus =
+            CliArgs::try_parse_from(["tigrs", "grep", "+1", "--", "+10"]).unwrap();
+        match prepare_repository_launch(&grep_line_and_plus, &config, &engine)
+            .expect("grep +1 -- +10")
+            .initial_view
+        {
+            InitialView::Grep(view) => {
+                assert_eq!(view.pattern(), "+10");
+                assert!(view.line_count() > 0);
+            }
+            _ => panic!("expected GrepView"),
+        }
+
+        // 4. `tigrs grep --read-only` searches for literal `--read-only` without hijacking top-level `--read-only`.
+        let grep_ro = CliArgs::try_parse_from(["tigrs", "grep", "--read-only"]).unwrap();
+        assert!(!grep_ro.read_only);
+        match prepare_repository_launch(&grep_ro, &config, &engine)
+            .expect("grep --read-only")
+            .initial_view
+        {
+            InitialView::Grep(view) => {
+                assert_eq!(view.pattern(), "--read-only");
+                assert!(view.line_count() > 0);
+            }
+            _ => panic!("expected GrepView"),
+        }
+
+        // 5. Unexpected extra arguments are rejected instead of silently dropped.
+        let grep_extra = CliArgs::try_parse_from(["tigrs", "grep", "-v", "pattern"]).unwrap();
+        assert!(prepare_repository_launch(&grep_extra, &config, &engine).is_err());
+
+        let grep_trailing_ro =
+            CliArgs::try_parse_from(["tigrs", "grep", "README", "--read-only"]).unwrap();
+        assert!(prepare_repository_launch(&grep_trailing_ro, &config, &engine).is_err());
+
+        let show_extra = CliArgs::try_parse_from(["tigrs", "show", "HEAD", "extra"]).unwrap();
+        assert!(prepare_repository_launch(&show_extra, &config, &engine).is_err());
+
+        let tree_extra =
+            CliArgs::try_parse_from(["tigrs", "tree", "HEAD", "subdir", "extra"]).unwrap();
+        assert!(prepare_repository_launch(&tree_extra, &config, &engine).is_err());
     }
 }

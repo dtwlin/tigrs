@@ -2285,4 +2285,81 @@ mod tests {
             KeymapLookupResult::Match(Action::OpenView(ViewKind::Grep))
         );
     }
+
+    #[test]
+    fn test_config_toml_example_loads_cleanly_with_zero_keymap_warnings() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let example_path = root.join("config.toml.example");
+        let cfg = tigrs_core::Config::load_from_file(&example_path)
+            .expect("config.toml.example must parse without errors");
+
+        // All active keybindings must parse cleanly without warnings.
+        let mut engine = KeymapEngine::default();
+        let warnings = engine.apply_config(&cfg.keybindings);
+        assert!(
+            warnings.is_empty(),
+            "config.toml.example produced keybinding warnings: {warnings:?}"
+        );
+
+        // `q` must remain `view-close` and `Q` must be `quit`.
+        assert_eq!(
+            engine.lookup(KeymapScope::Generic, &[Key::from_char('q')]),
+            KeymapLookupResult::Match(Action::ViewClose)
+        );
+        assert_eq!(
+            engine.lookup(KeymapScope::Generic, &[Key::from_char('Q')]),
+            KeymapLookupResult::Match(Action::Quit)
+        );
+
+        // Named keys must be properly bracketed (not parsed as letter sequences like ['U','p']).
+        for ch in ['U', 'D', 'P', 'H', 'E'] {
+            assert!(
+                !matches!(
+                    engine.lookup(KeymapScope::Generic, &[Key::from_char(ch)]),
+                    KeymapLookupResult::Ambiguous(_) | KeymapLookupResult::Prefix
+                ),
+                "Unbracketed named key leaked prefix on '{ch}' in Generic scope"
+            );
+        }
+        assert_eq!(
+            engine.lookup(
+                KeymapScope::Generic,
+                &[Key::new(KeyCode::Up, KeyModifiers::NONE)]
+            ),
+            KeymapLookupResult::Match(Action::MoveUp)
+        );
+        assert_eq!(
+            engine.lookup(
+                KeymapScope::Main,
+                &[Key::new(KeyCode::Enter, KeyModifiers::NONE)]
+            ),
+            KeymapLookupResult::Match(Action::Enter)
+        );
+        assert_eq!(
+            engine.lookup(
+                KeymapScope::Status,
+                &[Key::new(KeyCode::Enter, KeyModifiers::NONE)]
+            ),
+            KeymapLookupResult::Match(Action::Enter)
+        );
+
+        // Uncommenting the `[[main.subject-rules]]` example must parse style attributes accurately.
+        let raw_text = std::fs::read_to_string(&example_path).expect("read config.toml.example");
+        let uncommented = raw_text
+            .replace("# [[main.subject-rules]]", "[[main.subject-rules]]")
+            .replace("# pattern = \"^SECURITY:\"", "pattern = \"^SECURITY:\"")
+            .replace(
+                "# style = { fg = \"#f7768e\", bold = true }",
+                "style = { fg = \"#f7768e\", bold = true }",
+            );
+        let parsed = tigrs_core::Config::parse_toml(&uncommented)
+            .expect("uncommented subject-rules must parse");
+        assert_eq!(parsed.main_subject_rules.len(), 1);
+        assert_eq!(parsed.main_subject_rules[0].pattern, "^SECURITY:");
+        assert_eq!(parsed.main_subject_rules[0].fg, "#f7768e");
+        assert!(parsed.main_subject_rules[0].bold);
+    }
 }

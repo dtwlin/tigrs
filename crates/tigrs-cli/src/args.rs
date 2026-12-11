@@ -29,6 +29,24 @@ const PIPED_MODE_HELP: &str = "\
 Piped Mode:
   git diff | tigrs                 Read piped diff or log output from stdin in the interactive pager";
 
+/// Parses an optional `+N` (1-based initial line jump) argument for subcommands
+/// that accept only a line jump (e.g. `tigrs status +10`).
+fn parse_plus_line_arg(raw: &str) -> Result<usize, String> {
+    let Some(num_str) = raw.strip_prefix('+') else {
+        return Err(format!(
+            "expected '+<line>' jump argument (e.g. '+10'), got '{raw}'"
+        ));
+    };
+    if num_str.is_empty() || !num_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!(
+            "invalid line jump '{raw}': expected '+<number>' (e.g. '+10')"
+        ));
+    }
+    num_str
+        .parse::<usize>()
+        .map_err(|_| format!("line jump '{raw}' is out of range"))
+}
+
 /// Fast, memory-safe text-mode interface for Git written in pure Rust.
 #[derive(Parser, Debug)]
 #[command(
@@ -50,18 +68,17 @@ pub struct CliArgs {
     pub version: (),
 
     /// Run as if tigrs was started in `<directory>` instead of the current working directory.
-    #[arg(short = 'C', long = "directory", global = true)]
+    #[arg(short = 'C', long = "directory")]
     pub directory: Option<PathBuf>,
 
     /// Optional configuration file path (defaults to ~/.config/tigrs/config.toml).
-    #[arg(short = 'c', long = "config", global = true)]
+    #[arg(short = 'c', long = "config")]
     pub config: Option<PathBuf>,
 
     /// Launch in read-only mode (disables staging, reverting, editor, and shell mutations).
     #[arg(
         long = "read-only",
         alias = "ro",
-        global = true,
         conflicts_with = "update_mode",
         help = "Launch in read-only mode (disables staging, reverting, editor, and shell mutations)"
     )]
@@ -70,14 +87,13 @@ pub struct CliArgs {
     /// Launch with repository update mode enabled (default; overrides `general.read_only = true` in `config.toml`).
     #[arg(
         long = "update-mode",
-        global = true,
         conflicts_with = "read_only",
         help = "Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)"
     )]
     pub update_mode: bool,
 
     /// Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows).
-    #[arg(long = "debug-frame-stats", global = true, hide = true)]
+    #[arg(long = "debug-frame-stats", hide = true)]
     pub debug_frame_stats: bool,
 
     /// Explicit view/utility subcommand, or bare Git revision/`+line` fallback arguments.
@@ -85,106 +101,153 @@ pub struct CliArgs {
     pub command: Option<CliCommand>,
 }
 
+impl CliArgs {
+    /// Parses CLI arguments from [`std::env::args_os`], preserving a leading top-level
+    /// `-- <path>...` separator (e.g. `tigrs -- deleted_file.txt`) that Clap would
+    /// otherwise strip before forwarding to the external bare-rev fallback.
+    pub fn parse_cli() -> Self {
+        match Self::try_parse_cli_from(std::env::args_os()) {
+            Ok(args) => args,
+            Err(err) => err.exit(),
+        }
+    }
+
+    /// Fallible variant of [`Self::parse_cli`] for unit tests and programmatic parsing.
+    pub fn try_parse_cli_from<I, T>(itr: I) -> Result<Self, clap::Error>
+    where
+        I: IntoIterator<Item = T>,
+        T: Into<std::ffi::OsString> + Clone,
+    {
+        let raw: Vec<std::ffi::OsString> = itr.into_iter().map(Into::into).collect();
+        let normalized = normalize_top_level_double_dash(raw);
+        Self::try_parse_from(normalized)
+    }
+}
+
+/// Translates a top-level `-- <path>...` invocation (before any subcommand or bare rev arg)
+/// into `main -- <path>...` so Clap preserves `--` instead of stripping it when entering
+/// `CliCommand::BareRevArgs`.
+fn normalize_top_level_double_dash(raw: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let mut i = 1usize;
+    while i < raw.len() {
+        let tok = raw[i].as_os_str();
+        if tok == "--" {
+            if i + 1 < raw.len() {
+                let mut out = Vec::with_capacity(raw.len() + 1);
+                out.extend_from_slice(&raw[..i]);
+                out.push(std::ffi::OsString::from("main"));
+                out.extend_from_slice(&raw[i..]);
+                return out;
+            }
+            return raw;
+        }
+        if tok == "-C" || tok == "--directory" || tok == "-c" || tok == "--config" {
+            // Skip this option and its value argument (even if the value is literally `"--"`).
+            i += 2;
+            continue;
+        }
+        if tok.to_str().is_some_and(|s| s.starts_with('-') && s != "-") {
+            i += 1;
+            continue;
+        }
+        // First non-option token is a subcommand or bare rev arg; let Clap handle it directly.
+        break;
+    }
+    raw
+}
+
 /// Top-level `tigrs` subcommands.
 #[derive(Subcommand, Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
     /// Browse commit history with DAG graph and split diff pane (default)
     Main {
-        /// Git revision, range, flags, or `-- <path>...` arguments
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "REV_ARGS"
-        )]
+        /// Git revision, branch, commit range, or `+line` arguments
+        #[arg(allow_hyphen_values = true, value_name = "REV")]
         rev_args: Vec<String>,
+        /// Pathspecs after `--` (e.g. `tigrs main -- src/main.rs`)
+        #[arg(last = true, value_name = "PATH")]
+        pathspecs: Vec<String>,
     },
     /// Browse commit log with full messages and diffstats
     Log {
-        /// Git revision, range, flags, or `-- <path>...` arguments
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "REV_ARGS"
-        )]
+        /// Git revision, branch, commit range, or `+line` arguments
+        #[arg(allow_hyphen_values = true, value_name = "REV")]
         rev_args: Vec<String>,
+        /// Pathspecs after `--` (e.g. `tigrs log -- src/main.rs`)
+        #[arg(last = true, value_name = "PATH")]
+        pathspecs: Vec<String>,
     },
     /// Inspect working tree status; stage, unstage, or discard changes
     Status {
         /// Optional initial `+line` jump argument
-        #[arg(trailing_var_arg = true, value_name = "ARGS")]
-        args: Vec<String>,
+        #[arg(value_name = "+LINE", value_parser = parse_plus_line_arg)]
+        line: Option<usize>,
     },
     /// Display commit header, diffstat, and patch (defaults to HEAD)
     Show {
-        /// Optional revision and/or `+line` argument (defaults to HEAD)
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "REV"
-        )]
+        /// Optional revision and/or `+line` jump argument (defaults to HEAD)
+        #[arg(num_args = 0..=2, value_name = "REV")]
         args: Vec<String>,
+        /// Literal revision after `--` (not interpreted as `+line`)
+        #[arg(last = true, num_args = 0..=1, value_name = "REV")]
+        literal_rev: Option<String>,
     },
     /// Annotate file lines with originating commit, author, and date
     Blame {
-        /// `[rev] <path>` (and optional `+line`) arguments
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "ARGS"
-        )]
+        /// `[rev] <path>` (or `<rev>:<path>`) and optional `+line` arguments
+        #[arg(num_args = 0..=3, value_name = "ARGS")]
         args: Vec<String>,
+        /// Literal file path after `--` (e.g. `tigrs blame HEAD -- +10`)
+        #[arg(last = true, num_args = 0..=1, value_name = "PATH")]
+        literal_path: Option<String>,
     },
     /// Browse repository directory tree at a revision (defaults to HEAD)
     Tree {
-        /// Optional `[rev] [path]` (and optional `+line`) arguments
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "ARGS"
-        )]
+        /// Optional `[rev] [path]` (or `<rev>:<path>`) and `+line` arguments
+        #[arg(num_args = 0..=3, value_name = "ARGS")]
         args: Vec<String>,
+        /// Literal directory path after `--` (e.g. `tigrs tree HEAD -- +10`)
+        #[arg(last = true, num_args = 0..=1, value_name = "PATH")]
+        literal_path: Option<String>,
     },
     /// View syntax-highlighted file contents at a revision
     Blob {
-        /// `[rev] <path>` (and optional `+line`) arguments
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "ARGS"
-        )]
+        /// `[rev] <path>` (or `<rev>:<path>`) and optional `+line` arguments
+        #[arg(num_args = 0..=3, value_name = "ARGS")]
         args: Vec<String>,
+        /// Literal file path after `--` (e.g. `tigrs blob HEAD -- +10`)
+        #[arg(last = true, num_args = 0..=1, value_name = "PATH")]
+        literal_path: Option<String>,
     },
     /// Browse branches, remote-tracking refs, and tags
     Refs {
         /// Optional initial `+line` jump argument
-        #[arg(trailing_var_arg = true, value_name = "ARGS")]
-        args: Vec<String>,
+        #[arg(value_name = "+LINE", value_parser = parse_plus_line_arg)]
+        line: Option<usize>,
     },
     /// Browse and inspect Git stash entries
     Stash {
         /// Optional initial `+line` jump argument
-        #[arg(trailing_var_arg = true, value_name = "ARGS")]
-        args: Vec<String>,
+        #[arg(value_name = "+LINE", value_parser = parse_plus_line_arg)]
+        line: Option<usize>,
     },
     /// Browse reference log entries (defaults to HEAD)
     Reflog {
-        /// Optional reference name and/or `+line` argument (defaults to HEAD)
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "REF"
-        )]
+        /// Optional reference name and/or `+line` jump argument (defaults to HEAD)
+        #[arg(num_args = 0..=2, value_name = "REF")]
         args: Vec<String>,
+        /// Literal reference name after `--` (not interpreted as `+line`)
+        #[arg(last = true, num_args = 0..=1, value_name = "REF")]
+        literal_ref: Option<String>,
     },
     /// Search tracked files in the working tree for a pattern
     Grep {
-        /// Search pattern (and optional `+line` argument)
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "PATTERN"
-        )]
+        /// Search pattern and optional `+line` jump argument
+        #[arg(allow_hyphen_values = true, value_name = "PATTERN")]
         args: Vec<String>,
+        /// Literal search pattern after `--` (not interpreted as flags or `+line`)
+        #[arg(last = true, num_args = 0..=1, value_name = "PATTERN")]
+        literal_pattern: Option<String>,
     },
     /// Generate shell completions (bash, zsh, fish, elvish, powershell)
     Completions {
@@ -210,7 +273,7 @@ mod tests {
 
     #[test]
     fn test_default_cli_args() {
-        let args = CliArgs::try_parse_from(["tigrs"]).expect("default parse");
+        let args = CliArgs::try_parse_cli_from(["tigrs"]).expect("default parse");
         assert_eq!(args.command, None);
         assert_eq!(args.directory, None);
         assert_eq!(args.config, None);
@@ -221,13 +284,20 @@ mod tests {
     #[test]
     fn test_subcommands_and_views() {
         let status = CliArgs::try_parse_from(["tigrs", "status"]).expect("status");
-        assert_eq!(status.command, Some(CliCommand::Status { args: vec![] }));
+        assert_eq!(status.command, Some(CliCommand::Status { line: None }));
+
+        let status_line = CliArgs::try_parse_from(["tigrs", "status", "+12"]).expect("status +12");
+        assert_eq!(
+            status_line.command,
+            Some(CliCommand::Status { line: Some(12) })
+        );
 
         let blame = CliArgs::try_parse_from(["tigrs", "blame", "src/main.rs"]).expect("blame");
         assert_eq!(
             blame.command,
             Some(CliCommand::Blame {
-                args: vec!["src/main.rs".to_string()]
+                args: vec!["src/main.rs".to_string()],
+                literal_path: None,
             })
         );
 
@@ -235,7 +305,8 @@ mod tests {
         assert_eq!(
             tree.command,
             Some(CliCommand::Tree {
-                args: vec!["HEAD:src".to_string()]
+                args: vec!["HEAD:src".to_string()],
+                literal_path: None,
             })
         );
 
@@ -243,7 +314,8 @@ mod tests {
         assert_eq!(
             blob.command,
             Some(CliCommand::Blob {
-                args: vec!["HEAD:README.md".to_string()]
+                args: vec!["HEAD:README.md".to_string()],
+                literal_path: None,
             })
         );
 
@@ -251,24 +323,32 @@ mod tests {
         assert_eq!(
             show.command,
             Some(CliCommand::Show {
-                args: vec!["HEAD~1".to_string()]
+                args: vec!["HEAD~1".to_string()],
+                literal_rev: None,
             })
         );
 
         let refs = CliArgs::try_parse_from(["tigrs", "refs"]).expect("refs");
-        assert_eq!(refs.command, Some(CliCommand::Refs { args: vec![] }));
+        assert_eq!(refs.command, Some(CliCommand::Refs { line: None }));
 
         let stash = CliArgs::try_parse_from(["tigrs", "stash"]).expect("stash");
-        assert_eq!(stash.command, Some(CliCommand::Stash { args: vec![] }));
+        assert_eq!(stash.command, Some(CliCommand::Stash { line: None }));
 
         let reflog = CliArgs::try_parse_from(["tigrs", "reflog"]).expect("reflog");
-        assert_eq!(reflog.command, Some(CliCommand::Reflog { args: vec![] }));
+        assert_eq!(
+            reflog.command,
+            Some(CliCommand::Reflog {
+                args: vec![],
+                literal_ref: None,
+            })
+        );
 
         let grep = CliArgs::try_parse_from(["tigrs", "grep", "pattern"]).expect("grep");
         assert_eq!(
             grep.command,
             Some(CliCommand::Grep {
-                args: vec!["pattern".to_string()]
+                args: vec!["pattern".to_string()],
+                literal_pattern: None,
             })
         );
 
@@ -276,12 +356,19 @@ mod tests {
         assert_eq!(
             log.command,
             Some(CliCommand::Log {
-                rev_args: vec!["origin/main..HEAD".to_string()]
+                rev_args: vec!["origin/main..HEAD".to_string()],
+                pathspecs: vec![],
             })
         );
 
         let main = CliArgs::try_parse_from(["tigrs", "main"]).expect("main");
-        assert_eq!(main.command, Some(CliCommand::Main { rev_args: vec![] }));
+        assert_eq!(
+            main.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec![],
+            })
+        );
 
         let comp = CliArgs::try_parse_from(["tigrs", "completions", "zsh"]).expect("completions");
         assert_eq!(
@@ -313,7 +400,7 @@ mod tests {
 
         assert_eq!(args.directory, Some(PathBuf::from("/path/to/repo")));
         assert_eq!(args.config, Some(PathBuf::from("/path/to/config.toml")));
-        assert_eq!(args.command, Some(CliCommand::Status { args: vec![] }));
+        assert_eq!(args.command, Some(CliCommand::Status { line: None }));
     }
 
     #[test]
@@ -354,7 +441,8 @@ mod tests {
                     "--".to_string(),
                     "crates/tigrs-ui".to_string(),
                     "crates/tigrs-git".to_string(),
-                ]
+                ],
+                pathspecs: vec![],
             })
         );
     }
@@ -381,6 +469,23 @@ mod tests {
             }
         }
 
+        // Utility subcommands must not inherit top-level repo/runtime flags.
+        for utility in ["version", "man", "completions"] {
+            let err_str = CliArgs::try_parse_from(["tigrs", utility, "--help"])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err_str.contains("--read-only") && !err_str.contains("--directory"),
+                "Utility subcommand '{utility}' should not advertise top-level flags:\n{err_str}"
+            );
+        }
+
+        // Subcommand `--help` still works even when `allow_hyphen_values` is enabled.
+        for sub in ["main", "log", "grep"] {
+            let err = CliArgs::try_parse_from(["tigrs", sub, "--help"]).unwrap_err();
+            assert_eq!(err.kind(), clap::error::ErrorKind::DisplayHelp);
+        }
+
         let version = CliArgs::try_parse_from(["tigrs", "--version"]);
         assert!(version.is_err());
         let ver_str = version.unwrap_err().to_string();
@@ -403,7 +508,8 @@ mod tests {
         assert_eq!(
             args.command,
             Some(CliCommand::Blame {
-                args: vec!["src/lib.rs".to_string(), "HEAD~2".to_string()]
+                args: vec!["src/lib.rs".to_string(), "HEAD~2".to_string()],
+                literal_path: None,
             })
         );
         assert!(!args.update_mode);
@@ -419,16 +525,13 @@ mod tests {
             CliArgs::try_parse_from(["tigrs", "--read-only", "status"]).expect("read-only");
         assert!(ro_args.read_only);
         assert!(!ro_args.update_mode);
-        assert_eq!(ro_args.command, Some(CliCommand::Status { args: vec![] }));
+        assert_eq!(ro_args.command, Some(CliCommand::Status { line: None }));
 
         let update_args =
             CliArgs::try_parse_from(["tigrs", "--update-mode", "status"]).expect("update-mode");
         assert!(update_args.update_mode);
         assert!(!update_args.read_only);
-        assert_eq!(
-            update_args.command,
-            Some(CliCommand::Status { args: vec![] })
-        );
+        assert_eq!(update_args.command, Some(CliCommand::Status { line: None }));
 
         // Mutually exclusive flags must error cleanly.
         let conflict = CliArgs::try_parse_from(["tigrs", "--read-only", "--update-mode", "status"]);
@@ -437,10 +540,34 @@ mod tests {
             conflict.unwrap_err().kind(),
             clap::error::ErrorKind::ArgumentConflict
         );
+
+        // Top-level flags placed after subcommands must NOT be silently ignored or bypass conflict checks.
+        assert!(
+            CliArgs::try_parse_from(["tigrs", "--read-only", "status", "--update-mode"]).is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from(["tigrs", "--update-mode", "status", "--read-only"]).is_err()
+        );
+        assert!(CliArgs::try_parse_from(["tigrs", "show", "HEAD", "--read-only"]).is_err());
+        assert!(CliArgs::try_parse_from(["tigrs", "status", "+1", "--read-only"]).is_err());
+        assert!(CliArgs::try_parse_from(["tigrs", "status", "unexpected"]).is_err());
+        assert!(CliArgs::try_parse_from(["tigrs", "refs", "+1", "--read-only"]).is_err());
+        assert!(CliArgs::try_parse_from(["tigrs", "stash", "+1", "--read-only"]).is_err());
+        assert!(
+            CliArgs::try_parse_from(["tigrs", "blame", "HEAD", "README.md", "--read-only"])
+                .is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from(["tigrs", "blob", "HEAD", "README.md", "--read-only"]).is_err()
+        );
+        assert!(
+            CliArgs::try_parse_from(["tigrs", "tree", "HEAD", "crates", "--read-only"]).is_err()
+        );
+        assert!(CliArgs::try_parse_from(["tigrs", "reflog", "HEAD", "--read-only"]).is_err());
     }
 
     #[test]
-    fn test_cli_grammar_characterization_and_hyphen_values() {
+    fn test_cli_grammar_characterization_and_double_dash_preservation() {
         // Bare revision range and +line fallback land in `CliCommand::BareRevArgs`
         // so `run_repository_mode` routes them to MainView.
         let bare_rev = CliArgs::try_parse_from(["tigrs", "HEAD~5..HEAD"]).expect("bare rev");
@@ -453,6 +580,94 @@ mod tests {
         assert_eq!(
             bare_plus.command,
             Some(CliCommand::BareRevArgs(vec!["+42".to_string()]))
+        );
+
+        // Bare `-- <path>` preserves pathspec separation on the top-level command.
+        let bare_dash_path =
+            CliArgs::try_parse_cli_from(["tigrs", "--", "deleted_file.txt"]).expect("bare -- path");
+        assert_eq!(
+            bare_dash_path.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["deleted_file.txt".to_string()],
+            })
+        );
+
+        let bare_dash_subcmd_name =
+            CliArgs::try_parse_cli_from(["tigrs", "--", "status"]).expect("bare -- status");
+        assert_eq!(
+            bare_dash_subcmd_name.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["status".to_string()],
+            })
+        );
+
+        let bare_dash_plus =
+            CliArgs::try_parse_cli_from(["tigrs", "--", "+10"]).expect("bare -- +10");
+        assert_eq!(
+            bare_dash_plus.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["+10".to_string()],
+            })
+        );
+
+        let dir_then_bare_dash =
+            CliArgs::try_parse_cli_from(["tigrs", "-C", "/tmp/repo", "--", "deleted_file.txt"])
+                .expect("-C dir -- path");
+        assert_eq!(
+            dir_then_bare_dash.directory,
+            Some(PathBuf::from("/tmp/repo"))
+        );
+        assert_eq!(
+            dir_then_bare_dash.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["deleted_file.txt".to_string()],
+            })
+        );
+
+        // `-C -- status` must not rewrite `--` into `main --`; Clap rejects the missing `-C` value.
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "-C", "--", "status"]).is_err());
+
+        // Bare `-` resolves to BareRevArgs(["-"]) (previous branch `@{-1}`).
+        let bare_dash_branch = CliArgs::try_parse_cli_from(["tigrs", "-"]).expect("bare -");
+        assert_eq!(
+            bare_dash_branch.command,
+            Some(CliCommand::BareRevArgs(vec!["-".to_string()]))
+        );
+
+        // `grep +5 -- +10` preserves `--` so `+5` is the line jump and `+10` is the literal pattern.
+        let grep_line_and_plus = CliArgs::try_parse_cli_from(["tigrs", "grep", "+5", "--", "+10"])
+            .expect("grep +5 -- +10");
+        assert_eq!(
+            grep_line_and_plus.command,
+            Some(CliCommand::Grep {
+                args: vec!["+5".to_string(), "--".to_string(), "+10".to_string()],
+                literal_pattern: None,
+            })
+        );
+
+        // `show +10 -- +20` and `blob +10 HEAD -- +20` keep post-`--` tokens literal.
+        let show_line_and_lit = CliArgs::try_parse_cli_from(["tigrs", "show", "+10", "--", "+20"])
+            .expect("show +10 -- +20");
+        assert_eq!(
+            show_line_and_lit.command,
+            Some(CliCommand::Show {
+                args: vec!["+10".to_string()],
+                literal_rev: Some("+20".to_string()),
+            })
+        );
+        let blob_line_and_lit =
+            CliArgs::try_parse_cli_from(["tigrs", "blob", "+10", "HEAD", "--", "+20"])
+                .expect("blob +10 HEAD -- +20");
+        assert_eq!(
+            blob_line_and_lit.command,
+            Some(CliCommand::Blob {
+                args: vec!["+10".to_string(), "HEAD".to_string()],
+                literal_path: Some("+20".to_string()),
+            })
         );
 
         // Bare revision followed by a pathspec or word matching a subcommand stays in BareRevArgs.
@@ -480,20 +695,26 @@ mod tests {
         );
         assert_eq!(
             dir_named_log_with_subcmd.command,
-            Some(CliCommand::Log { rev_args: vec![] })
+            Some(CliCommand::Log {
+                rev_args: vec![],
+                pathspecs: vec![],
+            })
         );
 
         // Short aliases and hidden debug flag
         let ro_alias = CliArgs::try_parse_from(["tigrs", "--ro", "status"]).expect("--ro alias");
         assert!(ro_alias.read_only);
-        assert_eq!(ro_alias.command, Some(CliCommand::Status { args: vec![] }));
+        assert_eq!(ro_alias.command, Some(CliCommand::Status { line: None }));
 
         let frame_stats = CliArgs::try_parse_from(["tigrs", "--debug-frame-stats", "log"])
             .expect("--debug-frame-stats");
         assert!(frame_stats.debug_frame_stats);
         assert_eq!(
             frame_stats.command,
-            Some(CliCommand::Log { rev_args: vec![] })
+            Some(CliCommand::Log {
+                rev_args: vec![],
+                pathspecs: vec![],
+            })
         );
 
         // Version short flags (-v and -V alias) trigger Clap Version error exit
@@ -506,29 +727,41 @@ mod tests {
         let ver_sub = CliArgs::try_parse_from(["tigrs", "version"]).expect("version subcommand");
         assert_eq!(ver_sub.command, Some(CliCommand::Version));
 
-        // Direct hyphenated rev args work on `main` and `log` without `--`, as well as after `--`.
-        let main_all = CliArgs::try_parse_from(["tigrs", "main", "--all"]).expect("main --all");
+        // Previous-branch shorthand `-` and `-..HEAD` work on `main`/`log`/`show`.
+        let main_prev = CliArgs::try_parse_from(["tigrs", "main", "-"]).expect("main -");
         assert_eq!(
-            main_all.command,
+            main_prev.command,
             Some(CliCommand::Main {
-                rev_args: vec!["--all".to_string()]
+                rev_args: vec!["-".to_string()],
+                pathspecs: vec![],
+            })
+        );
+        let main_prev_range =
+            CliArgs::try_parse_from(["tigrs", "main", "-..HEAD"]).expect("main -..HEAD");
+        assert_eq!(
+            main_prev_range.command,
+            Some(CliCommand::Main {
+                rev_args: vec!["-..HEAD".to_string()],
+                pathspecs: vec![],
+            })
+        );
+        let show_prev = CliArgs::try_parse_from(["tigrs", "show", "-"]).expect("show -");
+        assert_eq!(
+            show_prev.command,
+            Some(CliCommand::Show {
+                args: vec!["-".to_string()],
+                literal_rev: None,
             })
         );
 
-        let log_n = CliArgs::try_parse_from(["tigrs", "log", "-n", "10"]).expect("log -n 10");
+        // Leading `--` separates pathspecs on `main`/`log` and literal values on `grep`/`blob`/`blame`.
+        let main_dash_path = CliArgs::try_parse_from(["tigrs", "main", "--", "deleted_file.txt"])
+            .expect("main -- path");
         assert_eq!(
-            log_n.command,
-            Some(CliCommand::Log {
-                rev_args: vec!["-n".to_string(), "10".to_string()]
-            })
-        );
-
-        let main_dash_all =
-            CliArgs::try_parse_from(["tigrs", "main", "--", "--all"]).expect("main -- --all");
-        assert_eq!(
-            main_dash_all.command,
+            main_dash_path.command,
             Some(CliCommand::Main {
-                rev_args: vec!["--all".to_string()]
+                rev_args: vec![],
+                pathspecs: vec!["deleted_file.txt".to_string()],
             })
         );
 
@@ -542,7 +775,60 @@ mod tests {
                     "HEAD~5..HEAD".to_string(),
                     "--".to_string(),
                     "crates/tigrs-cli".to_string(),
-                ]
+                ],
+                pathspecs: vec![],
+            })
+        );
+
+        // Top-level flags must NOT hijack `grep` patterns like `--read-only`, `-c`, or `-v`.
+        let grep_ro =
+            CliArgs::try_parse_from(["tigrs", "grep", "--read-only"]).expect("grep --read-only");
+        assert!(!grep_ro.read_only);
+        assert_eq!(
+            grep_ro.command,
+            Some(CliCommand::Grep {
+                args: vec!["--read-only".to_string()],
+                literal_pattern: None,
+            })
+        );
+
+        let grep_c = CliArgs::try_parse_from(["tigrs", "grep", "-c"]).expect("grep -c");
+        assert_eq!(grep_c.config, None);
+        assert_eq!(
+            grep_c.command,
+            Some(CliCommand::Grep {
+                args: vec!["-c".to_string()],
+                literal_pattern: None,
+            })
+        );
+
+        let grep_literal_plus =
+            CliArgs::try_parse_from(["tigrs", "grep", "--", "+10"]).expect("grep -- +10");
+        assert_eq!(
+            grep_literal_plus.command,
+            Some(CliCommand::Grep {
+                args: vec![],
+                literal_pattern: Some("+10".to_string()),
+            })
+        );
+
+        let blob_literal_plus =
+            CliArgs::try_parse_from(["tigrs", "blob", "--", "+10"]).expect("blob -- +10");
+        assert_eq!(
+            blob_literal_plus.command,
+            Some(CliCommand::Blob {
+                args: vec![],
+                literal_path: Some("+10".to_string()),
+            })
+        );
+
+        let blame_literal_plus = CliArgs::try_parse_from(["tigrs", "blame", "HEAD", "--", "+10"])
+            .expect("blame HEAD -- +10");
+        assert_eq!(
+            blame_literal_plus.command,
+            Some(CliCommand::Blame {
+                args: vec!["HEAD".to_string()],
+                literal_path: Some("+10".to_string()),
             })
         );
     }

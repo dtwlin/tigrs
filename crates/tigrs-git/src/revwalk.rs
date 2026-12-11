@@ -119,8 +119,12 @@ pub(crate) fn count_commits_with_pathspecs_in_repo_cancellable(
     if spec.included.is_empty() {
         return Ok(0);
     }
+    // Commit counts are order-invariant; avoid inflating and sorting the graph for
+    // `AuthorDate`, `Reverse`, or `Topo` walks just to count matching commits.
+    let mut count_spec = spec.clone();
+    count_spec.order = CommitOrder::Default;
     let mut total = 0usize;
-    for batch in stream_commit_chunks_with_spec(repo, spec.clone(), 4096, cancel.clone())? {
+    for batch in stream_commit_chunks_with_spec(repo, count_spec, 4096, cancel.clone())? {
         total = total.saturating_add(batch?.len());
     }
     Ok(total)

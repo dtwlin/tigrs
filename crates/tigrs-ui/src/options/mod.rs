@@ -151,7 +151,7 @@ pub struct ViewOptions {
     pub ui_theme: UiThemeId,
     /// Custom color customizations mapping area or prefix names to color specs.
     pub colors: indexmap::IndexMap<String, tigrs_core::ColorSpec>,
-    /// Prevent any repository state mutations (`true` by default unless `--update-mode` or `:set read-only = false`).
+    /// Prevent any repository state mutations (`false` by default unless `--read-only`, `general.read_only = true`, or `:set read-only = true`).
     pub read_only: bool,
     /// Memory-for-speed caching and prefetch profile (`Greedy` by default).
     pub memory_profile: MemoryProfile,

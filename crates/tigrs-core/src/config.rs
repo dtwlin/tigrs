@@ -769,15 +769,23 @@ mod tests {
         // Verify keybindings are parsed
         assert_eq!(
             config.keybindings.get("generic.q").map(String::as_str),
+            Some("view-close")
+        );
+        assert_eq!(
+            config.keybindings.get("generic.Q").map(String::as_str),
             Some("quit")
         );
         assert_eq!(
-            config.keybindings.get("main.Enter").map(String::as_str),
-            Some("view-diff")
+            config.keybindings.get("main.<Enter>").map(String::as_str),
+            Some("enter")
         );
         assert_eq!(
             config.keybindings.get("diff.@").map(String::as_str),
-            Some("chunk-toggle")
+            Some("next-hunk")
+        );
+        assert_eq!(
+            config.keybindings.get("diff.u").map(String::as_str),
+            Some("status-update")
         );
 
         // Verify colors are parsed

@@ -50,133 +50,56 @@ Register-ArgumentCompleter -Native -CommandName 'tigrs' -ScriptBlock {
             break
         }
         'tigrs;main' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;log' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;status' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;show' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;blame' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;tree' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;blob' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;refs' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;stash' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;reflog' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;grep' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
@@ -184,37 +107,16 @@ Register-ArgumentCompleter -Native -CommandName 'tigrs' -ScriptBlock {
         'tigrs;completions' {
             [CompletionResult]::new('-s', '-s', [CompletionResultType]::ParameterName, 'Target shell (bash, zsh, fish, elvish, powershell)')
             [CompletionResult]::new('--shell', '--shell', [CompletionResultType]::ParameterName, 'Target shell (bash, zsh, fish, elvish, powershell)')
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;man' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break
         }
         'tigrs;version' {
-            [CompletionResult]::new('-C', '-C ', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
-            [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
-            [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
-            [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
-            [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')
             break

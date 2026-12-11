@@ -35,7 +35,7 @@ tigrs/
 ├── crates/
 │   ├── tigrs-core/   # Arena allocators, ANSI/shell sanitizers, cancellation, TOML config
 │   ├── tigrs-git/    # Two-tier hybrid Git engine (in-process gix + hardened git CLI boundary)
-│   ├── tigrs-ui/     # 14 interactive views, double-buffered cell renderer, diff layout engine
+│   ├── tigrs-ui/     # 13 interactive views, double-buffered cell renderer, diff layout engine
 │   └── tigrs-cli/    # CLI entry point, crossbeam event loop, background worker orchestration
 ├── assets/           # Generated shell completions and UNIX man page (tigrs.1)
 ├── docs/screenshots/ # Headless-rendered SVG and GIF terminal demonstrations
@@ -65,7 +65,7 @@ Implements a **Two-Tier Hybrid Git Architecture** with zero unkeyed process-wide
   - **Blame, Tree & Blob** (`blame.rs`, `tree.rs`): In-process file annotation and commit tree/blob inspection with cooperative cancellation and byte-accurate LRU caches.
 - **Tier 2 — Hardened Subprocess Boundary (~5% of operations)**:
   - **Untrusted Repo Sandbox & Typed Paths** (`path_security.rs`): All external `git` calls (`status.rs`, `stage.rs`, `reftable.rs`, `grep.rs`, `revwalk.rs`) **must** use `safe_git_command` (requiring Git `2.32+` via a lazy `GIT_CONFIG_COUNT` capability probe, injecting overrides exclusively via `GIT_CONFIG_COUNT`, stripping `GIT_CONFIG_PARAMETERS`, and pinning output-shaping flags like `-U3`/`-uall`). Every repo-supplied path passes through checked types (`RepoRelPath`, `RepoRelOsPath`, `WorktreeSafePath`).
-  - **Interactive Staging & Patch Generation** (`stage.rs`, `patch.rs`): Generates byte-exact Git patches for file, hunk (`@`), and single-line (`1`) staging/unstaging via `git apply --cached`.
+  - **Interactive Staging & Patch Generation** (`stage.rs`, `patch.rs`): Generates byte-exact Git patches for file, hunk (`u`), and single-line (`1`) staging/unstaging via `git apply --cached`.
   - **Reftable Support** (`reftable.rs`): Automatically detects `extensions.refstorage = reftable` and routes ref resolution to the hardened Tier-2 CLI while keeping object/diff/revwalk reads in `gix`.
 
 ### 2.3 `tigrs-ui` (`crates/tigrs-ui`)
@@ -85,7 +85,7 @@ Implements a **Two-Tier Hybrid Git Architecture** with zero unkeyed process-wide
 
 ### 2.4 `tigrs-cli` (`crates/tigrs-cli`)
 - **Unified Clap Subcommands & Launch Pipeline** (`args.rs`, `main.rs`):
-  - Real Clap `#[command(subcommand)]` (`CliCommand`) with bare rev-arg fallback (`tigrs HEAD~5..HEAD`, `tigrs +42`), `allow_hyphen_values` on subcommand args (`tigrs main --all`, `tigrs log -n 10`), `-s/--shell` scoped under `completions`, and mutually exclusive `--read-only`/`--update-mode`.
+  - Real Clap `#[command(subcommand)]` (`CliCommand`) with bare rev-arg fallback (`tigrs HEAD~5..HEAD`, `tigrs +42`), explicit `--` pathspec/literal preservation (`tigrs -- <path>`, `tigrs main -- <path>`, `tigrs grep -- +10`), `allow_hyphen_values` on `main`/`log`/`grep`, `-s/--shell` scoped under `completions`, and top-level mutually exclusive `--read-only`/`--update-mode`.
   - All repository views and piped stdin (`PagerView`) launch through the single `AppLaunchSpec` → `tigrs_ui::run_app` entry point, with cooperatively cancellable commit counting on `tigrs_core::global_compute_pool()`.
   - `test_committed_assets_match_clap_definition` enforces exact synchronization between `CliArgs` and `assets/completions/*` + `assets/man/tigrs.1`.
 
@@ -116,7 +116,7 @@ When modifying `tigrs-git` or `tigrs-ui`, preserve these defenses tested in `cra
 2. **CRLF Preservation in Diff Tokenization**:
    - `gix`'s default `ByteLinesWithoutTerminator` strips `\r` along with `\n`, masking pure LF↔CRLF line-ending commits. Always build `InternedInput` by splitting on `\n` only (`crates/tigrs-git/src/diff.rs`).
 3. **Syntax Highlighting & Full-Context Expansion Budgets on Multi-File Diffs**:
-   - `build_diff_document_cancellable_with_state` (`crates/tigrs-ui/src/diff/layout.rs`) enforces a commit-wide highlight budget (`MemoryProfile::max_diff_highlight_total_lines() = 200` lines at standard context `<= 3`, scaling to `MAX_HIGHLIGHT_LINES = 2,000` when context is expanded) and bounds full-file (`DIFF_CONTEXT_FULL`) blob splicing by a commit-wide `diff_context_full_max_lines` (`50,000` lines, falling back to `20` context lines around each hunk on larger files) so `syntect` regex tokenization never stalls the UI thread on large commits or continuous `]` / `[` presses.
+   - `build_diff_document_cancellable_with_state` (`crates/tigrs-ui/src/diff/layout/mod.rs`) enforces a commit-wide highlight budget (`UiMemoryBudget::for_profile(...).max_diff_highlight_total_lines = 2,500` lines at standard context `<= 3`, scaling up to `MAX_HIGHLIGHT_LINES = 10,000` in `crates/tigrs-ui/src/highlight.rs` when context is expanded) and bounds full-file (`DIFF_CONTEXT_FULL`) blob splicing by a commit-wide `diff_context_full_max_lines` (`50,000` lines, falling back to `20` context lines around each hunk on larger files) so `syntect` regex tokenization never stalls the UI thread on large commits or continuous `]` / `[` presses.
 4. **CLI Asset Synchronization**:
    - Whenever CLI flags or version strings in `crates/tigrs-cli/src/args.rs` change, regenerate `assets/completions/*` (`tigrs completions <shell>`) and `assets/man/tigrs.1` (`tigrs man`).
 
@@ -124,7 +124,7 @@ When modifying `tigrs-git` or `tigrs-ui`, preserve these defenses tested in `cra
 
 ## 5. Standard Verification Workflow
 
-Before committing any change, run all four checks from the workspace root:
+Before committing any change, run all five checks from the workspace root:
 
 ```bash
 # 1. Check formatting
