@@ -351,8 +351,16 @@ impl ViewManager {
 
     /// Reconciles `split_base` and `maximized` after stack removals or slot clears.
     fn reconcile_split_state(&mut self) {
-        if self.view_stack.len() < 2 || self.split_views().is_none() {
+        if self
+            .split_base
+            .is_some_and(|base| !self.view_stack.contains(&base))
+        {
             self.split_base = None;
+        }
+        if self.view_stack.len() < 2 {
+            self.split_base = None;
+        } else {
+            self.split_base = self.split_views().map(|(primary, _)| primary);
         }
         let has_split_secondary = self
             .view_stack

@@ -157,8 +157,8 @@ impl HistoryManager {
     }
 
     /// Returns true if the history is empty.
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 

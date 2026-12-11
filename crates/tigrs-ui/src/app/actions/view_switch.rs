@@ -93,7 +93,9 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
         if app.tasks.async_history_reload {
             app.views.open_main(main);
             app.views.set_maximized(true);
+            let _ = app.apply_changes_rows();
             app.tasks.pending_history_reload = true;
+            app.tasks.pending_main_refs_reload = true;
             app.invalidate_screen();
         } else {
             let (_cancel_src, token) = CancellationToken::new();
@@ -107,9 +109,13 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
                     main.append_commits(commits);
                 }
             }
+            if let Ok(refs) = engine.list_refs() {
+                main.set_ref_badges(&refs);
+            }
             main.set_finished();
             app.views.open_main(main);
             app.views.set_maximized(true);
+            let _ = app.apply_changes_rows();
             app.invalidate_screen();
         }
     }
@@ -501,7 +507,19 @@ pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
         return Flow::Continue;
     }
 
-    if target.is_none() {
+    let is_file_bearing_view = matches!(
+        active,
+        Some(
+            ViewKind::Status
+                | ViewKind::Diff
+                | ViewKind::Tree
+                | ViewKind::Grep
+                | ViewKind::Log
+                | ViewKind::Blob
+                | ViewKind::Blame
+        )
+    );
+    if target.is_none() && !is_file_bearing_view {
         if app.views.blob().is_some() {
             app.push_view(ViewKind::Blob);
         } else {
@@ -539,7 +557,19 @@ pub fn handle_view_blame(app: &mut AppState, visible_height: usize) -> Flow {
         return Flow::Continue;
     }
 
-    if target.is_none() {
+    let is_file_bearing_view = matches!(
+        active,
+        Some(
+            ViewKind::Status
+                | ViewKind::Diff
+                | ViewKind::Tree
+                | ViewKind::Grep
+                | ViewKind::Log
+                | ViewKind::Blob
+                | ViewKind::Blame
+        )
+    );
+    if target.is_none() && !is_file_bearing_view {
         if app.views.blame().is_some() {
             app.push_view(ViewKind::Blame);
         } else {

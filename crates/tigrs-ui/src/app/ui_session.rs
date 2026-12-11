@@ -4,7 +4,7 @@
 //! Transient interactive UI session state: keymap, history, status line, renderer, and handovers.
 
 use super::render::TerminalRenderer;
-use crate::keymap::{Action, Key, KeymapEngine, RunCommand};
+use crate::keymap::{Action, Key, KeymapEngine, KeymapScope, RunCommand};
 use crate::search::ActiveSearch;
 use std::cell::RefCell;
 use std::sync::atomic::AtomicBool;
@@ -17,6 +17,8 @@ pub const KEY_AMBIGUOUS_TIMEOUT: Duration = Duration::from_millis(250);
 /// Pending ambiguous keymap match awaiting either a longer chord or timeout expiry.
 #[derive(Clone, Debug)]
 pub struct PendingAmbiguous {
+    /// Keymap scope active when this ambiguous prefix was matched.
+    pub scope: KeymapScope,
     /// Action matched by the prefix of length `prefix_len`.
     pub action: Action,
     /// Number of keys in [`UiSession::pending_keys`] consumed by `action`.
@@ -66,4 +68,12 @@ pub struct UiSession {
     /// Queued UTF-8 clipboard payload awaiting emission as a bounded OSC 52 sequence
     /// (`\x1b]52;c;<base64>\x07`) on the next renderer flush.
     pub pending_clipboard_yank: RefCell<Option<String>>,
+}
+
+impl UiSession {
+    /// Clears any in-progress multi-key sequence and pending ambiguous chord timeout.
+    pub fn clear_pending_keymap(&mut self) {
+        self.pending_keys.clear();
+        self.pending_ambiguous = None;
+    }
 }

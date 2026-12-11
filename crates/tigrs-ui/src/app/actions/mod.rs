@@ -241,6 +241,9 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
             }
             app.tasks.changes_diff_cache.clear();
             app.tasks.status_item_diff_cache.clear();
+            if app.views.main().is_some() {
+                app.tasks.pending_main_refs_reload = true;
+            }
 
             if let Some(eng) = app.engine.clone() {
                 let active = app.active_view();

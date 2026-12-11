@@ -328,7 +328,7 @@ pub fn get_or_create_status_item_diff_view(
 /// Synchronizes the split `DiffView` pane with the current `StatusView` item selection if open,
 /// consulting `status_item_diff_cache` first and offloading cold misses to `diff_task`.
 pub fn sync_split_status_diff_if_open(app: &mut AppState) {
-    if !app.views.stack_contains(ViewKind::Diff) || app.views.diff().is_none() {
+    if app.split_views() != Some((ViewKind::Status, ViewKind::Diff)) || app.views.diff().is_none() {
         return;
     }
     let Some(item) = app.views.status().and_then(|s| s.selected_item().cloned()) else {

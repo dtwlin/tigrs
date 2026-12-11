@@ -346,6 +346,8 @@ pub struct TaskCoordinator {
     pub diff_document_cache: RefCell<crate::diff::DiffDocumentCache>,
     /// Coalesced flag indicating commit history views (`MainView`, `LogView`) must reload.
     pub pending_history_reload: bool,
+    /// Coalesced flag indicating `MainView` ref badges must be loaded asynchronously.
+    pub pending_main_refs_reload: bool,
     /// True inside [`super::run_app_with_state`], where history reloads stream asynchronously.
     pub async_history_reload: bool,
     /// Cancellation handle for any in-flight history reload worker spawned by the event loop.
@@ -374,6 +376,7 @@ impl Default for TaskCoordinator {
             ),
             diff_document_cache: RefCell::new(crate::diff::DiffDocumentCache::default()),
             pending_history_reload: false,
+            pending_main_refs_reload: false,
             async_history_reload: false,
             history_reload_cancel: None,
         }

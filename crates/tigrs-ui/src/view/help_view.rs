@@ -376,7 +376,7 @@ impl HelpView {
         );
         add_binding(
             &mut rows,
-            &keys_for(KeymapScope::Generic, Action::Back),
+            &pair_keys(KeymapScope::Generic, Action::Back, Action::Parent),
             "back / parent",
             "Navigate to parent directory (Tree) or parent commit (Blame)",
         );

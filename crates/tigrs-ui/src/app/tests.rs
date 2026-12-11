@@ -6833,3 +6833,263 @@ fn test_phase5b_help_view_reflects_live_keymap_and_source_reload() {
         "HelpView::from_keymap must list custom Action::Run bindings"
     );
 }
+
+#[test]
+fn test_phase5_p0_ambiguous_replay_forwards_trailing_keys_into_modal_and_checks_scope() {
+    // P0-3a: `g` opens `:grep ` modal, `gg` -> MoveFirstLine.
+    // Pressing `g` then `f` must open `:grep ` AND forward `'f'` into the prompt buffer!
+    let mut app = app_with(10);
+    app.ui
+        .keymap
+        .bind_str("generic", "gg", "move-first-line")
+        .expect("bind generic.gg");
+
+    handle_event(&key(KeyCode::Char('g')), &mut app, 24);
+    assert!(app.ui.pending_ambiguous.is_some());
+    assert!(app.modal.is_none());
+
+    handle_event(&key(KeyCode::Char('f')), &mut app, 24);
+    match app.modal.as_ref() {
+        Some(ModalState::Prompt(p)) => {
+            assert_eq!(
+                p.buffer, "grep f",
+                "trailing 'f' must be forwarded to prompt"
+            );
+        }
+        other => panic!("expected Prompt modal with 'grep f', got {other:?}"),
+    }
+
+    // P0-3b: Stale ambiguous prefix from a previous scope must NOT fire after async view switch.
+    app.modal = None;
+    app.ui.clear_pending_keymap();
+    app.ui
+        .keymap
+        .bind_str("main", "q", "move-down")
+        .expect("bind main.q");
+    app.ui
+        .keymap
+        .bind_str("main", "qx", "move-last-line")
+        .expect("bind main.qx");
+    handle_event(&key(KeyCode::Char('q')), &mut app, 24);
+    assert_eq!(
+        app.ui.pending_ambiguous.as_ref().map(|a| a.scope),
+        Some(KeymapScope::Main)
+    );
+
+    // Async grep result opens GrepView (clears pending keymap); even if a stale timeout
+    // were present in another scope, flush_pending_ambiguous must not fire it.
+    let (req_id, _, _) = app.tasks.grep_task.begin_request();
+    assert!(on_grep_result(
+        &mut app,
+        GrepWorkerResponse {
+            request_id: req_id,
+            pattern: "foo".to_string(),
+            result: Ok(vec![tigrs_git::GrepMatch {
+                path: "a.rs".to_string(),
+                line_num: 1,
+                content: "foo".to_string(),
+            }]),
+        }
+    ));
+    assert!(app.ui.pending_ambiguous.is_none());
+    assert!(app.ui.pending_keys.is_empty());
+
+    // Manually plant an expired PendingAmbiguous from Main while active scope is Grep.
+    app.ui.pending_ambiguous = Some(PendingAmbiguous {
+        scope: KeymapScope::Main,
+        action: Action::MoveDown,
+        prefix_len: 1,
+        deadline: std::time::Instant::now()
+            .checked_sub(Duration::from_millis(10))
+            .unwrap(),
+    });
+    assert!(flush_pending_ambiguous(&mut app, std::time::Instant::now(), 24).is_none());
+    assert!(app.ui.pending_ambiguous.is_none());
+}
+
+#[test]
+fn test_phase5_p0_reconcile_split_state_never_orphans_split_base() {
+    // P0-4: [Main, Status, Diff] (split_base = Status) -> Tab (focus Status) -> q (close Status).
+    // split_base must re-anchor to Main (not remain orphaned as Status), and reopening Status
+    // must NOT force an invalid (Status, Diff) split with Main's commit diff.
+    let mut app = app_with(5);
+    let report = tigrs_git::StatusReport {
+        unstaged: vec![tigrs_git::StatusItem::new(
+            'M',
+            StatusSection::Unstaged,
+            "src/lib.rs",
+            None,
+        )],
+        ..Default::default()
+    };
+    app.views.open_status(StatusView::new(report.clone()));
+    app.views.open_diff(DiffView::new(test_diff()));
+    assert_eq!(
+        app.views.split_views(),
+        Some((ViewKind::Status, ViewKind::Diff))
+    );
+
+    // Tab to Status, then close Status via pop_active_view
+    assert!(app.views.cycle_next());
+    assert_eq!(app.active_view(), Some(ViewKind::Status));
+    app.pop_active_view();
+    assert!(!app.is_view_on_stack(ViewKind::Status));
+    assert_eq!(app.views.split_base(), Some(ViewKind::Main));
+
+    // Reopening Status must NOT pair it with Main's commit DiffView
+    app.views.open_status(StatusView::new(report));
+    assert_ne!(
+        app.views.split_views(),
+        Some((ViewKind::Status, ViewKind::Diff))
+    );
+}
+
+fn init_phase5_temp_git_repo() -> (tempfile::TempDir, GitEngine) {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    let run = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(p)
+            .status()
+            .unwrap();
+        assert!(st.success());
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Alice Developer"]);
+    run(&["config", "user.email", "alice@example.com"]);
+    std::fs::write(p.join("README.md"), "# Seed\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-m", "initial commit"]);
+    let engine = GitEngine::open(Some(p)).unwrap();
+    (dir, engine)
+}
+
+#[test]
+fn test_phase5_p0_sync_split_status_diff_preserves_unrelated_commit_diff() {
+    // P0-5: Status is on the stack, user switches to Main and opens a commit Diff
+    // (split_views == Some((Main, Diff))). Background on_changes_result or async
+    // RefreshWorkerPayload::Status must NOT overwrite or close Main's commit DiffView.
+    let (tmp, engine) = init_phase5_temp_git_repo();
+    std::fs::write(tmp.path().join("README.md"), "modified worktree\n").unwrap();
+    let mut app = AppState::with_engine_and_config(Some(engine.clone()), None);
+    let report = engine
+        .load_status(&tigrs_core::CancellationToken::none())
+        .unwrap();
+    app.views.open_status(StatusView::new(report));
+
+    let head = engine.head_commit_id().unwrap();
+    let commit_diff = engine.compute_commit_diff(head).unwrap();
+    let mut main = MainView::new("main".to_string());
+    main.append_commits(vec![CommitSummary {
+        id: head,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: std::sync::Arc::from("Alice Developer"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("initial commit"),
+    }]);
+    main.set_finished();
+    app.views.open_main(main);
+    app.views.open_diff(DiffView::new(commit_diff));
+    assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+    assert!(app.views.diff().unwrap().status_item().is_none());
+
+    // 1. Background watcher delivers clean status report: must NOT close Main's commit Diff!
+    let _ = on_changes_result(&mut app, tigrs_git::StatusReport::default(), 80, 24);
+    assert!(
+        app.views.diff().is_some(),
+        "clean worktree update must not close an unrelated commit DiffView"
+    );
+    assert!(app.views.diff().unwrap().status_item().is_none());
+
+    // 2. Async RefreshWorkerPayload::Status with a dirty item must NOT clobber Main's commit Diff!
+    let (req_id, _, _) = app.tasks.refresh_task.begin_request();
+    let dirty_report = tigrs_git::StatusReport {
+        unstaged: vec![tigrs_git::StatusItem::new(
+            'M',
+            StatusSection::Unstaged,
+            "README.md",
+            None,
+        )],
+        ..Default::default()
+    };
+    assert!(on_refresh_result(
+        &mut app,
+        RefreshWorkerResponse {
+            request_id: req_id,
+            payload: RefreshWorkerPayload::Status {
+                report: Ok(dirty_report),
+                old_cursor: 0,
+                visible_height: 20,
+            },
+        }
+    ));
+    assert!(
+        app.views.diff().unwrap().status_item().is_none(),
+        "async Status refresh must not clobber Main's commit DiffView"
+    );
+}
+
+#[test]
+fn test_phase5_p0_reopening_main_view_restores_changes_and_requests_ref_badges() {
+    // P0-6: Closing MainView and reopening via `m` must restore cached changes rows
+    // immediately and re-arm `pending_main_refs_reload` in async mode (and populate refs in sync mode).
+    let (_tmp, engine) = init_phase5_temp_git_repo();
+    let mut app = AppState::with_engine_and_config(Some(engine), None);
+    let report = tigrs_git::StatusReport {
+        unstaged: vec![tigrs_git::StatusItem::new(
+            'M',
+            StatusSection::Unstaged,
+            "README.md",
+            None,
+        )],
+        ..Default::default()
+    };
+    app.tasks.changes_report = Some(report.clone());
+    app.views.open_status(StatusView::new(report));
+    assert!(app.views.main().is_none());
+
+    // Async mode: sets pending_history_reload + pending_main_refs_reload and applies changes rows.
+    app.tasks.async_history_reload = true;
+    let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Main), 24);
+    assert!(app.tasks.pending_history_reload);
+    assert!(app.tasks.pending_main_refs_reload);
+    assert!(
+        app.views.main().is_some_and(|m| !m.changes().is_empty()),
+        "reopened MainView must immediately show cached uncommitted-changes rows"
+    );
+
+    // Sync mode: populates ref badges and changes rows directly.
+    app.views.clear_view(ViewKind::Main);
+    app.tasks.async_history_reload = false;
+    let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Main), 24);
+    let main = app.views.main().expect("MainView reopened");
+    assert!(!main.changes().is_empty());
+    assert!(
+        !main.ref_names_by_commit().is_empty(),
+        "sync handle_view_main must populate ref badges on reopened MainView"
+    );
+}
+
+#[test]
+fn test_phase5_p1_history_size_zero_to_nonzero_preserves_disk_history() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hist_path = tmp.path().join("history");
+    std::fs::write(&hist_path, "old_cmd_1\nold_cmd_2\n").unwrap();
+
+    let mut cfg = tigrs_core::Config::default();
+    cfg.general.history_size = 0;
+    let mut app = AppState::with_engine_and_config(None, Some(&cfg));
+    app.ui.history = tigrs_core::history::HistoryManager::with_path(hist_path, 0);
+    let _ = app.ui.history.load();
+    assert!(app.ui.history.is_empty());
+
+    // Enabling history at runtime loads existing entries before any subsequent save.
+    app.config.options.history_size = 50;
+    app.sync_history_size();
+    assert_eq!(app.ui.history.prev(""), Some("old_cmd_2"));
+    assert_eq!(app.ui.history.prev(""), Some("old_cmd_1"));
+}

@@ -110,10 +110,20 @@ impl AppState {
     }
 
     /// Synchronizes [`UiSession::history`]'s maximum entry limit with `self.config.options.history_size`.
+    ///
+    /// When transitioning from disabled (`0`) to enabled (`> 0`) on a fresh session with a
+    /// bound history file, loads existing on-disk entries first so the next command submit
+    /// appends rather than overwriting prior history.
     pub fn sync_history_size(&mut self) {
-        self.ui
-            .history
-            .set_max_entries(self.config.options.history_size);
+        let new_size = self.config.options.history_size;
+        let should_reload = new_size > 0
+            && self.ui.history.is_empty()
+            && !self.ui.history_dirty
+            && self.ui.history.path().is_some();
+        self.ui.history.set_max_entries(new_size);
+        if should_reload {
+            let _ = self.ui.history.load();
+        }
     }
 
     /// Binds [`UiSession::history`] to its persistent path (`$TIGRS_HISTORY` / `$XDG_DATA_HOME/tigrs/history`
@@ -1871,7 +1881,6 @@ pub fn run_app_with_state(
     // scan result instead of queueing up stale ones.
     let (changes_tx, changes_rx) = bounded::<tigrs_git::StatusReport>(1);
     let mut post_paint_init_done = false;
-    let mut main_refs_loaded = false;
     let mut watcher_debounce = Debounce::new(WATCHER_DEBOUNCE_INTERVAL);
     let mut last_input_at: Option<Instant> = None;
     let never_commit_rx = crossbeam_channel::never::<Vec<CommitSummary>>();
@@ -2016,18 +2025,7 @@ pub fn run_app_with_state(
                                 }
                             }
                         });
-                        if !main_refs_loaded {
-                            main_refs_loaded = true;
-                            let eng_refs = engine.clone();
-                            let rtx = refs_tx.clone();
-                            tigrs_core::global_compute_pool().spawn(move || {
-                                if let Ok(refs) = eng_refs.list_refs() {
-                                    let _ = rtx.send(refs);
-                                }
-                            });
-                            let token = app.tasks.cancels.reset_status();
-                            spawn_changes_scan(&engine, &changes_tx, token);
-                        }
+                        app.tasks.pending_main_refs_reload = true;
                     }
                     if app.views.log().is_some() {
                         if app.is_view_on_stack(ViewKind::Log) {
@@ -2112,18 +2110,29 @@ pub fn run_app_with_state(
             post_paint_init_done = true;
             if let Some(ref eng) = app.engine {
                 watcher = eng.start_watcher().ok();
-                if app.views.main().is_some() && !main_refs_loaded {
-                    main_refs_loaded = true;
-                    let eng_refs = eng.clone();
-                    let tx = refs_tx.clone();
-                    tigrs_core::global_compute_pool().spawn(move || {
-                        if let Ok(refs) = eng_refs.list_refs() {
-                            let _ = tx.send(refs);
-                        }
-                    });
+                if app.views.main().is_some() {
+                    app.tasks.pending_main_refs_reload = true;
                     let token = app.tasks.cancels.reset_status();
                     spawn_changes_scan(eng, &changes_tx, token);
                 }
+            }
+        }
+        if app.tasks.pending_main_refs_reload
+            && (post_paint_init_done || !is_streaming)
+            && app.views.main().is_some()
+            && let Some(ref eng) = app.engine
+        {
+            app.tasks.pending_main_refs_reload = false;
+            let eng_refs = eng.clone();
+            let tx = refs_tx.clone();
+            tigrs_core::global_compute_pool().spawn(move || {
+                if let Ok(refs) = eng_refs.list_refs() {
+                    let _ = tx.send(refs);
+                }
+            });
+            if app.tasks.changes_report.is_none() {
+                let token = app.tasks.cancels.reset_status();
+                spawn_changes_scan(eng, &changes_tx, token);
             }
         }
         let watcher_rx = watcher
@@ -2761,6 +2770,7 @@ fn on_grep_result(app: &mut AppState, resp: GrepWorkerResponse) -> bool {
             let count = matches.len();
             let gv = GrepView::new(resp.pattern, matches);
             app.views.open_grep(gv);
+            app.ui.clear_pending_keymap();
             app.invalidate_screen();
             app.ui.status_message = Some(format!("Found {count} grep matches for '{clean_pat}'"));
         }
@@ -3093,6 +3103,10 @@ pub fn flush_pending_ambiguous(
     now: Instant,
     visible_height: usize,
 ) -> Option<Flow> {
+    if app.modal.is_some() {
+        app.ui.clear_pending_keymap();
+        return None;
+    }
     let expired = app
         .ui
         .pending_ambiguous
@@ -3102,6 +3116,10 @@ pub fn flush_pending_ambiguous(
         return None;
     }
     let amb = app.ui.pending_ambiguous.take()?;
+    if amb.scope != app.active_keymap_scope() {
+        app.ui.pending_keys.clear();
+        return None;
+    }
     let trailing: Vec<Key> = if amb.prefix_len <= app.ui.pending_keys.len() {
         app.ui.pending_keys.drain(amb.prefix_len..).collect()
     } else {
@@ -3115,9 +3133,11 @@ pub fn flush_pending_ambiguous(
     }
     for key in trailing {
         if app.modal.is_some() {
-            break;
-        }
-        if feed_keymap_key(app, key, visible_height) == Flow::Quit {
+            let key_event = crossterm::event::KeyEvent::new(key.code, key.modifiers);
+            if handle_modal_key_event(app, &key_event, visible_height) == Flow::Quit {
+                return Some(Flow::Quit);
+            }
+        } else if feed_keymap_key(app, key, visible_height) == Flow::Quit {
             return Some(Flow::Quit);
         }
     }
@@ -3125,7 +3145,8 @@ pub fn flush_pending_ambiguous(
 }
 
 /// Feeds a single normalized [`Key`] into the keymap state machine, handling prefixes,
-/// Vim-style ~250ms ambiguous chords, and trailing-key replay on divergence.
+/// Vim-style ~250ms ambiguous chords, and trailing-key replay on divergence (including
+/// forwarding trailing keys into a modal opened by the resolved prefix action).
 fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) -> Flow {
     let mut queue = std::collections::VecDeque::with_capacity(2);
     queue.push_back(key_entry);
@@ -3133,25 +3154,42 @@ fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) ->
     let mut budget = 16usize;
 
     while let Some(k) = queue.pop_front() {
-        if budget == 0 || app.modal.is_some() {
+        if budget == 0 {
             break;
         }
         budget -= 1;
 
-        app.ui.pending_keys.push(k);
+        if app.modal.is_some() {
+            app.ui.clear_pending_keymap();
+            let key_event = crossterm::event::KeyEvent::new(k.code, k.modifiers);
+            if handle_modal_key_event(app, &key_event, visible_height) == Flow::Quit {
+                return Flow::Quit;
+            }
+            continue;
+        }
+
         let scope = app.active_keymap_scope();
+        if app
+            .ui
+            .pending_ambiguous
+            .as_ref()
+            .is_some_and(|amb| amb.scope != scope)
+        {
+            app.ui.clear_pending_keymap();
+        }
+        app.ui.pending_keys.push(k);
         match app.ui.keymap.lookup(scope, &app.ui.pending_keys) {
             KeymapLookupResult::Prefix => {}
             KeymapLookupResult::Ambiguous(action) => {
                 app.ui.pending_ambiguous = Some(PendingAmbiguous {
+                    scope,
                     action,
                     prefix_len: app.ui.pending_keys.len(),
                     deadline: Instant::now() + KEY_AMBIGUOUS_TIMEOUT,
                 });
             }
             KeymapLookupResult::Match(action) => {
-                app.ui.pending_keys.clear();
-                app.ui.pending_ambiguous = None;
+                app.ui.clear_pending_keymap();
                 if execute_action(app, &action, visible_height) == Flow::Quit {
                     return Flow::Quit;
                 }
@@ -3179,6 +3217,96 @@ fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) ->
     }
 
     Flow::Continue
+}
+
+/// Dispatches a key event to the active modal overlay (`Prompt`, `OptionMenu`, or `Confirm`).
+fn handle_modal_key_event(
+    app: &mut AppState,
+    key: &crossterm::event::KeyEvent,
+    visible_height: usize,
+) -> Flow {
+    let Some(ref mut modal) = app.modal else {
+        return Flow::Continue;
+    };
+    let result = modal.handle_key(key, &mut app.ui.history);
+    match result {
+        PromptResult::None => Flow::Continue,
+        PromptResult::Cancel => {
+            app.modal = None;
+            Flow::Continue
+        }
+        PromptResult::Confirm(confirmed) => {
+            let Some(modal_obj) = app.modal.take() else {
+                return Flow::Continue;
+            };
+            if let ModalState::Confirm(confirm) = modal_obj
+                && confirmed
+            {
+                return execute_run_command(app, &confirm.expanded_command, &confirm.run_command);
+            }
+            Flow::Continue
+        }
+        PromptResult::OptionSelected(menu_action) => {
+            app.modal = None;
+            app.apply_menu_action(menu_action);
+            Flow::Continue
+        }
+        PromptResult::OptionChanged(menu_action) => {
+            app.apply_menu_action(menu_action);
+            Flow::Continue
+        }
+        PromptResult::SaveConfig { path, minimal } => {
+            app.save_config_to_toml(path.as_deref(), minimal);
+            if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                menu.config_file_path
+                    .clone_from(&app.config.config_file_path);
+            }
+            Flow::Continue
+        }
+        PromptResult::Submit(text) => {
+            let Some(modal_obj) = app.modal.take() else {
+                return Flow::Continue;
+            };
+            if !text.is_empty() && app.config.options.history_size > 0 {
+                app.ui.history.add(&text);
+                app.ui.history_dirty = true;
+                app.save_history_if_writable();
+            }
+            match modal_obj {
+                ModalState::OptionMenu(_) => {
+                    app.toggle_option(&text);
+                    Flow::Continue
+                }
+                ModalState::Confirm(_) => Flow::Continue,
+                ModalState::Prompt(prompt_obj) => match prompt_obj.kind {
+                    PromptKind::Command => {
+                        let parsed = ParsedCommand::parse(&text);
+                        execute_parsed_command(app, parsed, visible_height)
+                    }
+                    PromptKind::SearchForward => {
+                        execute_search(app, &text, SearchDirection::Forward, visible_height);
+                        Flow::Continue
+                    }
+                    PromptKind::SearchBackward => {
+                        execute_search(app, &text, SearchDirection::Backward, visible_height);
+                        Flow::Continue
+                    }
+                    PromptKind::InteractiveMacro {
+                        template,
+                        answers,
+                        run_command,
+                        ..
+                    } => handle_interactive_macro_submit(
+                        app,
+                        &template,
+                        answers,
+                        &text,
+                        run_command.as_deref(),
+                    ),
+                },
+            }
+        }
+    }
 }
 
 /// Applies a terminal event to the active view, reporting whether the app should exit.
@@ -3219,102 +3347,9 @@ fn handle_event_impl(
             }
 
             // If a modal overlay (prompt, option menu, or confirmation) is active, intercept all key events.
-            if let Some(ref mut modal) = app.modal {
-                let result = modal.handle_key(key, &mut app.ui.history);
-                match result {
-                    PromptResult::None => return Flow::Continue,
-                    PromptResult::Cancel => {
-                        app.modal = None;
-                        return Flow::Continue;
-                    }
-                    PromptResult::Confirm(confirmed) => {
-                        let Some(modal_obj) = app.modal.take() else {
-                            return Flow::Continue;
-                        };
-                        if let ModalState::Confirm(confirm) = modal_obj
-                            && confirmed
-                        {
-                            return execute_run_command(
-                                app,
-                                &confirm.expanded_command,
-                                &confirm.run_command,
-                            );
-                        }
-                        return Flow::Continue;
-                    }
-                    PromptResult::OptionSelected(menu_action) => {
-                        app.modal = None;
-                        app.apply_menu_action(menu_action);
-                        return Flow::Continue;
-                    }
-                    PromptResult::OptionChanged(menu_action) => {
-                        app.apply_menu_action(menu_action);
-                        return Flow::Continue;
-                    }
-                    PromptResult::SaveConfig { path, minimal } => {
-                        app.save_config_to_toml(path.as_deref(), minimal);
-                        if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
-                            menu.config_file_path
-                                .clone_from(&app.config.config_file_path);
-                        }
-                        return Flow::Continue;
-                    }
-                    PromptResult::Submit(text) => {
-                        let Some(modal_obj) = app.modal.take() else {
-                            return Flow::Continue;
-                        };
-                        if !text.is_empty() && app.config.options.history_size > 0 {
-                            app.ui.history.add(&text);
-                            app.ui.history_dirty = true;
-                            app.save_history_if_writable();
-                        }
-                        match modal_obj {
-                            ModalState::OptionMenu(_) => {
-                                app.toggle_option(&text);
-                                return Flow::Continue;
-                            }
-                            ModalState::Confirm(_) => return Flow::Continue,
-                            ModalState::Prompt(prompt_obj) => match prompt_obj.kind {
-                                PromptKind::Command => {
-                                    let parsed = ParsedCommand::parse(&text);
-                                    return execute_parsed_command(app, parsed, visible_height);
-                                }
-                                PromptKind::SearchForward => {
-                                    execute_search(
-                                        app,
-                                        &text,
-                                        SearchDirection::Forward,
-                                        visible_height,
-                                    );
-                                    return Flow::Continue;
-                                }
-                                PromptKind::SearchBackward => {
-                                    execute_search(
-                                        app,
-                                        &text,
-                                        SearchDirection::Backward,
-                                        visible_height,
-                                    );
-                                    return Flow::Continue;
-                                }
-                                PromptKind::InteractiveMacro {
-                                    template,
-                                    answers,
-                                    run_command,
-                                    ..
-                                } => {
-                                    return handle_interactive_macro_submit(
-                                        app,
-                                        &template,
-                                        answers,
-                                        &text,
-                                        run_command.as_deref(),
-                                    );
-                                }
-                            },
-                        }
-                    }
-                }
+            if app.modal.is_some() {
+                app.ui.clear_pending_keymap();
+                return handle_modal_key_event(app, key, visible_height);
             }
 
             // Global quit via Ctrl-C

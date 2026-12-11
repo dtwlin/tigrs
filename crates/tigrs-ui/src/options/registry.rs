@@ -1784,7 +1784,9 @@ impl ViewOptions {
                 }
             }
             "side-by-side-min-width" | "side-to-side-min-width" => {
-                if let Ok(min_w) = value.trim().parse::<u16>() {
+                if let Ok(min_w) = value.trim().parse::<u16>()
+                    && min_w > 0
+                {
                     self.side_by_side_min_width = min_w;
                     Ok((
                         format!(":set {key_lower} = {min_w}"),

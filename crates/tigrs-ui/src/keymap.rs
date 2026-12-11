@@ -876,19 +876,6 @@ impl From<ViewKind> for KeymapScope {
     }
 }
 
-/// Internal trie node lookup outcome.
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum NodeLookupResult {
-    /// Exact match with no longer extensions.
-    Exact(Action),
-    /// Current sequence matches an action, but has longer extensions.
-    Ambiguous(Action),
-    /// Sequence is an incomplete prefix with no action yet.
-    Prefix,
-    /// Path diverges; sequence not found.
-    NotFound,
-}
-
 /// Prefix tree storing multi-key sequence bindings.
 #[derive(Clone, Debug, Default)]
 struct KeymapTrie {
@@ -908,24 +895,27 @@ impl KeymapTrie {
             .insert(&keys[1..], action);
     }
 
-    fn lookup(&self, keys: &[Key]) -> NodeLookupResult {
+    /// Removes the binding at `keys`, pruning empty ancestor nodes.
+    /// Returns `true` if this subtree is now completely empty.
+    fn remove(&mut self, keys: &[Key]) -> bool {
         if keys.is_empty() {
-            if let Some(ref action) = self.action {
-                if self.children.is_empty() {
-                    NodeLookupResult::Exact(action.clone())
-                } else {
-                    NodeLookupResult::Ambiguous(action.clone())
-                }
-            } else if !self.children.is_empty() {
-                NodeLookupResult::Prefix
-            } else {
-                NodeLookupResult::NotFound
-            }
-        } else if let Some(child) = self.children.get(&keys[0]) {
-            child.lookup(&keys[1..])
-        } else {
-            NodeLookupResult::NotFound
+            self.action = None;
+            return self.children.is_empty();
         }
+        if let Some(child) = self.children.get_mut(&keys[0])
+            && child.remove(&keys[1..])
+        {
+            self.children.shift_remove(&keys[0]);
+        }
+        self.action.is_none() && self.children.is_empty()
+    }
+
+    fn find_node(&self, keys: &[Key]) -> Option<&Self> {
+        let mut cur = self;
+        for key in keys {
+            cur = cur.children.get(key)?;
+        }
+        Some(cur)
     }
 
     fn find_action_key(&self, target: &Action, current_path: &mut Vec<Key>) -> Option<Vec<Key>> {
@@ -954,6 +944,47 @@ impl KeymapTrie {
             current_path.pop();
         }
     }
+}
+
+/// Returns `true` if any key sequence strictly extending `(scope_node, generic_node)`
+/// resolves to an active (`!= Action::None`) binding under `scope` with `Generic` fallback.
+fn has_effective_descendant(
+    scope_node: Option<&KeymapTrie>,
+    generic_node: Option<&KeymapTrie>,
+) -> bool {
+    if let Some(sn) = scope_node {
+        for (k, s_child) in &sn.children {
+            let g_child = generic_node.and_then(|gn| gn.children.get(k));
+            if has_effective_binding_at_or_below(Some(s_child), g_child) {
+                return true;
+            }
+        }
+    }
+    if let Some(gn) = generic_node {
+        for (k, g_child) in &gn.children {
+            if scope_node.is_some_and(|sn| sn.children.contains_key(k)) {
+                continue;
+            }
+            if has_effective_binding_at_or_below(None, Some(g_child)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_effective_binding_at_or_below(
+    scope_node: Option<&KeymapTrie>,
+    generic_node: Option<&KeymapTrie>,
+) -> bool {
+    let effective_here = match scope_node.and_then(|n| n.action.as_ref()) {
+        Some(Action::None) => false,
+        Some(_) => true,
+        None => generic_node
+            .and_then(|n| n.action.as_ref())
+            .is_some_and(|a| *a != Action::None),
+    };
+    effective_here || has_effective_descendant(scope_node, generic_node)
 }
 
 /// Result of looking up a key sequence in the keymap engine.
@@ -996,11 +1027,26 @@ impl KeymapEngine {
     pub fn bind(&mut self, scope: KeymapScope, sequence: KeySequence, action: Action) {
         self.reverse
             .retain(|(s, _), seq| !(*s == scope && *seq == sequence));
-        if action != Action::None {
-            self.reverse
-                .entry((scope, action.clone()))
-                .or_insert_with(|| sequence.clone());
+        if action == Action::None {
+            if matches!(scope, KeymapScope::Generic | KeymapScope::Search) {
+                // No parent scope to mask: prune dead nodes so unbinding never leaves
+                // phantom multi-key prefixes or ambiguous delays.
+                if let Some(trie) = self.tables.get_mut(&scope) {
+                    let _ = trie.remove(sequence.as_slice());
+                }
+                return;
+            }
+            // In view-specific scopes, keep `Action::None` only as a mask over inherited
+            // `Generic` bindings (effective descendant checks ignore masked subtrees).
+            self.tables
+                .entry(scope)
+                .or_default()
+                .insert(sequence.as_slice(), Action::None);
+            return;
         }
+        self.reverse
+            .entry((scope, action.clone()))
+            .or_insert_with(|| sequence.clone());
         self.tables
             .entry(scope)
             .or_default()
@@ -1052,76 +1098,32 @@ impl KeymapEngine {
             return KeymapLookupResult::NoMatch;
         }
 
-        // 1. Check scope-specific table
-        if let Some(table) = self.tables.get(&scope) {
-            match table.lookup(keys) {
-                NodeLookupResult::Exact(action) => {
-                    let generic_has_children =
-                        if scope != KeymapScope::Generic && scope != KeymapScope::Search {
-                            self.tables.get(&KeymapScope::Generic).is_some_and(|gt| {
-                                matches!(
-                                    gt.lookup(keys),
-                                    NodeLookupResult::Prefix | NodeLookupResult::Ambiguous(_)
-                                )
-                            })
-                        } else {
-                            false
-                        };
+        let scope_node = self.tables.get(&scope).and_then(|t| t.find_node(keys));
+        let generic_node = if scope != KeymapScope::Generic && scope != KeymapScope::Search {
+            self.tables
+                .get(&KeymapScope::Generic)
+                .and_then(|t| t.find_node(keys))
+        } else {
+            None
+        };
 
-                    if action == Action::None {
-                        if generic_has_children {
-                            return KeymapLookupResult::Prefix;
-                        }
-                        return KeymapLookupResult::NoMatch;
-                    }
-                    if generic_has_children {
-                        return KeymapLookupResult::Ambiguous(action);
-                    }
-                    return KeymapLookupResult::Match(action);
-                }
-                NodeLookupResult::Ambiguous(action) => {
-                    if action == Action::None {
-                        return KeymapLookupResult::Prefix;
-                    }
-                    return KeymapLookupResult::Ambiguous(action);
-                }
-                NodeLookupResult::Prefix => {
-                    return KeymapLookupResult::Prefix;
-                }
-                NodeLookupResult::NotFound => {}
-            }
+        let effective_action = match scope_node.and_then(|n| n.action.as_ref()) {
+            Some(Action::None) => None, // Explicitly unbound/masked in this scope
+            Some(action) => Some(action.clone()),
+            None => generic_node
+                .and_then(|n| n.action.as_ref())
+                .filter(|a| **a != Action::None)
+                .cloned(),
+        };
+
+        let has_children = has_effective_descendant(scope_node, generic_node);
+
+        match (effective_action, has_children) {
+            (Some(action), true) => KeymapLookupResult::Ambiguous(action),
+            (Some(action), false) => KeymapLookupResult::Match(action),
+            (None, true) => KeymapLookupResult::Prefix,
+            (None, false) => KeymapLookupResult::NoMatch,
         }
-
-        // 2. Search scope never inherits generic keys
-        if scope == KeymapScope::Search {
-            return KeymapLookupResult::NoMatch;
-        }
-
-        // 3. Fallback to Generic keymap
-        if let Some(generic_table) = self.tables.get(&KeymapScope::Generic) {
-            match generic_table.lookup(keys) {
-                NodeLookupResult::Exact(action) => {
-                    if action == Action::None {
-                        return KeymapLookupResult::NoMatch;
-                    }
-                    return KeymapLookupResult::Match(action);
-                }
-                NodeLookupResult::Ambiguous(action) => {
-                    if action == Action::None {
-                        return KeymapLookupResult::Prefix;
-                    }
-                    return KeymapLookupResult::Ambiguous(action);
-                }
-                NodeLookupResult::Prefix => {
-                    return KeymapLookupResult::Prefix;
-                }
-                NodeLookupResult::NotFound => {
-                    return KeymapLookupResult::NoMatch;
-                }
-            }
-        }
-
-        KeymapLookupResult::NoMatch
     }
 
     /// Finds the primary key combination bound to `action` in `scope` (or `Generic`).
@@ -2215,6 +2217,72 @@ mod tests {
         assert!(
             ambiguous.is_empty(),
             "Default Tig keymap must have zero ambiguous prefixes across all scopes, found: {ambiguous:?}"
+        );
+    }
+
+    #[test]
+    fn test_phase5_p0_cross_scope_prefix_returns_ambiguous_not_prefix() {
+        // P0-1: Binding `main.gg` when `generic.g = view-grep` must return Ambiguous(OpenView(Grep))
+        // for `[g]` in Main rather than shadowing `generic.g` as a dead Prefix.
+        let mut engine = KeymapEngine::default_tig();
+        engine
+            .bind_str("main", "gg", "move-first-line")
+            .expect("bind main.gg");
+
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('g')]),
+            KeymapLookupResult::Ambiguous(Action::OpenView(ViewKind::Grep))
+        );
+        assert_eq!(
+            engine.lookup(
+                KeymapScope::Main,
+                &[Key::from_char('g'), Key::from_char('g')]
+            ),
+            KeymapLookupResult::Match(Action::MoveFirstLine)
+        );
+        // Explicit mask `main.g = none` still turns `[g]` into pure Prefix.
+        engine.bind_str("main", "g", "none").expect("mask main.g");
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('g')]),
+            KeymapLookupResult::Prefix
+        );
+    }
+
+    #[test]
+    fn test_phase5_p0_unbinding_chords_prunes_dead_nodes_and_avoids_phantom_delays() {
+        // P0-2: Binding `generic.gg = none` must not leave a dead child under `generic.g`,
+        // and binding `main.xx = none` must not turn `x` into a Prefix that swallows keys.
+        let mut engine = KeymapEngine::default_tig();
+        engine
+            .bind_str("generic", "gg", "none")
+            .expect("unbind generic.gg");
+        assert_eq!(
+            engine.lookup(KeymapScope::Generic, &[Key::from_char('g')]),
+            KeymapLookupResult::Match(Action::OpenView(ViewKind::Grep))
+        );
+
+        engine
+            .bind_str("main", "xx", "none")
+            .expect("unbind main.xx");
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('x')]),
+            KeymapLookupResult::NoMatch
+        );
+
+        // Masking an inherited `generic.gg` chord in `main` removes ambiguity on `g` in `main`.
+        engine
+            .bind_str("generic", "gg", "move-first-line")
+            .expect("bind generic.gg");
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('g')]),
+            KeymapLookupResult::Ambiguous(Action::OpenView(ViewKind::Grep))
+        );
+        engine
+            .bind_str("main", "gg", "none")
+            .expect("mask generic.gg in main");
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('g')]),
+            KeymapLookupResult::Match(Action::OpenView(ViewKind::Grep))
         );
     }
 }
