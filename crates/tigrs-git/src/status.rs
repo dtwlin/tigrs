@@ -1778,12 +1778,23 @@ pub fn compute_status_section_diff_cancellable(
             // unmerged paths (preventing large conflicts from starving `MAX_STATUS_DIFF_LINES` and
             // preventing `UD`/`AU` conflicts from leaking into `Unstaged`).
             let mut scoped_unstaged_paths: Vec<crate::path_security::RepoRelOsPath> = Vec::new();
-            if !staged && !items.is_empty() && items.len() <= MAX_SCOPED_DIFF_ARGS {
-                scoped_unstaged_paths.reserve(items.len());
-                for item in items {
-                    let clean = crate::path_security::RepoRelOsPath::parse(item.os_path())?;
-                    clean.verify_parent_in_worktree(work_dir)?;
-                    scoped_unstaged_paths.push(clean);
+            if !staged && !items.is_empty() {
+                let total_args: usize = items
+                    .iter()
+                    .map(|item| 1 + usize::from(item.os_old_path().is_some()))
+                    .sum();
+                if total_args <= MAX_SCOPED_DIFF_ARGS {
+                    scoped_unstaged_paths.reserve(total_args);
+                    for item in items {
+                        if let Some(old_os) = item.os_old_path() {
+                            let clean_old = crate::path_security::RepoRelOsPath::parse(old_os)?;
+                            clean_old.verify_parent_in_worktree(work_dir)?;
+                            scoped_unstaged_paths.push(clean_old);
+                        }
+                        let clean = crate::path_security::RepoRelOsPath::parse(item.os_path())?;
+                        clean.verify_parent_in_worktree(work_dir)?;
+                        scoped_unstaged_paths.push(clean);
+                    }
                 }
             }
 
@@ -3737,6 +3748,61 @@ mode 100644,100644,100644..100644
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].path, "src/main.rs");
         assert_eq!(filtered[0].hunks.len(), 1);
+
+        // Worktree rename (`2 .R` with `old_path: Some(...)`) must include `old_path` in scoped
+        // Unstaged section diffs so rename detection matches `compute_status_item_diff`.
+        let ren_dir = tempfile::TempDir::new().unwrap();
+        let ren_path = ren_dir.path();
+        let ren_run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(ren_path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        ren_run(&["init", "--ref-format=reftable", "-b", "main"]);
+        ren_run(&["config", "user.name", "Alice Developer"]);
+        ren_run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(ren_path.join("s1.txt"), "staged\ncontent\nline3\n").unwrap();
+        std::fs::write(ren_path.join("w1.txt"), "worktree\ncontent\nline3\n").unwrap();
+        ren_run(&["add", "."]);
+        ren_run(&["commit", "-m", "init"]);
+        ren_run(&["mv", "s1.txt", "s2.txt"]);
+        std::fs::remove_file(ren_path.join("w1.txt")).unwrap();
+        std::fs::write(ren_path.join("w2.txt"), "worktree\ncontent\nline3\n").unwrap();
+        ren_run(&["add", "-N", "w2.txt"]);
+
+        let ren_eng = crate::engine::GitEngine::open(Some(ren_path)).unwrap();
+        let ren_report = ren_eng.load_status(&CancellationToken::none()).unwrap();
+        assert_eq!(ren_report.unstaged.len(), 1);
+        assert_eq!(ren_report.unstaged[0].status_code, 'R');
+        assert_eq!(ren_report.unstaged[0].old_path.as_deref(), Some("w1.txt"));
+
+        let sec_ren =
+            compute_status_section_diff(ren_path, StatusSection::Unstaged, &ren_report.unstaged)
+                .unwrap();
+        assert_eq!(sec_ren.files.len(), 1);
+        assert_eq!(sec_ren.files[0].path, "w2.txt");
+        assert!(
+            matches!(
+                sec_ren.files[0].status,
+                FileChangeStatus::Renamed {
+                    ref source_path,
+                    ..
+                } if source_path == "w1.txt"
+            ),
+            "scoped Unstaged section diff must preserve worktree rename old_path, got: {:?}",
+            sec_ren.files
+        );
     }
 
     #[test]
