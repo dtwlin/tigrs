@@ -7345,7 +7345,7 @@ pub(crate) const MAX_SINGLE_TREE_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_CUMULATIVE_TREE_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_TREE_DAG_EXPANDED_NODES: u64 = 2_000_000;
 const MAX_TREE_DAG_UNIQUE_PAIRS: usize = 500_000;
-const MAX_TREE_DAG_DEPTH: usize = 256;
+pub(crate) const MAX_TREE_DAG_DEPTH: usize = 256;
 const MAX_TREE_DAG_PATH_BYTES: u64 = 256 * 1024 * 1024;
 
 struct TreeDagFrame {
@@ -8251,7 +8251,8 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
     clean_path: &str,
     cancel: &tigrs_core::cancel::CancellationToken,
 ) -> Result<()> {
-    const MAX_CLI_BLAME_COMMITS: usize = 100_000;
+    const MAX_CLI_BLAME_COMMITS: usize = 2_000_000;
+    const MAX_CLI_BLAME_DIFF_EDGES: usize = 100_000;
     const MAX_COMMIT_OBJ_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_RENAME_CANDIDATES: usize = 256;
 
@@ -8325,7 +8326,7 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                     // `.git/MERGE_HEAD` parents appended by C Git worktree blame) with no
                     // pathspecs (zero tree expansion) and memoize-validate every reachable tree
                     // DAG via isolated `git cat-file` before `git blame` runs.
-                    const MAX_SHA256_BLAME_COMMITS: usize = 1_024;
+                    const MAX_SHA256_BLAME_COMMITS: usize = 100_000;
                     let merge_heads = read_merge_head_hexes_nonblocking(&git_dir)?;
                     for mh in &merge_heads {
                         if mh.len() != 64 {
@@ -8435,9 +8436,35 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
         return Ok(());
     };
 
+    let commit_graph = gix_repo
+        .as_ref()
+        .and_then(|r| r.commit_graph_if_enabled().ok().flatten());
+
     let read_commit_tree_and_parents =
         |cid: gix::ObjectId| -> Result<Option<(gix::ObjectId, Vec<gix::ObjectId>)>> {
             use gix::objs::{Find as _, FindHeader as _};
+            if let Some(ref cg) = commit_graph
+                && let Some(c) = cg.commit_by_id(cid)
+            {
+                let tree_id = c.root_tree_id().to_owned();
+                let mut parents = Vec::new();
+                for parent_res in c.iter_parents() {
+                    if let Ok(pos) = parent_res {
+                        parents.push(cg.commit_at(pos).id().to_owned());
+                        if parents.len() > 256 {
+                            return Err(TigError::Security(format!(
+                                "Untrusted repository commit {cid} exceeds maximum safe parent count (256)"
+                            )));
+                        }
+                    } else {
+                        parents.clear();
+                        break;
+                    }
+                }
+                if !parents.is_empty() || c.iter_parents().next().is_none() {
+                    return Ok(Some((tree_id, parents)));
+                }
+            }
             verify_loose_object_nonblocking(&obj_dirs, cid).map_err(TigError::Security)?;
             match odb.try_header(&cid) {
                 Ok(Some(hdr)) if hdr.kind == gix::objs::Kind::Commit => {
@@ -8534,9 +8561,14 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
     let mut queue: std::collections::VecDeque<(gix::ObjectId, Option<Vec<u8>>)> =
         std::collections::VecDeque::new();
     let mut memo = TreeDagMemo::new();
+    let mut primary_path_entry_cache: std::collections::HashMap<
+        gix::ObjectId,
+        Option<(gix::objs::tree::EntryMode, gix::ObjectId)>,
+    > = std::collections::HashMap::new();
     let mut commits_walked = 0usize;
+    let mut diff_edges_walked = 0usize;
 
-    let init_state = (start_commit, Some(effective_rel_bytes));
+    let init_state = (start_commit, Some(effective_rel_bytes.clone()));
     visited.insert(init_state.clone());
     queue.push_back(init_state);
 
@@ -8597,7 +8629,21 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
         };
 
         if let Some(cur_path) = path_opt {
-            let entry_c = lookup_path_in_tree_nonblocking(odb, &obj_dirs, c_tree, &cur_path)?;
+            let is_primary_path = cur_path == effective_rel_bytes;
+            let entry_c = if is_primary_path {
+                if let Some(&cached) = primary_path_entry_cache.get(&c_tree) {
+                    cached
+                } else {
+                    let looked =
+                        lookup_path_in_tree_nonblocking(odb, &obj_dirs, c_tree, &cur_path)?;
+                    if primary_path_entry_cache.len() < 250_000 {
+                        primary_path_entry_cache.insert(c_tree, looked);
+                    }
+                    looked
+                }
+            } else {
+                lookup_path_in_tree_nonblocking(odb, &obj_dirs, c_tree, &cur_path)?
+            };
             let start_head_incompatible = cid == start_commit
                 && match entry_c {
                     None => true,
@@ -8659,8 +8705,22 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                     }
                     pt
                 };
-                let raw_entry_p =
-                    lookup_path_in_tree_nonblocking(odb, &obj_dirs, p_tree, &cur_path)?;
+                let raw_entry_p = if p_tree == c_tree {
+                    entry_c
+                } else if is_primary_path {
+                    if let Some(&cached) = primary_path_entry_cache.get(&p_tree) {
+                        cached
+                    } else {
+                        let looked =
+                            lookup_path_in_tree_nonblocking(odb, &obj_dirs, p_tree, &cur_path)?;
+                        if primary_path_entry_cache.len() < 250_000 {
+                            primary_path_entry_cache.insert(p_tree, looked);
+                        }
+                        looked
+                    }
+                } else {
+                    lookup_path_in_tree_nonblocking(odb, &obj_dirs, p_tree, &cur_path)?
+                };
                 let entry_p = compatible_blame_entry(entry_c, raw_entry_p);
                 if entry_c.is_some_and(|(m, _)| is_blameable_file_mode(m))
                     && entry_p == entry_c
@@ -8690,6 +8750,12 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                         memo.clear();
                     }
                     if validated_edges.insert((p_tree, c_tree)) {
+                        diff_edges_walked += 1;
+                        if diff_edges_walked > MAX_CLI_BLAME_DIFF_EDGES {
+                            return Err(TigError::Security(format!(
+                                "Untrusted repository CLI blame history pre-check exceeded safe tree-diff budget ({MAX_CLI_BLAME_DIFF_EDGES})"
+                            )));
+                        }
                         let mut edge_cum_bytes = 0u64;
                         let _ = verify_tree_diff_dag_bounded_with_odb(
                             odb,
@@ -8745,6 +8811,12 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                     memo.clear();
                 }
                 if validated_edges.insert((p_tree, c_tree)) {
+                    diff_edges_walked += 1;
+                    if diff_edges_walked > MAX_CLI_BLAME_DIFF_EDGES {
+                        return Err(TigError::Security(format!(
+                            "Untrusted repository CLI blame history pre-check exceeded safe tree-diff budget ({MAX_CLI_BLAME_DIFF_EDGES})"
+                        )));
+                    }
                     let mut edge_cum_bytes = 0u64;
                     let _ = verify_tree_diff_dag_bounded_with_odb(
                         odb,

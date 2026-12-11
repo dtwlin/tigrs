@@ -278,51 +278,56 @@ pub(crate) fn side_bytes(prefix: u8, path: &[u8], present: bool, tab_disambiguat
     }
 }
 
-/// Unquotes a Git diff header path (handling C-style quotes/octal escapes and unquoted tab suffixes)
+/// Unquotes a Git diff header path (handling C-style quotes/octal escapes and trailing tab suffixes)
 /// and strips `a/` or `b/` prefix if `strip_ab_prefix` is true.
 pub(crate) fn unquote_c_path_bytes(input: &[u8], strip_ab_prefix: bool) -> Vec<u8> {
     let trimmed = input.strip_suffix(b"\r").unwrap_or(input);
-    let mut out = if trimmed.len() >= 2 && trimmed.starts_with(b"\"") && trimmed.ends_with(b"\"") {
-        let inner = &trimmed[1..trimmed.len() - 1];
-        let mut buf = Vec::with_capacity(inner.len());
-        let mut i = 0;
-        while i < inner.len() {
-            if inner[i] == b'\\' && i + 1 < inner.len() {
-                i += 1;
-                match inner[i] {
-                    b'\\' => buf.push(b'\\'),
-                    b'"' => buf.push(b'"'),
-                    b'n' => buf.push(b'\n'),
-                    b't' => buf.push(b'\t'),
-                    b'r' => buf.push(b'\r'),
-                    b'a' => buf.push(0x07),
-                    b'b' => buf.push(0x08),
-                    b'f' => buf.push(0x0c),
-                    b'v' => buf.push(0x0b),
-                    d @ b'0'..=b'7' => {
-                        let mut val = u16::from(d - b'0');
-                        for _ in 0..2 {
-                            if i + 1 < inner.len() && (b'0'..=b'7').contains(&inner[i + 1]) {
-                                i += 1;
-                                val = (val * 8) + u16::from(inner[i] - b'0');
-                            } else {
-                                break;
+    // Git appends a trailing `\t` disambiguator on `---`/`+++` headers whenever the path
+    // contains a space, even when the path is C-quoted (literal tabs inside quotes are
+    // always escaped as `\t`, so a raw `0x09` byte can never appear inside `"..."`).
+    let without_tab = trimmed.split(|&b| b == b'\t').next().unwrap_or(trimmed);
+    let mut out =
+        if without_tab.len() >= 2 && without_tab.starts_with(b"\"") && without_tab.ends_with(b"\"")
+        {
+            let inner = &without_tab[1..without_tab.len() - 1];
+            let mut buf = Vec::with_capacity(inner.len());
+            let mut i = 0;
+            while i < inner.len() {
+                if inner[i] == b'\\' && i + 1 < inner.len() {
+                    i += 1;
+                    match inner[i] {
+                        b'\\' => buf.push(b'\\'),
+                        b'"' => buf.push(b'"'),
+                        b'n' => buf.push(b'\n'),
+                        b't' => buf.push(b'\t'),
+                        b'r' => buf.push(b'\r'),
+                        b'a' => buf.push(0x07),
+                        b'b' => buf.push(0x08),
+                        b'f' => buf.push(0x0c),
+                        b'v' => buf.push(0x0b),
+                        d @ b'0'..=b'7' => {
+                            let mut val = u16::from(d - b'0');
+                            for _ in 0..2 {
+                                if i + 1 < inner.len() && (b'0'..=b'7').contains(&inner[i + 1]) {
+                                    i += 1;
+                                    val = (val * 8) + u16::from(inner[i] - b'0');
+                                } else {
+                                    break;
+                                }
                             }
+                            buf.push((val & 0xff) as u8);
                         }
-                        buf.push((val & 0xff) as u8);
+                        other => buf.push(other),
                     }
-                    other => buf.push(other),
+                } else {
+                    buf.push(inner[i]);
                 }
-            } else {
-                buf.push(inner[i]);
+                i += 1;
             }
-            i += 1;
-        }
-        buf
-    } else {
-        let without_tab = trimmed.split(|&b| b == b'\t').next().unwrap_or(trimmed);
-        without_tab.to_vec()
-    };
+            buf
+        } else {
+            without_tab.to_vec()
+        };
 
     if strip_ab_prefix && out.len() >= 2 && (out.starts_with(b"a/") || out.starts_with(b"b/")) {
         out.drain(..2);
@@ -516,5 +521,23 @@ mod tests {
         assert_eq!(quote_path("with space.rs"), "with space.rs");
         assert!(quote_path("tab\there").starts_with('"'));
         assert_eq!(quote_path("quote\"x"), "\"quote\\\"x\"");
+    }
+
+    #[test]
+    fn test_unquote_c_path_bytes_handles_quoted_trailing_tab_disambiguator() {
+        let header = br#""a/caf\303\251 file.txt"	"#;
+        assert_eq!(
+            unquote_c_path_bytes(header, true),
+            "caf\u{00e9} file.txt".as_bytes()
+        );
+        assert_eq!(
+            unquote_c_path_bytes(br#""b/caf\303\251 file.txt"	2026-01-01"#, true),
+            "caf\u{00e9} file.txt".as_bytes()
+        );
+        // Literal tab inside filename is C-escaped as `\t`, never raw 0x09.
+        assert_eq!(
+            unquote_c_path_bytes(br#""a/has\ttab file.txt"	"#, true),
+            b"has\ttab file.txt"
+        );
     }
 }

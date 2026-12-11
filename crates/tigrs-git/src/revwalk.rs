@@ -155,7 +155,7 @@ fn find_entry_in_tree(
     repo: &gix::Repository,
     tree_id: ObjectId,
     name: &[u8],
-) -> Option<(bool, ObjectId)> {
+) -> Option<(gix::objs::tree::EntryMode, ObjectId)> {
     if crate::path_security::verify_loose_object_in_repo_nonblocking(repo, tree_id).is_err() {
         return None;
     }
@@ -173,7 +173,7 @@ fn find_entry_in_tree(
     for entry_res in tree_iter {
         let entry = entry_res.ok()?;
         if entry.filename == name {
-            return Some((entry.mode.is_tree(), entry.oid.to_owned()));
+            return Some((entry.mode, entry.oid.to_owned()));
         }
     }
     None
@@ -224,10 +224,10 @@ fn pathspec_changed_merkle(
         }
 
         old_curr = old_entry
-            .filter(|(is_tree, _)| *is_tree)
+            .filter(|(mode, _)| mode.is_tree())
             .map(|(_, oid)| oid);
         new_curr = new_entry
-            .filter(|(is_tree, _)| *is_tree)
+            .filter(|(mode, _)| mode.is_tree())
             .map(|(_, oid)| oid);
     }
     false
@@ -260,11 +260,12 @@ fn commit_treesame_modifies_pathspecs(
         parent_trees.push(old_tree_oid);
     }
 
-    // Git TREESAME rule: a commit modifies pathspec `ps` iff `ps` differs from EVERY parent's tree.
-    pathspecs.iter().any(|ps| {
-        parent_trees
+    // Git TREESAME rule: a commit is not TREESAME to any parent iff for EVERY parent,
+    // at least one pathspec differs between that parent's tree and `new_tree_oid`.
+    parent_trees.iter().all(|&old_tree_oid| {
+        pathspecs
             .iter()
-            .all(|&old_tree_oid| pathspec_changed_merkle(repo, old_tree_oid, new_tree_oid, ps))
+            .any(|ps| pathspec_changed_merkle(repo, old_tree_oid, new_tree_oid, ps))
     })
 }
 
@@ -834,10 +835,12 @@ impl Iterator for CommitChunkIterator<'_> {
         if !has_pathspecs {
             while chunk.len() < target_chunk_size {
                 if self.cancel.is_cancelled() {
-                    self.finished = true;
                     if !chunk.is_empty() {
+                        // Leave `self.finished = false` so the next `next()` call yields
+                        // `Some(Err(TigError::Cancelled))` instead of silent EOF.
                         return Some(Ok(chunk));
                     }
+                    self.finished = true;
                     return Some(Err(TigError::Cancelled));
                 }
 
@@ -884,10 +887,12 @@ impl Iterator for CommitChunkIterator<'_> {
         let batch_target = 512;
         while chunk.len() < target_chunk_size {
             if self.cancel.is_cancelled() {
-                self.finished = true;
                 if !chunk.is_empty() {
+                    // Leave `self.finished = false` so the next `next()` call yields
+                    // `Some(Err(TigError::Cancelled))` instead of silent EOF.
                     return Some(Ok(chunk));
                 }
+                self.finished = true;
                 return Some(Err(TigError::Cancelled));
             }
 
@@ -1626,5 +1631,101 @@ mod tests {
                 "order {order:?} must return Err(Cancelled), got {first:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_pathspec_filter_includes_multi_pathspec_merges_and_mode_only_changes() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("a.txt"), "a0\n").unwrap();
+        std::fs::write(path.join("b.txt"), "b0\n").unwrap();
+        std::fs::write(path.join("script.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "base"]);
+
+        // Branch 1 modifies `a.txt`, Branch 2 modifies `b.txt`, merge combines both.
+        run(&["checkout", "-b", "side"]);
+        std::fs::write(path.join("b.txt"), "b1\n").unwrap();
+        run(&["commit", "-am", "edit_b"]);
+
+        run(&["checkout", "main"]);
+        std::fs::write(path.join("a.txt"), "a1\n").unwrap();
+        run(&["commit", "-am", "edit_a"]);
+
+        run(&["merge", "--no-ff", "-m", "merge_ab", "side"]);
+
+        // Mode-only change (`100644` -> `100755`, identical blob OID) on `script.sh`.
+        let mut perms = std::fs::metadata(path.join("script.sh"))
+            .unwrap()
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path.join("script.sh"), perms).unwrap();
+        run(&["add", "script.sh"]);
+        run(&["commit", "-m", "chmod_script"]);
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+
+        // 1. Multi-pathspec query `["a.txt", "b.txt"]` MUST include `merge_ab` (matches `git log -- a.txt b.txt`).
+        let spec_ab = RevwalkSpec {
+            included: vec![head],
+            pathspecs: vec!["a.txt".to_string(), "b.txt".to_string()],
+            ..Default::default()
+        };
+        let ab_summaries: Vec<String> =
+            stream_commit_chunks_with_spec(&repo, spec_ab, 16, CancellationToken::none())
+                .unwrap()
+                .flat_map(|r| r.unwrap())
+                .map(|c| c.summary.into_string())
+                .collect();
+        assert!(
+            ab_summaries.iter().any(|s| s == "merge_ab"),
+            "multi-pathspec revwalk must include non-TREESAME merge commit, got: {ab_summaries:?}"
+        );
+        assert!(
+            !ab_summaries.iter().any(|s| s == "chmod_script"),
+            "unrelated commit must be excluded: {ab_summaries:?}"
+        );
+
+        // 2. Pathspec `["script.sh"]` MUST include the `chmod +x` mode-only commit!
+        let spec_script = RevwalkSpec {
+            included: vec![head],
+            pathspecs: vec!["script.sh".to_string()],
+            ..Default::default()
+        };
+        let script_summaries: Vec<String> =
+            stream_commit_chunks_with_spec(&repo, spec_script, 16, CancellationToken::none())
+                .unwrap()
+                .flat_map(|r| r.unwrap())
+                .map(|c| c.summary.into_string())
+                .collect();
+        assert_eq!(
+            script_summaries,
+            vec!["chmod_script", "base"],
+            "mode-only chmod +x commit must not be dropped by pathspec filter"
+        );
     }
 }

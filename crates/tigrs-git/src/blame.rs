@@ -140,16 +140,8 @@ pub fn compute_blame_gix(
 const MAX_BLAME_TREE_FETCHES: usize = 250_000;
 /// Maximum cumulative raw tree object bytes served inside a single `gix::blame::file` traversal.
 const MAX_BLAME_TREE_BYTES_SERVED: u64 = 128 * 1024 * 1024;
-/// Flush and DAG-validate all pending trees once this many distinct unvalidated trees accumulate
-/// (strictly preventing non-repeated deep chains or commit-graph hops from evicting ancestors
-/// before validation).
-const BLAME_PENDING_TREES_FLUSH_THRESHOLD: usize = 32;
-/// Flush and DAG-validate all pending trees once this many raw tree bytes accumulate since the
-/// last check (strictly bounding unvalidated path-byte expansion even on shallow, non-repeated
-/// trees with long directory names).
-const BLAME_PENDING_BYTES_FLUSH_THRESHOLD: u64 = 32 * 1024;
-/// Upper cap on `dag_memo` entries before clearing between validation batches so 100k-commit
-/// legitimate blame walks stay bounded in RAM.
+/// Upper cap on `dag_memo` and `tree_depth` entries before clearing at a root-tree boundary so
+/// 100k-commit legitimate blame walks stay bounded in RAM.
 const BLAME_DAG_MEMO_MAX_ENTRIES: usize = 250_000;
 /// Maximum blobs loaded within a single blame commit step while similarity rename tracking is
 /// active (strictly bounds `gix-diff`'s per-item `Signature` memory in `find_file_renames`).
@@ -171,9 +163,17 @@ const MAX_BLAME_BLOB_LINES: usize = 500_000;
 struct BlameOdbGuardState {
     tree_fetches: usize,
     total_tree_bytes: u64,
-    bytes_since_last_check: u64,
-    seen_trees: std::collections::HashSet<ObjectId>,
-    pending_trees: Vec<ObjectId>,
+    /// Maps known child subtree OIDs (`depth >= 1`) to `(depth, path_bytes)` observed along
+    /// traversed parent trees so deep non-repeated chains are caught in O(1) without expanding
+    /// unrelated sibling subtrees.
+    tree_depth: HashMap<ObjectId, (u16, u32)>,
+    /// Subtrees (`depth >= 1`) already visited within the current root-tree step; cleared when a
+    /// `Commit` or depth-0 root tree is fetched so true in-step diamond DAGs trigger targeted
+    /// validation while straight-line history walks incur zero recursive tree validation.
+    step_seen_subtrees: std::collections::HashSet<ObjectId>,
+    /// Reusable per-tree scratch set for detecting duplicate child subtree OIDs within a single
+    /// tree object without allocating per fetch.
+    scratch_child_trees: std::collections::HashSet<ObjectId>,
     dag_memo: crate::path_security::TreeDagMemo,
     rename_similarity_active: bool,
     per_step_blob_finds: usize,
@@ -190,9 +190,9 @@ impl BlameOdbGuardState {
         Self {
             tree_fetches: 0,
             total_tree_bytes: 0,
-            bytes_since_last_check: 0,
-            seen_trees: std::collections::HashSet::new(),
-            pending_trees: Vec::with_capacity(BLAME_PENDING_TREES_FLUSH_THRESHOLD),
+            tree_depth: HashMap::new(),
+            step_seen_subtrees: std::collections::HashSet::new(),
+            scratch_child_trees: std::collections::HashSet::new(),
             dag_memo: crate::path_security::TreeDagMemo::new(),
             rename_similarity_active,
             per_step_blob_finds: 0,
@@ -213,12 +213,48 @@ struct CancellableOdb<'a, O> {
     inner: &'a O,
     repo: &'a gix::Repository,
     obj_dirs: Vec<std::path::PathBuf>,
+    /// Pre-scanned fanout bitset (`0x00..=0xff`) of loose-object buckets that actually exist on
+    /// disk across `obj_dirs`. On fully-packed repositories (all `false`), `verify_loose` becomes
+    /// a single O(1) array check with zero filesystem syscalls per object lookup.
+    has_loose_bucket: [bool; 256],
     cancel: &'a tigrs_core::CancellationToken,
     state: Arc<parking_lot::Mutex<BlameOdbGuardState>>,
 }
 
+/// Scans `obj_dirs` once to determine which two-hex-digit loose-object fanout directories
+/// (`00`..`ff`) exist on disk. If `obj_dirs` is empty or unreadable, conservatively marks all
+/// 256 buckets present so every lookup still performs loose-object checks.
+fn scan_loose_object_buckets(obj_dirs: &[std::path::PathBuf]) -> [bool; 256] {
+    if obj_dirs.is_empty() {
+        return [true; 256];
+    }
+    let mut buckets = [false; 256];
+    for dir in obj_dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return [true; 256];
+        };
+        for entry in rd {
+            let Ok(entry) = entry else {
+                return [true; 256];
+            };
+            let name = entry.file_name();
+            if let Some(s) = name.to_str()
+                && s.len() == 2
+                && let Ok(byte) = u8::from_str_radix(s, 16)
+            {
+                buckets[usize::from(byte)] = true;
+            }
+        }
+    }
+    buckets
+}
+
 impl<O: gix::objs::Find + gix::objs::FindHeader> CancellableOdb<'_, O> {
+    #[inline]
     fn verify_loose(&self, oid: ObjectId) -> std::result::Result<(), String> {
+        if !self.has_loose_bucket[usize::from(oid.as_bytes()[0])] {
+            return Ok(());
+        }
         if self.obj_dirs.is_empty() {
             crate::path_security::verify_loose_object_in_repo_nonblocking(self.repo, oid)
         } else {
@@ -336,6 +372,7 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                     guard.per_step_blob_finds = 0;
                     guard.per_step_blob_bytes = 0;
                     guard.per_step_header_calls = 0;
+                    guard.step_seen_subtrees.clear();
                 }
                 gix::objs::Kind::Blob => {
                     let len = d.data.len() as u64;
@@ -367,18 +404,14 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                 _ => {}
             }
         }
-        let tree_check = found.as_ref().and_then(|d| {
-            (d.kind == gix::objs::Kind::Tree).then(|| {
-                let sort_res = crate::path_security::verify_tree_entries_sorted(d.data, oid.kind());
-                (d.data.len() as u64, sort_res)
-            })
-        });
-
-        if let Some((len, sort_res)) = tree_check {
-            if let Err(msg) = sort_res {
+        if let Some(ref d) = found
+            && d.kind == gix::objs::Kind::Tree
+        {
+            if let Err(msg) = crate::path_security::verify_tree_entries_sorted(d.data, oid.kind()) {
                 self.state.lock().security_error = Some(msg);
                 return Err(gix::error::message("blame security violation").into());
             }
+            let len = d.data.len() as u64;
             let mut guard = self.state.lock();
             guard.per_step_blob_finds = 0;
             guard.per_step_blob_bytes = 0;
@@ -394,22 +427,57 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                 guard.security_error = Some(msg);
                 return Err(gix::error::message("blame security violation").into());
             }
-            let repeated = !guard.seen_trees.insert(oid);
-            if !repeated && !guard.dag_memo.contains_key(&(None, Some(oid))) {
-                guard.pending_trees.push(oid);
+
+            let (depth, path_bytes) = guard.tree_depth.get(&oid).copied().unwrap_or((0, 0));
+            if usize::from(depth) > crate::path_security::MAX_TREE_DAG_DEPTH {
+                let msg = format!(
+                    "Untrusted repository blame tree traversal exceeds maximum safe nesting depth ({})",
+                    crate::path_security::MAX_TREE_DAG_DEPTH
+                );
+                guard.security_error = Some(msg);
+                return Err(gix::error::message("blame security violation").into());
             }
-            guard.bytes_since_last_check = guard.bytes_since_last_check.saturating_add(len);
-            if repeated
-                || guard.pending_trees.len() >= BLAME_PENDING_TREES_FLUSH_THRESHOLD
-                || guard.bytes_since_last_check >= BLAME_PENDING_BYTES_FLUSH_THRESHOLD
-            {
-                guard.bytes_since_last_check = 0;
-                let mut batch = std::mem::take(&mut guard.pending_trees);
-                if repeated && !guard.dag_memo.contains_key(&(None, Some(oid))) {
-                    batch.push(oid);
+
+            let mut to_validate: Vec<ObjectId> = Vec::new();
+            if depth == 0 {
+                guard.step_seen_subtrees.clear();
+                if guard.tree_depth.len() > BLAME_DAG_MEMO_MAX_ENTRIES {
+                    guard.tree_depth.clear();
                 }
+            } else if !guard.step_seen_subtrees.insert(oid) {
+                // Same child subtree visited more than once inside a single step: validate
+                // this subtree's DAG (targeted, never expanding unrelated root siblings).
+                to_validate.push(oid);
+            }
+
+            guard.scratch_child_trees.clear();
+            let child_depth = depth.saturating_add(1);
+            for entry in gix::objs::TreeRefIter::from_bytes(d.data, oid.kind()).flatten() {
+                if !entry.mode.is_tree() {
+                    continue;
+                }
+                let child_oid = entry.oid.to_owned();
+                if child_oid.is_empty_tree() {
+                    continue;
+                }
+                if !guard.scratch_child_trees.insert(child_oid) {
+                    to_validate.push(child_oid);
+                }
+                let name_len = u32::try_from(entry.filename.len()).unwrap_or(u32::MAX);
+                let child_path_bytes = path_bytes.saturating_add(name_len).saturating_add(1);
+                guard
+                    .tree_depth
+                    .entry(child_oid)
+                    .and_modify(|e| {
+                        e.0 = e.0.max(child_depth);
+                        e.1 = e.1.max(child_path_bytes);
+                    })
+                    .or_insert((child_depth, child_path_bytes));
+            }
+
+            if !to_validate.is_empty() {
                 let state = &mut *guard;
-                for tid in batch {
+                for tid in to_validate {
                     self.validate_tree(tid, state)?;
                 }
             }
@@ -439,11 +507,13 @@ impl<O: gix::objs::FindHeader> gix::objs::FindHeader for CancellableOdb<'_, O> {
             }
         }
         let oid = id.to_owned();
-        if let Err(msg) = if self.obj_dirs.is_empty() {
-            crate::path_security::verify_loose_object_in_repo_nonblocking(self.repo, oid)
-        } else {
-            crate::path_security::verify_loose_object_nonblocking(&self.obj_dirs, oid)
-        } {
+        if self.has_loose_bucket[usize::from(oid.as_bytes()[0])]
+            && let Err(msg) = if self.obj_dirs.is_empty() {
+                crate::path_security::verify_loose_object_in_repo_nonblocking(self.repo, oid)
+            } else {
+                crate::path_security::verify_loose_object_nonblocking(&self.obj_dirs, oid)
+            }
+        {
             self.state.lock().security_error = Some(msg);
             return Err(gix::error::message("blame security violation").into());
         }
@@ -463,11 +533,13 @@ pub fn compute_blame_gix_cancellable(
         repo.common_dir(),
     )
     .map_err(TigError::Security)?;
+    let has_loose_bucket = scan_loose_object_buckets(&obj_dirs);
     let guard_state = Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(true)));
     let odb = CancellableOdb {
         inner: &repo.objects,
         repo,
         obj_dirs: obj_dirs.clone(),
+        has_loose_bucket,
         cancel,
         state: Arc::clone(&guard_state),
     };
@@ -496,6 +568,7 @@ pub fn compute_blame_gix_cancellable(
                     inner: &repo.objects,
                     repo,
                     obj_dirs,
+                    has_loose_bucket,
                     cancel,
                     state: Arc::clone(&retry_state),
                 };
@@ -1626,6 +1699,7 @@ filename current_file.txt\n\
                 inner: &full_counting,
                 repo: &repo,
                 obj_dirs: Vec::new(),
+                has_loose_bucket: [true; 256],
                 cancel: &none_token,
                 state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(true))),
             },
@@ -1657,6 +1731,7 @@ filename current_file.txt\n\
                 inner: &cancelling_odb,
                 repo: &repo,
                 obj_dirs: Vec::new(),
+                has_loose_bucket: [true; 256],
                 cancel: &token,
                 state: Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(true))),
             },
@@ -1673,6 +1748,116 @@ filename current_file.txt\n\
         assert_eq!(
             observed_calls, 5,
             "CancellableOdb must stop delegating to inner ODB immediately once cancelled (full={total_full_calls})"
+        );
+    }
+
+    #[test]
+    fn test_tier1_blame_catches_diamond_tree_dag_bomb_without_expanding_clean_siblings() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(path)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let run_git_stdin = |args: &[&str], stdin_bytes: &[u8]| -> String {
+            let mut child = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(path)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn git");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(stdin_bytes)
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let write_raw_tree = |entries: &[(&str, &str, &str)]| -> String {
+            let mut raw = Vec::new();
+            for &(mode, name, hex_oid) in entries {
+                raw.extend_from_slice(mode.as_bytes());
+                raw.push(b' ');
+                raw.extend_from_slice(name.as_bytes());
+                raw.push(0);
+                for pair in hex_oid.as_bytes().chunks_exact(2) {
+                    let s = std::str::from_utf8(pair).unwrap();
+                    raw.push(u8::from_str_radix(s, 16).unwrap());
+                }
+            }
+            run_git_stdin(
+                &["hash-object", "-w", "-t", "tree", "--stdin", "--literally"],
+                &raw,
+            )
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Alice Developer"]);
+        run_git(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("base.txt"), "base\n").unwrap();
+        run_git(&["add", "base.txt"]);
+        run_git(&["commit", "-m", "base"]);
+        let c0 = run_git(&["rev-parse", "HEAD"]);
+
+        // Build a diamond DAG where no single tree contains duplicate child OIDs:
+        // level_{k} -> { l: left_{k-1}, r: right_{k-1} } where left/right have distinct wrapper dirs
+        // pointing to level_{k-1} (2^26 paths, zero duplicate children inside any single tree!).
+        let leaf_blob = run_git_stdin(&["hash-object", "-w", "--stdin"], b"x\n");
+        let mut cur = write_raw_tree(&[("100644", "f", &leaf_blob)]);
+        for k in 0..26 {
+            let left = write_raw_tree(&[("40000", &format!("l_{k}"), &cur)]);
+            let right = write_raw_tree(&[("40000", &format!("r_{k}"), &cur)]);
+            cur = write_raw_tree(&[("40000", "a", &left), ("40000", "b", &right)]);
+        }
+        let target_blob = run_git_stdin(&["hash-object", "-w", "--stdin"], b"hello\n");
+        let root_tree = write_raw_tree(&[
+            ("40000", "diamond", &cur),
+            ("100644", "target.txt", &target_blob),
+        ]);
+        let c1 = run_git(&["commit-tree", &root_tree, "-p", &c0, "-m", "diamond bomb"]);
+        let c1_oid = ObjectId::from_hex(c1.as_bytes()).unwrap();
+
+        let repo = gix::open(path).unwrap();
+        let t0 = std::time::Instant::now();
+        let res = compute_blame_cancellable(
+            &repo,
+            Some(path),
+            c1_oid,
+            "target.txt",
+            &tigrs_core::CancellationToken::none(),
+        );
+        assert!(
+            matches!(res, Err(TigError::Security(_))),
+            "diamond tree-DAG bomb without duplicate siblings must fail closed, got: {res:?}"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "diamond tree-DAG bomb check took {:?}",
+            t0.elapsed()
         );
     }
 }

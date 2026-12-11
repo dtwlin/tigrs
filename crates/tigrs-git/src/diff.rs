@@ -661,11 +661,26 @@ impl ConsumeHunk for HunkCollector<'_> {
             self.cancel,
         );
 
+        let emitted_old_len = u32::try_from(
+            hunk_lines
+                .iter()
+                .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Remove))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let emitted_new_len = u32::try_from(
+            hunk_lines
+                .iter()
+                .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Add))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+
         self.hunks.push(DiffHunk {
             old_start: header.before_hunk_start,
-            old_len: header.before_hunk_len,
+            old_len: emitted_old_len,
             new_start: header.after_hunk_start,
-            new_len: header.after_hunk_len,
+            new_len: emitted_new_len,
             func_context,
             lines: hunk_lines,
             raw_lines,
@@ -1136,9 +1151,6 @@ pub fn compute_commit_diff_cancellable(
             let mut additions = 0;
             let mut deletions = 0;
             let mut is_binary = false;
-            // Populated only when the entry type changed, so the delete/add
-            // pair can be synthesized from the original blob contents.
-            let mut type_change_buffers: Option<(Vec<u8>, Vec<u8>)> = None;
 
             let is_type_change = match (old_mode, new_mode) {
                 (Some(o), Some(n)) => (o & 0o170_000) != (n & 0o170_000),
@@ -1147,7 +1159,11 @@ pub fn compute_commit_diff_cancellable(
             let old_is_sub = old_mode == Some(0o160_000);
             let new_is_sub = new_mode == Some(0o160_000);
 
-            if is_type_change && (old_is_sub || new_is_sub) {
+            // Git never renders a type change (file <-> symlink, file <-> submodule, or
+            // symlink <-> submodule) as a single modification; it splits the change into a
+            // full deletion of the old object followed by a full addition of the new one,
+            // evaluating binary/size status independently for each side.
+            if is_type_change {
                 let (del_is_binary, del_hunks, del_count) = if old_is_sub {
                     if let Some(oid) = old_id {
                         (false, vec![submodule_single_side_hunk(oid, false)], 1)
@@ -1248,7 +1264,7 @@ pub fn compute_commit_diff_cancellable(
                     lines: sub_lines,
                     raw_lines: Vec::new(),
                 });
-            } else if old_id.is_some() && old_id == new_id && !is_type_change {
+            } else if old_id.is_some() && old_id == new_id {
                 // Pure mode change (e.g. chmod +x) or 100% rename/copy: blob contents are identical,
                 // so skip size probing/inflation and never emit a false "Binary files ... differ".
             } else if remaining_diff_lines == 0 || remaining_diff_bytes == 0 {
@@ -1301,12 +1317,6 @@ pub fn compute_commit_diff_cancellable(
                                     || count_lines_exceeds(new_buf, MAX_DIFF_LINES_PER_FILE)
                                 {
                                     is_binary = true;
-                                } else if is_type_change {
-                                    // A symlink/file swap renders as a separate deletion and
-                                    // addition below, so keep both buffers without running a
-                                    // wasted line-diff or consuming diff budget twice.
-                                    type_change_buffers =
-                                        Some((old_buf.to_vec(), new_buf.to_vec()));
                                 } else if old_buf.is_empty() {
                                     let (h, a) = whole_file_hunk_bounded(
                                         new_buf,
@@ -1407,67 +1417,6 @@ pub fn compute_commit_diff_cancellable(
 
             total_insertions += additions;
             total_deletions += deletions;
-
-            // Git never renders a symlink/regular-file swap as a single
-            // modification. It emits a deletion of the old object followed by
-            // an addition of the new one, because the two blobs are not
-            // meaningfully comparable line-by-line.
-            if is_type_change && let Some((old_content, new_content)) = type_change_buffers.take() {
-                let (del_hunks, del_count) = whole_file_hunk_bounded(
-                    &old_content,
-                    false,
-                    &mut remaining_diff_lines,
-                    &mut remaining_diff_bytes,
-                );
-                let (add_hunks, add_count) = whole_file_hunk_bounded(
-                    &new_content,
-                    true,
-                    &mut remaining_diff_lines,
-                    &mut remaining_diff_bytes,
-                );
-
-                // Replace the single modification's counts with the
-                // delete-plus-add totals the split representation implies.
-                total_insertions = total_insertions - additions + add_count;
-                total_deletions = total_deletions - deletions + del_count;
-
-                files.push(FileDiff {
-                    path: path.clone(),
-                    raw_path: raw_path.clone(),
-                    raw_old_path: None,
-                    status: FileChangeStatus::Deleted,
-                    old_id,
-                    new_id: None,
-                    old_mode,
-                    new_mode: None,
-                    is_binary,
-                    is_generated,
-                    additions: 0,
-                    deletions: del_count,
-                    hunks: del_hunks,
-                });
-                files.push(FileDiff {
-                    path,
-                    raw_path,
-                    raw_old_path: None,
-                    status: FileChangeStatus::Added,
-                    old_id: None,
-                    new_id,
-                    old_mode: None,
-                    new_mode,
-                    is_binary,
-                    is_generated,
-                    additions: add_count,
-                    deletions: 0,
-                    hunks: add_hunks,
-                });
-
-                cache.clear_resource_cache_keep_allocation();
-                if let Some(ref mut id_cache) = id_only_cache {
-                    id_cache.clear_resource_cache_keep_allocation();
-                }
-                return Ok(std::ops::ControlFlow::Continue(()));
-            }
 
             files.push(FileDiff {
                 path,
@@ -2719,5 +2668,133 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
             1,
             "cancelled consume_hunk must not append partial hunks"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_binary_file_and_symlink_typechange_splits_and_exposes_symlink_target() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+
+        // Commit 1: binary file `entry`.
+        std::fs::write(path.join("entry"), b"\x00\x01\x02\x03PNG\x00binary").unwrap();
+        run(&["add", "entry"]);
+        run(&["commit", "-m", "add binary entry"]);
+
+        // Commit 2: replace binary file with symlink `entry -> dest/target.bin`.
+        std::fs::remove_file(path.join("entry")).unwrap();
+        std::os::unix::fs::symlink("dest/target.bin", path.join("entry")).unwrap();
+        run(&["add", "entry"]);
+        run(&["commit", "-m", "binary to symlink"]);
+
+        // Commit 3: replace symlink back with binary file.
+        std::fs::remove_file(path.join("entry")).unwrap();
+        std::fs::write(path.join("entry"), b"\x00\xff\xfe\x00binary2").unwrap();
+        run(&["add", "entry"]);
+        run(&["commit", "-m", "symlink to binary"]);
+
+        let repo = gix::open(path).unwrap();
+        let c3 = repo.head_id().unwrap().detach();
+        let c2 = repo
+            .find_commit(c3)
+            .unwrap()
+            .parent_ids()
+            .next()
+            .unwrap()
+            .detach();
+
+        // c2: binary Deleted + symlink Added (with visible target hunk!).
+        let d2 = compute_commit_diff(&repo, c2).unwrap();
+        assert_eq!(
+            d2.files.len(),
+            2,
+            "binary -> symlink must split into 2 FileDiffs: {:?}",
+            d2.files
+        );
+        assert_eq!(d2.files[0].status, FileChangeStatus::Deleted);
+        assert!(d2.files[0].is_binary);
+        assert_eq!(d2.files[0].old_mode, Some(0o100_644));
+        assert_eq!(d2.files[1].status, FileChangeStatus::Added);
+        assert!(!d2.files[1].is_binary);
+        assert_eq!(d2.files[1].new_mode, Some(0o120_000));
+        assert_eq!(d2.files[1].hunks.len(), 1);
+        assert_eq!(d2.files[1].hunks[0].lines[0].content, "dest/target.bin");
+
+        // c3: symlink Deleted (with visible target hunk!) + binary Added.
+        let d3 = compute_commit_diff(&repo, c3).unwrap();
+        assert_eq!(
+            d3.files.len(),
+            2,
+            "symlink -> binary must split into 2 FileDiffs: {:?}",
+            d3.files
+        );
+        assert_eq!(d3.files[0].status, FileChangeStatus::Deleted);
+        assert!(!d3.files[0].is_binary);
+        assert_eq!(d3.files[0].old_mode, Some(0o120_000));
+        assert_eq!(d3.files[0].hunks[0].lines[0].content, "dest/target.bin");
+        assert_eq!(d3.files[1].status, FileChangeStatus::Added);
+        assert!(d3.files[1].is_binary);
+        assert_eq!(d3.files[1].new_mode, Some(0o100_644));
+    }
+
+    #[test]
+    fn test_hunk_collector_truncation_adjusts_header_lengths() {
+        let cancel = tigrs_core::CancellationToken::none();
+        let mut rem_lines = 2usize;
+        let mut rem_bytes = 64 * 1024usize;
+        let mut collector = HunkCollector {
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            old_lines: vec![b"ctx1", b"old2", b"ctx3"],
+            new_lines: vec![b"ctx1", b"new2", b"ctx3"],
+            old_total_lines: 3,
+            new_total_lines: 3,
+            old_no_newline: false,
+            new_no_newline: false,
+            matcher: Rc::new(FuncMatcher::default_matcher()),
+            last_func_scan: None,
+            cancel: &cancel,
+            remaining_lines: &mut rem_lines,
+            remaining_bytes: &mut rem_bytes,
+        };
+        let hdr = HunkHeader {
+            before_hunk_start: 1,
+            before_hunk_len: 3,
+            after_hunk_start: 1,
+            after_hunk_len: 3,
+        };
+        let lines: &[(GixDiffLineKind, &[u8])] = &[
+            (GixDiffLineKind::Context, b"ctx1\n"),
+            (GixDiffLineKind::Remove, b"old2\n"),
+            (GixDiffLineKind::Add, b"new2\n"),
+            (GixDiffLineKind::Context, b"ctx3\n"),
+        ];
+        collector.consume_hunk(hdr, lines).unwrap();
+        assert_eq!(collector.hunks.len(), 1);
+        // Only 2 lines (`ctx1` Context + `old2` Remove) fit in `rem_lines = 2`.
+        assert_eq!(collector.hunks[0].lines.len(), 2);
+        assert_eq!(collector.hunks[0].old_len, 2);
+        assert_eq!(collector.hunks[0].new_len, 1);
     }
 }

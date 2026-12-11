@@ -215,6 +215,7 @@ pub fn scan_status(
         if let Some(ref i) = idx {
             crate::path_security::verify_index_sparse_trees_bounded_in_repo(repo, i, None, cancel)?;
         }
+        let mut head_tree_validated = false;
         if let Some(cid) = head_commit {
             let commit_obj = crate::path_security::peel_object_to_kind_bounded(
                 repo,
@@ -230,9 +231,10 @@ pub fn scan_status(
                     None,
                     cancel,
                 )?;
+                head_tree_validated = true;
             }
         }
-        scan_status_cli(work_dir, cancel)?
+        scan_status_cli_inner(work_dir, !head_tree_validated, cancel)?
     } else {
         match scan_status_gix(repo, cancel) {
             Ok(res) => res,
@@ -278,10 +280,13 @@ pub fn scan_status(
                             .and_then(|c| c.tree_id().ok())
                             .map(gix::Id::detach)
                     });
-                if let Some(tid) = fallback_head_tree {
+                let head_tree_validated = if let Some(tid) = fallback_head_tree {
                     crate::path_security::verify_tree_dag_bounded_in_repo(repo, tid, None, cancel)?;
-                }
-                scan_status_cli(work_dir, cancel)?
+                    true
+                } else {
+                    false
+                };
+                scan_status_cli_inner(work_dir, !head_tree_validated, cancel)?
             }
         }
     };
@@ -481,7 +486,20 @@ pub(crate) fn scan_status_gix(
                 let (status_code, old_path) = match &change {
                     gix::diff::index::ChangeRef::Addition { .. } => ('A', None),
                     gix::diff::index::ChangeRef::Deletion { .. } => ('D', None),
-                    gix::diff::index::ChangeRef::Modification { .. } => ('M', None),
+                    gix::diff::index::ChangeRef::Modification {
+                        previous_entry_mode,
+                        entry_mode,
+                        ..
+                    } => {
+                        let code = if (previous_entry_mode.bits() & 0o170_000)
+                            == (entry_mode.bits() & 0o170_000)
+                        {
+                            'M'
+                        } else {
+                            'T'
+                        };
+                        (code, None)
+                    }
                     gix::diff::index::ChangeRef::Rewrite {
                         source_location,
                         copy,
@@ -524,7 +542,9 @@ pub(crate) fn scan_status_gix(
                 let is_blob_mode = |m: gix::index::entry::Mode| {
                     matches!(
                         m,
-                        gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
+                        gix::index::entry::Mode::FILE
+                            | gix::index::entry::Mode::FILE_EXECUTABLE
+                            | gix::index::entry::Mode::SYMLINK
                     )
                 };
                 let candidate_blob = match &change {
@@ -955,11 +975,11 @@ fn cli_candidates_within_similarity_budget(
 /// Folds 100%-identical exact-OID staged `(D, A)` pairs into `R` items in `O(N)` when similarity
 /// rename scoring is skipped due to budget caps.
 fn fold_exact_oid_staged_renames(no_rename_porcelain: &[u8], staged: &mut Vec<StatusItem>) {
-    let mut deleted_by_oid: std::collections::HashMap<
-        Vec<u8>,
+    let mut deleted_by_key: std::collections::HashMap<
+        (bool, Vec<u8>),
         std::collections::VecDeque<Vec<u8>>,
     > = std::collections::HashMap::new();
-    let mut added_oid_by_path: std::collections::HashMap<Vec<u8>, Vec<u8>> =
+    let mut added_key_by_path: std::collections::HashMap<Vec<u8>, (bool, Vec<u8>)> =
         std::collections::HashMap::new();
 
     for record in no_rename_porcelain.split(|&b| b == 0) {
@@ -968,22 +988,24 @@ fn fold_exact_oid_staged_renames(no_rename_porcelain: &[u8], staged: &mut Vec<St
         }
         if let Some(meta) = parse_ordinary_staged_meta(record) {
             if meta.x == b'D'
-                && (meta.mode_head == b"100644" || meta.mode_head == b"100755")
+                && matches!(meta.mode_head, b"100644" | b"100755" | b"120000")
                 && meta.oid_head.iter().any(|&b| b != b'0')
             {
-                deleted_by_oid
-                    .entry(meta.oid_head.to_vec())
+                let is_symlink = meta.mode_head == b"120000";
+                deleted_by_key
+                    .entry((is_symlink, meta.oid_head.to_vec()))
                     .or_default()
                     .push_back(meta.path.to_vec());
             } else if meta.x == b'A'
-                && (meta.mode_index == b"100644" || meta.mode_index == b"100755")
+                && matches!(meta.mode_index, b"100644" | b"100755" | b"120000")
                 && meta.oid_index.iter().any(|&b| b != b'0')
             {
-                added_oid_by_path.insert(meta.path.to_vec(), meta.oid_index.to_vec());
+                let is_symlink = meta.mode_index == b"120000";
+                added_key_by_path.insert(meta.path.to_vec(), (is_symlink, meta.oid_index.to_vec()));
             }
         }
     }
-    if deleted_by_oid.is_empty() || added_oid_by_path.is_empty() {
+    if deleted_by_key.is_empty() || added_key_by_path.is_empty() {
         return;
     }
 
@@ -992,8 +1014,8 @@ fn fold_exact_oid_staged_renames(no_rename_porcelain: &[u8], staged: &mut Vec<St
         std::collections::HashMap::new();
     for item in staged.iter() {
         if item.status_code == 'A'
-            && let Some(oid) = added_oid_by_path.get(&item.raw_path)
-            && let Some(queue) = deleted_by_oid.get_mut(oid)
+            && let Some(key) = added_key_by_path.get(&item.raw_path)
+            && let Some(queue) = deleted_by_key.get_mut(key)
             && let Some(old_path) = queue.pop_front()
         {
             matched_deleted.insert(old_path.clone());
@@ -1065,11 +1087,22 @@ fn parse_ordinary_staged_meta(record: &[u8]) -> Option<OrdinaryStagedMeta<'_>> {
 /// Scans repository status via Git CLI `git status --porcelain=v2 -z -uall`, validating
 /// `HEAD^{tree}` DAG bounds up front and bounding rename similarity checks to prevent C Git
 /// `diffcore_rename` multi-GiB `spanhash_table` OOM bombs.
+#[cfg(test)]
 pub(crate) fn scan_status_cli(
     work_dir: &Path,
     cancel: &CancellationToken,
 ) -> Result<StatusBuckets> {
-    crate::path_security::verify_head_tree_dag_for_dir_nonblocking(work_dir, cancel)?;
+    scan_status_cli_inner(work_dir, true, cancel)
+}
+
+fn scan_status_cli_inner(
+    work_dir: &Path,
+    validate_head_tree: bool,
+    cancel: &CancellationToken,
+) -> Result<StatusBuckets> {
+    if validate_head_tree {
+        crate::path_security::verify_head_tree_dag_for_dir_nonblocking(work_dir, cancel)?;
+    }
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args([
         "status",
@@ -1097,7 +1130,7 @@ pub(crate) fn scan_status_cli(
             continue;
         }
         if let Some(meta) = parse_ordinary_staged_meta(record) {
-            if meta.x == b'D' && (meta.mode_head == b"100644" || meta.mode_head == b"100755") {
+            if meta.x == b'D' && matches!(meta.mode_head, b"100644" | b"100755" | b"120000") {
                 del_count += 1;
                 if cand_oids.len() <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
                     && meta.oid_head.iter().any(|&b| b != b'0')
@@ -1105,8 +1138,7 @@ pub(crate) fn scan_status_cli(
                 {
                     cand_oids.push(s.to_string());
                 }
-            } else if meta.x == b'A'
-                && (meta.mode_index == b"100644" || meta.mode_index == b"100755")
+            } else if meta.x == b'A' && matches!(meta.mode_index, b"100644" | b"100755" | b"120000")
             {
                 add_count += 1;
                 if cand_oids.len() <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
@@ -1422,10 +1454,12 @@ pub fn compute_status_item_diff_cancellable(
                 &clean_raw_bytes,
                 &FileChangeStatus::Modified,
             );
-            Ok(wrap_status_diff(
-                format!("Changes not staged for commit: {}", item.path),
-                files,
-            ))
+            let title = if item.section == StatusSection::Unmerged {
+                format!("Unmerged path: {}", item.path)
+            } else {
+                format!("Changes not staged for commit: {}", item.path)
+            };
+            Ok(wrap_status_diff(title, files))
         }
         StatusSection::Untracked => {
             if !work_dir.join(clean_path.as_path()).is_symlink() {
@@ -1676,7 +1710,51 @@ pub fn compute_status_section_diff_cancellable(
             }
             Ok(wrap_status_diff("Untracked changes".to_string(), files))
         }
-        StatusSection::Staged | StatusSection::Unstaged | StatusSection::Unmerged => {
+        StatusSection::Unmerged => {
+            if items.is_empty() {
+                return Ok(wrap_status_diff("Unmerged paths".to_string(), Vec::new()));
+            }
+            let mut clean_paths = Vec::with_capacity(items.len());
+            for item in items {
+                let clean = crate::path_security::RepoRelOsPath::parse(item.os_path())?;
+                clean.verify_parent_in_worktree(work_dir)?;
+                clean_paths.push(clean);
+            }
+            let mut cmd = crate::path_security::safe_git_command(work_dir)?;
+            cmd.args([
+                "diff",
+                "-O/dev/null",
+                "-U3",
+                "--inter-hunk-context=0",
+                "--submodule=short",
+                "--ignore-submodules=dirty",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-color",
+                "--full-index",
+                "--no-renames",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--",
+            ]);
+            for clean in &clean_paths {
+                cmd.arg(clean.as_os_str());
+            }
+            let output = run_command_cancellable(&mut cmd, cancel)?;
+            if !output.status.success() {
+                let stderr =
+                    tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&output.stderr))
+                        .into_owned();
+                return Err(TigError::Git(format!("git diff failed: {}", stderr.trim())));
+            }
+            let files = if output.stdout.iter().all(u8::is_ascii_whitespace) {
+                Vec::new()
+            } else {
+                parse_unified_diff_bytes(&output.stdout, b"", &FileChangeStatus::Modified)
+            };
+            Ok(wrap_status_diff("Unmerged paths".to_string(), files))
+        }
+        StatusSection::Staged | StatusSection::Unstaged => {
             let staged = section == StatusSection::Staged;
             if staged {
                 crate::path_security::verify_head_tree_dag_for_dir_nonblocking(work_dir, cancel)?;
@@ -1719,7 +1797,7 @@ pub fn compute_status_section_diff_cancellable(
                             let old_oid = fields[2];
                             let new_oid = fields[3];
                             let st = fields[4];
-                            if st == b"D" && (old_mode == b"100644" || old_mode == b"100755") {
+                            if st == b"D" && matches!(old_mode, b"100644" | b"100755" | b"120000") {
                                 del_count += 1;
                                 if cand_oids.len() + cand_wt_paths.len()
                                     <= crate::diff::MAX_SIMILARITY_RENAME_ITEMS
@@ -1728,7 +1806,8 @@ pub fn compute_status_section_diff_cancellable(
                                 {
                                     cand_oids.push(s.to_string());
                                 }
-                            } else if st == b"A" && (new_mode == b"100644" || new_mode == b"100755")
+                            } else if st == b"A"
+                                && matches!(new_mode, b"100644" | b"100755" | b"120000")
                             {
                                 add_count += 1;
                                 if cand_oids.len() + cand_wt_paths.len()
@@ -1955,6 +2034,7 @@ pub(crate) fn parse_unified_diff_bytes(
     let mut current_similarity: u32 = 100;
     let mut is_binary = false;
     let mut in_hunk = false;
+    let mut combined_prefix_cols: usize = 0;
     let mut has_file = false;
     let mut current_hunk: Option<DiffHunk> = None;
 
@@ -1966,7 +2046,21 @@ pub(crate) fn parse_unified_diff_bytes(
         .take(MAX_STATUS_DIFF_LINES)
     {
         let header_bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
-        if let Some(rest) = header_bytes.strip_prefix(b"diff --git ") {
+        let new_file_header: Option<Option<Vec<u8>>> =
+            if let Some(rest) = header_bytes.strip_prefix(b"diff --git ") {
+                Some(parse_diff_git_b_path(rest))
+            } else if let Some(rest) = header_bytes
+                .strip_prefix(b"diff --cc ")
+                .or_else(|| header_bytes.strip_prefix(b"diff --combined "))
+            {
+                Some(Some(crate::patch::unquote_c_path_bytes(rest, false)))
+            } else {
+                header_bytes
+                    .strip_prefix(b"* Unmerged path ")
+                    .map(|rest| Some(crate::patch::unquote_c_path_bytes(rest, false)))
+            };
+
+        if let Some(parsed_path_opt) = new_file_header {
             if let Some(hunk) = current_hunk.take() {
                 current_hunks.push(hunk);
             }
@@ -2012,7 +2106,7 @@ pub(crate) fn parse_unified_diff_bytes(
             has_file = true;
             current_raw_old_path = None;
             current_minus_raw = None;
-            if let Some(parsed_b) = parse_diff_git_b_path(rest) {
+            if let Some(parsed_b) = parsed_path_opt {
                 current_raw_path.clone_from(&parsed_b);
                 current_path =
                     tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&parsed_b))
@@ -2025,6 +2119,7 @@ pub(crate) fn parse_unified_diff_bytes(
             current_new_mode = None;
             current_similarity = 100;
             in_hunk = false;
+            combined_prefix_cols = 0;
             is_binary = false;
         } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"new file mode ") {
             current_status = FileChangeStatus::Added;
@@ -2139,17 +2234,83 @@ pub(crate) fn parse_unified_diff_bytes(
             if unquoted != b"/dev/null" {
                 current_minus_raw = Some(unquoted);
             }
+        } else if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"mode ") {
+            // Combined diff mode header, e.g. `mode 100644,100644..100644`.
+            if let Ok(mode_str) = std::str::from_utf8(mode_bytes)
+                && let Some((old_modes, new_mode_str)) = mode_str.trim().split_once("..")
+            {
+                if let Some(first_old) = old_modes.split(',').next()
+                    && let Ok(mode) = u32::from_str_radix(first_old, 8)
+                {
+                    current_old_mode = Some(mode);
+                }
+                if let Ok(mode) = u32::from_str_radix(new_mode_str, 8) {
+                    current_new_mode = Some(mode);
+                }
+            }
         } else if header_bytes.starts_with(b"@@ ") {
             if let Some(hunk) = current_hunk.take() {
                 current_hunks.push(hunk);
             }
             in_hunk = true;
+            combined_prefix_cols = 1;
             let header_str = String::from_utf8_lossy(header_bytes);
             if let Some(hunk) = parse_hunk_header(&header_str) {
                 current_hunk = Some(hunk);
             }
+        } else if let Some((prefix_cols, hunk)) = parse_combined_hunk_header_bytes(header_bytes) {
+            if let Some(prev) = current_hunk.take() {
+                current_hunks.push(prev);
+            }
+            in_hunk = true;
+            combined_prefix_cols = prefix_cols;
+            current_hunk = Some(hunk);
         } else if in_hunk && let Some(ref mut hunk) = current_hunk {
-            if let Some(raw_rest) = raw_line.strip_prefix(b"+") {
+            if header_bytes.starts_with(b"\\ No newline at end of file") {
+                if let Some(last) = hunk.lines.last_mut() {
+                    last.no_newline_at_eof = true;
+                }
+            } else if combined_prefix_cols >= 2 {
+                if raw_line.len() >= combined_prefix_cols
+                    && raw_line[..combined_prefix_cols]
+                        .iter()
+                        .all(|&b| matches!(b, b' ' | b'+' | b'-'))
+                {
+                    let prefix = &raw_line[..combined_prefix_cols];
+                    let raw_rest = &raw_line[combined_prefix_cols..];
+                    let kind = if prefix.contains(&b'+') {
+                        DiffLineKind::Add
+                    } else if prefix.contains(&b'-') {
+                        DiffLineKind::Remove
+                    } else {
+                        DiffLineKind::Context
+                    };
+                    let text = String::from_utf8_lossy(raw_rest);
+                    let content = sanitize_diff_line_preserving_cr(&text);
+                    let line_idx = hunk.lines.len();
+                    hunk.record_raw_line(line_idx, &content, raw_rest);
+                    hunk.lines.push(HunkLine {
+                        kind,
+                        content,
+                        no_newline_at_eof: false,
+                    });
+                } else if raw_line.iter().all(|&b| b == b' ' || b == b'\r') {
+                    let raw_rest: &[u8] = if raw_line.ends_with(b"\r") {
+                        b"\r"
+                    } else {
+                        b""
+                    };
+                    let text = String::from_utf8_lossy(raw_rest);
+                    let content = sanitize_diff_line_preserving_cr(&text);
+                    let line_idx = hunk.lines.len();
+                    hunk.record_raw_line(line_idx, &content, raw_rest);
+                    hunk.lines.push(HunkLine {
+                        kind: DiffLineKind::Context,
+                        content,
+                        no_newline_at_eof: false,
+                    });
+                }
+            } else if let Some(raw_rest) = raw_line.strip_prefix(b"+") {
                 let text = String::from_utf8_lossy(raw_rest);
                 let content = sanitize_diff_line_preserving_cr(&text);
                 let line_idx = hunk.lines.len();
@@ -2189,10 +2350,6 @@ pub(crate) fn parse_unified_diff_bytes(
                     content,
                     no_newline_at_eof: false,
                 });
-            } else if header_bytes.starts_with(b"\\ No newline at end of file")
-                && let Some(last) = hunk.lines.last_mut()
-            {
-                last.no_newline_at_eof = true;
             }
         }
     }
@@ -2200,7 +2357,11 @@ pub(crate) fn parse_unified_diff_bytes(
     if let Some(hunk) = current_hunk.take() {
         current_hunks.push(hunk);
     }
-    if has_file || !current_hunks.is_empty() || is_binary || files.is_empty() {
+    if has_file
+        || !current_hunks.is_empty()
+        || is_binary
+        || (files.is_empty() && !default_path_bytes.is_empty())
+    {
         let additions = current_hunks
             .iter()
             .map(|h: &DiffHunk| {
@@ -2241,6 +2402,63 @@ pub(crate) fn parse_unified_diff_bytes(
     }
 
     files
+}
+
+/// Parses a combined diff hunk header such as `@@@ -1,3 -1,3 +1,7 @@@ optional context`,
+/// returning `(parent_prefix_cols, DiffHunk)`.
+fn parse_combined_hunk_header_bytes(header_bytes: &[u8]) -> Option<(usize, DiffHunk)> {
+    let at_count = header_bytes.iter().take_while(|&&b| b == b'@').count();
+    if at_count < 3 || header_bytes.get(at_count) != Some(&b' ') {
+        return None;
+    }
+    let line = String::from_utf8_lossy(header_bytes);
+    let after_open = &line[at_count + 1..];
+    let closing = format!(" {}", "@".repeat(at_count));
+    let close_idx = after_open.find(&closing)?;
+    let ranges_part = after_open[..close_idx].trim();
+    let func_raw = after_open[close_idx + closing.len()..].trim();
+    let func_context = if func_raw.is_empty() {
+        None
+    } else {
+        Some(tigrs_core::ansi::strip_control_chars(func_raw).into_owned())
+    };
+
+    let mut first_old: Option<(u32, u32)> = None;
+    let mut new_range: Option<(u32, u32)> = None;
+    for tok in ranges_part.split_whitespace() {
+        if let Some(old_str) = tok.strip_prefix('-') {
+            if first_old.is_none() {
+                first_old = parse_range(old_str);
+            }
+        } else if let Some(new_str) = tok.strip_prefix('+') {
+            new_range = parse_range(new_str);
+        }
+    }
+    let (raw_old_start, old_len) = first_old?;
+    let (raw_new_start, new_len) = new_range?;
+    let old_start = if old_len == 0 && raw_old_start > 0 {
+        raw_old_start.saturating_add(1)
+    } else {
+        raw_old_start
+    };
+    let new_start = if new_len == 0 && raw_new_start > 0 {
+        raw_new_start.saturating_add(1)
+    } else {
+        raw_new_start
+    };
+
+    Some((
+        at_count - 1,
+        DiffHunk {
+            old_start,
+            old_len,
+            new_start,
+            new_len,
+            func_context,
+            lines: Vec::new(),
+            raw_lines: Vec::new(),
+        },
+    ))
 }
 
 /// Parses a hunk header line like `@@ -1,5 +1,6 @@ optional context`.
@@ -3148,6 +3366,219 @@ new file mode 100644
         assert!(
             matches!(mapped, TigError::Security(ref msg) if msg.contains("blocked FIFO")),
             "wrapped guard_related_repository Security error must survive map_gix_status_err, got: {mapped:?}"
+        );
+    }
+
+    #[test]
+    fn test_unmerged_conflict_item_and_section_diffs_parse_combined_hunks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git")
+        };
+
+        assert!(run(&["init", "-b", "main"]).status.success());
+        assert!(
+            run(&["config", "user.name", "Alice Developer"])
+                .status
+                .success()
+        );
+        assert!(
+            run(&["config", "user.email", "alice@example.com"])
+                .status
+                .success()
+        );
+
+        std::fs::write(path.join("conflict.txt"), "top\nbase\nbottom\n").unwrap();
+        std::fs::write(path.join("other.txt"), "unchanged\n").unwrap();
+        assert!(run(&["add", "."]).status.success());
+        assert!(run(&["commit", "-m", "base"]).status.success());
+
+        assert!(run(&["checkout", "-b", "side"]).status.success());
+        std::fs::write(path.join("conflict.txt"), "top\nside-line\nbottom\n").unwrap();
+        assert!(run(&["commit", "-am", "side change"]).status.success());
+
+        assert!(run(&["checkout", "main"]).status.success());
+        std::fs::write(path.join("conflict.txt"), "top\nmain-line\nbottom\n").unwrap();
+        assert!(run(&["commit", "-am", "main change"]).status.success());
+
+        // Trigger a real merge conflict on `conflict.txt`, plus an unrelated unstaged change on `other.txt`.
+        let merge_out = run(&["merge", "side"]);
+        assert!(!merge_out.status.success(), "expected merge conflict");
+        std::fs::write(path.join("other.txt"), "unstaged edit\n").unwrap();
+
+        let eng = crate::engine::GitEngine::open(Some(path)).unwrap();
+        let report = eng.load_status(&CancellationToken::none()).unwrap();
+        assert_eq!(report.unmerged.len(), 1);
+        assert_eq!(report.unmerged[0].path, "conflict.txt");
+
+        // Single unmerged item diff must parse `diff --cc` and `@@@` hunks cleanly.
+        let item_diff = compute_status_item_diff(path, &report.unmerged[0]).unwrap();
+        assert_eq!(item_diff.files.len(), 1);
+        assert_eq!(item_diff.files[0].path, "conflict.txt");
+        assert!(
+            !item_diff.files[0].hunks.is_empty(),
+            "unmerged combined diff must produce hunks"
+        );
+        let all_text: String = item_diff.files[0].hunks[0]
+            .lines
+            .iter()
+            .map(|l| l.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            all_text.contains("main-line") && all_text.contains("side-line"),
+            "combined diff hunks must contain both conflict sides, got:\n{all_text}"
+        );
+
+        // Unmerged section diff must ONLY include unmerged paths (NOT `other.txt`, no phantom `""`).
+        let sec_diff =
+            compute_status_section_diff(path, StatusSection::Unmerged, &report.unmerged).unwrap();
+        assert_eq!(sec_diff.files.len(), 1);
+        assert_eq!(sec_diff.files[0].path, "conflict.txt");
+        assert!(!sec_diff.files[0].hunks.is_empty());
+
+        // Empty unmerged section must return 0 files (never unfiltered unstaged diff).
+        let empty_sec = compute_status_section_diff(path, StatusSection::Unmerged, &[]).unwrap();
+        assert!(empty_sec.files.is_empty());
+
+        // Also unit-test 3-parent `@@@@` combined hunks and `* Unmerged path` notices.
+        let combined_3p = b"\
+diff --combined multi.txt
+index 1111111,2222222,3333333..0000000
+mode 100644,100644,100644..100644
+--- a/multi.txt
++++ b/multi.txt
+@@@@ -1,2 -1,2 -1,2 +1,3 @@@@ fn_ctx
+   shared
++++added_all
+---removed_all
+* Unmerged path del_mod.txt
+";
+        let parsed = parse_unified_diff_bytes(combined_3p, b"", &FileChangeStatus::Modified);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, "multi.txt");
+        assert_eq!(parsed[0].hunks.len(), 1);
+        assert_eq!(parsed[0].hunks[0].func_context.as_deref(), Some("fn_ctx"));
+        assert_eq!(parsed[0].hunks[0].lines.len(), 3);
+        assert_eq!(parsed[0].hunks[0].lines[0].kind, DiffLineKind::Context);
+        assert_eq!(parsed[0].hunks[0].lines[0].content, "shared");
+        assert_eq!(parsed[0].hunks[0].lines[1].kind, DiffLineKind::Add);
+        assert_eq!(parsed[0].hunks[0].lines[1].content, "added_all");
+        assert_eq!(parsed[0].hunks[0].lines[2].kind, DiffLineKind::Remove);
+        assert_eq!(parsed[0].hunks[0].lines[2].content, "removed_all");
+        assert_eq!(parsed[1].path, "del_mod.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_staged_typechange_and_symlink_rename_parity_across_tiers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("swap.txt"), "regular\n").unwrap();
+        std::os::unix::fs::symlink("swap.txt", path.join("link_a")).unwrap();
+        run(&["add", "swap.txt", "link_a"]);
+        run(&["commit", "-m", "initial"]);
+
+        // 1. Staged regular-file -> symlink typechange must be 'T' in both Tier-1 gix and Tier-2 CLI.
+        std::fs::remove_file(path.join("swap.txt")).unwrap();
+        std::os::unix::fs::symlink("target.txt", path.join("swap.txt")).unwrap();
+        run(&["add", "swap.txt"]);
+
+        // 2. Staged symlink rename (`git mv link_a link_b`) must be 'R' in both Tier-1 and Tier-2.
+        run(&["mv", "link_a", "link_b"]);
+
+        let cancel = CancellationToken::none();
+        let repo = gix::open(path).unwrap();
+        let (staged_gix, _, _, _) = scan_status_gix(&repo, &cancel).unwrap();
+        let (staged_cli, _, _, _) = scan_status_cli(path, &cancel).unwrap();
+
+        for (label, staged) in [("Tier-1 gix", &staged_gix), ("Tier-2 cli", &staged_cli)] {
+            let swap = staged
+                .iter()
+                .find(|i| i.path == "swap.txt")
+                .unwrap_or_else(|| panic!("{label}: missing swap.txt in {staged:?}"));
+            assert_eq!(
+                swap.status_code, 'T',
+                "{label}: staged typechange must be 'T', got {:?}",
+                swap.status_code
+            );
+            let ren = staged
+                .iter()
+                .find(|i| i.path == "link_b")
+                .unwrap_or_else(|| panic!("{label}: missing link_b in {staged:?}"));
+            assert_eq!(
+                ren.status_code, 'R',
+                "{label}: staged symlink rename must be 'R', got {staged:?}"
+            );
+            assert_eq!(ren.old_path.as_deref(), Some("link_a"));
+        }
+
+        // Exact-OID folding helper must also fold `120000` symlink renames without matching `100644`.
+        let porcelain = b"1 D. N... 120000 000000 000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 0000000000000000000000000000000000000000 link_a\0\
+                          1 A. N... 120000 120000 120000 0000000000000000000000000000000000000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa link_b\0\
+                          1 A. N... 100644 100644 100644 0000000000000000000000000000000000000000 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa reg_same_oid\0";
+        let mut folded = vec![
+            StatusItem::new('D', StatusSection::Staged, "link_a", None),
+            StatusItem::new('A', StatusSection::Staged, "reg_same_oid", None),
+            StatusItem::new('A', StatusSection::Staged, "link_b", None),
+        ];
+        fold_exact_oid_staged_renames(porcelain, &mut folded);
+        assert!(
+            folded.iter().any(|i| i.path == "link_b"
+                && i.status_code == 'R'
+                && i.old_path.as_deref() == Some("link_a")),
+            "exact-OID folding must match symlink-to-symlink rename: {folded:?}"
+        );
+        assert!(
+            folded
+                .iter()
+                .any(|i| i.path == "reg_same_oid" && i.status_code == 'A'),
+            "exact-OID folding must not cross-match symlink with regular file: {folded:?}"
+        );
+
+        // Section diff on Staged must detect the symlink rename (`-M`) instead of `--no-renames`.
+        let sec = compute_status_section_diff(path, StatusSection::Staged, &staged_gix).unwrap();
+        assert!(
+            sec.files.iter().any(|f| {
+                f.path == "link_b"
+                    && matches!(
+                        f.status,
+                        FileChangeStatus::Renamed {
+                            ref source_path,
+                            ..
+                        } if source_path == "link_a"
+                    )
+            }),
+            "Staged section diff must preserve symlink rename: {:?}",
+            sec.files
         );
     }
 }

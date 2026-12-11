@@ -10,7 +10,7 @@
 //! of index extensions (tree cache, untracked cache, split index), v4 prefix
 //! compression, conflict stages, and the trailing SHA checksum.
 
-use crate::diff::{DiffHunk, DiffLineKind, FileDiff};
+use crate::diff::{DiffHunk, DiffLineKind, FileChangeStatus, FileDiff};
 use crate::patch::range;
 use std::io::Write as _;
 use std::path::Path;
@@ -394,11 +394,33 @@ pub fn discard_untracked_file(work_dir: &Path, path: &str) -> Result<()> {
     discard_untracked_file_os(work_dir, std::ffi::OsStr::new(path))
 }
 
-/// Synthesizes a raw-byte unified diff patch covering a single diff hunk with explicit file modes.
-#[must_use]
-pub fn synthesize_hunk_patch_bytes_with_mode(
+/// Infers a file change status from optional old/new modes when callers do not supply
+/// an explicit [`FileChangeStatus`].
+fn infer_status_from_modes(
+    hunk: &DiffHunk,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+) -> FileChangeStatus {
+    match (old_mode, new_mode) {
+        (None, Some(_)) => FileChangeStatus::Added,
+        (Some(_), None) => FileChangeStatus::Deleted,
+        (Some(_), Some(_)) => FileChangeStatus::Modified,
+        (None, None) => {
+            if hunk.old_start == 0 && hunk.old_len == 0 {
+                FileChangeStatus::Added
+            } else if hunk.new_start == 0 && hunk.new_len == 0 {
+                FileChangeStatus::Deleted
+            } else {
+                FileChangeStatus::Modified
+            }
+        }
+    }
+}
+
+fn synthesize_hunk_patch_bytes_inner(
     raw_path: &[u8],
     hunk: &DiffHunk,
+    status: &FileChangeStatus,
     old_mode: Option<u32>,
     new_mode: Option<u32>,
 ) -> Vec<u8> {
@@ -414,8 +436,13 @@ pub fn synthesize_hunk_patch_bytes_with_mode(
     let q_b = crate::patch::quote_path_bytes(&b_path);
     let _ = writeln!(out, "diff --git {q_a} {q_b}");
 
-    let is_add = hunk.old_start == 0 && hunk.old_len == 0;
-    let is_del = hunk.new_start == 0 && hunk.new_len == 0;
+    // Only emit `new file mode` / `deleted file mode` and `/dev/null` when the file itself
+    // was added or deleted; an existing 0-byte tracked file (`0 -> N`) or truncated tracked
+    // file (`N -> 0`) has `FileChangeStatus::Modified` and must keep both `a/` and `b/`.
+    let is_add =
+        matches!(status, FileChangeStatus::Added) && hunk.old_start == 0 && hunk.old_len == 0;
+    let is_del =
+        matches!(status, FileChangeStatus::Deleted) && hunk.new_start == 0 && hunk.new_len == 0;
     if is_add {
         let mode = new_mode.or(old_mode).unwrap_or(0o100_644);
         let _ = writeln!(out, "new file mode {mode:06o}");
@@ -470,10 +497,28 @@ pub fn synthesize_hunk_patch_bytes_with_mode(
     out
 }
 
+/// Synthesizes a raw-byte unified diff patch covering a single diff hunk with explicit file modes.
+#[must_use]
+pub fn synthesize_hunk_patch_bytes_with_mode(
+    raw_path: &[u8],
+    hunk: &DiffHunk,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+) -> Vec<u8> {
+    let status = infer_status_from_modes(hunk, old_mode, new_mode);
+    synthesize_hunk_patch_bytes_inner(raw_path, hunk, &status, old_mode, new_mode)
+}
+
 /// Synthesizes a raw-byte unified diff patch covering a single diff hunk.
 #[must_use]
 pub fn synthesize_hunk_patch_bytes(file: &FileDiff, hunk: &DiffHunk) -> Vec<u8> {
-    synthesize_hunk_patch_bytes_with_mode(file.raw_path_bytes(), hunk, file.old_mode, file.new_mode)
+    synthesize_hunk_patch_bytes_inner(
+        file.raw_path_bytes(),
+        hunk,
+        &file.status,
+        file.old_mode,
+        file.new_mode,
+    )
 }
 
 /// Synthesizes a unified diff patch covering a single diff hunk.
@@ -482,16 +527,12 @@ pub fn synthesize_hunk_patch(file: &FileDiff, hunk: &DiffHunk) -> String {
     String::from_utf8_lossy(&synthesize_hunk_patch_bytes(file, hunk)).into_owned()
 }
 
-/// Synthesizes a raw-byte unified diff patch covering one or more specific lines within a diff hunk,
-/// accounting for direction (`reverse = false` for staging, `reverse = true` for unstaging) and explicit file modes.
-///
-/// Returns `None` if no valid non-context lines are selected.
-#[must_use]
-pub fn synthesize_lines_patch_directed_bytes_with_mode(
+fn synthesize_lines_patch_directed_bytes_inner(
     raw_path: &[u8],
     hunk: &DiffHunk,
     line_indices: &[usize],
     reverse: bool,
+    status: &FileChangeStatus,
     old_mode: Option<u32>,
     new_mode: Option<u32>,
 ) -> Option<Vec<u8>> {
@@ -626,8 +667,8 @@ pub fn synthesize_lines_patch_directed_bytes_with_mode(
     let q_b = crate::patch::quote_path_bytes(&b_path);
     let _ = writeln!(out, "diff --git {q_a} {q_b}");
 
-    let is_add = hunk.old_start == 0 && old_len == 0;
-    let is_del = hunk.new_start == 0 && new_len == 0;
+    let is_add = matches!(status, FileChangeStatus::Added) && hunk.old_start == 0 && old_len == 0;
+    let is_del = matches!(status, FileChangeStatus::Deleted) && hunk.new_start == 0 && new_len == 0;
     if is_add {
         let mode = new_mode.or(old_mode).unwrap_or(0o100_644);
         let _ = writeln!(out, "new file mode {mode:06o}");
@@ -646,8 +687,16 @@ pub fn synthesize_lines_patch_directed_bytes_with_mode(
         crate::patch::side_bytes(b'b', raw_path, !is_del, true)
     );
 
-    let old_start = if is_add { 0 } else { hunk.old_start.max(1) };
-    let new_start = if is_del { 0 } else { hunk.new_start.max(1) };
+    let old_start = if old_len == 0 && hunk.old_start == 0 {
+        0
+    } else {
+        hunk.old_start.max(1)
+    };
+    let new_start = if new_len == 0 && hunk.new_start == 0 {
+        0
+    } else {
+        hunk.new_start.max(1)
+    };
     let _ = writeln!(
         out,
         "@@ -{} +{} @@",
@@ -668,6 +717,31 @@ pub fn synthesize_lines_patch_directed_bytes_with_mode(
 }
 
 /// Synthesizes a raw-byte unified diff patch covering one or more specific lines within a diff hunk,
+/// accounting for direction (`reverse = false` for staging, `reverse = true` for unstaging) and explicit file modes.
+///
+/// Returns `None` if no valid non-context lines are selected.
+#[must_use]
+pub fn synthesize_lines_patch_directed_bytes_with_mode(
+    raw_path: &[u8],
+    hunk: &DiffHunk,
+    line_indices: &[usize],
+    reverse: bool,
+    old_mode: Option<u32>,
+    new_mode: Option<u32>,
+) -> Option<Vec<u8>> {
+    let status = infer_status_from_modes(hunk, old_mode, new_mode);
+    synthesize_lines_patch_directed_bytes_inner(
+        raw_path,
+        hunk,
+        line_indices,
+        reverse,
+        &status,
+        old_mode,
+        new_mode,
+    )
+}
+
+/// Synthesizes a raw-byte unified diff patch covering one or more specific lines within a diff hunk,
 /// accounting for direction (`reverse = false` for staging, `reverse = true` for unstaging).
 ///
 /// Returns `None` if no valid non-context lines are selected.
@@ -678,11 +752,12 @@ pub fn synthesize_lines_patch_directed_bytes(
     line_indices: &[usize],
     reverse: bool,
 ) -> Option<Vec<u8>> {
-    synthesize_lines_patch_directed_bytes_with_mode(
+    synthesize_lines_patch_directed_bytes_inner(
         file.raw_path_bytes(),
         hunk,
         line_indices,
         reverse,
+        &file.status,
         file.old_mode,
         file.new_mode,
     )
@@ -809,9 +884,10 @@ pub fn apply_patch(work_dir: &Path, patch: &str, reverse: bool, cached: bool) ->
 /// Stages a single hunk into the index.
 pub fn stage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(
+    let hunk_patch = synthesize_hunk_patch_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
+        &file.status,
         file.old_mode,
         file.new_mode,
     );
@@ -821,9 +897,10 @@ pub fn stage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<(
 /// Unstages a single hunk from the index.
 pub fn unstage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(
+    let hunk_patch = synthesize_hunk_patch_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
+        &file.status,
         file.old_mode,
         file.new_mode,
     );
@@ -833,9 +910,10 @@ pub fn unstage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result
 /// Discards a single unstaged hunk in the working tree.
 pub fn discard_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    let hunk_patch = synthesize_hunk_patch_bytes_with_mode(
+    let hunk_patch = synthesize_hunk_patch_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
+        &file.status,
         file.old_mode,
         file.new_mode,
     );
@@ -850,11 +928,12 @@ pub fn stage_lines(
     line_indices: &[usize],
 ) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    if let Some(line_patch) = synthesize_lines_patch_directed_bytes_with_mode(
+    if let Some(line_patch) = synthesize_lines_patch_directed_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
         line_indices,
         false,
+        &file.status,
         file.old_mode,
         file.new_mode,
     ) {
@@ -872,11 +951,12 @@ pub fn unstage_lines(
     line_indices: &[usize],
 ) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
-    if let Some(line_patch) = synthesize_lines_patch_directed_bytes_with_mode(
+    if let Some(line_patch) = synthesize_lines_patch_directed_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
         line_indices,
         true,
+        &file.status,
         file.old_mode,
         file.new_mode,
     ) {
@@ -2018,5 +2098,182 @@ mod tests {
             discard_hunk(&path, &evil_file, &script_diff.files[0].hunks[0]).is_err(),
             "discard_hunk must reject intermediate symlink escaping worktree"
         );
+    }
+
+    #[test]
+    fn test_zero_byte_and_truncated_tracked_files_hunk_and_line_staging() {
+        let (_dir, path) = create_test_repo();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(&path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        // 1. Tracked 0-byte file (`__init__.py`) and tracked non-empty file (`keep.txt`).
+        fs::write(path.join("__init__.py"), "").unwrap();
+        fs::write(path.join("keep.txt"), "alpha\nbeta\n").unwrap();
+        git(&["add", "__init__.py", "keep.txt"]);
+        git(&["commit", "-m", "add empty and keep"]);
+
+        // Write lines into tracked 0-byte file: stage_line, unstage_line, stage_hunk, unstage_hunk.
+        fs::write(path.join("__init__.py"), "first\nsecond\n").unwrap();
+        let init_unstaged = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Unstaged,
+            "__init__.py",
+            None,
+        );
+        let diff = crate::status::compute_status_item_diff(&path, &init_unstaged).unwrap();
+        assert_eq!(
+            diff.files[0].status,
+            crate::diff::FileChangeStatus::Modified
+        );
+        stage_line(&path, &diff.files[0], &diff.files[0].hunks[0], 0)
+            .expect("stage_line into tracked 0-byte file must succeed");
+        assert_eq!(git(&["show", ":__init__.py"]), "first\n");
+
+        // Reset index back to 0-byte and test stage_hunk + unstage_hunk.
+        git(&["checkout", "HEAD", "--", "__init__.py"]);
+        fs::write(path.join("__init__.py"), "first\nsecond\n").unwrap();
+        let diff = crate::status::compute_status_item_diff(&path, &init_unstaged).unwrap();
+        stage_hunk(&path, &diff.files[0], &diff.files[0].hunks[0])
+            .expect("stage_hunk into tracked 0-byte file must succeed");
+        assert_eq!(git(&["show", ":__init__.py"]), "first\nsecond\n");
+
+        let init_staged = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Staged,
+            "__init__.py",
+            None,
+        );
+        let staged_diff = crate::status::compute_status_item_diff(&path, &init_staged).unwrap();
+        unstage_hunk(&path, &staged_diff.files[0], &staged_diff.files[0].hunks[0])
+            .expect("unstage_hunk back to 0-byte tracked file must succeed");
+        // Must still exist in index as 0-byte file (not deleted!).
+        let ls_init = git(&["ls-files", "--stage", "__init__.py"]);
+        assert!(
+            ls_init.contains("__init__.py"),
+            "__init__.py must remain tracked in index: {ls_init}"
+        );
+        assert_eq!(git(&["show", ":__init__.py"]), "");
+
+        // 2. Truncate tracked non-empty file (`keep.txt`) to 0 bytes:
+        //    stage_hunk must empty the index blob WITHOUT deleting `keep.txt` from index!
+        fs::write(path.join("keep.txt"), "").unwrap();
+        let keep_unstaged = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Unstaged,
+            "keep.txt",
+            None,
+        );
+        let trunc_diff = crate::status::compute_status_item_diff(&path, &keep_unstaged).unwrap();
+        assert_eq!(
+            trunc_diff.files[0].status,
+            crate::diff::FileChangeStatus::Modified
+        );
+        stage_hunk(&path, &trunc_diff.files[0], &trunc_diff.files[0].hunks[0])
+            .expect("stage_hunk on truncated tracked file must succeed");
+        let ls_keep = git(&["ls-files", "--stage", "keep.txt"]);
+        assert!(
+            ls_keep.contains("keep.txt"),
+            "stage_hunk on truncated tracked file must NOT delete it from index: {ls_keep}"
+        );
+        assert_eq!(git(&["show", ":keep.txt"]), "");
+
+        // Unstage the staged truncation back to original content in index.
+        let keep_staged = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Staged,
+            "keep.txt",
+            None,
+        );
+        let staged_trunc = crate::status::compute_status_item_diff(&path, &keep_staged).unwrap();
+        unstage_hunk(
+            &path,
+            &staged_trunc.files[0],
+            &staged_trunc.files[0].hunks[0],
+        )
+        .expect("unstage_hunk on staged truncation must succeed");
+        assert_eq!(git(&["show", ":keep.txt"]), "alpha\nbeta\n");
+
+        // Discard unstaged truncation in working tree back to original content.
+        let trunc_again = crate::status::compute_status_item_diff(&path, &keep_unstaged).unwrap();
+        discard_hunk(&path, &trunc_again.files[0], &trunc_again.files[0].hunks[0])
+            .expect("discard_hunk on truncated tracked file must succeed");
+        assert_eq!(
+            fs::read_to_string(path.join("keep.txt")).unwrap(),
+            "alpha\nbeta\n"
+        );
+    }
+
+    #[test]
+    fn test_non_ascii_with_space_filename_hunk_and_line_staging() {
+        let (_dir, path) = create_test_repo();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(&path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        let fname = "caf\u{00e9} file.txt";
+        fs::write(path.join(fname), "one\ntwo\n").unwrap();
+        git(&["add", fname]);
+        git(&["commit", "-m", "add non-ascii with space"]);
+
+        fs::write(path.join(fname), "one\ntwo\nthree\nfour\n").unwrap();
+        let item = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Unstaged,
+            fname,
+            None,
+        );
+        let diff = crate::status::compute_status_item_diff(&path, &item).unwrap();
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(
+            diff.files[0].path, fname,
+            "path must be cleanly unquoted despite trailing tab disambiguator"
+        );
+        assert_eq!(diff.files[0].raw_path_bytes(), fname.as_bytes());
+
+        stage_line(&path, &diff.files[0], &diff.files[0].hunks[0], 2)
+            .expect("stage_line on non-ASCII space filename");
+        assert_eq!(git(&["show", &format!(":{fname}")]), "one\ntwo\nthree\n");
+
+        let staged_item =
+            crate::status::StatusItem::new('M', crate::status::StatusSection::Staged, fname, None);
+        let sdiff = crate::status::compute_status_item_diff(&path, &staged_item).unwrap();
+        assert_eq!(sdiff.files[0].path, fname);
+        unstage_hunk(&path, &sdiff.files[0], &sdiff.files[0].hunks[0])
+            .expect("unstage_hunk on non-ASCII space filename");
+        assert_eq!(git(&["show", &format!(":{fname}")]), "one\ntwo\n");
+
+        let udiff = crate::status::compute_status_item_diff(&path, &item).unwrap();
+        discard_hunk(&path, &udiff.files[0], &udiff.files[0].hunks[0])
+            .expect("discard_hunk on non-ASCII space filename");
+        assert_eq!(fs::read_to_string(path.join(fname)).unwrap(), "one\ntwo\n");
     }
 }
