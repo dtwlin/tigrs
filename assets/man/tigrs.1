@@ -1,0 +1,79 @@
+.ie \n(.g .ds Aq \(aq
+.el .ds Aq '
+.TH tigrs 1  "tigrs 0.3.0" 
+.SH NAME
+tigrs \- Fast, memory\-safe text\-mode interface for Git written in pure Rust
+.SH SYNOPSIS
+\fBtigrs\fR [\fB\-v\fR|\fB\-\-version\fR] [\fB\-C\fR|\fB\-\-directory\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-read\-only\fR] [\fB\-\-update\-mode\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
+.SH DESCRIPTION
+Fast, memory\-safe text\-mode interface for Git written in pure Rust
+.SH OPTIONS
+.TP
+\fB\-v\fR, \fB\-\-version\fR
+Print version
+.TP
+\fB\-C\fR, \fB\-\-directory\fR \fI<DIRECTORY>\fR
+Run as if tigrs was started in `<directory>` instead of the current working directory
+.TP
+\fB\-c\fR, \fB\-\-config\fR \fI<CONFIG>\fR
+Optional configuration file path (defaults to ~/.config/tigrs/config.toml)
+.TP
+\fB\-\-read\-only\fR
+Launch in read\-only mode (disables staging, reverting, editor, and shell mutations)
+.TP
+\fB\-\-update\-mode\fR
+Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)
+.TP
+\fB\-h\fR, \fB\-\-help\fR
+Print help
+.SH SUBCOMMANDS
+.TP
+tigrs\-main(1)
+Browse commit history with DAG graph and split diff pane (default)
+.TP
+tigrs\-log(1)
+Browse commit log with full messages and diffstats
+.TP
+tigrs\-status(1)
+Inspect working tree status; stage, unstage, or discard changes
+.TP
+tigrs\-show(1)
+Display commit header, diffstat, and patch (defaults to HEAD)
+.TP
+tigrs\-blame(1)
+Annotate file lines with originating commit, author, and date
+.TP
+tigrs\-tree(1)
+Browse repository directory tree at a revision (defaults to HEAD)
+.TP
+tigrs\-blob(1)
+View syntax\-highlighted file contents at a revision
+.TP
+tigrs\-refs(1)
+Browse branches, remote\-tracking refs, and tags
+.TP
+tigrs\-stash(1)
+Browse and inspect Git stash entries
+.TP
+tigrs\-reflog(1)
+Browse reference log entries (defaults to HEAD)
+.TP
+tigrs\-grep(1)
+Search tracked files in the working tree for a pattern
+.TP
+tigrs\-completions(1)
+Generate shell completions (bash, zsh, fish, elvish, powershell)
+.TP
+tigrs\-man(1)
+Generate the UNIX manual page (tigrs.1) in roff format to stdout
+.TP
+tigrs\-version(1)
+Print version information
+.TP
+tigrs\-help(1)
+Print this message or the help of the given subcommand(s)
+.SH EXTRA
+Piped Mode:
+  git diff | tigrs                 Read piped diff or log output from stdin in the interactive pager
+.SH VERSION
+v0.3.0

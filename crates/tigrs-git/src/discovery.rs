@@ -1,0 +1,648 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+
+//! Git repository discovery and format detection.
+
+use crate::types::RepoInfo;
+use std::path::Path;
+use tigrs_core::error::{Result, TigError};
+
+/// Refuses every configuration source on disk or in the environment for `gix`'s
+/// security-sensitive lookups, accepting *only* programmatic [`gix::config::Source::Api`]
+/// overrides injected by `tigrs` itself (such as `core.useReplaceRefs=false`).
+///
+/// `gix` defaults to `gix::config::section::is_trusted`, which accepts
+/// `.git/config` (and `.git/config.worktree`, plus anything they `include`)
+/// whenever the repository directory is owned by the current user. That
+/// ownership check says nothing about provenance: a repository cloned or
+/// unpacked from a hostile source is owned by whoever cloned it.
+///
+/// `gix` consults this predicate exactly at the points where configuration can
+/// name an external program or a network endpoint:
+/// `filter.<driver>.clean`/`.smudge`/`.process`, `diff.<driver>.command`/
+/// `.textconv`, `merge.<driver>.command`, `core.sshCommand`, `ssh.variant`,
+/// `credential.helper`, remote URLs, `core.worktree`,
+/// `gitoxide.core.shallowFile`, and `core.useReplaceRefs`. Allowing only
+/// `Source::Api` leaves `gix_filter::Pipeline` and the `gix_diff`/`gix_merge`
+/// driver tables empty while allowing our explicit `core.useReplaceRefs=false`
+/// override to disable `refs/replace/*` (which `gix` otherwise defaults to
+/// enabled via `unwrap_or(true)` when all config sources are filtered out).
+///
+/// Two distinct zero-click attacks are closed by this, both triggered merely by
+/// rendering the status or diff view of a non-reftable repository:
+///
+/// 1. A worktree `.gitattributes` saying `* filter=evil` combined with a
+///    repository-local `[filter "evil"] clean = <command>`.
+/// 2. A worktree `.gitattributes` binding every path to a driver the *user*
+///    legitimately defined in `~/.gitconfig`, which lets the repository choose
+///    which of the user's external programs is fed attacker-controlled bytes
+///    and an attacker-chosen `%f` path.
+///
+/// Disabling `core.useReplaceRefs` via `Source::Api` additionally eliminates
+/// both `refs/replace/*` scanner/subprocess differentials and blocking
+/// `File::open` deadlocks on FIFOs planted under `.git/refs/replace/`.
+fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
+    meta.source == gix::config::Source::Api
+}
+
+/// Security-hardening `Source::Api` config overrides shared across every `gix` repository open
+/// (main repositories, related submodules/worktrees, and isolated validation handles) so
+/// validators and consumers share identical object-lookup and disambiguation semantics:
+/// - `core.useReplaceRefs=false`: disables `refs/replace/*` substitution and FIFO traps.
+/// - `core.multiPackIndex=false`: prevents lying `multi-pack-index` files from masking or
+///   redirecting packed objects between validators and consumers.
+/// - `core.commitGraph=false`: prevents forged `.git/objects/info/commit-graph` files from
+///   injecting unvalidated parents or `root_tree_id`s across `gix` and C Git.
+/// - `core.disambiguate=none`: prevents untrusted `.git/config` from forcing `peel_to_kind`
+///   during prefix resolution in `rev_parse_single`.
+/// - `diff.renames=true` / `status.renames=true`: prevents untrusted `.git/config` from enabling
+///   exhaustive `copies` mode (`FromSetOfModifiedFilesAndAllSources`).
+/// - `gitoxide.objects.allocLimit=134217728`: bounds per-object/index/pack allocation to 128 MiB.
+/// - `index.threads=1`: eliminates `IEOT` multi-threaded index parser differentials.
+/// - `{diff,status,merge}.renameLimit=1000`: bounds rename matrices against untrusted `= 0`.
+/// - `status.showUntrackedFiles=all`: ensures Tier-1 `gix` status matches Tier-2 CLI `-uall`
+///   even when user `~/.gitconfig` or repo `.git/config` sets `status.showUntrackedFiles=no`.
+const HARDENED_GIX_CONFIG_OVERRIDES: &[&str] = &[
+    "core.useReplaceRefs=false",
+    "core.multiPackIndex=false",
+    "core.commitGraph=false",
+    "core.disambiguate=none",
+    "diff.renames=true",
+    "status.renames=true",
+    "status.showUntrackedFiles=all",
+    "gitoxide.objects.allocLimit=134217728",
+    "index.threads=1",
+    "diff.renameLimit=1000",
+    "status.renameLimit=1000",
+    "merge.renameLimit=1000",
+];
+
+/// Hardens `gix` open options for related repositories (submodules and linked worktrees)
+/// initiated by an opened repository, validating target gitdir metadata non-blockingly before
+/// `gix` opens any files inside it.
+fn guard_related_repository(
+    related: gix::open::RelatedRepository<'_>,
+    options: gix::open::Options,
+) -> gix::Result<std::ops::ControlFlow<(), gix::open::Options>> {
+    if let Err(err) = crate::path_security::verify_related_git_dir_nonblocking(
+        related.git_dir,
+        related.inferred_worktree,
+    ) {
+        return Err(gix::error::Message::new(err.to_string()).into());
+    }
+    Ok(std::ops::ControlFlow::Continue(
+        options
+            .filter_config_section(allow_only_api_config_source)
+            .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied()),
+    ))
+}
+
+/// Hardens the `gix` open options used for every repository `tigrs` opens in-process.
+///
+/// The per-trust-level defaults are preserved (so a repository owned by another
+/// user stays on `gix`'s reduced-permission profile), security-sensitive
+/// configuration lookups accept only programmatic `Source::Api` overrides,
+/// `core.useReplaceRefs=false` disables `refs/replace/*` unconditionally,
+/// `core.multiPackIndex=false` eliminates MIDX validator/consumer differentials,
+/// `core.disambiguate=none` prevents config-triggered `peel_to_kind` loops/panics,
+/// `gitoxide.objects.allocLimit=134217728` (128 MiB) bounds object/index/pack
+/// allocations against untrusted OOM bombs, and `configure_related_repository`
+/// validates related submodules/worktrees non-blockingly before opening them.
+fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> gix::open::Options {
+    options
+        .filter_config_section(allow_only_api_config_source)
+        .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied())
+        .configure_related_repository(guard_related_repository)
+}
+
+/// Returns isolated, hardened `gix` open options that ignore global/system config,
+/// reject all non-API security-sensitive configuration sources, disable `refs/replace/*` and
+/// `multi-pack-index`, pin `core.disambiguate=none`, bound `gix` object/index/pack allocations to
+/// 128 MiB, pin `index.threads=1` to eliminate `IEOT` multi-threaded parser differentials, and
+/// guard related repository opens.
+pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
+    gix::open::Options::isolated()
+        .filter_config_section(allow_only_api_config_source)
+        .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied())
+        .configure_related_repository(guard_related_repository)
+}
+
+/// Discovers and opens a Git repository starting from `path` (or current working directory).
+///
+/// Traverses parent directories upwards until a `.git` directory or gitfile is found.
+/// Inspects the repository structure to detect if `--ref-format=reftable` is in use.
+///
+/// The repository is opened with hardened `gix` open options (see
+/// `allow_only_api_config_source`), and `work_dir` is canonicalized and pinned via
+/// [`crate::path_security::safe_git_command`] (`GIT_WORK_TREE` and `GIT_CONFIG_COUNT`
+/// `core.worktree`), ensuring that neither repository configuration nor `.gitattributes`
+/// can introduce external commands or worktree path differentials between `gix` and the
+/// `git` CLI.
+pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, RepoInfo)> {
+    let cwd = std::env::current_dir()?;
+    let start_path = match path {
+        Some(p) if p.is_absolute() => p.to_path_buf(),
+        Some(p) => cwd.join(p),
+        None => cwd.clone(),
+    };
+
+    let effective_start = start_path
+        .canonicalize()
+        .unwrap_or_else(|_| start_path.clone());
+
+    // Validate `.git` / bare metadata (HEAD symref chain, config + includes, packed-refs,
+    // reftable, alternates, and packfiles) non-blockingly BEFORE `gix` opens any file so
+    // planted FIFOs or procfs symlinks fail closed immediately instead of hanging startup.
+    crate::path_security::verify_discovery_metadata_nonblocking(&effective_start)?;
+
+    let repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
+        &effective_start,
+        gix::discover::upwards::Options::default(),
+        harden_open_options,
+    )
+    .map_err(|_err| TigError::RepoNotFound(start_path.clone()))?
+    .into();
+
+    let raw_git_dir = repo.git_dir();
+    let git_dir = if raw_git_dir.is_absolute() {
+        raw_git_dir.to_path_buf()
+    } else {
+        cwd.join(raw_git_dir)
+    };
+    let raw_common_dir = repo.common_dir();
+    let common_dir = if raw_common_dir.is_absolute() {
+        raw_common_dir.to_path_buf()
+    } else {
+        cwd.join(raw_common_dir)
+    };
+    let work_dir = repo
+        .workdir()
+        .map(|wd| wd.canonicalize().unwrap_or_else(|_| cwd.join(wd)));
+    let is_bare = repo.is_bare();
+
+    verify_discovered_worktree_anchor(
+        &effective_start,
+        &git_dir,
+        &common_dir,
+        work_dir.as_deref(),
+    )?;
+    verify_untrusted_core_worktree(&git_dir, &common_dir, work_dir.as_deref())?;
+
+    let is_reftable = detect_reftable(&git_dir, &common_dir);
+    if !is_reftable {
+        crate::path_security::verify_repo_head_objects_nonblocking(&repo, &git_dir, &common_dir)?;
+    }
+
+    let info = RepoInfo {
+        git_dir,
+        common_dir,
+        work_dir,
+        is_reftable,
+        is_bare,
+    };
+
+    Ok((repo, info))
+}
+
+/// Resolves `path` component-by-component following symlinks (including dangling symlinks)
+/// *before* folding `..` segments, preventing symlink-before-`..` escapes (`../escape/../missing`)
+/// and dangling-symlink escapes (`../dangling -> /outside/missing`).
+///
+/// Fails closed with [`TigError::Security`] if symlink resolution exceeds 40 hops.
+fn resolve_path_even_if_missing(path: &Path) -> Result<std::path::PathBuf> {
+    use std::collections::VecDeque;
+    use std::path::{Component, PathBuf};
+
+    let abs_path = if path.is_relative() {
+        std::env::current_dir()
+            .map_err(|e| {
+                TigError::Security(format!(
+                    "Failed to determine current directory while resolving '{}': {e}",
+                    path.display()
+                ))
+            })?
+            .join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut pending: VecDeque<PathBuf> = abs_path
+        .components()
+        .map(|c| PathBuf::from(c.as_os_str()))
+        .collect();
+    let mut cur = PathBuf::new();
+    let mut symlink_hops = 0usize;
+
+    while let Some(part) = pending.pop_front() {
+        let mut comps = part.components();
+        let Some(comp) = comps.next() else {
+            continue;
+        };
+        match comp {
+            Component::Prefix(pref) => {
+                cur = PathBuf::from(pref.as_os_str());
+            }
+            Component::RootDir => {
+                cur.push(comp.as_os_str());
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(seg) => {
+                cur.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                    && meta.file_type().is_symlink()
+                {
+                    symlink_hops += 1;
+                    if symlink_hops > 40 {
+                        return Err(TigError::Security(format!(
+                            "Symlink loop or excessive symlink depth resolving '{}'",
+                            path.display()
+                        )));
+                    }
+                    let target = std::fs::read_link(&cur).map_err(|e| {
+                        TigError::Security(format!(
+                            "Failed to read symlink '{}' while validating core.worktree: {e}",
+                            cur.display()
+                        ))
+                    })?;
+                    if target.is_absolute() {
+                        cur.clear();
+                    } else {
+                        cur.pop();
+                    }
+                    let target_parts: Vec<PathBuf> = target
+                        .components()
+                        .map(|c| PathBuf::from(c.as_os_str()))
+                        .collect();
+                    for tp in target_parts.into_iter().rev() {
+                        pending.push_front(tp);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(cur)
+}
+
+/// Returns `true` if any path component inside `rel` equals `.git` (ASCII case-insensitive),
+/// catching `.git`, `.GIT` on case-insensitive volumes, and nested `sub/.git`.
+fn has_dot_git_component(rel: &Path) -> bool {
+    rel.components().any(|comp| {
+        matches!(
+            comp,
+            std::path::Component::Normal(seg) if seg.to_string_lossy().eq_ignore_ascii_case(".git")
+        )
+    })
+}
+
+/// Validates that the discovered `work_dir` is anchored to `start_path` / `git_dir` and was not
+/// hijacked by an untrusted `.git/commondir` + `.git/gitdir` pair into another directory or
+/// inside `.git/` metadata itself.
+fn verify_discovered_worktree_anchor(
+    start_path: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    work_dir: Option<&Path>,
+) -> Result<()> {
+    let Some(wd) = work_dir else {
+        return Ok(());
+    };
+    let canon_git_dir = resolve_path_even_if_missing(git_dir)?;
+    let canon_common_dir = resolve_path_even_if_missing(common_dir)?;
+    let canon_wd = resolve_path_even_if_missing(wd)?;
+
+    // 1. Worktree may never equal or lie inside git metadata, nor be named `.git`.
+    if canon_wd.starts_with(&canon_git_dir)
+        || canon_wd.starts_with(&canon_common_dir)
+        || canon_wd
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(".git"))
+    {
+        return Err(TigError::Security(format!(
+            "Untrusted repository worktree '{}' points inside Git metadata '{}'",
+            canon_wd.display(),
+            canon_git_dir.display()
+        )));
+    }
+
+    let start_dir = if start_path.is_dir() {
+        start_path
+    } else {
+        start_path.parent().unwrap_or(start_path)
+    };
+    let canon_start = resolve_path_even_if_missing(start_dir)?;
+
+    // 2. If discovery began inside `git_dir` itself (e.g. `tigrs /repo/.git` or
+    //    `tigrs /repo/.git/worktrees/wt`), require a verified bidirectional link from
+    //    `<work_dir>/.git` (directory or gitfile) back to `canon_git_dir`.
+    if canon_start.starts_with(&canon_git_dir) {
+        let dot_git_in_wd = canon_wd.join(".git");
+        if std::fs::symlink_metadata(&dot_git_in_wd).is_ok() {
+            if dot_git_in_wd.is_dir() {
+                if resolve_path_even_if_missing(&dot_git_in_wd)? == canon_git_dir {
+                    return Ok(());
+                }
+            } else if let Some(target) =
+                crate::path_security::parse_gitfile_target_nonblocking(&dot_git_in_wd, &canon_wd)?
+                && resolve_path_even_if_missing(&target)? == canon_git_dir
+            {
+                return Ok(());
+            }
+        }
+        return Err(TigError::Security(format!(
+            "Untrusted repository gitdir '{}' redirects worktree to unlinked directory '{}'",
+            canon_git_dir.display(),
+            canon_wd.display()
+        )));
+    }
+
+    // 3. Otherwise discovery walked upward from `start_dir` and found `<expected_wt>/.git`.
+    //    Require `canon_wd == expected_wt`, rejecting `.git/commondir` + `.git/gitdir`
+    //    redirection into arbitrary external directories.
+    let mut cursor = Some(canon_start.as_path());
+    while let Some(anc) = cursor {
+        let cand_dot_git = anc.join(".git");
+        if std::fs::symlink_metadata(&cand_dot_git).is_ok() {
+            let matches_git_dir = if cand_dot_git.is_dir() {
+                resolve_path_even_if_missing(&cand_dot_git).ok().as_deref()
+                    == Some(canon_git_dir.as_path())
+            } else {
+                crate::path_security::parse_gitfile_target_nonblocking(&cand_dot_git, anc)?
+                    .and_then(|t| resolve_path_even_if_missing(&t).ok())
+                    .as_deref()
+                    == Some(canon_git_dir.as_path())
+            };
+            if matches_git_dir {
+                if canon_wd == anc {
+                    return Ok(());
+                }
+                return Err(TigError::Security(format!(
+                    "Untrusted repository '.git/gitdir' redirects worktree from '{}' to '{}'",
+                    anc.display(),
+                    canon_wd.display()
+                )));
+            }
+        }
+        cursor = anc.parent();
+    }
+
+    Err(TigError::Security(format!(
+        "Untrusted repository worktree '{}' is not anchored to discovery path '{}'",
+        canon_wd.display(),
+        canon_start.display()
+    )))
+}
+
+/// Validates that `.git/config`, `config.worktree`, and any recursively included config files
+/// (`[include]` / `[includeIf]`) do not specify a `core.worktree` pointing outside the
+/// discovered `work_dir` (or inside `.git` metadata), preventing differential worktree
+/// resolution between in-process `gix` (`reject_all_config_sources`) and external `git` CLI
+/// subprocesses.
+fn verify_untrusted_core_worktree(
+    git_dir: &Path,
+    common_dir: &Path,
+    work_dir: Option<&Path>,
+) -> Result<()> {
+    let canon_git_dir = resolve_path_even_if_missing(git_dir)?;
+    let canon_common_dir = resolve_path_even_if_missing(common_dir)?;
+
+    for resolved in crate::path_security::collect_core_worktree_targets(git_dir, common_dir)? {
+        let Some(repo_root) = work_dir else {
+            return Err(TigError::Security(format!(
+                "Bare repository config specifies forbidden core.worktree '{}'",
+                resolved.display()
+            )));
+        };
+        let configured_tree = resolve_path_even_if_missing(&resolved)?;
+        let escapes_or_dot_git = match configured_tree.strip_prefix(repo_root) {
+            Ok(rel) => has_dot_git_component(rel),
+            Err(_) => true,
+        };
+        if escapes_or_dot_git
+            || configured_tree.starts_with(&canon_git_dir)
+            || configured_tree.starts_with(&canon_common_dir)
+        {
+            return Err(TigError::Security(format!(
+                "Repository config core.worktree '{}' escapes worktree '{}'",
+                configured_tree.display(),
+                repo_root.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Detects whether the repository uses the reftable format.
+///
+/// Checks:
+/// 1. Presence of `.git/reftable/` or `common_dir/reftable/` directory.
+/// 2. Or `.git/HEAD` containing `ref: refs/heads/.invalid`.
+fn detect_reftable(git_dir: &Path, common_dir: &Path) -> bool {
+    if git_dir.join("reftable").is_dir() || common_dir.join("reftable").is_dir() {
+        return true;
+    }
+
+    let head_file = git_dir.join("HEAD");
+    if let Ok(buf) = crate::path_security::read_bounded_regular_file(&head_file, 4096)
+        && buf.trim_ascii() == b"ref: refs/heads/.invalid"
+    {
+        return true;
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_no_config_source_is_trusted_for_command_executing_keys() {
+        use gix::config::Source;
+        // Every source `gix` knows about. `filter.<drv>.clean`, `diff.<drv>.textconv`,
+        // `core.sshCommand` and friends must not be honoured from any of them,
+        // Every on-disk and environment config source must be refused; ONLY programmatic
+        // `Source::Api` overrides injected by `tigrs` (e.g. `core.useReplaceRefs=false`) are allowed.
+        for source in [
+            Source::GitInstallation,
+            Source::System,
+            Source::Git,
+            Source::User,
+            Source::Local,
+            Source::Worktree,
+            Source::Env,
+            Source::Cli,
+            Source::Api,
+            Source::EnvOverride,
+        ] {
+            let meta = gix::config::file::Metadata {
+                path: None,
+                source,
+                level: 0,
+                trust: gix::sec::Trust::Full,
+            };
+            let expected = source == Source::Api;
+            assert_eq!(
+                allow_only_api_config_source(&meta),
+                expected,
+                "source {source:?} trust mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn test_detect_reftable_false_on_empty_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        assert!(!detect_reftable(temp.path(), temp.path()));
+    }
+
+    #[test]
+    fn test_detect_reftable_true_with_dir() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("reftable")).unwrap();
+        assert!(detect_reftable(temp.path(), temp.path()));
+    }
+
+    #[test]
+    fn test_detect_reftable_true_with_common_dir_on_linked_worktree() {
+        let git_dir = tempfile::tempdir().unwrap();
+        let common_dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(common_dir.path().join("reftable")).unwrap();
+        assert!(detect_reftable(git_dir.path(), common_dir.path()));
+    }
+
+    #[test]
+    fn test_detect_reftable_true_with_invalid_head() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(temp.path().join("HEAD"), "ref: refs/heads/.invalid\n").unwrap();
+        assert!(detect_reftable(temp.path(), temp.path()));
+    }
+
+    #[test]
+    fn test_discover_repository_nonexistent_path() {
+        let nonexistent = Path::new("/nonexistent/fake/directory/for/testing");
+        let res = discover_repository(Some(nonexistent));
+        assert!(matches!(res, Err(TigError::RepoNotFound(_))));
+    }
+
+    #[test]
+    fn test_discover_repository_from_nested_subdir() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().canonicalize().unwrap();
+
+        // Initialize git repo using gix or git
+        let _ = gix::init(&repo_root).expect("init git repo");
+
+        let nested = repo_root.join("a/b/c/d");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let (repo, info) = discover_repository(Some(&nested)).expect("discovery from subdir");
+        assert!(!info.is_bare);
+        assert!(!info.is_reftable);
+        assert_eq!(info.work_dir.as_deref().unwrap(), repo_root.as_path());
+        assert!(repo.workdir().is_some());
+    }
+
+    #[test]
+    fn test_discover_repository_rejects_nonexistent_parent_traversal_and_dot_git_worktree() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().join("repo");
+        let _ = gix::init(&repo_root).expect("init git repo");
+
+        // 1. Nonexistent path escaping via `..` must NOT pass `starts_with(repo_root)`.
+        std::fs::write(
+            repo_root.join(".git").join("config"),
+            "[core]\n\tworktree = ../../outside_nonexistent_dir\n",
+        )
+        .unwrap();
+        let err = discover_repository(Some(&repo_root))
+            .expect_err("nonexistent parent-traversal core.worktree must be rejected");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // 2. `core.worktree` targeting `.git/hooks` inside the repo must be rejected.
+        std::fs::write(
+            repo_root.join(".git").join("config"),
+            "[core]\n\tworktree = .git/hooks\n",
+        )
+        .unwrap();
+        let err = discover_repository(Some(&repo_root))
+            .expect_err("core.worktree inside .git must be rejected");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // 3. Config bomb must fail closed rather than silently returning empty targets.
+        let mut bomb = String::new();
+        for i in 0..4500 {
+            let _ = std::fmt::Write::write_fmt(
+                &mut bomb,
+                format_args!("[filter \"bomb_{i:05}\"]\n\tclean = true\n"),
+            );
+        }
+        bomb.push_str("[core]\n\tworktree = /etc\n");
+        std::fs::write(repo_root.join(".git").join("config"), &bomb).unwrap();
+        let err = discover_repository(Some(&repo_root))
+            .expect_err("config bomb in discovery must fail closed");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // 4. Case-insensitive `.GIT/hooks` and nested `sub/.git` must be rejected.
+        for bad_wt in ["../.GIT/hooks", "../sub/.git"] {
+            std::fs::write(
+                repo_root.join(".git").join("config"),
+                format!("[core]\n\tworktree = {bad_wt}\n"),
+            )
+            .unwrap();
+            let err = discover_repository(Some(&repo_root))
+                .expect_err("case-insensitive or nested .git worktree must be rejected");
+            assert!(
+                matches!(err, TigError::Security(_)),
+                "wt={bad_wt} got: {err:?}"
+            );
+        }
+
+        // 5. Symlink-before-`..` and dangling symlink escapes must be rejected.
+        #[cfg(unix)]
+        {
+            let outside_sub = temp.path().join("outside").join("sub");
+            std::fs::create_dir_all(&outside_sub).unwrap();
+            std::os::unix::fs::symlink(&outside_sub, repo_root.join("escape")).unwrap();
+            std::fs::write(
+                repo_root.join(".git").join("config"),
+                "[core]\n\tworktree = ../escape/../nonexistent_outside\n",
+            )
+            .unwrap();
+            let err = discover_repository(Some(&repo_root))
+                .expect_err("symlink-before-.. escape must be rejected");
+            assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+            std::os::unix::fs::symlink(
+                temp.path().join("outside").join("dangling_target"),
+                repo_root.join("dangling"),
+            )
+            .unwrap();
+            std::fs::write(
+                repo_root.join(".git").join("config"),
+                "[core]\n\tworktree = ../dangling\n",
+            )
+            .unwrap();
+            let err = discover_repository(Some(&repo_root))
+                .expect_err("dangling symlink worktree escape must be rejected");
+            assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+        }
+
+        // 6. Relative path resolution: `[core] worktree = ..` with a relative `git_dir`
+        //    resolves against the canonical absolute repo root instead of collapsing to "".
+        let valid_wt_rel = resolve_path_even_if_missing(Path::new(".")).expect("resolve '.'");
+        assert!(valid_wt_rel.is_absolute(), "relative '.' must absolutize");
+        std::fs::write(
+            repo_root.join(".git").join("config"),
+            "[core]\n\tworktree = ..\n",
+        )
+        .unwrap();
+        let (_, info) = discover_repository(Some(&repo_root))
+            .expect("valid core.worktree = .. pointing at repo root must succeed");
+        assert!(info.git_dir.is_absolute());
+        assert!(info.common_dir.is_absolute());
+    }
+}

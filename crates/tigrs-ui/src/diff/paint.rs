@@ -1,0 +1,1632 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+
+//! Direct [`Canvas`] rendering and painting logic for unified and side-by-side diff views.
+//!
+//! Handles terminal column geometry, two-pane layout, line number gutters,
+//! sign stripping, intra-line word emphasis, syntax highlighting, grapheme-safe
+//! soft line wrapping, and horizontal scrolling without emitting intermediate
+//! ANSI strings or hardcoded color tuples.
+
+use super::document::{DiffDocument, DiffLineType, LineMarker, RowCell, RowPair};
+use super::theme::{Attrs, DiffStyle, DiffTheme};
+use crate::canvas::{Canvas, RenderContext};
+use crate::options::{DiffLayout, LineGraphics, ViewOptions};
+use crate::term_cap::ColorProfile;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
+
+/// Resolves the base `DiffStyle` for a given row type from the theme.
+#[must_use]
+pub fn style_for_type(theme: &DiffTheme, row_type: DiffLineType) -> DiffStyle {
+    match row_type {
+        DiffLineType::CommitHeader => theme.commit,
+        DiffLineType::MergeHeader => theme.merge,
+        DiffLineType::AuthorHeader => theme.author,
+        DiffLineType::CommitterHeader => theme.committer,
+        DiffLineType::DateHeader => theme.date,
+        DiffLineType::MessageTitle => theme.message_title,
+        DiffLineType::MessageBody => theme.message_body,
+        DiffLineType::CommitTrailer => theme.trailer,
+        DiffLineType::StatFile => theme.stat_file,
+        DiffLineType::StatSummary => theme.stat_summary,
+        DiffLineType::FileHeader
+        | DiffLineType::FileMeta
+        | DiffLineType::ModeChange
+        | DiffLineType::StatusHint
+        | DiffLineType::DiffHeader => theme.header,
+        DiffLineType::FileOld | DiffLineType::BinaryNote => theme.file_old,
+        DiffLineType::FileNew => theme.file_new,
+        DiffLineType::HunkHeader => theme.hunk_header,
+        DiffLineType::DiffContext => theme.context,
+        DiffLineType::DiffAdd => theme.add,
+        DiffLineType::DiffDel => theme.del,
+        DiffLineType::Delimiter => theme.delimiter,
+        DiffLineType::Empty => DiffStyle::default(),
+    }
+}
+
+/// Viewport geometry and coordinates for painting a diff document.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffViewport {
+    /// Screen width in columns.
+    pub width: u16,
+    /// Screen height in rows.
+    pub height: u16,
+    /// Vertical scroll offset.
+    pub scroll_offset: usize,
+    /// Horizontal scroll offset.
+    pub col_offset: usize,
+    /// Cursor row index.
+    pub cursor: usize,
+    /// Whether document lines carry pre-formatted SGR output from an external `diff_formatter`.
+    pub is_external_formatter: bool,
+}
+
+/// A display-width-bounded soft-wrap chunk over extended grapheme clusters:
+/// `(starting_char_offset, clusters, display_width)`.
+type WrapChunk<'a> = (usize, Vec<&'a str>, usize);
+type WrapSliceRef<'a> = (usize, &'a [&'a str], usize);
+
+struct UnifiedRowParams<'a> {
+    row: &'a RowPair,
+    ctx: &'a RenderContext<'a>,
+    width: usize,
+    col_offset: usize,
+    is_cursor: bool,
+    is_external_formatter: bool,
+    lineno_digits: usize,
+    wrap_chunk: Option<(usize, usize, &'a [&'a str], usize)>,
+}
+
+struct CellContentParams<'a> {
+    base_style: &'a DiffStyle,
+    emph_style: &'a DiffStyle,
+    theme: &'a DiffTheme,
+    target_width: usize,
+    col_offset: usize,
+    is_cursor: bool,
+    profile: ColorProfile,
+    wrap_slice: Option<WrapSliceRef<'a>>,
+}
+
+#[inline]
+fn cluster_width(g: &str) -> usize {
+    UnicodeWidthStr::width(g).min(2)
+}
+
+/// Splits `text` into display-width-bounded grapheme slices `(char_offset, clusters, display_width)`
+/// for soft line wrapping without ever splitting combining marks or ZWJ sequences.
+///
+/// The first visual chunk is bounded to `first_max_width` columns and every
+/// continuation chunk (`chunk_idx > 0`) to `cont_max_width` columns.
+fn split_wrap_slices(
+    text: &str,
+    first_max_width: usize,
+    cont_max_width: usize,
+) -> Vec<WrapChunk<'_>> {
+    if text.is_empty() || first_max_width == 0 {
+        return vec![(0, Vec::new(), 0)];
+    }
+    let cont_limit = cont_max_width.max(1);
+    let mut slices = Vec::new();
+    let mut cur_clusters: Vec<&str> = Vec::new();
+    let mut cur_width = 0usize;
+    let mut chunk_start_char = 0usize;
+    let mut char_idx = 0usize;
+    let mut cur_limit = first_max_width;
+
+    for g in text.graphemes(true) {
+        let cw = cluster_width(g);
+        let g_chars = g.chars().count();
+        if cur_width + cw > cur_limit && !cur_clusters.is_empty() {
+            slices.push((
+                chunk_start_char,
+                std::mem::take(&mut cur_clusters),
+                cur_width,
+            ));
+            chunk_start_char = char_idx;
+            cur_width = 0;
+            cur_limit = cont_limit;
+        }
+        cur_clusters.push(g);
+        cur_width += cw;
+        char_idx += g_chars;
+    }
+    if !cur_clusters.is_empty() || slices.is_empty() {
+        slices.push((chunk_start_char, cur_clusters, cur_width));
+    }
+    slices
+}
+
+/// Counts display-width-bounded soft-wrapped lines for `text` without heap allocation.
+fn count_wrap_slices(text: &str, first_max_width: usize, cont_max_width: usize) -> usize {
+    if text.is_empty() || first_max_width == 0 {
+        return 1;
+    }
+    let cont_limit = cont_max_width.max(1);
+    let mut count = 1usize;
+    let mut cur_width = 0usize;
+    let mut has_clusters_in_chunk = false;
+    let mut cur_limit = first_max_width;
+
+    for g in text.graphemes(true) {
+        let cw = cluster_width(g);
+        if cur_width + cw > cur_limit && has_clusters_in_chunk {
+            count += 1;
+            cur_width = 0;
+            cur_limit = cont_limit;
+        }
+        has_clusters_in_chunk = true;
+        cur_width += cw;
+    }
+    count
+}
+
+/// Computes `(first_chunk_width, continuation_chunk_width)` for a soft-wrapped
+/// unified content row so continuation rows that emit `cont_marker` (`↪` / `\`)
+/// at column 0 never clip trailing glyphs.
+fn unified_wrap_widths(
+    cell_opt: Option<&RowCell>,
+    theme: &DiffTheme,
+    options: &ViewOptions,
+    w: usize,
+    lineno_digits: usize,
+) -> (usize, usize) {
+    let mut gutter_cols = 0usize;
+    if options.line_number
+        && let Some(num) = cell_opt.and_then(|c| c.lineno).map(|n| n as usize)
+    {
+        let num_w = lineno_digits
+            .max(num.checked_ilog10().map_or(1, |d| d as usize + 1))
+            .max(4);
+        gutter_cols += num_w + 1;
+    }
+    let has_sign_col = !theme.strip_signs && cell_opt.and_then(|c| c.marker.as_char()).is_some();
+    if has_sign_col {
+        gutter_cols += 1;
+    }
+    let first_w = w.saturating_sub(gutter_cols).max(1);
+    let cont_w = if !has_sign_col && !options.line_number && w >= 2 {
+        w.saturating_sub(1).max(1)
+    } else {
+        first_w
+    };
+    (first_w, cont_w)
+}
+
+/// Returns `true` if `options.colors` contains an explicit custom emphasis override.
+fn has_custom_emphasis_color(options: &ViewOptions, is_add: bool) -> bool {
+    options.colors.keys().any(|k| {
+        let low = k.trim().to_ascii_lowercase();
+        if is_add {
+            low == "diff-add-emphasis" || low == "diff_add_emphasis"
+        } else {
+            low == "diff-del-emphasis" || low == "diff_del_emphasis"
+        }
+    })
+}
+
+/// Computed horizontal column geometry shared by side-by-side height calculation,
+/// soft-wrap slicing, and dual-pane row painting.
+#[derive(Debug, Clone, Copy)]
+struct SbsGeometry {
+    num_w: usize,
+    gutter_w: usize,
+    left_w: usize,
+    right_w: usize,
+    show_signs: bool,
+    left_content_w: usize,
+    right_content_w: usize,
+}
+
+impl SbsGeometry {
+    fn compute(
+        width: usize,
+        lineno_digits: usize,
+        options: &ViewOptions,
+        theme: &DiffTheme,
+    ) -> Self {
+        let num_w = lineno_digits.max(4);
+        let gutter_w = if options.line_number { num_w + 1 } else { 0 };
+        let sep_w = 1;
+        let avail = width.saturating_sub(gutter_w * 2 + sep_w);
+        let left_w = avail / 2;
+        let right_w = avail.saturating_sub(left_w);
+        let show_signs = theme.profile == ColorProfile::Monochrome
+            || options.diff_indicator == crate::options::DiffIndicator::Yes;
+        let sign_w = usize::from(show_signs);
+        Self {
+            num_w,
+            gutter_w,
+            left_w,
+            right_w,
+            show_signs,
+            left_content_w: left_w.saturating_sub(sign_w).max(1),
+            right_content_w: right_w.saturating_sub(sign_w).max(1),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SbsSide {
+    Left,
+    Right,
+}
+
+impl SbsSide {
+    const fn primary_marker(self) -> LineMarker {
+        match self {
+            Self::Left => LineMarker::Del,
+            Self::Right => LineMarker::Add,
+        }
+    }
+
+    const fn is_add(self) -> bool {
+        matches!(self, Self::Right)
+    }
+
+    const fn pane_width(self, geom: SbsGeometry) -> usize {
+        match self {
+            Self::Left => geom.left_w,
+            Self::Right => geom.right_w,
+        }
+    }
+
+    const fn diff_style(self, theme: &DiffTheme) -> DiffStyle {
+        match self {
+            Self::Left => theme.del,
+            Self::Right => theme.add,
+        }
+    }
+
+    const fn emph_style(self, theme: &DiffTheme) -> DiffStyle {
+        match self {
+            Self::Left => theme.del_emphasis,
+            Self::Right => theme.add_emphasis,
+        }
+    }
+}
+
+fn wrapped_row_height(
+    row: &RowPair,
+    is_side_by_side: bool,
+    theme: &DiffTheme,
+    options: &ViewOptions,
+    w: usize,
+    lineno_digits: usize,
+) -> usize {
+    if !is_content_row(row.row_type) {
+        return 1;
+    }
+    if is_side_by_side {
+        let geom = SbsGeometry::compute(w, lineno_digits, options, theme);
+        let left_len = row.left.as_ref().map_or(0, |c| {
+            count_wrap_slices(&c.text, geom.left_content_w, geom.left_content_w)
+        });
+        let right_len = row.right.as_ref().map_or(0, |c| {
+            count_wrap_slices(&c.text, geom.right_content_w, geom.right_content_w)
+        });
+        left_len.max(right_len).max(1)
+    } else {
+        let cell_opt = row.left.as_ref().or(row.right.as_ref());
+        let (first_w, cont_w) = unified_wrap_widths(cell_opt, theme, options, w, lineno_digits);
+        cell_opt
+            .map_or(1, |c| count_wrap_slices(&c.text, first_w, cont_w))
+            .max(1)
+    }
+}
+
+/// Paints the visible viewport of a `DiffDocument` directly onto `canvas`
+/// (body rows `1 .. height - 1`).
+pub fn paint_diff(
+    canvas: &mut Canvas<'_>,
+    doc: &DiffDocument,
+    ctx: &RenderContext<'_>,
+    viewport: &DiffViewport,
+) {
+    let w = canvas.width().min(viewport.width as usize);
+    let h = canvas.height().min(viewport.height as usize);
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let theme = ctx.diff_theme;
+    let options = ctx.options;
+    let visible_height = h.saturating_sub(2);
+    let lineno_digits = doc.max_lineno_digits.max(4);
+    let base_empty = ctx.base_style();
+
+    let is_side_by_side = !viewport.is_external_formatter
+        && options.diff_layout == DiffLayout::SideBySide
+        && w >= options.side_by_side_min_width as usize;
+    let soft_wrap =
+        !viewport.is_external_formatter && options.wrap_lines && viewport.col_offset == 0;
+
+    if soft_wrap {
+        let mut screen_row = 0usize;
+        let mut line_idx = viewport.scroll_offset;
+        if viewport.cursor > line_idx && viewport.cursor < doc.len() && visible_height > 0 {
+            let cursor_h = wrapped_row_height(
+                &doc.rows[viewport.cursor],
+                is_side_by_side,
+                theme,
+                options,
+                w,
+                lineno_digits,
+            )
+            .min(visible_height);
+            let mut rows_before_cursor = 0usize;
+            let mut min_start = viewport.cursor;
+            for idx in (viewport.scroll_offset..viewport.cursor).rev() {
+                let rh = wrapped_row_height(
+                    &doc.rows[idx],
+                    is_side_by_side,
+                    theme,
+                    options,
+                    w,
+                    lineno_digits,
+                );
+                if rows_before_cursor + rh + cursor_h > visible_height {
+                    break;
+                }
+                rows_before_cursor += rh;
+                min_start = idx;
+            }
+            line_idx = line_idx.max(min_start);
+        }
+
+        while screen_row < visible_height {
+            if line_idx >= doc.len() {
+                let y = screen_row + 1;
+                canvas.fill_row(y, base_empty);
+                canvas.put_char(0, y, '~', base_empty);
+                screen_row += 1;
+                continue;
+            }
+
+            let row = &doc.rows[line_idx];
+            let is_cursor = line_idx == viewport.cursor;
+
+            if is_side_by_side && is_content_row(row.row_type) {
+                let geom = SbsGeometry::compute(w, lineno_digits, options, theme);
+
+                let left_slices = row
+                    .left
+                    .as_ref()
+                    .map(|c| split_wrap_slices(&c.text, geom.left_content_w, geom.left_content_w))
+                    .unwrap_or_default();
+                let right_slices = row
+                    .right
+                    .as_ref()
+                    .map(|c| split_wrap_slices(&c.text, geom.right_content_w, geom.right_content_w))
+                    .unwrap_or_default();
+                let total_chunks = left_slices.len().max(right_slices.len()).max(1);
+
+                for chunk_idx in 0..total_chunks {
+                    if screen_row >= visible_height {
+                        break;
+                    }
+                    let y = screen_row + 1;
+                    let left_slice = left_slices
+                        .get(chunk_idx)
+                        .map(|(off, chs, dw)| (*off, chs.as_slice(), *dw));
+                    let right_slice = right_slices
+                        .get(chunk_idx)
+                        .map(|(off, chs, dw)| (*off, chs.as_slice(), *dw));
+                    paint_side_by_side_row(
+                        canvas,
+                        y,
+                        row,
+                        ctx,
+                        w,
+                        0,
+                        is_cursor,
+                        lineno_digits,
+                        Some((chunk_idx, left_slice, right_slice)),
+                    );
+                    screen_row += 1;
+                }
+            } else if is_content_row(row.row_type) {
+                let cell_opt = row.left.as_ref().or(row.right.as_ref());
+                let (first_w, cont_w) =
+                    unified_wrap_widths(cell_opt, theme, options, w, lineno_digits);
+                let slices = cell_opt.map_or_else(
+                    || vec![(0, Vec::new(), 0)],
+                    |c| split_wrap_slices(&c.text, first_w, cont_w),
+                );
+
+                for (chunk_idx, (char_off, chs, dw)) in slices.iter().enumerate() {
+                    if screen_row >= visible_height {
+                        break;
+                    }
+                    let y = screen_row + 1;
+                    let params = UnifiedRowParams {
+                        row,
+                        ctx,
+                        width: w,
+                        col_offset: 0,
+                        is_cursor,
+                        is_external_formatter: false,
+                        lineno_digits,
+                        wrap_chunk: Some((chunk_idx, *char_off, chs.as_slice(), *dw)),
+                    };
+                    paint_unified_row(canvas, y, &params);
+                    screen_row += 1;
+                }
+            } else {
+                let y = screen_row + 1;
+                let params = UnifiedRowParams {
+                    row,
+                    ctx,
+                    width: w,
+                    col_offset: 0,
+                    is_cursor,
+                    is_external_formatter: false,
+                    lineno_digits,
+                    wrap_chunk: None,
+                };
+                paint_unified_row(canvas, y, &params);
+                screen_row += 1;
+            }
+
+            line_idx += 1;
+        }
+    } else {
+        for row_idx in 0..visible_height {
+            let y = row_idx + 1;
+            let line_idx = viewport.scroll_offset + row_idx;
+
+            if line_idx < doc.len() {
+                let row = &doc.rows[line_idx];
+                let is_cursor = line_idx == viewport.cursor;
+
+                if is_side_by_side && is_content_row(row.row_type) {
+                    paint_side_by_side_row(
+                        canvas,
+                        y,
+                        row,
+                        ctx,
+                        w,
+                        viewport.col_offset,
+                        is_cursor,
+                        lineno_digits,
+                        None,
+                    );
+                } else {
+                    let params = UnifiedRowParams {
+                        row,
+                        ctx,
+                        width: w,
+                        col_offset: viewport.col_offset,
+                        is_cursor,
+                        is_external_formatter: viewport.is_external_formatter,
+                        lineno_digits,
+                        wrap_chunk: None,
+                    };
+                    paint_unified_row(canvas, y, &params);
+                }
+            } else {
+                canvas.fill_row(y, base_empty);
+                canvas.put_char(0, y, '~', base_empty);
+            }
+        }
+    }
+}
+
+/// Returns true if `row_type` should be displayed as dual-pane in side-by-side mode.
+fn is_content_row(row_type: DiffLineType) -> bool {
+    matches!(
+        row_type,
+        DiffLineType::DiffContext | DiffLineType::DiffAdd | DiffLineType::DiffDel
+    )
+}
+
+/// Resolves the effective style for a cell on row `is_cursor`.
+#[inline]
+fn resolve_cursor_aware(style: DiffStyle, is_cursor: bool, ctx: &RenderContext<'_>) -> DiffStyle {
+    if is_cursor { ctx.cursor_style() } else { style }
+}
+
+/// Renders visible grapheme clusters with composite `SyntaxSpan` foreground tokens and
+/// word-diff emphasis backgrounds directly onto `canvas`.
+///
+/// Uses monotonic index cursors (`emph_idx`, `syntax_idx`) for $O(1)$ amortized
+/// span lookup per cluster.
+#[allow(clippy::too_many_arguments)]
+fn paint_styled_clusters(
+    canvas: &mut Canvas<'_>,
+    mut x: usize,
+    y: usize,
+    visible_clusters: &[&str],
+    char_offset: usize,
+    cell: &RowCell,
+    base_style: &DiffStyle,
+    emph_style: &DiffStyle,
+    theme: &DiffTheme,
+    options: &ViewOptions,
+    profile: ColorProfile,
+) -> usize {
+    let has_syntax = options.syntax_highlighting
+        && !cell.syntax_spans.is_empty()
+        && profile != ColorProfile::Monochrome;
+    let has_emph = (options.word_diff || options.diff_layout == DiffLayout::SideBySide)
+        && !cell.emphasis.is_empty();
+
+    let start_x = x;
+    let mut emph_idx = 0usize;
+    let mut syntax_idx = 0usize;
+    let mut orig_idx = char_offset as u32;
+
+    for &g in visible_clusters {
+        let g_chars = g.chars().count() as u32;
+        let is_emph = if has_emph {
+            while emph_idx < cell.emphasis.len() && cell.emphasis[emph_idx].1 <= orig_idx {
+                emph_idx += 1;
+            }
+            emph_idx < cell.emphasis.len() && cell.emphasis[emph_idx].0 <= orig_idx
+        } else {
+            false
+        };
+
+        let bg = if is_emph {
+            emph_style
+                .bg
+                .or_else(|| {
+                    if has_syntax || options.diff_layout == DiffLayout::SideBySide {
+                        theme.sbs_emph_bg(cell.marker)
+                    } else {
+                        None
+                    }
+                })
+                .or(base_style.bg)
+        } else {
+            base_style.bg
+        };
+
+        let (fg, attrs) = if has_syntax {
+            while syntax_idx < cell.syntax_spans.len()
+                && cell.syntax_spans[syntax_idx].end <= orig_idx
+            {
+                syntax_idx += 1;
+            }
+            let active_span = if syntax_idx < cell.syntax_spans.len()
+                && cell.syntax_spans[syntax_idx].start <= orig_idx
+            {
+                Some(&cell.syntax_spans[syntax_idx])
+            } else {
+                None
+            };
+            if let Some(span) = active_span {
+                let mut attrs = if is_emph {
+                    emph_style.attrs
+                } else {
+                    base_style.attrs
+                };
+                if span.bold || is_emph {
+                    attrs |= Attrs::BOLD;
+                }
+                if span.italic {
+                    attrs |= Attrs::ITALIC;
+                }
+                (Some(span.fg.downsample(profile)), attrs)
+            } else if is_emph {
+                (emph_style.fg.or(base_style.fg), emph_style.attrs)
+            } else {
+                (base_style.fg, base_style.attrs)
+            }
+        } else if is_emph {
+            (emph_style.fg.or(base_style.fg), emph_style.attrs)
+        } else {
+            (base_style.fg, base_style.attrs)
+        };
+
+        let char_style = DiffStyle { fg, bg, attrs };
+        let adv = canvas.put_grapheme(x, y, g, char_style);
+        x += adv;
+        orig_idx = orig_idx.saturating_add(g_chars);
+    }
+
+    x - start_x
+}
+
+/// Slices visible grapheme clusters starting at `col_offset` characters up to `max_cols`.
+///
+/// Returns `(clusters, actual_char_offset, display_width, truncated)`, where
+/// `actual_char_offset` is the exact scalar index of `clusters[0]` (which may exceed
+/// `col_offset` when a multi-codepoint cluster straddles `col_offset`).
+fn slice_visible_clusters<'a>(
+    text: &'a str,
+    col_offset: usize,
+    max_cols: usize,
+) -> (Vec<&'a str>, usize, usize, bool) {
+    let mut clusters: Vec<&'a str> = Vec::new();
+    let mut dw = 0usize;
+    let mut truncated = false;
+    let mut skipped_chars = 0usize;
+
+    for g in text.graphemes(true) {
+        let g_chars = g.chars().count();
+        if skipped_chars < col_offset {
+            skipped_chars += g_chars;
+            continue;
+        }
+        let cw = cluster_width(g);
+        if dw + cw > max_cols {
+            truncated = true;
+            break;
+        }
+        clusters.push(g);
+        dw += cw;
+    }
+    (clusters, skipped_chars, dw, truncated)
+}
+
+/// Paints a single unified row directly onto `canvas` at row `y`.
+fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParams<'_>) {
+    use std::fmt::Write as _;
+
+    let theme = params.ctx.diff_theme;
+    let options = params.ctx.options;
+    let mut base_style = style_for_type(theme, params.row.row_type);
+    if !options.no_color && base_style.bg.is_none() {
+        base_style.bg = params.ctx.palette.canvas_bg;
+    }
+
+    let Some(cell) = params.row.left.as_ref().or(params.row.right.as_ref()) else {
+        let fill = resolve_cursor_aware(base_style, params.is_cursor, params.ctx);
+        canvas.fill_row(y, fill);
+        return;
+    };
+
+    if !theme.custom_rules.is_empty() {
+        let raw = cell.text.as_ref();
+        let trimmed = raw.trim_start();
+        for rule in &theme.custom_rules {
+            let rule_prefix = rule.prefix.as_str();
+            let rule_trimmed = rule_prefix.trim_start();
+            if raw
+                .get(..rule_prefix.len())
+                .is_some_and(|s| s.eq_ignore_ascii_case(rule_prefix))
+                || trimmed
+                    .get(..rule_trimmed.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(rule_trimmed))
+            {
+                base_style = rule.style;
+                if !options.no_color && base_style.bg.is_none() {
+                    base_style.bg = params.ctx.palette.canvas_bg;
+                }
+                break;
+            }
+        }
+    }
+
+    let is_moved_line =
+        options.color_moved && cell.is_moved && theme.profile != ColorProfile::Monochrome;
+
+    let has_syntax = options.syntax_highlighting
+        && !cell.syntax_spans.is_empty()
+        && theme.profile != ColorProfile::Monochrome;
+    let mut applied_syntax_tint = false;
+    if is_moved_line && !params.is_cursor {
+        base_style.bg = theme.moved_diff_bg(cell.marker);
+    } else if has_syntax
+        && !params.is_cursor
+        && (base_style.bg.is_none() || base_style.bg == params.ctx.palette.canvas_bg)
+        && let Some(tint) = theme.syntax_diff_bg(cell.marker)
+    {
+        base_style.bg = Some(tint);
+        applied_syntax_tint = true;
+    }
+
+    let row_paint_style = resolve_cursor_aware(base_style, params.is_cursor, params.ctx);
+    let fill_style = if params.is_cursor || base_style.bg.is_some() {
+        row_paint_style
+    } else {
+        params.ctx.base_style()
+    };
+    canvas.fill_row(y, fill_style);
+
+    let mut used_cols = 0usize;
+    let is_continuation = params
+        .wrap_chunk
+        .is_some_and(|(chunk_idx, _, _, _)| chunk_idx > 0);
+    let cont_marker = if options.line_graphics == LineGraphics::Ascii {
+        '\\'
+    } else {
+        '↪'
+    };
+
+    // 1. Line Number Gutter (only for source code diff lines carrying a file line number)
+    if options.line_number
+        && let Some(num) = cell.lineno.map(|n| n as usize)
+    {
+        let gutter_style = if params.is_cursor {
+            row_paint_style
+        } else {
+            let mut g = theme.gutter;
+            if is_moved_line {
+                g.bg = base_style.bg;
+            } else if !options.no_color && g.bg.is_none() {
+                g.bg = params.ctx.palette.canvas_bg;
+            }
+            g
+        };
+        let num_w = params
+            .lineno_digits
+            .max(num.checked_ilog10().map_or(1, |d| d as usize + 1))
+            .max(4);
+        let mut num_buf = String::with_capacity(num_w + 2);
+        if is_continuation {
+            let _ = write!(num_buf, "{cont_marker:>num_w$} ");
+        } else {
+            let _ = write!(num_buf, "{num:>num_w$} ");
+        }
+        used_cols += canvas.put_str(used_cols, y, &num_buf, gutter_style);
+    }
+
+    // 2. Marker (+/-/' ')
+    if !theme.strip_signs
+        && let Some(m) = cell.marker.as_char()
+    {
+        let m_disp = if is_continuation {
+            if options.line_number {
+                ' '
+            } else {
+                cont_marker
+            }
+        } else {
+            m
+        };
+        used_cols += canvas.put_char(used_cols, y, m_disp, row_paint_style);
+    } else if is_continuation && !options.line_number && params.width >= 2 {
+        used_cols += canvas.put_char(used_cols, y, cont_marker, row_paint_style);
+    }
+
+    // 3. Line Content
+    let raw_text = if cell.is_empty_line
+        && (params.row.row_type == DiffLineType::DiffAdd
+            || params.row.row_type == DiffLineType::DiffDel)
+    {
+        if cell.text.is_empty() {
+            " "
+        } else {
+            &cell.text
+        }
+    } else if params.row.row_type == DiffLineType::FileHeader
+        && options.diff_presentation == crate::options::DiffPresentation::Banner
+        && options.diff_hints == tigrs_core::DiffHintsMode::Auto
+        && params.width < 100
+    {
+        cell.text
+            .strip_suffix("  za fold  e edit  i info  y copy")
+            .unwrap_or(&cell.text)
+    } else {
+        &cell.text
+    };
+
+    let max_avail = params.width.saturating_sub(used_cols);
+    if max_avail == 0 {
+        return;
+    }
+
+    // External diff formatter lines contain SGR color codes: render via `Canvas::put_sgr_str`.
+    if params.is_external_formatter {
+        canvas.put_sgr_str(
+            used_cols,
+            y,
+            raw_text,
+            params.col_offset,
+            options.tab_size,
+            row_paint_style,
+            max_avail,
+        );
+        return;
+    }
+
+    let show_left_scroll = params.col_offset > 0
+        && params.wrap_chunk.is_none()
+        && is_content_row(params.row.row_type)
+        && !raw_text.is_empty()
+        && max_avail >= 2;
+    if show_left_scroll {
+        let scroll_char = if options.line_graphics == LineGraphics::Ascii {
+            '<'
+        } else {
+            '‹'
+        };
+        let ind_style = if params.is_cursor {
+            row_paint_style
+        } else {
+            row_paint_style.add_attrs(Attrs::DIM)
+        };
+        used_cols += canvas.put_char(used_cols, y, scroll_char, ind_style);
+    }
+
+    let content_avail = params.width.saturating_sub(used_cols);
+    let (char_offset, visible_clusters) = if let Some((_, char_off, chs, _)) = params.wrap_chunk {
+        (char_off, chs.to_vec())
+    } else {
+        let (clusters, skipped_chars, _, _) =
+            slice_visible_clusters(raw_text, params.col_offset, content_avail);
+        (skipped_chars, clusters)
+    };
+
+    let has_emph = options.word_diff && !cell.emphasis.is_empty();
+    if (has_syntax || has_emph) && !params.is_cursor {
+        let is_add = params.row.row_type == DiffLineType::DiffAdd;
+        let mut emph_style = if is_add {
+            theme.add_emphasis
+        } else {
+            theme.del_emphasis
+        };
+        if is_moved_line {
+            emph_style.bg = theme.moved_emph_bg(cell.marker);
+        } else if applied_syntax_tint
+            && options.ui_theme != tigrs_core::UiThemeId::Default
+            && !has_custom_emphasis_color(options, is_add)
+        {
+            emph_style.bg = theme.sbs_emph_bg(cell.marker);
+        }
+        paint_styled_clusters(
+            canvas,
+            used_cols,
+            y,
+            &visible_clusters,
+            char_offset,
+            cell,
+            &base_style,
+            &emph_style,
+            theme,
+            options,
+            theme.profile,
+        );
+    } else if params.row.row_type == DiffLineType::MessageTitle
+        && options.commit_title_overflow.is_some()
+        && !params.is_cursor
+    {
+        let limit = options.commit_title_overflow.unwrap_or(50);
+        // The commit message title is formatted as "    {title}", with 4 spaces indent.
+        let overflow_threshold = 4 + limit;
+        let mut overflow_style = theme.overflow;
+        if !options.no_color && overflow_style.bg.is_none() {
+            overflow_style.bg = params.ctx.palette.canvas_bg;
+        }
+        let mut col = used_cols;
+        let mut orig_idx = char_offset;
+        for &g in &visible_clusters {
+            let st = if orig_idx >= overflow_threshold {
+                overflow_style
+            } else {
+                base_style
+            };
+            col += canvas.put_grapheme(col, y, g, st);
+            orig_idx += g.chars().count();
+        }
+    } else {
+        let mut col = used_cols;
+        for &g in &visible_clusters {
+            col += canvas.put_grapheme(col, y, g, row_paint_style);
+        }
+    }
+}
+
+type SbsWrapSlice<'a> = (usize, Option<WrapSliceRef<'a>>, Option<WrapSliceRef<'a>>);
+
+struct SbsPaneParams<'a> {
+    side: SbsSide,
+    cell: Option<&'a RowCell>,
+    wrap_slice: Option<WrapSliceRef<'a>>,
+    geom: SbsGeometry,
+    ctx: &'a RenderContext<'a>,
+    col_offset: usize,
+    is_cursor: bool,
+    is_continuation: bool,
+    is_adaptive_default: bool,
+    cont_marker: char,
+}
+
+/// Paints one side (left or right) of a dual-pane side-by-side row, returning
+/// the new horizontal cursor column `x` after the pane.
+fn paint_sbs_pane(canvas: &mut Canvas<'_>, mut x: usize, y: usize, p: &SbsPaneParams<'_>) -> usize {
+    use std::fmt::Write as _;
+
+    let theme = p.ctx.diff_theme;
+    let options = p.ctx.options;
+    let primary_marker = p.side.primary_marker();
+
+    let is_moved = options.color_moved
+        && p.cell.is_some_and(|c| c.is_moved)
+        && theme.profile != ColorProfile::Monochrome;
+    let mut pane_style = match p.cell.map(|c| c.marker) {
+        Some(marker) if marker == primary_marker => {
+            let mut s = p.side.diff_style(theme);
+            if theme.profile != ColorProfile::Monochrome && !p.is_cursor {
+                if is_moved {
+                    s.bg = theme.moved_diff_bg(primary_marker);
+                } else if s.bg.is_none() || s.bg == p.ctx.palette.canvas_bg {
+                    s.bg = theme.sbs_diff_bg(primary_marker);
+                }
+                if p.is_adaptive_default {
+                    s.fg = None;
+                }
+            }
+            s
+        }
+        Some(LineMarker::Context) => theme.context,
+        _ => {
+            let mut s = theme.context;
+            if theme.profile != ColorProfile::Monochrome && !p.is_cursor {
+                s.bg = theme.sbs_filler_bg;
+            }
+            s
+        }
+    };
+    if let Some(cell) = p.cell
+        && options.syntax_highlighting
+        && !cell.syntax_spans.is_empty()
+        && theme.profile != ColorProfile::Monochrome
+        && !p.is_cursor
+        && (pane_style.bg.is_none() || pane_style.bg == p.ctx.palette.canvas_bg)
+    {
+        pane_style.bg = theme.sbs_diff_bg(cell.marker);
+    }
+    if !options.no_color && pane_style.bg.is_none() {
+        pane_style.bg = p.ctx.palette.canvas_bg;
+    }
+
+    let mut emph_style = p.side.emph_style(theme);
+    if theme.profile != ColorProfile::Monochrome {
+        let has_custom_emph = has_custom_emphasis_color(options, p.side.is_add());
+        if is_moved {
+            emph_style.bg = theme.moved_emph_bg(primary_marker);
+        } else if p.is_adaptive_default || !has_custom_emph || emph_style.bg.is_none() {
+            emph_style.bg = theme.sbs_emph_bg(primary_marker);
+        }
+        if p.is_adaptive_default {
+            emph_style.fg = None;
+        }
+    }
+
+    let paint_style = resolve_cursor_aware(pane_style, p.is_cursor, p.ctx);
+
+    // Line-number gutter
+    if options.line_number {
+        let mut gutter_style = theme.gutter;
+        if pane_style.bg.is_some() {
+            gutter_style.bg = pane_style.bg;
+        }
+        let g_style = resolve_cursor_aware(gutter_style, p.is_cursor, p.ctx);
+        let mut buf = String::with_capacity(p.geom.gutter_w);
+        let num_w = p.geom.num_w;
+        if p.is_continuation {
+            if p.wrap_slice.is_some() {
+                let _ = write!(buf, "{:>num_w$} ", p.cont_marker);
+            }
+        } else if let Some(num) = p.cell.and_then(|c| c.lineno) {
+            let _ = write!(buf, "{num:>num_w$} ");
+        }
+        x += canvas.put_str_padded(x, y, &buf, p.geom.gutter_w, g_style);
+    }
+
+    // Optional diff sign column
+    let mut sign_used = 0usize;
+    if p.geom.show_signs {
+        let m_char = if p.is_continuation {
+            ' '
+        } else {
+            p.cell.and_then(|c| c.marker.as_char()).unwrap_or(' ')
+        };
+        x += canvas.put_char(x, y, m_char, paint_style);
+        sign_used += 1;
+    }
+
+    // Pane text content
+    let content_w = p.side.pane_width(p.geom).saturating_sub(sign_used);
+    if let Some(cell) = p.cell {
+        if p.is_continuation && p.wrap_slice.is_none() {
+            canvas.fill_rect(x, y, content_w, 1, ' ', paint_style);
+        } else {
+            let params = CellContentParams {
+                base_style: &paint_style,
+                emph_style: &emph_style,
+                theme,
+                target_width: content_w,
+                col_offset: p.col_offset,
+                is_cursor: p.is_cursor,
+                profile: theme.profile,
+                wrap_slice: p.wrap_slice,
+            };
+            paint_cell_content(canvas, x, y, cell, options, &params);
+        }
+        x += content_w;
+    } else if content_w > 0 {
+        canvas.fill_rect(x, y, content_w, 1, ' ', paint_style);
+        x += content_w;
+    }
+    x
+}
+
+/// Paints a single dual-pane side-by-side row directly onto `canvas` at row `y`
+/// using Gerrit-style row background highlighting.
+#[allow(clippy::too_many_arguments)]
+fn paint_side_by_side_row(
+    canvas: &mut Canvas<'_>,
+    y: usize,
+    row: &RowPair,
+    ctx: &RenderContext<'_>,
+    width: usize,
+    col_offset: usize,
+    is_cursor: bool,
+    lineno_digits: usize,
+    wrap_slices: Option<SbsWrapSlice<'_>>,
+) {
+    let theme = ctx.diff_theme;
+    let options = ctx.options;
+    let geom = SbsGeometry::compute(width, lineno_digits, options, theme);
+    let is_adaptive_default =
+        options.ui_theme == tigrs_core::UiThemeId::Default && options.colors.is_empty();
+    let is_continuation = wrap_slices.is_some_and(|(chunk_idx, _, _)| chunk_idx > 0);
+    let cont_marker = if options.line_graphics == LineGraphics::Ascii {
+        '\\'
+    } else {
+        '↪'
+    };
+
+    canvas.fill_row(
+        y,
+        if is_cursor {
+            ctx.cursor_style()
+        } else {
+            ctx.base_style()
+        },
+    );
+
+    // --- LEFT PANE (Old / Removed) ---
+    let mut x = paint_sbs_pane(
+        canvas,
+        0,
+        y,
+        &SbsPaneParams {
+            side: SbsSide::Left,
+            cell: row.left.as_ref(),
+            wrap_slice: wrap_slices.and_then(|(_, l_s, _)| l_s),
+            geom,
+            ctx,
+            col_offset,
+            is_cursor,
+            is_continuation,
+            is_adaptive_default,
+            cont_marker,
+        },
+    );
+
+    // --- SEPARATOR ---
+    let sep_char = if options.line_graphics == LineGraphics::Ascii {
+        '|'
+    } else {
+        '│'
+    };
+    let mut sep_style = theme.delimiter;
+    if !options.no_color && sep_style.bg.is_none() {
+        sep_style.bg = ctx.palette.canvas_bg;
+    }
+    let sep_paint_style = resolve_cursor_aware(sep_style, is_cursor, ctx);
+    x += canvas.put_char(x, y, sep_char, sep_paint_style);
+
+    // --- RIGHT PANE (New / Added) ---
+    let _ = paint_sbs_pane(
+        canvas,
+        x,
+        y,
+        &SbsPaneParams {
+            side: SbsSide::Right,
+            cell: row.right.as_ref(),
+            wrap_slice: wrap_slices.and_then(|(_, _, r_s)| r_s),
+            geom,
+            ctx,
+            col_offset,
+            is_cursor,
+            is_continuation,
+            is_adaptive_default,
+            cont_marker,
+        },
+    );
+}
+
+/// Helper to render a cell's text onto `canvas`, applying syntax highlighting,
+/// word emphasis, scrolling, truncation indicator (`$`), and trailing padding.
+fn paint_cell_content(
+    canvas: &mut Canvas<'_>,
+    mut x: usize,
+    y: usize,
+    cell: &RowCell,
+    options: &ViewOptions,
+    params: &CellContentParams<'_>,
+) {
+    let show_left_scroll = params.col_offset > 0
+        && params.wrap_slice.is_none()
+        && !cell.text.is_empty()
+        && params.target_width >= 2;
+    let avail_width = if show_left_scroll {
+        params.target_width - 1
+    } else {
+        params.target_width
+    };
+
+    if show_left_scroll {
+        let scroll_char = if options.line_graphics == LineGraphics::Ascii {
+            '<'
+        } else {
+            '‹'
+        };
+        let ind_style = if params.is_cursor {
+            *params.base_style
+        } else {
+            params.base_style.add_attrs(Attrs::DIM)
+        };
+        x += canvas.put_char(x, y, scroll_char, ind_style);
+    }
+
+    let (char_offset, visible_clusters, display_w, is_truncated) =
+        if let Some((off, chs, dw)) = params.wrap_slice {
+            (off, chs.to_vec(), dw, false)
+        } else {
+            let (mut clusters, skipped_chars, mut dw, trunc) =
+                slice_visible_clusters(&cell.text, params.col_offset, avail_width);
+            if trunc && avail_width > 0 {
+                while let Some(&last_g) = clusters.last() {
+                    let cw = cluster_width(last_g);
+                    if dw + 1 > avail_width {
+                        clusters.pop();
+                        dw = dw.saturating_sub(cw);
+                    } else {
+                        break;
+                    }
+                }
+            }
+            (skipped_chars, clusters, dw, trunc)
+        };
+
+    let has_syntax = options.syntax_highlighting
+        && !cell.syntax_spans.is_empty()
+        && params.profile != ColorProfile::Monochrome;
+    let has_emph = (options.word_diff || options.diff_layout == DiffLayout::SideBySide)
+        && !cell.emphasis.is_empty();
+
+    let written = if (has_syntax || has_emph) && !params.is_cursor {
+        paint_styled_clusters(
+            canvas,
+            x,
+            y,
+            &visible_clusters,
+            char_offset,
+            cell,
+            params.base_style,
+            params.emph_style,
+            params.theme,
+            options,
+            params.profile,
+        )
+    } else {
+        let mut col = x;
+        for &g in &visible_clusters {
+            col += canvas.put_grapheme(col, y, g, *params.base_style);
+        }
+        col - x
+    };
+    let end_x = x + written;
+
+    if is_truncated && avail_width > 0 {
+        let trunc_style = if params.is_cursor {
+            *params.base_style
+        } else {
+            params.base_style.add_attrs(Attrs::DIM)
+        };
+        let trunc_adv = canvas.put_char(end_x, y, '$', trunc_style);
+        let pad_after = avail_width.saturating_sub(display_w.max(written) + trunc_adv);
+        if pad_after > 0 {
+            canvas.fill_rect(end_x + trunc_adv, y, pad_after, 1, ' ', *params.base_style);
+        }
+    } else {
+        let padding = avail_width.saturating_sub(written);
+        if padding > 0 {
+            canvas.fill_rect(end_x, y, padding, 1, ' ', *params.base_style);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::{GraphemeTable, ScreenGrid, write_screen_grid_to_spool};
+    use crate::options::{DiffIndicator, DiffPresentation};
+    use crate::term_cap::TerminalCapabilities;
+
+    #[test]
+    fn test_style_for_type_and_paint_diff_viewport() {
+        let caps = TerminalCapabilities {
+            color_profile: ColorProfile::TrueColor,
+            supports_kitty_keyboard: true,
+            supports_unicode_box: true,
+            supports_synchronized_output: true,
+        };
+        let theme = DiffTheme::for_presentation(DiffPresentation::Classic)
+            .for_capabilities(&caps, DiffIndicator::Yes);
+        assert_eq!(style_for_type(&theme, DiffLineType::DiffAdd), theme.add);
+        assert_eq!(style_for_type(&theme, DiffLineType::DiffDel), theme.del);
+        assert_eq!(
+            style_for_type(&theme, DiffLineType::HunkHeader),
+            theme.hunk_header
+        );
+
+        let options = ViewOptions::default();
+        let palette = options.ui_palette();
+        let doc = DiffDocument::new(
+            vec![RowPair::unified(
+                RowCell::new(LineMarker::Add, "fn added() {}", Some(5)),
+                None,
+                DiffLineType::DiffAdd,
+            )],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        );
+
+        let viewport = DiffViewport {
+            width: 80,
+            height: 20,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 0,
+            is_external_formatter: false,
+        };
+
+        let mut grid = ScreenGrid::new(80, 20);
+        let mut graphemes = GraphemeTable::new();
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(&mut canvas, &doc, &ctx, &viewport);
+        }
+        let mut out = Vec::new();
+        write_screen_grid_to_spool(&grid, None, &graphemes, &mut out);
+        let rendered = String::from_utf8_lossy(&out);
+        assert!(rendered.contains("fn added() {}"));
+    }
+
+    #[test]
+    fn test_horizontal_scroll_past_multibyte_cluster_preserves_emphasis_alignment() {
+        // "// " (3 chars) + ZWJ family emoji (7 scalars!) + " let x = 42;"
+        let line = "// 👨\u{200D}👩\u{200D}👧\u{200D}👦 let x = 42;";
+        let (clusters, skipped_chars, _, _) = slice_visible_clusters(line, 4, 40);
+        // Skipping across the 7-scalar ZWJ cluster lands at scalar index 3 + 7 = 10 (" let x = 42;")
+        assert_eq!(skipped_chars, 10);
+        assert_eq!(clusters.concat(), " let x = 42;");
+
+        // Paint with word-diff emphasis on "42" (scalar indices 19..21) scrolled to col_offset = 4
+        let mut row_cell = RowCell::new(LineMarker::Add, line, None);
+        row_cell.emphasis = vec![(19, 21)];
+        let doc = DiffDocument::new(
+            vec![RowPair::unified(row_cell, None, DiffLineType::DiffAdd)],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        );
+
+        let options = ViewOptions {
+            line_number: false,
+            syntax_highlighting: false,
+            word_diff: true,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let viewport = DiffViewport {
+            width: 40,
+            height: 6,
+            scroll_offset: 0,
+            col_offset: 4,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        let mut grid = ScreenGrid::new(40, 6);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(&mut canvas, &doc, &ctx, &viewport);
+        }
+
+        // Locate '4' and '2' on row 1 and verify emphasis style landed exactly on "42" (not shifted left!)
+        let row1 = grid.row(1).unwrap();
+        let pos_4 = row1.iter().position(|c| c.ch == '4').expect("find '4'");
+        assert_eq!(row1[pos_4 + 1].ch, '2');
+        assert_eq!(row1[pos_4].bg, theme.add_emphasis.bg);
+        assert_eq!(row1[pos_4 + 1].bg, theme.add_emphasis.bg);
+        assert_ne!(
+            row1[pos_4 - 1].bg,
+            theme.add_emphasis.bg,
+            "space before '42' must not receive shifted emphasis"
+        );
+    }
+
+    #[test]
+    fn test_side_by_side_named_themes_apply_sbs_row_tints_and_contrasting_emphasis() {
+        use tigrs_core::UiThemeId;
+
+        let mut left_cell = RowCell::new(LineMarker::Del, "let x = old_val;", Some(1));
+        left_cell.emphasis = vec![(8, 15)];
+        let mut right_cell = RowCell::new(LineMarker::Add, "let x = new_val;", Some(1));
+        right_cell.emphasis = vec![(8, 15)];
+
+        let doc = DiffDocument::new(
+            vec![RowPair {
+                left: Some(left_cell),
+                right: Some(right_cell),
+                row_type: DiffLineType::DiffAdd,
+                anchor: None,
+                paired_anchor: None,
+                search_text: std::sync::Arc::from(""),
+            }],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        );
+
+        let caps = TerminalCapabilities::default();
+        for &theme_id in UiThemeId::ALL {
+            let options = ViewOptions {
+                ui_theme: theme_id,
+                diff_layout: DiffLayout::SideBySide,
+                line_number: false,
+                word_diff: true,
+                ..Default::default()
+            };
+            let palette = options.ui_palette();
+            let theme = DiffTheme::from_options(&options, &caps);
+            let ctx = RenderContext {
+                options: &options,
+                palette: &palette,
+                diff_theme: &theme,
+                caps: &caps,
+                is_active_pane: true,
+            };
+            let viewport = DiffViewport {
+                width: 80,
+                height: 6,
+                scroll_offset: 0,
+                col_offset: 0,
+                cursor: 99,
+                is_external_formatter: false,
+            };
+            let mut grid = ScreenGrid::new(80, 6);
+            let mut graphemes = GraphemeTable::new();
+            {
+                let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+                paint_diff(&mut canvas, &doc, &ctx, &viewport);
+            }
+            let row1 = grid.row(1).unwrap();
+            let pos_old = row1
+                .iter()
+                .position(|c| c.ch == 'o')
+                .expect("find 'o' in old_val");
+            let pos_new = row1
+                .iter()
+                .position(|c| c.ch == 'n')
+                .expect("find 'n' in new_val");
+            assert_eq!(
+                row1[0].bg, theme.sbs_del_bg,
+                "Theme {theme_id:?} left SBS deleted row must apply sbs_del_bg"
+            );
+            assert_eq!(
+                row1[pos_old].bg, theme.sbs_del_emph_bg,
+                "Theme {theme_id:?} left SBS emphasis must apply contrasting sbs_del_emph_bg"
+            );
+            assert_ne!(
+                row1[0].bg, row1[pos_old].bg,
+                "Theme {theme_id:?} SBS del emphasis bg must contrast with row bg"
+            );
+            assert_eq!(
+                row1[pos_new - 8].bg,
+                theme.sbs_add_bg,
+                "Theme {theme_id:?} right SBS added row must apply sbs_add_bg"
+            );
+            assert_eq!(
+                row1[pos_new].bg, theme.sbs_add_emph_bg,
+                "Theme {theme_id:?} right SBS emphasis must apply contrasting sbs_add_emph_bg"
+            );
+            assert_ne!(
+                row1[pos_new - 8].bg,
+                row1[pos_new].bg,
+                "Theme {theme_id:?} SBS add emphasis bg must contrast with row bg"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unified_syntax_plus_word_diff_emphasis_contrasts_across_all_14_themes() {
+        use tigrs_core::UiThemeId;
+
+        let mut add_cell = RowCell::new(LineMarker::Add, "let x = new_val;", Some(1));
+        add_cell.syntax_spans = vec![crate::highlight::SyntaxSpan {
+            start: 0,
+            end: 16,
+            fg: crate::canvas::Color::Rgb(100, 180, 220),
+            bold: false,
+            italic: false,
+        }]
+        .into();
+        add_cell.emphasis = vec![(8, 15)];
+
+        let mut del_cell = RowCell::new(LineMarker::Del, "let x = old_val;", Some(1));
+        del_cell.syntax_spans = vec![crate::highlight::SyntaxSpan {
+            start: 0,
+            end: 16,
+            fg: crate::canvas::Color::Rgb(100, 180, 220),
+            bold: false,
+            italic: false,
+        }]
+        .into();
+        del_cell.emphasis = vec![(8, 15)];
+
+        let doc = DiffDocument::new(
+            vec![
+                RowPair::unified(del_cell, None, DiffLineType::DiffDel),
+                RowPair::unified(add_cell, None, DiffLineType::DiffAdd),
+            ],
+            vec![],
+            vec![],
+            vec![Some(0), Some(0)],
+            vec![None, None],
+        );
+
+        let caps = TerminalCapabilities::default();
+        for &theme_id in UiThemeId::ALL {
+            let options = ViewOptions {
+                ui_theme: theme_id,
+                diff_layout: DiffLayout::Unified,
+                line_number: false,
+                syntax_highlighting: true,
+                word_diff: true,
+                ..Default::default()
+            };
+            let palette = options.ui_palette();
+            let theme = DiffTheme::from_options(&options, &caps);
+            let ctx = RenderContext {
+                options: &options,
+                palette: &palette,
+                diff_theme: &theme,
+                caps: &caps,
+                is_active_pane: true,
+            };
+            let viewport = DiffViewport {
+                width: 60,
+                height: 6,
+                scroll_offset: 0,
+                col_offset: 0,
+                cursor: 99,
+                is_external_formatter: false,
+            };
+            let mut grid = ScreenGrid::new(60, 6);
+            let mut graphemes = GraphemeTable::new();
+            {
+                let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+                paint_diff(&mut canvas, &doc, &ctx, &viewport);
+            }
+
+            let del_row = grid.row(1).unwrap();
+            let pos_old = del_row.iter().position(|c| c.ch == 'o').expect("find 'o'");
+            let del_base_bg = del_row[pos_old - 2].bg;
+            let del_emph_bg = del_row[pos_old].bg;
+            assert_eq!(del_base_bg, theme.syntax_del_bg);
+            assert_ne!(
+                del_base_bg, del_emph_bg,
+                "Theme {theme_id:?} unified syntax+word-diff del emphasis bg must differ from row bg"
+            );
+
+            let add_row = grid.row(2).unwrap();
+            let pos_new = add_row.iter().position(|c| c.ch == 'n').expect("find 'n'");
+            let add_base_bg = add_row[pos_new - 2].bg;
+            let add_emph_bg = add_row[pos_new].bg;
+            assert_eq!(add_base_bg, theme.syntax_add_bg);
+            assert_ne!(
+                add_base_bg, add_emph_bg,
+                "Theme {theme_id:?} unified syntax+word-diff add emphasis bg must differ from row bg"
+            );
+        }
+    }
+
+    #[test]
+    fn test_unified_soft_wrap_strip_signs_no_line_number_preserves_every_char() {
+        let source = "01234567890123456789ABCDEFGHIJKLMNOPQRSTU零拷";
+        let cell = RowCell::new(LineMarker::Add, source, Some(1));
+        let doc = DiffDocument::new(
+            vec![RowPair::unified(cell, None, DiffLineType::DiffAdd)],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        );
+
+        let options = ViewOptions {
+            diff_presentation: crate::options::DiffPresentation::Fancy,
+            diff_indicator: crate::options::DiffIndicator::No,
+            line_number: false,
+            wrap_lines: true,
+            syntax_highlighting: false,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        assert!(theme.strip_signs);
+
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let viewport = DiffViewport {
+            width: 20,
+            height: 8,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        let mut grid = ScreenGrid::new(20, 8);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(&mut canvas, &doc, &ctx, &viewport);
+        }
+
+        // Collect all rendered characters across body rows, stripping leading `↪` on continuation rows.
+        let mut reconstructed = String::new();
+        for y in 1..7 {
+            let row_str: String = grid
+                .row(y)
+                .unwrap()
+                .iter()
+                .filter(|c| c.ch != '\0')
+                .map(|c| c.ch)
+                .collect();
+            let trimmed = row_str.trim_end();
+            if trimmed.is_empty() || trimmed == "~" {
+                break;
+            }
+            if y == 1 {
+                reconstructed.push_str(trimmed);
+            } else {
+                assert!(
+                    trimmed.starts_with('↪'),
+                    "continuation row {y} must start with '↪': {trimmed:?}"
+                );
+                reconstructed.push_str(trimmed.strip_prefix('↪').unwrap());
+            }
+        }
+        assert_eq!(
+            reconstructed, source,
+            "Unified soft-wrap with strip_signs && !line_number must preserve 100% of characters"
+        );
+    }
+}
