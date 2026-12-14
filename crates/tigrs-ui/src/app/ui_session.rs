@@ -58,6 +58,8 @@ pub struct UiSession {
     pub pending_handover: Option<(String, RunCommand)>,
     /// Pending external editor invocation requiring terminal handover execution.
     pub pending_editor: Option<crate::editor::EditorInvocation>,
+    /// Exit `tigrs` immediately after `pending_editor` completes cleanly (`<:edit`).
+    pub pending_exit_after_editor: bool,
     /// When `true` (while draining queued input bursts), `RefreshDiff`/`RefreshSyntax`
     /// set coalesced pending flags instead of rebuilding on every keystroke.
     pub defer_view_refresh: bool,

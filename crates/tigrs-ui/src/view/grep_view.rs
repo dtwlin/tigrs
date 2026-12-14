@@ -17,6 +17,9 @@ pub struct GrepView {
     matches: Vec<GrepMatch>,
     nav: ViewportCursor,
     col_offset: usize,
+    /// Whether refreshes should scope `git grep` to `GitEngine::info().prefix`
+    /// (true when opened via `tigrs [-C <subdir>] grep`).
+    scope_to_prefix: bool,
 }
 
 impl GrepView {
@@ -28,7 +31,22 @@ impl GrepView {
             matches,
             nav: ViewportCursor::new(),
             col_offset: 0,
+            scope_to_prefix: false,
         }
+    }
+
+    /// Marks whether this grep view was scoped to the invocation subdirectory prefix.
+    #[must_use]
+    pub const fn with_scope_to_prefix(mut self, scoped: bool) -> Self {
+        self.scope_to_prefix = scoped;
+        self
+    }
+
+    /// Returns `true` when this grep view is scoped to the invocation subdirectory prefix.
+    #[inline]
+    #[must_use]
+    pub const fn is_scoped_to_prefix(&self) -> bool {
+        self.scope_to_prefix
     }
 
     /// Search pattern.
@@ -161,12 +179,16 @@ impl GrepView {
         if width == 0 || height == 0 {
             return;
         }
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let total = self.matches.len();
-        let title_raw = format!(
-            "[grep] '{}' - {total} {}",
-            self.pattern,
-            if total == 1 { "match" } else { "matches" }
+        let title_tpl = crate::i18n::fmt::pick_plural(
+            locale,
+            total,
+            cat.views.grep_title_one,
+            cat.views.grep_title_many,
         );
+        let title_raw = crate::i18n::fmt::fmt2(title_tpl, &self.pattern, &total.to_string());
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         let content_height = height.saturating_sub(2);
@@ -174,7 +196,7 @@ impl GrepView {
         let end = (start + content_height).min(total);
 
         if self.matches.is_empty() {
-            let msg = format!("  No grep matches found for '{}'.", self.pattern);
+            let msg = crate::i18n::fmt::fmt1(cat.views.grep_empty, &self.pattern);
             super::chrome::render_empty_placeholder(canvas, ctx, content_height, &msg);
         } else {
             let mut loc_buf = String::with_capacity(64);
@@ -191,10 +213,17 @@ impl GrepView {
                     canvas.fill_row(y, row_style);
 
                     loc_buf.clear();
-                    let _ = std::fmt::Write::write_fmt(
-                        &mut loc_buf,
-                        format_args!("{}:{}: ", m.path, m.line_num),
-                    );
+                    if ctx.options.file_name {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut loc_buf,
+                            format_args!("{}:{}: ", m.path, m.line_num),
+                        );
+                    } else {
+                        let _ = std::fmt::Write::write_fmt(
+                            &mut loc_buf,
+                            format_args!("{}: ", m.line_num),
+                        );
+                    }
                     let loc_style = ctx.semantic_style(
                         ctx.palette.commit_id_fg,
                         CellAttrs::empty(),
@@ -222,8 +251,12 @@ impl GrepView {
         }
 
         let (current, pct) = super::chrome::format_position_pct(self.nav.cursor(), total);
-        let status_left =
-            format!("[grep] line {current} of {total} ({pct}%) [Enter: open, e: edit, q: close]");
+        let status_left = crate::i18n::fmt::fmt3(
+            cat.views.grep_status,
+            &current.to_string(),
+            &total.to_string(),
+            &pct.to_string(),
+        );
         super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
@@ -249,7 +282,12 @@ impl super::View for GrepView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
     }
 
@@ -275,6 +313,13 @@ impl super::View for GrepView {
             is_submodule: false,
             is_deleted: false,
         })
+    }
+
+    fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        if let Some(m) = self.selected_match() {
+            ctx.file = Some(m.path.clone());
+            ctx.lineno = Some(m.line_num);
+        }
     }
 }
 

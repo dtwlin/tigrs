@@ -4,7 +4,9 @@
 //! Prompt line command execution, search dispatch, and macro handling.
 
 use super::actions::execute_action;
-use super::dispatch::{NavMotion, dispatch_nav_motion, sync_split_views_after_motion};
+use super::dispatch::{
+    NavMotion, dispatch_nav_motion, sync_split_views_after_motion, sync_split_views_after_scroll,
+};
 use super::{AppState, Flow};
 use crate::keymap::{RunCommand, RunFlags};
 use crate::prompt::{ModalState, ParsedCommand, PromptKind};
@@ -25,26 +27,35 @@ pub fn execute_parsed_command(
         ParsedCommand::LineNumber(n) => {
             let target_line = n.saturating_sub(1);
             dispatch_nav_motion(app, NavMotion::SetCursor(target_line), visible_height);
+            sync_split_views_after_motion(app);
             Flow::Continue
         }
 
         ParsedCommand::Goto(target) => {
             if let Some(ref engine) = app.engine
-                && let Ok(oid) = engine.resolve_revision(&target)
+                && let Ok(oid) = engine.resolve_commit(&target)
                 && let Some(main) = app.views.main_mut()
                 && let Some(row) = main.row_for_commit_id(&oid)
             {
+                app.tasks.pending_reload_main_selection = None;
                 main.set_cursor(row, visible_height);
+                sync_split_views_after_scroll(app, crate::app::layout::ViewKind::Main);
                 return Flow::Continue;
             }
             // Fallback: zero-allocation nibble prefix match on commit ID in MainView
             if let Some(main) = app.views.main_mut()
                 && let Some(row) = main.find_row_by_hex_prefix(&target)
             {
+                app.tasks.pending_reload_main_selection = None;
                 main.set_cursor(row, visible_height);
+                sync_split_views_after_scroll(app, crate::app::layout::ViewKind::Main);
                 return Flow::Continue;
             }
-            app.ui.status_message = Some(format!("Cannot resolve revision: '{target}'"));
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(crate::i18n::fmt::fmt1(
+                cat.notices.cannot_resolve_revision,
+                &target,
+            ));
             Flow::Continue
         }
 
@@ -53,7 +64,11 @@ pub fn execute_parsed_command(
             if app.tasks.grep_task.has_sender() {
                 if let (req_id, token, Some(worker_tx)) = app.tasks.grep_task.begin_request() {
                     let clean_pat = tigrs_core::strip_control_chars(&pattern).into_owned();
-                    app.ui.status_message = Some(format!("Searching for '{clean_pat}'..."));
+                    let cat = crate::i18n::catalog(app.config.options.locale());
+                    app.ui.status_message = Some(crate::i18n::fmt::fmt1(
+                        cat.notices.searching_for,
+                        &clean_pat,
+                    ));
                     let pat = pattern;
                     tigrs_core::global_compute_pool().spawn(move || {
                         if token.is_cancelled() {
@@ -82,9 +97,18 @@ pub fn execute_parsed_command(
                     let count = matches.len();
                     let gv = crate::view::GrepView::new(pattern.clone(), matches);
                     app.views.open_grep(gv);
+                    crate::app::dispatch::sync_split_grep_blob_if_open_force(app, true);
                     app.invalidate_screen();
+                    let locale = app.config.options.locale();
+                    let cat = crate::i18n::catalog(locale);
+                    let tpl = crate::i18n::fmt::pick_plural(
+                        locale,
+                        count,
+                        cat.notices.grep_found_one,
+                        cat.notices.grep_found_many,
+                    );
                     app.ui.status_message =
-                        Some(format!("Found {count} grep matches for '{pattern}'"));
+                        Some(crate::i18n::fmt::fmt2(tpl, &count.to_string(), &pattern));
                 }
                 Err(err) => {
                     app.ui.status_message = Some(format!("Grep failed: {err}"));
@@ -117,13 +141,42 @@ pub fn execute_parsed_command(
         }
 
         ParsedCommand::Set { variable, value } => {
+            let prev_ro = app.config.options.read_only;
+            let prev_lg = app.config.options.line_graphics;
+            let prev_file_filter = app.config.options.file_filter;
+            let prev_rev_filter = app.config.options.rev_filter;
             match app.config.options.set_by_name(&variable, &value) {
                 Ok((msg, effect)) => {
+                    if app.config.options.read_only != prev_ro
+                        || crate::options::targets_read_only(&variable)
+                    {
+                        app.config.read_only_modified_in_session = true;
+                    }
+                    if app.config.options.line_graphics != prev_lg
+                        || crate::options::targets_line_graphics(&variable)
+                    {
+                        app.config.line_graphics_modified_in_session = true;
+                    }
+                    if app.config.options.file_filter != prev_file_filter
+                        || crate::options::targets_file_filter(&variable)
+                    {
+                        app.config.file_filter_modified_in_session = true;
+                    }
+                    if app.config.options.rev_filter != prev_rev_filter
+                        || crate::options::targets_rev_filter(&variable)
+                    {
+                        app.config.rev_filter_modified_in_session = true;
+                    }
                     app.sync_read_only_state();
                     app.sync_history_size();
                     app.invalidate_screen();
                     app.ui.status_message = Some(msg);
                     app.apply_option_effect(effect);
+                    if app.config.options.read_only != prev_ro
+                        && !app.config.options.diff_formatter.trim().is_empty()
+                    {
+                        app.refresh_diff_view();
+                    }
                 }
                 Err(err) => {
                     app.ui.status_message = Some(err);
@@ -152,8 +205,17 @@ pub fn execute_parsed_command(
             Flow::Continue
         }
 
-        ParsedCommand::Echo(msg) | ParsedCommand::Unknown(msg) => {
+        ParsedCommand::Echo(msg) => {
             app.ui.status_message = Some(msg);
+            Flow::Continue
+        }
+
+        ParsedCommand::Unknown(raw_cmd) => {
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(crate::i18n::fmt::fmt1(
+                cat.notices.unknown_command,
+                &raw_cmd,
+            ));
             Flow::Continue
         }
     }
@@ -188,7 +250,41 @@ pub(crate) fn harden_external_command(
 pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunCommand) -> Flow {
     if cmd.flags.contains(RunFlags::INTERNAL) {
         let parsed = ParsedCommand::parse(command_line);
-        return execute_parsed_command(app, parsed, 24);
+        if let ParsedCommand::Shell {
+            command,
+            foreground,
+        } = parsed
+        {
+            // Macros (including `%(prompt)` and `RunFlags::CONFIRM`) were already expanded once
+            // by the caller before reaching `execute_run_command`; execute the shell command
+            // directly instead of re-entering `handle_run_command_action` (which would double-expand).
+            let mut shell_flags = if foreground {
+                RunFlags::empty()
+            } else {
+                RunFlags::ECHO
+            };
+            shell_flags |= cmd.flags & (RunFlags::EXIT | RunFlags::SILENT);
+            let shell_cmd = RunCommand {
+                flags: shell_flags,
+                command,
+            };
+            return execute_run_command(app, &shell_cmd.command, &shell_cmd);
+        }
+        let visible_height = app
+            .ui
+            .last_terminal_size
+            .map_or(24, |(w, h)| app.active_view_visible_height(w, h));
+        let flow = execute_parsed_command(app, parsed, visible_height);
+        if cmd.flags.contains(RunFlags::EXIT) {
+            if let Some((_, ref mut handover_cmd)) = app.ui.pending_handover {
+                handover_cmd.flags |= RunFlags::EXIT;
+            } else if app.ui.pending_editor.is_some() {
+                app.ui.pending_exit_after_editor = true;
+            } else {
+                return Flow::Quit;
+            }
+        }
+        return flow;
     }
 
     if app.check_read_only_blocked("external command") {
@@ -215,7 +311,8 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
                 std::thread::spawn(move || {
                     let _ = child.wait();
                 });
-                app.ui.status_message = Some("Command started in background".to_string());
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.command_started_bg.to_string());
             }
             Err(err) => {
                 app.ui.status_message = Some(format!("Failed to start command: {err}"));
@@ -231,15 +328,28 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
         let output = child_cmd.output();
         match output {
             Ok(out) => {
-                if out.status.success() {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                let echo_msg = if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
-                    let msg = stdout.lines().next().unwrap_or("Done");
-                    app.ui.status_message = Some(tigrs_core::strip_control_chars(msg).into_owned());
+                    let msg = stdout.lines().next().unwrap_or(cat.notices.command_done);
+                    tigrs_core::strip_control_chars(msg).into_owned()
                 } else {
                     let err = String::from_utf8_lossy(&out.stderr);
-                    let msg = err.lines().next().unwrap_or("Command failed");
-                    app.ui.status_message = Some(tigrs_core::strip_control_chars(msg).into_owned());
+                    let msg = err.lines().next().unwrap_or(cat.notices.command_failed);
+                    tigrs_core::strip_control_chars(msg).into_owned()
+                };
+                if !cmd.flags.contains(RunFlags::EXIT) {
+                    if let Some(ref mut eng) = app.engine {
+                        let _ = eng.purge_caches();
+                    }
+                    app.tasks.changes_diff_cache.clear();
+                    app.tasks.diff_document_cache.borrow_mut().clear();
+                    let dims = app.ui.last_terminal_size.unwrap_or((80, 24));
+                    crate::app::refresh_after_editor(app, dims);
+                    crate::app::refresh_history_and_secondary_views_after_handover(app, dims);
+                    app.invalidate_screen();
                 }
+                app.ui.status_message = Some(echo_msg);
             }
             Err(e) => {
                 app.ui.status_message = Some(format!("Failed to execute command: {e}"));
@@ -304,6 +414,7 @@ pub fn execute_search_with_pattern(
 ) {
     let (_search_source, search_cancel) = tigrs_core::cancel::CancellationToken::new();
     let wrap_search = app.config.options.wrap_search;
+    let locale = app.config.options.locale();
     let result = if let Some(kind) = app.active_view() {
         let search_res = if let Some(view) = app.view_ref(kind) {
             let total = view.line_count().min(MAX_SEARCH_SCAN_ITEMS);
@@ -315,27 +426,37 @@ pub fn execute_search_with_pattern(
                 pattern,
                 wrap_search,
                 Some(&search_cancel),
-                |idx, pat| view.matches_search(idx, pat),
+                |idx, pat| view.matches_search(idx, pat, locale),
             )
         } else {
             SearchResult::NotFound
         };
-        if let SearchResult::Found { index, .. } = search_res
-            && let Some(view) = app.view_mut(kind)
-        {
-            view.set_cursor(index, visible_height);
+        if let SearchResult::Found { index, .. } = search_res {
+            match kind {
+                crate::app::layout::ViewKind::Main => {
+                    app.tasks.pending_reload_main_selection = None;
+                }
+                crate::app::layout::ViewKind::Log => {
+                    app.tasks.pending_reload_log_commit = None;
+                }
+                _ => {}
+            }
+            if let Some(view) = app.view_mut(kind) {
+                view.set_cursor(index, visible_height);
+            }
         }
         search_res
     } else {
         SearchResult::NotFound
     };
 
+    let cat = crate::i18n::catalog(locale);
     match result {
         SearchResult::Found { wrapped: true, .. } => {
             app.ui.status_message = Some(if direction.is_forward() {
-                "Search wrapped to top".to_string()
+                cat.notices.search_wrapped_top.to_string()
             } else {
-                "Search wrapped to bottom".to_string()
+                cat.notices.search_wrapped_bottom.to_string()
             });
         }
         SearchResult::Found { wrapped: false, .. } => {
@@ -343,16 +464,17 @@ pub fn execute_search_with_pattern(
         }
         SearchResult::NotFound => {
             let clean_pat = tigrs_core::strip_control_chars(pattern.raw());
-            app.ui.status_message = Some(if wrap_search {
-                format!("Pattern not found: '{clean_pat}'")
+            let tpl = if wrap_search {
+                cat.notices.search_not_found
             } else if direction.is_forward() {
-                format!("Search hit BOTTOM without match for '{clean_pat}'")
+                cat.notices.search_hit_bottom
             } else {
-                format!("Search hit TOP without match for '{clean_pat}'")
-            });
+                cat.notices.search_hit_top
+            };
+            app.ui.status_message = Some(crate::i18n::fmt::fmt1(tpl, clean_pat.as_ref()));
         }
         SearchResult::Cancelled => {
-            app.ui.status_message = Some("Search cancelled".to_string());
+            app.ui.status_message = Some(cat.notices.search_cancelled.to_string());
         }
     }
 
@@ -368,6 +490,7 @@ pub(crate) fn handle_interactive_macro_submit(
     mut answers: Vec<String>,
     user_input: &str,
     run_cmd: Option<&RunCommand>,
+    saved_context: Option<Box<MacroContext>>,
 ) -> Flow {
     answers.push(user_input.to_string());
     let labels = MacroContext::extract_prompt_labels(template);
@@ -385,12 +508,24 @@ pub(crate) fn handle_interactive_macro_submit(
             template: template.to_string(),
             answers,
             run_command: run_cmd.map(|c| Arc::new(c.clone())),
+            context: saved_context,
         }));
         Flow::Continue
     } else {
-        let ctx = app.macro_context();
+        let ctx = saved_context.map_or_else(|| app.macro_context(), |b| *b);
         let mut answers_iter = answers.into_iter();
-        match ctx.expand(template, |_| answers_iter.next()) {
+        let trimmed = template.trim_start();
+        let is_internal_non_shell = run_cmd.is_some_and(|c| {
+            c.flags.contains(RunFlags::INTERNAL)
+                && !trimmed.starts_with('!')
+                && !trimmed.starts_with('+')
+        });
+        let expanded_res = if is_internal_non_shell {
+            ctx.expand_unquoted(template, |_| answers_iter.next())
+        } else {
+            ctx.expand(template, |_| answers_iter.next())
+        };
+        match expanded_res {
             Ok(expanded) => {
                 let safe_expanded = tigrs_core::strip_control_chars(&expanded);
                 let default_cmd = RunCommand {
@@ -399,8 +534,9 @@ pub(crate) fn handle_interactive_macro_submit(
                 };
                 let cmd = run_cmd.unwrap_or(&default_cmd);
                 if cmd.flags.contains(RunFlags::CONFIRM) {
+                    let cat = crate::i18n::catalog(app.config.options.locale());
                     app.modal = Some(ModalState::confirm(
-                        format!("Run: {safe_expanded}? [y/N]"),
+                        crate::i18n::fmt::fmt1(cat.notices.confirm_run, safe_expanded.as_ref()),
                         expanded,
                         Arc::new(cmd.clone()),
                     ));

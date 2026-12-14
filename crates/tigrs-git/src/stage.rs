@@ -580,44 +580,122 @@ fn synthesize_lines_patch_directed_bytes_inner(
             idx += 1;
         }
 
-        let max_len = removes.len().max(adds.len());
-        for k in 0..max_len {
-            if let Some(&rm_idx) = removes.get(k) {
-                let rm_line = &hunk.lines[rm_idx];
-                if valid_targets.contains(&rm_idx) {
-                    raw_patch_lines.push((
-                        b'-',
-                        hunk.raw_line_bytes(rm_idx).to_vec(),
-                        rm_line.no_newline_at_eof,
-                    ));
-                    old_len += 1;
-                } else if !reverse {
-                    raw_patch_lines.push((
-                        b' ',
-                        hunk.raw_line_bytes(rm_idx).to_vec(),
-                        rm_line.no_newline_at_eof,
-                    ));
-                    old_len += 1;
-                    new_len += 1;
+        let sel_removes: Vec<usize> = removes
+            .iter()
+            .copied()
+            .filter(|i| valid_targets.contains(i))
+            .collect();
+        let sel_adds: Vec<usize> = adds
+            .iter()
+            .copied()
+            .filter(|i| valid_targets.contains(i))
+            .collect();
+
+        if !sel_removes.is_empty() && sel_removes.len() == sel_adds.len() {
+            // Paired 1-to-1 line replacements (e.g. Side-by-Side Similarity alignment where
+            // `old_idx != new_idx`): emit each `(-remove, +add)` pair at the surviving anchor's
+            // slot so unselected context lines are never interleaved between a removed line and
+            // its replacement.
+            let mut pair_cursor = 0usize;
+            if reverse {
+                for &add_idx in &adds {
+                    let add_line = &hunk.lines[add_idx];
+                    if valid_targets.contains(&add_idx) {
+                        let rm_idx = sel_removes[pair_cursor];
+                        pair_cursor += 1;
+                        let rm_line = &hunk.lines[rm_idx];
+                        raw_patch_lines.push((
+                            b'-',
+                            hunk.raw_line_bytes(rm_idx).to_vec(),
+                            rm_line.no_newline_at_eof,
+                        ));
+                        old_len += 1;
+                        raw_patch_lines.push((
+                            b'+',
+                            hunk.raw_line_bytes(add_idx).to_vec(),
+                            add_line.no_newline_at_eof,
+                        ));
+                        new_len += 1;
+                    } else {
+                        raw_patch_lines.push((
+                            b' ',
+                            hunk.raw_line_bytes(add_idx).to_vec(),
+                            add_line.no_newline_at_eof,
+                        ));
+                        old_len += 1;
+                        new_len += 1;
+                    }
+                }
+            } else {
+                for &rm_idx in &removes {
+                    let rm_line = &hunk.lines[rm_idx];
+                    if valid_targets.contains(&rm_idx) {
+                        raw_patch_lines.push((
+                            b'-',
+                            hunk.raw_line_bytes(rm_idx).to_vec(),
+                            rm_line.no_newline_at_eof,
+                        ));
+                        old_len += 1;
+                        let add_idx = sel_adds[pair_cursor];
+                        pair_cursor += 1;
+                        let add_line = &hunk.lines[add_idx];
+                        raw_patch_lines.push((
+                            b'+',
+                            hunk.raw_line_bytes(add_idx).to_vec(),
+                            add_line.no_newline_at_eof,
+                        ));
+                        new_len += 1;
+                    } else {
+                        raw_patch_lines.push((
+                            b' ',
+                            hunk.raw_line_bytes(rm_idx).to_vec(),
+                            rm_line.no_newline_at_eof,
+                        ));
+                        old_len += 1;
+                        new_len += 1;
+                    }
                 }
             }
-            if let Some(&add_idx) = adds.get(k) {
-                let add_line = &hunk.lines[add_idx];
-                if valid_targets.contains(&add_idx) {
-                    raw_patch_lines.push((
-                        b'+',
-                        hunk.raw_line_bytes(add_idx).to_vec(),
-                        add_line.no_newline_at_eof,
-                    ));
-                    new_len += 1;
-                } else if reverse {
-                    raw_patch_lines.push((
-                        b' ',
-                        hunk.raw_line_bytes(add_idx).to_vec(),
-                        add_line.no_newline_at_eof,
-                    ));
-                    old_len += 1;
-                    new_len += 1;
+        } else {
+            let max_len = removes.len().max(adds.len());
+            for k in 0..max_len {
+                if let Some(&rm_idx) = removes.get(k) {
+                    let rm_line = &hunk.lines[rm_idx];
+                    if valid_targets.contains(&rm_idx) {
+                        raw_patch_lines.push((
+                            b'-',
+                            hunk.raw_line_bytes(rm_idx).to_vec(),
+                            rm_line.no_newline_at_eof,
+                        ));
+                        old_len += 1;
+                    } else if !reverse {
+                        raw_patch_lines.push((
+                            b' ',
+                            hunk.raw_line_bytes(rm_idx).to_vec(),
+                            rm_line.no_newline_at_eof,
+                        ));
+                        old_len += 1;
+                        new_len += 1;
+                    }
+                }
+                if let Some(&add_idx) = adds.get(k) {
+                    let add_line = &hunk.lines[add_idx];
+                    if valid_targets.contains(&add_idx) {
+                        raw_patch_lines.push((
+                            b'+',
+                            hunk.raw_line_bytes(add_idx).to_vec(),
+                            add_line.no_newline_at_eof,
+                        ));
+                        new_len += 1;
+                    } else if reverse {
+                        raw_patch_lines.push((
+                            b' ',
+                            hunk.raw_line_bytes(add_idx).to_vec(),
+                            add_line.no_newline_at_eof,
+                        ));
+                        old_len += 1;
+                        new_len += 1;
+                    }
                 }
             }
         }
@@ -2275,5 +2353,94 @@ mod tests {
         discard_hunk(&path, &udiff.files[0], &udiff.files[0].hunks[0])
             .expect("discard_hunk on non-ASCII space filename");
         assert_eq!(fs::read_to_string(path.join(fname)).unwrap(), "one\ntwo\n");
+    }
+
+    #[test]
+    fn test_round19_p0_1_sbs_similarity_paired_line_staging_and_unstaging_no_reordering() {
+        let (_dir, path) = create_test_repo();
+        let file_path = path.join("repro.rs");
+        fs::write(
+            &file_path,
+            "let alpha_value = 100;\nlet beta_value = 200;\nlet gamma_value = 300;\n",
+        )
+        .unwrap();
+        stage_file(&path, "repro.rs", None).unwrap();
+        let git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        git(&["commit", "-m", "initial"]);
+
+        // Insert a header line above the 3 modified lines:
+        // removes = [0: alpha=100, 1: beta=200, 2: gamma=300]
+        // adds    = [3: header=0,  4: alpha=101, 5: beta=201, 6: gamma=301]
+        fs::write(
+            &file_path,
+            "let header_comment = 0;\nlet alpha_value = 101;\nlet beta_value = 201;\nlet gamma_value = 301;\n",
+        )
+        .unwrap();
+        let unstaged_item = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Unstaged,
+            "repro.rs",
+            None,
+        );
+        let diff = crate::status::compute_status_item_diff(&path, &unstaged_item).unwrap();
+        let hunk = &diff.files[0].hunks[0];
+        assert_eq!(hunk.lines.len(), 7);
+
+        // Stage similarity-paired replacement (alpha=100 [0] -> alpha=101 [4]):
+        // MUST replace alpha in-place before beta_value = 200 (never reorder below beta!).
+        stage_lines(&path, &diff.files[0], hunk, &[0, 4]).unwrap();
+        assert_eq!(
+            git(&["show", ":repro.rs"]),
+            "let alpha_value = 101;\nlet beta_value = 200;\nlet gamma_value = 300;\n"
+        );
+
+        // Stage full file, then unstage similarity-paired replacement (alpha=100 [0] <- alpha=101 [4]):
+        // MUST restore alpha=100 in-place after header_comment=0 (never reorder above header!).
+        stage_file(&path, "repro.rs", None).unwrap();
+        let staged_item = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Staged,
+            "repro.rs",
+            None,
+        );
+        let sdiff = crate::status::compute_status_item_diff(&path, &staged_item).unwrap();
+        let shunk = &sdiff.files[0].hunks[0];
+        unstage_lines(&path, &sdiff.files[0], shunk, &[0, 4]).unwrap();
+        assert_eq!(
+            git(&["show", ":repro.rs"]),
+            "let header_comment = 0;\nlet alpha_value = 100;\nlet beta_value = 201;\nlet gamma_value = 301;\n"
+        );
+
+        // Opposite shift (removes longer than adds: old header deleted while gamma modified).
+        unstage_file(&path, "repro.rs", None).unwrap();
+        fs::write(
+            &file_path,
+            "let beta_value = 201;\nlet gamma_value = 301;\n",
+        )
+        .unwrap();
+        let diff2 = crate::status::compute_status_item_diff(&path, &unstaged_item).unwrap();
+        let hunk2 = &diff2.files[0].hunks[0];
+        // removes=[0: alpha=100, 1: beta=200, 2: gamma=300], adds=[3: beta=201, 4: gamma=301]
+        stage_lines(&path, &diff2.files[0], hunk2, &[2, 4]).unwrap();
+        assert_eq!(
+            git(&["show", ":repro.rs"]),
+            "let alpha_value = 100;\nlet beta_value = 200;\nlet gamma_value = 301;\n"
+        );
     }
 }

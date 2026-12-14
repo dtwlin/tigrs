@@ -21,15 +21,14 @@
 //! keys.
 #![cfg(target_os = "linux")]
 
-use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode, OFlags, open as open_raw};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
@@ -44,15 +43,19 @@ struct Pty {
 }
 
 fn open_pty() -> Option<Pty> {
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).ok()?;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).ok()?;
     grantpt(&master).ok()?;
     unlockpt(&master).ok()?;
     let name = ptsname(&master, Vec::new()).ok()?;
-    let slave = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(OsStr::from_bytes(name.as_bytes()))
-        .ok()?;
+    // Open with O_NOCTTY | O_CLOEXEC so the test runner never adopts this PTY
+    // as its own controlling terminal when running as a headless session leader.
+    let slave_fd = open_raw(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let slave = File::from(slave_fd);
 
     // A zero-sized window makes the renderer degenerate; give it a normal one.
     let _ = tcsetwinsize(
@@ -130,12 +133,18 @@ impl Screen {
 }
 
 fn tool_exists(name: &str) -> bool {
-    Command::new(name)
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
+    let Ok(out) = Command::new(name).arg("--help").output() else {
+        return false;
+    };
+    if name == "setsid" {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return text.contains("--ctty") && text.contains("--wait");
+    }
+    true
 }
 
 fn init_repo(dir: &std::path::Path) {
@@ -208,6 +217,7 @@ fn test_tigrs_survives_the_editor_exiting() {
         .env("HOME", fake_home.path())
         .env("XDG_CONFIG_HOME", &xdg_config)
         .env("XDG_DATA_HOME", &xdg_data)
+        .env("TIGRS_LANG", "en")
         .env_remove("TIGRS_CONFIG")
         .env_remove("TIGRS_HISTORY")
         .env_remove("TIGRS_FRAME_STATS")
@@ -230,11 +240,13 @@ fn test_tigrs_survives_the_editor_exiting() {
         let _ = child.wait();
     };
 
-    assert!(
-        screen.wait_for(ALT_SCREEN, 1, Duration::from_secs(20)),
-        "tigrs never painted its first frame; output so far: {:?}",
-        screen.contents()
-    );
+    if !screen.wait_for(ALT_SCREEN, 1, Duration::from_secs(20)) {
+        quit(&mut child);
+        panic!(
+            "tigrs never painted its first frame; output so far: {:?}",
+            screen.contents()
+        );
+    }
 
     // 1. In default Read-Only mode, pressing `e` must be blocked and display the status bar warning.
     master

@@ -61,16 +61,27 @@ impl MainView {
         let content_height = height.saturating_sub(2);
         let options = ctx.options;
         let palette = ctx.palette;
+        let locale = options.locale();
+        let cat = crate::i18n::catalog(locale);
 
         // 1. Render Header Line (Row 0)
         let header_text = if let Some(percent) = self.load_percent() {
-            format!(" [main] {} - {percent}% commits loaded", self.branch_name)
+            crate::i18n::fmt::fmt2(
+                cat.views.main_title_pct,
+                &self.branch_name,
+                &percent.to_string(),
+            )
         } else {
-            format!(
-                " [main] {} - {} commits loaded{}",
-                self.branch_name,
-                self.commits.len(),
-                if self.is_loading { " (loading...)" } else { "" }
+            let loading = if self.is_loading {
+                cat.chrome.loading_suffix
+            } else {
+                ""
+            };
+            crate::i18n::fmt::fmt3(
+                cat.views.main_title_count,
+                &self.branch_name,
+                &self.commits.len().to_string(),
+                loading,
             )
         };
         super::super::chrome::render_title_bar(canvas, ctx, &header_text, None);
@@ -93,12 +104,19 @@ impl MainView {
         let base_style = ctx.base_style();
         if self.row_count() == 0 {
             let msg = if self.is_loading {
-                "  Loading commits..."
+                cat.views.main_loading
             } else {
-                "  No commits found."
+                cat.views.main_empty
             };
             super::super::chrome::render_empty_placeholder(canvas, ctx, content_height, msg);
         } else {
+            let compiled_subject_rules =
+                if options.main_subject_rules && !options.custom_subject_rules.is_empty() {
+                    Some(options.compiled_subject_rules())
+                } else {
+                    None
+                };
+            let mut date_buf = String::with_capacity(24);
             for row in 0..content_height {
                 let y = row + 1;
                 let row_idx = self.nav.scroll_offset + row;
@@ -112,6 +130,8 @@ impl MainView {
                             ctx,
                             selected_author_id,
                             ancestry_set.as_deref(),
+                            compiled_subject_rules.as_deref().map(Vec::as_slice),
+                            &mut date_buf,
                         );
                     }
                     None => canvas.fill_row(y, base_style),
@@ -130,11 +150,11 @@ impl MainView {
                 if let Some(aid) = selected_author_id
                     && let Some(entry) = self.author_entry(aid)
                 {
-                    format!(
-                        " | Spotlight: {} ({} of {} loaded)",
-                        entry.name,
-                        entry.commit_count,
-                        self.commits.len()
+                    crate::i18n::fmt::fmt3(
+                        cat.views.main_spotlight_author,
+                        &entry.name,
+                        &entry.commit_count.to_string(),
+                        &self.commits.len().to_string(),
                     )
                 } else {
                     String::new()
@@ -144,23 +164,25 @@ impl MainView {
                 let count = ancestry_set
                     .as_deref()
                     .map_or(0, std::collections::HashSet::len);
-                format!(
-                    " | Spotlight: Ancestry ({count} of {} loaded)",
-                    self.commits.len()
+                crate::i18n::fmt::fmt2(
+                    cat.views.main_spotlight_ancestry,
+                    &count.to_string(),
+                    &self.commits.len().to_string(),
                 )
             }
         };
-        let status_text = format!(
-            " [{}] line {} of {} ({}%){} - press 'q' to quit, 'j'/'k' to move",
-            self.branch_name,
-            if row_count == 0 {
-                0
-            } else {
-                self.nav.cursor + 1
-            },
-            row_count,
-            status_pct,
-            spotlight_suffix
+        let current_line = if row_count == 0 {
+            0
+        } else {
+            self.nav.cursor + 1
+        };
+        let status_text = crate::i18n::fmt::fmt5(
+            cat.views.main_status_bar,
+            &self.branch_name,
+            &current_line.to_string(),
+            &row_count.to_string(),
+            &status_pct.to_string(),
+            &spotlight_suffix,
         );
         super::super::chrome::render_status_bar(canvas, ctx, &status_text, None);
         let _ = palette;
@@ -177,6 +199,8 @@ impl MainView {
         ctx: &RenderContext<'_>,
         selected_author_id: Option<u32>,
         ancestry_set: Option<&std::collections::HashSet<usize>>,
+        compiled_subject_rules: Option<&[crate::options::CompiledSubjectRule]>,
+        date_buf: &mut String,
     ) {
         let width = canvas.width();
         let options = ctx.options;
@@ -206,9 +230,13 @@ impl MainView {
                 (matched, !matched && options.main_spotlight_dim_others)
             }
         };
+        let head_in_view = self
+            .head_commit_id
+            .is_some_and(|hid| self.commit_index_for_id(&hid).is_some());
         let is_unreachable_dimmed = commit_idx.is_some()
             && options.main_dim_unreachable
             && self.has_explicit_reachability
+            && head_in_view
             && (meta.flags & FLAG_REACHABLE_FROM_HEAD) == 0;
         let is_row_dimmed = (is_spotlight_dimmed || is_unreachable_dimmed) && !is_selected;
 
@@ -256,7 +284,9 @@ impl MainView {
 
         canvas.fill_row(y, row_base_style);
 
-        let fields = row_fields(main_row, self.now_secs);
+        let locale = options.locale();
+        let cat = crate::i18n::catalog(locale);
+        let fields = row_fields(main_row, self.now_secs, locale);
         let mut col = 0usize;
 
         // `P2`: Left-edge spotlight gutter indicator (`▎` in UTF-8, `|` in ASCII)
@@ -367,8 +397,14 @@ impl MainView {
             };
             match options.date_format {
                 crate::options::DateFormat::Relative => {
-                    let date_str = tigrs_git::format_relative_date(fields.time_secs, self.now_secs);
-                    col += canvas.put_str_padded(col, y, &date_str, 10, date_style);
+                    tigrs_git::format_relative_date_into(
+                        date_buf,
+                        fields.time_secs,
+                        self.now_secs,
+                        locale,
+                    );
+                    let col_w = locale.relative_date_col_width();
+                    col += canvas.put_str_padded(col, y, date_buf, col_w, date_style);
                     col += canvas.put_char(col, y, ' ', date_sep_style);
                 }
                 crate::options::DateFormat::Short => {
@@ -400,13 +436,18 @@ impl MainView {
             } else {
                 row_base_style.add_attrs(extra)
             };
+            let display_author = if matches!(main_row, MainRow::Changes(_)) {
+                cat.views.main_not_committed_yet
+            } else {
+                fields.author
+            };
             let raw_author = match options.author_format {
-                crate::options::AuthorFormat::Full => std::borrow::Cow::Borrowed(fields.author),
+                crate::options::AuthorFormat::Full => std::borrow::Cow::Borrowed(display_author),
                 crate::options::AuthorFormat::Abbreviated => {
-                    std::borrow::Cow::Owned(crate::options::abbreviate_author(fields.author))
+                    std::borrow::Cow::Owned(crate::options::abbreviate_author(display_author))
                 }
                 crate::options::AuthorFormat::Email => {
-                    std::borrow::Cow::Owned(crate::options::author_email_prefix(fields.author))
+                    std::borrow::Cow::Owned(crate::options::author_email_prefix(display_author))
                 }
                 crate::options::AuthorFormat::Off => std::borrow::Cow::Borrowed(""),
             };
@@ -525,6 +566,7 @@ impl MainView {
                 remaining_width,
                 options,
                 palette,
+                compiled_subject_rules,
                 meta,
                 row_base_style,
                 paint_columns,
@@ -656,6 +698,7 @@ impl MainView {
         max_width: usize,
         options: &crate::options::ViewOptions,
         palette: &crate::ui_theme::UiPalette,
+        compiled_subject_rules: Option<&[crate::options::CompiledSubjectRule]>,
         meta: CommitHighlightMeta,
         row_base_style: Style,
         paint_columns: bool,
@@ -708,22 +751,14 @@ impl MainView {
             return;
         }
 
-        // Check custom `[[main.subject-rules]]` first (`P9`)
-        if options.main_subject_rules && !options.custom_subject_rules.is_empty() {
-            for rule in &options.custom_subject_rules {
-                if !rule.pattern.is_empty() && title.contains(rule.pattern.as_str()) {
+        // Check custom `[[main.subject-rules]]` first (`P9`), using pre-compiled regexes
+        // and applying all configured style attributes (`bold`, `dim`, `italic`, `underline`).
+        if let Some(rules) = compiled_subject_rules {
+            for rule in rules {
+                if rule.regex.is_match(title) {
                     let mut st = row_base_style;
-                    if rule.bold {
-                        st.attrs |= CellAttrs::BOLD;
-                    }
-                    if rule.dim {
-                        st.attrs |= CellAttrs::DIM;
-                    }
-                    if let Some(c) = crate::diff::style_from_spec(&tigrs_core::ColorSpec::String(
-                        rule.fg.clone(),
-                    ))
-                    .fg
-                    {
+                    st.attrs |= rule.attrs;
+                    if let Some(c) = rule.fg {
                         st.fg = Some(palette.resolve_row_fg(c, is_selected));
                     }
                     canvas.put_str_max(x, y, title, max_width, st);
@@ -925,7 +960,7 @@ struct RowFields<'a> {
 }
 
 /// Extracts the shared column values for `main_row`.
-fn row_fields(main_row: MainRow<'_>, now_secs: i64) -> RowFields<'_> {
+fn row_fields(main_row: MainRow<'_>, now_secs: i64, locale: tigrs_core::Locale) -> RowFields<'_> {
     match main_row {
         MainRow::Commit(commit) => RowFields {
             short_id: commit.short_id(),
@@ -937,7 +972,9 @@ fn row_fields(main_row: MainRow<'_>, now_secs: i64) -> RowFields<'_> {
             short_id: CHANGES_SHORT_ID.to_string(),
             time_secs: now_secs,
             author: CHANGES_AUTHOR,
-            title: change.kind.title(),
+            title: crate::i18n::catalog(locale)
+                .views
+                .changes_kind_title(change.kind),
         },
     }
 }

@@ -139,6 +139,33 @@ impl RowCell {
             is_moved: false,
         }
     }
+
+    /// Creates a row cell preserving safe SGR color sequences (`\x1b[...m`) while stripping
+    /// all other control characters and non-SGR escape sequences (for external diff formatters).
+    #[must_use]
+    pub fn new_sgr_sanitized(
+        marker: LineMarker,
+        text: impl Into<Arc<str>>,
+        lineno: Option<u32>,
+    ) -> Self {
+        let raw_arc: Arc<str> = text.into();
+        let text_arc: Arc<str> = match tigrs_core::ansi::filter_sgr_only(&raw_arc) {
+            std::borrow::Cow::Borrowed(_) => raw_arc,
+            std::borrow::Cow::Owned(clean) => Arc::from(clean.as_str()),
+        };
+        let is_empty_line = tigrs_core::ansi::strip_control_chars(&text_arc)
+            .trim()
+            .is_empty();
+        Self {
+            marker,
+            text: text_arc,
+            lineno,
+            emphasis: Vec::new(),
+            syntax_spans: Arc::from([]),
+            is_empty_line,
+            is_moved: false,
+        }
+    }
 }
 
 /// A row in the diff document, supporting either unified (single cell) or side-by-side (paired cells).
@@ -163,11 +190,12 @@ impl RowPair {
     /// Constructs a unified row with a single cell on the left.
     #[must_use]
     pub fn unified(cell: RowCell, anchor: Option<HunkLocation>, row_type: DiffLineType) -> Self {
-        let mut st = String::with_capacity(cell.text.len() + 1);
+        let plain = tigrs_core::ansi::strip_control_chars(&cell.text);
+        let mut st = String::with_capacity(plain.len() + 1);
         if let Some(m) = cell.marker.as_char() {
             st.push(m);
         }
-        st.push_str(&cell.text);
+        st.push_str(&plain);
         Self {
             left: Some(cell),
             right: None,
@@ -267,6 +295,8 @@ pub struct DiffDocument {
     pub line_to_hunk: Vec<Option<HunkLocation>>,
     /// Maximum base-10 digit width across all line numbers in this document (at least 4).
     pub max_lineno_digits: usize,
+    /// Whether this document was built using [`crate::options::DiffLayout::SideBySide`].
+    pub is_side_by_side: bool,
 }
 
 impl DiffDocument {
@@ -308,6 +338,7 @@ impl DiffDocument {
             .map_or(1, |d| d as usize + 1)
             .max(4);
 
+        let is_side_by_side = rows.iter().any(|r| r.right.is_some());
         Self {
             rows,
             file_indices,
@@ -315,7 +346,15 @@ impl DiffDocument {
             line_to_file,
             line_to_hunk,
             max_lineno_digits,
+            is_side_by_side,
         }
+    }
+
+    /// Sets whether this document was built for side-by-side rendering.
+    #[must_use]
+    pub const fn with_side_by_side(mut self, is_side_by_side: bool) -> Self {
+        self.is_side_by_side = is_side_by_side;
+        self
     }
 
     /// Total number of rows in the document.

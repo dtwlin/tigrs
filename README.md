@@ -36,7 +36,8 @@ A blazing-fast, security-hardened Git TUI inspired by [**tig**](https://jonas.gi
 * **Spot History Patterns at a Glance**: Automatically color-codes authors (**`a`**), marks your own commits (**`●`**) and unpushed local commits (**`↑`**), merges synced branch badges (**`[main ⇄ origin]`**), and lets you press **`*`** on any commit to **spotlight every commit by that author or along that branch's ancestry**.
 * **Side-by-Side & Unified Code Review in the Terminal**: Press **`v`** to switch between **Unified** and **Side-by-Side** diffs with sticky file banners and intraline word-change highlights. Press **`+`** to reveal more surrounding code on the fly, **`za`** to fold reviewed or generated files, **`M`** to highlight moved code blocks, **`i`** to inspect file metadata, or **`y`** to copy commit SHAs, raw Git headers, or diff lines to your system clipboard via OSC 52.
 * **Commit Only What You Intend**: Stage an entire file (**`u`**), a single hunk (**`u`**), or **one individual line** (**`1`**) so stray debug edits never sneak into your commits. Spot an issue while reviewing? Press **`e`** to jump straight to that exact file and line in your `$EDITOR`.
-* **Live Settings & Theme Drawer (`o`)**: Press **`o`** from any screen to open the interactive Settings Menu. Preview **14 built-in color themes** (*Tokyo Night*, *Dracula*, *Catppuccin*, *GitHub Dark/Light*, *Solarized*, *Gruvbox*, *Nord*, and more), filter 44 options live with **`/`**, and press **`p`** to save your setup to `~/.config/tigrs/config.toml`.
+* **Live Settings & Theme Drawer (`o`)**: Press **`o`** from any screen to open the interactive Settings Menu. Preview **14 built-in color themes** (*Tokyo Night*, *Dracula*, *Catppuccin*, *GitHub Dark/Light*, *Solarized*, *Gruvbox*, *Nord*, and more), filter 45 options live with **`/`**, and press **`p`** to save your setup to `~/.config/tigrs/config.toml`.
+* **Multi-Language Interface (`--lang`, Beta)**: Speaks **8 languages** out of the box—English (`en`), 简体中文 (`zh-CN`), 繁體中文 (`zh-TW`), Español (`es`), 日本語 (`ja`), Français (`fr`), Deutsch (`de`), and Português (`pt-BR`)—auto-detected from your UTF-8 system locale or selected via `--lang`, `TIGRS_LANG`, or `o` → **Language** (applied on restart for zero runtime overhead).
 * **Safe by Default on Cloned Code**: Automatically neutralizes repository-local hooks, custom diff/filter drivers, and malicious terminal escape sequences so inspecting an unfamiliar repo never executes untrusted code.
 
 ---
@@ -194,6 +195,7 @@ tigrs show HEAD           # Inspect the latest commit diff
 tigrs blame src/main.rs   # See who changed each line of a file
 tigrs grep "TODO"         # Search across all tracked files
 tigrs --read-only         # Open in Read-Only Mode [RO] (blocks all edits)
+tigrs --lang zh-CN        # Launch in Simplified Chinese for this session
 ```
 
 ### The 10 Keys You'll Use Every Day
@@ -210,6 +212,19 @@ tigrs --read-only         # Open in Read-Only Mode [RO] (blocks all edits)
 | **`o`** *(then `p` to save)* | Open the **Settings & Theme Menu** (`←`/`→`/`Space` changes values, **`p`** saves) |
 | **`s` / `m` / `b` / `t` / `r`** | Switch to **S**tatus, **M**ain history, **B**lame, file **T**ree, or branches (**R**efs) |
 | **`q` / `Q`** | Close the current pane (**`q`**) or quit `tigrs` (**`Q`**) |
+
+<details>
+<summary><strong>Languages &amp; Localization (8 Languages — Translations Beta)</strong></summary>
+
+<br>
+
+`tigrs` supports **8 UI languages**: `en` (English), `zh-CN` (简体中文), `zh-TW` (繁體中文), `es` (Español), `ja` (日本語), `fr` (Français), `de` (Deutsch), and `pt-BR` (Português; `pt_PT` locales map to `pt-BR`). Non-English translations are currently **beta** pending native-speaker review—feedback and PRs improving phrasing are welcome.
+
+* **Precedence:** `--lang <LANG>` → `TIGRS_LANG=<LANG>` → `[general].language` in `config.toml` (default `"auto"`) → system locale (`LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, `LANG`, gated on a UTF-8 locale and non-VT100 console for CJK) → `en`.
+* **Startup-Frozen Locale:** Changing **Language** inside `o` (`1:Theme & UI` → `Language [i]`, or `:set language = <code|auto>`) persists your preference without hot-swapping mid-session and takes effect on the next `tigrs` launch. Session overrides (`--lang` / `TIGRS_LANG`) never overwrite your saved `config.toml` language when saving unrelated options.
+* **Canonical English Layer:** Error diagnostics, raw `git` stderr output, commit/patch headers, view tags (`[main]`, `[status]`, `[diff]`, …), `[RO]`, CLI flags, `:set`/`:toggle` command names, and `config.toml` keys remain English for searchability and script stability.
+
+</details>
 
 <details>
 <summary><strong>View All 14 Built-In Color Themes</strong></summary>

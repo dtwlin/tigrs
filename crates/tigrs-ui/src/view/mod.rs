@@ -20,7 +20,7 @@ pub mod status_view;
 pub mod tree_view;
 
 pub use blame_view::{BlameHistoryEntry, BlameView};
-pub use blob_view::BlobView;
+pub use blob_view::{BlobSource, BlobView};
 pub use cursor::ViewportCursor;
 pub use diff_view::{DiffLineType, DiffView};
 pub use grep_view::{GrepMatch, GrepView};
@@ -183,8 +183,13 @@ pub trait View {
         self.line_count() > 0
     }
 
-    /// Returns `true` if row `index` matches `pat`.
-    fn matches_search(&self, _index: usize, _pat: &crate::search::SearchPattern) -> bool {
+    /// Returns `true` if row `index` matches `pat` under display `locale`.
+    fn matches_search(
+        &self,
+        _index: usize,
+        _pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         false
     }
 

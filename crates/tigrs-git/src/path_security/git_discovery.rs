@@ -138,12 +138,12 @@ pub(super) fn discover_git_metadata_dirs_with_watched(
     work_dir: &Path,
     security_error: &mut Option<String>,
 ) -> DiscoveredGitMetadata {
-    discover_git_metadata_dirs_with_watched_inner(work_dir, true, security_error)
+    discover_git_metadata_dirs_with_watched_inner(work_dir, false, security_error)
 }
 
 pub(super) fn discover_git_metadata_dirs_with_watched_inner(
     work_dir: &Path,
-    honor_env_git_dir: bool,
+    gix_discovery_parity: bool,
     security_error: &mut Option<String>,
 ) -> DiscoveredGitMetadata {
     let mut dirs = Vec::new();
@@ -153,96 +153,6 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
     let mut repo_worktree_root: Option<PathBuf> = None;
     let mut work_dir_has_valid_dot_git = false;
     let mut work_dir_is_valid_bare = false;
-
-    // Scan `GIT_COMMON_DIR` before `GIT_DIR` so `$GIT_COMMON_DIR/config` claims
-    // `primary_repo_dir` (`extensions.objectFormat`) and precedes `$GIT_DIR/config.worktree`.
-    let mut explicit_git_dir = false;
-    if honor_env_git_dir {
-        for env_var in ["GIT_COMMON_DIR", "GIT_DIR"] {
-            if let Some(val) = std::env::var_os(env_var).filter(|v| !v.is_empty()) {
-                if env_var == "GIT_DIR" {
-                    explicit_git_dir = true;
-                }
-                let p = PathBuf::from(val);
-                let resolved = if p.is_absolute() { p } else { work_dir.join(p) };
-                if is_forbidden_magic_include_path("", &resolved) {
-                    if security_error.is_none() {
-                        *security_error = Some(format!(
-                            "Untrusted repository {env_var} '{}' resolves through forbidden procfs/fd path",
-                            resolved.display()
-                        ));
-                    }
-                    return DiscoveredGitMetadata {
-                        dirs,
-                        watched,
-                        pre_reads,
-                        primary_repo_dir,
-                        repo_worktree_root,
-                        work_dir_has_valid_dot_git,
-                        work_dir_is_valid_bare,
-                    };
-                }
-                if env_var == "GIT_DIR" && !resolved.is_dir() && resolved.symlink_metadata().is_ok()
-                {
-                    let gf = resolve_gitfile(
-                        &resolved,
-                        resolved.parent().unwrap_or(work_dir),
-                        security_error,
-                        &mut watched,
-                        &mut pre_reads,
-                    );
-                    for target_dir in &gf.scan_dirs {
-                        let common = resolve_commondir(
-                            target_dir,
-                            security_error,
-                            &mut watched,
-                            &mut pre_reads,
-                        );
-                        for c in &common.scan_dirs {
-                            dirs.push(c.clone());
-                        }
-                        if primary_repo_dir.is_none()
-                            && gf.authoritative.as_deref() == Some(target_dir.as_path())
-                        {
-                            primary_repo_dir = common
-                                .authoritative
-                                .clone()
-                                .or_else(|| Some(target_dir.clone()));
-                        }
-                        dirs.push(target_dir.clone());
-                    }
-                } else {
-                    let common =
-                        resolve_commondir(&resolved, security_error, &mut watched, &mut pre_reads);
-                    for c in &common.scan_dirs {
-                        dirs.push(c.clone());
-                    }
-                    if primary_repo_dir.is_none() {
-                        primary_repo_dir = common
-                            .authoritative
-                            .clone()
-                            .or_else(|| Some(resolved.clone()));
-                    }
-                    dirs.push(resolved);
-                }
-            }
-        }
-    }
-
-    // Matching Git's `setup.c`: when `GIT_DIR` is explicitly set in the environment,
-    // Git does not perform upward `.git` discovery from `work_dir`, so an unrelated
-    // ancestor `.git` must not enter `dirs` or overwrite `worktree_base`.
-    if explicit_git_dir {
-        return DiscoveredGitMetadata {
-            dirs,
-            watched,
-            pre_reads,
-            primary_repo_dir,
-            repo_worktree_root,
-            work_dir_has_valid_dot_git,
-            work_dir_is_valid_bare,
-        };
-    }
 
     let canonical_start = work_dir
         .canonicalize()
@@ -256,7 +166,7 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
         // directly instead of `dir/.git`. Never skip validating `dir/.git` (on case-sensitive
         // Linux or symlinked start paths `gix-discover` may still probe `dir/.git`); instead,
         // suppress early `break` so BOTH `dir/.git` AND `dir` itself are validated!
-        let suppress_dot_git_early_break = !honor_env_git_dir
+        let suppress_dot_git_early_break = gix_discovery_parity
             && (dir
                 .file_name()
                 .is_some_and(|n| os_eq_ignore_ascii_case(n, ".git"))
@@ -295,7 +205,7 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
             dirs.push(dot_git.clone());
             if valid {
                 found_valid_dot_git = true;
-                if !honor_env_git_dir
+                if gix_discovery_parity
                     && security_error.is_none()
                     && dot_git_satisfies_gix_discover(
                         &dot_git,
@@ -350,7 +260,7 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
                 }
             }
             if found_valid_dot_git
-                && !honor_env_git_dir
+                && gix_discovery_parity
                 && security_error.is_none()
                 && dot_git_satisfies_gix_discover(&dot_git, &gf.scan_dirs, security_error)
             {
@@ -370,8 +280,8 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
             // symlink `HEAD` to a dir/unreadable target), or if `dir`/`work_dir` is named `.git`
             // (so `gix-discover` may probe `dir` directly), do NOT break early during discovery
             // pre-flight: fall through to checking `dir` and parent directories.
-            if honor_env_git_dir || (gix_valid_dot_git && !suppress_dot_git_early_break) {
-                if !honor_env_git_dir
+            if !gix_discovery_parity || (gix_valid_dot_git && !suppress_dot_git_early_break) {
+                if gix_discovery_parity
                     && dir.join("HEAD").symlink_metadata().is_ok()
                     && let Err(msg) = verify_head_symref_chain_nonblocking(dir, dir, None)
                     && security_error.is_none()
@@ -442,7 +352,7 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
                             primary_repo_dir =
                                 common.authoritative.or_else(|| Some(dir.to_path_buf()));
                         }
-                        if honor_env_git_dir
+                        if !gix_discovery_parity
                             || (security_error.is_none()
                                 && dot_git_satisfies_gix_discover(
                                     dir,
@@ -875,7 +785,7 @@ pub(crate) fn verify_discovery_metadata_nonblocking(start_path: &Path) -> Result
     let mut sec_err = None;
     // Match `gix::ThreadSafeRepository::discover_opts` by always walking upward from `start_dir`
     // regardless of whether `GIT_DIR` is set in the process environment.
-    let meta = discover_git_metadata_dirs_with_watched_inner(start_dir, false, &mut sec_err);
+    let meta = discover_git_metadata_dirs_with_watched_inner(start_dir, true, &mut sec_err);
     if let Some(msg) = sec_err {
         return Err(TigError::Security(msg));
     }

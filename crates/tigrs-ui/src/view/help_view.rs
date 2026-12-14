@@ -53,9 +53,18 @@ impl HelpView {
         Self::from_keymap(&crate::keymap::KeymapEngine::default())
     }
 
-    /// Creates a help view whose key shortcut column is derived dynamically from `keymap`.
-    #[allow(clippy::too_many_lines)]
+    /// Creates a help view whose key shortcut column is derived dynamically from `keymap` (English).
     pub fn from_keymap(keymap: &crate::keymap::KeymapEngine) -> Self {
+        Self::from_keymap_with_locale(keymap, tigrs_core::Locale::En)
+    }
+
+    /// Creates a help view whose key shortcut column is derived dynamically from `keymap`
+    /// and whose sections and descriptions are localized for `locale`.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_keymap_with_locale(
+        keymap: &crate::keymap::KeymapEngine,
+        locale: tigrs_core::Locale,
+    ) -> Self {
         use crate::app::layout::ViewKind;
         use crate::canvas::display_width_graphemes;
         use crate::keymap::{Action, Key, KeySequence, KeymapScope};
@@ -64,6 +73,7 @@ impl HelpView {
 
         const MAX_KEY_W: usize = KEY_COL_WIDTH - 2;
         const MAX_ACT_W: usize = ACTION_COL_WIDTH - 2;
+        let cat = crate::i18n::catalog(locale);
 
         let format_compact_key = |k: Key| -> String {
             let has_ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
@@ -112,7 +122,7 @@ impl HelpView {
 
         let join_keys = |seqs: &[KeySequence], sep: &str, max_w: usize| -> String {
             if seqs.is_empty() {
-                return "(unbound)".to_string();
+                return cat.help.unbound.to_string();
             }
             let mut out = String::new();
             for seq in seqs {
@@ -189,138 +199,138 @@ impl HelpView {
 
         add_section(
             &mut rows,
-            &format!("About tigrs {}", tigrs_core::APP_VERSION),
+            &crate::i18n::fmt::fmt1(cat.help.sec_about, tigrs_core::APP_VERSION),
         );
         add_binding(
             &mut rows,
-            "Version",
+            cat.help.version_label,
             &format!("tigrs {}", tigrs_core::APP_VERSION),
-            "Fast, memory-safe Git TUI in pure Rust (/ to search, q to close)",
+            cat.help.desc_about_version,
         );
         let ver_key = keys_for(KeymapScope::Generic, Action::ShowVersion);
         add_binding(
             &mut rows,
             &format!("{ver_key}, --version"),
             ":version",
-            "Show application version (v key, CLI flag, or :version prompt)",
+            cat.help.desc_show_version,
         );
 
-        add_section(&mut rows, "View Switching");
+        add_section(&mut rows, cat.help.sec_view_switching);
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Main)),
             "view-main",
-            "Open commit history graph and split diff pane",
+            cat.help.desc_view_main,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Diff)),
             "view-diff",
-            "Open full commit or worktree diff view",
+            cat.help.desc_view_diff,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Log)),
             "view-log",
-            "Open commit log view with full messages and diffstats",
+            cat.help.desc_view_log,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Reflog)),
             "view-reflog",
-            "Open Git reflog history view for HEAD or branch",
+            cat.help.desc_view_reflog,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Tree)),
             "view-tree",
-            "Browse repository directory tree at selected commit",
+            cat.help.desc_view_tree,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Blob)),
             "view-blob",
-            "Open syntax-highlighted file blob content view",
+            cat.help.desc_view_blob,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Blame)),
             "view-blame",
-            "Annotate file lines with originating commit and author",
+            cat.help.desc_view_blame,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Refs)),
             "view-refs",
-            "Browse local branches, remote-tracking refs, and tags",
+            cat.help.desc_view_refs,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Status)),
             "view-status",
-            "Inspect working tree status; stage, unstage, or discard",
+            cat.help.desc_view_status,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::ViewStage),
             "view-stage",
-            "Open interactive patch staging view for files and hunks",
+            cat.help.desc_view_stage,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Stash)),
             "view-stash",
-            "Browse and inspect saved Git stash entries",
+            cat.help.desc_view_stash,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Grep)),
             "view-grep",
-            "Search tracked repository files with regex or text",
+            cat.help.desc_view_grep,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Pager)),
             "view-pager",
-            "Open scrollable text pager view",
+            cat.help.desc_view_pager,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::OpenView(ViewKind::Help)),
             "view-help",
-            "Toggle this interactive keybinding reference panel",
+            cat.help.desc_view_help,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::ViewClose),
             "view-close",
-            "Close active view (or exit if on the last open view)",
+            cat.help.desc_view_close,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Quit),
             "quit",
-            "Quit tigrs immediately from any open view",
+            cat.help.desc_quit,
         );
 
-        add_section(&mut rows, "Navigation");
+        add_section(&mut rows, cat.help.sec_navigation);
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::MoveDown),
             "move-down",
-            "Move selection cursor down one row",
+            cat.help.desc_move_down,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::MoveUp),
             "move-up",
-            "Move selection cursor up one row",
+            cat.help.desc_move_up,
         );
         add_binding(
             &mut rows,
             &pair_keys(KeymapScope::Generic, Action::Next, Action::Previous),
             "next / previous",
-            "Step to next or previous commit while keeping split diff open",
+            cat.help.desc_next_prev,
         );
         add_binding(
             &mut rows,
@@ -330,55 +340,55 @@ impl HelpView {
                 Action::MoveHalfPageUp,
             ),
             "half-page-down",
-            "Scroll viewport down or up by half a page",
+            cat.help.desc_half_page,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::MovePageDown),
             "page-down",
-            "Scroll down by one full page",
+            cat.help.desc_page_down,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::MovePageUp),
             "page-up",
-            "Scroll up by one full page",
+            cat.help.desc_page_up,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::MoveFirstLine),
             "scroll-top",
-            "Jump to the first line of the active view (:0)",
+            cat.help.desc_scroll_top,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::MoveLastLine),
             "scroll-bottom",
-            "Jump to the last line of the active view",
+            cat.help.desc_scroll_bottom,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Main, Action::GotoHead),
             "goto-head",
-            "Jump cursor directly to the HEAD commit in Main view",
+            cat.help.desc_goto_head,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Enter),
             "enter",
-            "Open selected commit diff, directory, blob, or fold section",
+            cat.help.desc_enter,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::ViewNext),
             "view-next",
-            "Switch focus between primary and secondary split panes",
+            cat.help.desc_view_next,
         );
         add_binding(
             &mut rows,
             &pair_keys(KeymapScope::Generic, Action::Back, Action::Parent),
             "back / parent",
-            "Navigate to parent directory (Tree) or parent commit (Blame)",
+            cat.help.desc_back_parent,
         );
         add_binding(
             &mut rows,
@@ -388,16 +398,16 @@ impl HelpView {
                 Action::ScrollRight,
             ),
             "scroll-left / right",
-            "Pan horizontally across wide lines and side-by-side diffs",
+            cat.help.desc_scroll_lr,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Diff, Action::ScrollFirstCol),
             "scroll-first-col",
-            "Reset horizontal pan back to the first column",
+            cat.help.desc_scroll_first_col,
         );
 
-        add_section(&mut rows, "Diff & Code Review");
+        add_section(&mut rows, cat.help.sec_diff_review);
         add_binding(
             &mut rows,
             &keys_for(
@@ -405,7 +415,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::DiffLayout),
             ),
             "toggle-diff-layout",
-            "Switch between Unified and Side-by-Side diff layout",
+            cat.help.desc_diff_layout,
         );
         add_binding(
             &mut rows,
@@ -415,7 +425,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::IgnoreSpace),
             ),
             "toggle-word-diff",
-            "Toggle inline word diff or ignore-whitespace mode",
+            cat.help.desc_word_diff_ws,
         );
         add_binding(
             &mut rows,
@@ -424,7 +434,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::SyntaxHighlighting),
             ),
             "toggle-syntax",
-            "Toggle code syntax highlighting in Diff, Blob, and Blame",
+            cat.help.desc_syntax,
         );
         add_binding(
             &mut rows,
@@ -433,7 +443,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::SyntaxTheme),
             ),
             "cycle-syntax-theme",
-            "Cycle through code syntax highlighting color themes",
+            cat.help.desc_syntax_theme,
         );
         add_binding(
             &mut rows,
@@ -442,13 +452,13 @@ impl HelpView {
                 Action::ToggleOption(OptionId::ColorMoved),
             ),
             ":toggle color-moved",
-            "Toggle moved-block detection and coloring (--color-moved)",
+            cat.help.desc_color_moved,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Diff, Action::ToggleFileFold),
             "toggle-fold",
-            "Fold/unfold file section, jump from diffstat, or expand @@ hunk",
+            cat.help.desc_toggle_fold,
         );
         add_binding(
             &mut rows,
@@ -458,19 +468,19 @@ impl HelpView {
                 Action::UnfoldAllFiles,
             ),
             "fold-all / unfold",
-            "Collapse or expand all file sections in diff",
+            cat.help.desc_fold_unfold_all,
         );
         add_binding(
             &mut rows,
             &pair_keys(KeymapScope::Diff, Action::NextFile, Action::PrevFile),
             "next-file / prev",
-            "Jump to next or previous file section",
+            cat.help.desc_next_prev_file,
         );
         add_binding(
             &mut rows,
             &pair_keys(KeymapScope::Diff, Action::NextHunk, Action::PrevHunk),
             "next-hunk / prev",
-            "Jump to next or previous diff hunk",
+            cat.help.desc_next_prev_hunk,
         );
         add_binding(
             &mut rows,
@@ -480,7 +490,7 @@ impl HelpView {
                 Action::ShrinkHunkContext,
             ),
             "expand / shrink",
-            "Expand or shrink context around current hunk (+/-10)",
+            cat.help.desc_expand_shrink,
         );
         add_binding(
             &mut rows,
@@ -490,39 +500,39 @@ impl HelpView {
                 Action::ToggleDiffContext(-1),
             ),
             "toggle-diff-context",
-            "Increase or decrease global diff context lines",
+            cat.help.desc_diff_context,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Diff, Action::ToggleOption(OptionId::WrapLines)),
             ":toggle wrap-lines",
-            "Toggle soft line wrapping for long diff lines",
+            cat.help.desc_wrap_lines,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Diff, Action::ToggleDiffFileDetails),
             "file-details",
-            "Toggle expanded file mode and object OID metadata header",
+            cat.help.desc_file_details,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Diff, Action::YankDiffText),
             "yank-diff",
-            "Copy current diff line, hunk, or commit SHA to clipboard (OSC 52)",
+            cat.help.desc_yank_diff,
         );
 
-        add_section(&mut rows, "Status & Staging");
+        add_section(&mut rows, cat.help.sec_status_staging);
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Stage, Action::StatusUpdate),
             "status-update",
-            "Stage or unstage selected file (Status) or diff hunk (Stage)",
+            cat.help.desc_status_update,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Stage, Action::StageUpdateLine),
             "stage-single-line",
-            "Stage or unstage the single diff line under the cursor",
+            cat.help.desc_stage_single_line,
         );
         add_binding(
             &mut rows,
@@ -532,33 +542,33 @@ impl HelpView {
                 Action::StageSplitChunk,
             ),
             "stage-part / split",
-            "Stage contiguous change chunk or split current hunk",
+            cat.help.desc_stage_part_split,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Stage, Action::StatusRevert),
             "status-revert",
-            "Discard unstaged working-tree changes in file or hunk",
+            cat.help.desc_status_revert,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Edit),
             "edit",
-            "Open selected file at cursor line in external $EDITOR",
+            cat.help.desc_edit,
         );
 
-        add_section(&mut rows, "Options & Configuration");
+        add_section(&mut rows, cat.help.sec_options_config);
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Options),
             "options",
-            "Open interactive Options & Config drawer (Space/←/→, / search, p save)",
+            cat.help.desc_options,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Maximize),
             "maximize",
-            "Maximize or restore the focused split view pane",
+            cat.help.desc_maximize,
         );
         add_binding(
             &mut rows,
@@ -567,7 +577,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::LineNumber),
             ),
             "toggle-line-number",
-            "Toggle line numbers in the active view",
+            cat.help.desc_line_number,
         );
         add_binding(
             &mut rows,
@@ -578,7 +588,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::Id),
             ),
             "toggle-columns",
-            "Cycle Date format, Author format, or Commit SHA column",
+            cat.help.desc_toggle_columns,
         );
         add_binding(
             &mut rows,
@@ -588,7 +598,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::CommitTitleRefs),
             ),
             "toggle-graph / refs",
-            "Toggle revision graph or branch/tag badges in Main view",
+            cat.help.desc_toggle_graph_refs,
         );
         add_binding(
             &mut rows,
@@ -598,7 +608,7 @@ impl HelpView {
                 Action::ToggleSortField,
             ),
             "toggle-sort",
-            "Toggle ascending/descending sort order or sort field",
+            cat.help.desc_toggle_sort,
         );
         add_binding(
             &mut rows,
@@ -607,7 +617,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::MainSpotlight),
             ),
             "toggle-spotlight",
-            "Highlight commits by the selected commit's author in Main view",
+            cat.help.desc_toggle_spotlight,
         );
         add_binding(
             &mut rows,
@@ -617,7 +627,7 @@ impl HelpView {
                 Action::ToggleOption(OptionId::RevFilter),
             ),
             "toggle-filters",
-            "Toggle pathspec file filter or revision range filter",
+            cat.help.desc_toggle_filters,
         );
         add_binding(
             &mut rows,
@@ -626,78 +636,68 @@ impl HelpView {
                 Action::ToggleOption(OptionId::LineGraphics),
             ),
             "toggle-graphics",
-            "Cycle between UTF-8 box-drawing and ASCII line graphics",
+            cat.help.desc_toggle_graphics,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Refresh),
             "refresh",
-            "Reload and re-index repository state",
+            cat.help.desc_refresh,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::StopLoading),
             "stop-loading",
-            "Stop active background commit or diff loading task",
+            cat.help.desc_stop_loading,
         );
 
-        add_section(&mut rows, "Search");
+        add_section(&mut rows, cat.help.sec_search);
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Search),
             "search",
-            "Search forward for regex or substring in active view",
+            cat.help.desc_search,
         );
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::SearchBack),
             "search-back",
-            "Search backward for regex or substring in active view",
+            cat.help.desc_search_back,
         );
         add_binding(
             &mut rows,
             &pair_keys(KeymapScope::Generic, Action::FindNext, Action::FindPrev),
             "find-next / prev",
-            "Jump to next or previous search match",
+            cat.help.desc_find_next_prev,
         );
 
-        add_section(&mut rows, "Prompt & Colon Commands");
+        add_section(&mut rows, cat.help.sec_prompt_commands);
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Prompt),
             "prompt",
-            "Open command prompt (supports Tab completion and ↑/↓ history)",
+            cat.help.desc_prompt,
         );
-        add_binding(
-            &mut rows,
-            ":set <opt>=<val>",
-            ":set",
-            "Assign any view or diff option (e.g. :set ui-theme = dracula)",
-        );
+        add_binding(&mut rows, ":set <opt>=<val>", ":set", cat.help.desc_cmd_set);
         add_binding(
             &mut rows,
             ":toggle <opt>",
             ":toggle",
-            "Cycle any option value (e.g. :toggle diff-layout)",
+            cat.help.desc_cmd_toggle,
         );
         add_binding(
             &mut rows,
             ":save-config",
             ":wconfig",
-            "Persist modified options to ~/.config/tigrs/config.toml",
+            cat.help.desc_cmd_save_config,
         );
         add_binding(
             &mut rows,
             ":<number>",
             ":goto-line",
-            "Jump directly to a 1-based line number (e.g. :42)",
+            cat.help.desc_cmd_goto_line,
         );
-        add_binding(
-            &mut rows,
-            ":!<command>",
-            ":exec",
-            "Run external shell command with %(commit)/%(file) expansion",
-        );
+        add_binding(&mut rows, ":!<command>", ":exec", cat.help.desc_cmd_exec);
 
         // Append any custom user-defined external/internal Run bindings from config.toml.
         let custom_runs: Vec<_> = keymap
@@ -709,7 +709,7 @@ impl HelpView {
             })
             .collect();
         if !custom_runs.is_empty() {
-            add_section(&mut rows, "Custom Keybindings");
+            add_section(&mut rows, cat.help.sec_custom_keybindings);
             for (scope, seq, cmd) in custom_runs {
                 let key_str = format_seq(&seq);
                 let act_str = format!("[{}]", scope.as_str());
@@ -840,9 +840,10 @@ impl HelpView {
             return;
         }
 
+        let cat = crate::i18n::catalog(ctx.options.locale());
         let ver = tigrs_core::APP_VERSION;
-        let title_left = format!("[help] tigrs {ver} - Keybindings & Commands Reference");
-        let title_right = " /:Search  o:Options  q:Close ";
+        let title_left = crate::i18n::fmt::fmt1(cat.help.title_left, ver);
+        let title_right = cat.help.title_right;
         super::chrome::render_title_bar(canvas, ctx, &title_left, Some(title_right));
 
         let content_height = height.saturating_sub(2);
@@ -931,8 +932,14 @@ impl HelpView {
 
         let row_total = self.rows.len();
         let (current, pct) = super::chrome::format_position_pct(self.cursor(), row_total);
-        let status_left = format!("[help] tigrs {ver} - line {current} of {row_total} ({pct}%)");
-        let status_right = " j/k:Move  Space/-:Page  /:Search  n/N:Match  q:Close ";
+        let status_left = crate::i18n::fmt::fmt4(
+            cat.help.status_left,
+            ver,
+            &current.to_string(),
+            &row_total.to_string(),
+            &pct.to_string(),
+        );
+        let status_right = cat.help.status_right;
         super::chrome::render_status_bar(canvas, ctx, &status_left, Some(status_right));
     }
 }
@@ -958,7 +965,12 @@ impl super::View for HelpView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
     }
 }

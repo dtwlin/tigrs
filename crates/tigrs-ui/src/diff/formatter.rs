@@ -166,9 +166,26 @@ pub fn run_external_formatter(
             }
         }
 
-        let status = child
-            .wait()
-            .map_err(|e| TigError::Command(format!("Failed waiting for formatter: {e}")))?;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {
+                    if start.elapsed() >= FORMATTER_TIMEOUT {
+                        kill_child(&mut child);
+                        return Err(TigError::Command(
+                            "Formatter timed out after 5 seconds".to_string(),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => {
+                    kill_child(&mut child);
+                    return Err(TigError::Command(format!(
+                        "Failed waiting for formatter: {e}"
+                    )));
+                }
+            }
+        };
 
         let stderr_msg = stderr_thread.join().unwrap_or_default();
 
@@ -194,10 +211,11 @@ pub fn run_external_formatter(
     for line in text.lines() {
         let sanitized = filter_sgr_only(line);
         let downgraded = downgrade_ansi(&sanitized, caps.color_profile);
-        let cell = RowCell::new(LineMarker::None, Arc::from(downgraded.as_ref()), None);
+        let cell =
+            RowCell::new_sgr_sanitized(LineMarker::None, Arc::from(downgraded.as_ref()), None);
 
-        // All lines from external formatter have anchor: None (read-only)
-        rows.push(RowPair::unified(cell, None, DiffLineType::DiffHeader));
+        // All lines from external formatter have anchor: None (read-only) and neutral context styling
+        rows.push(RowPair::unified(cell, None, DiffLineType::DiffContext));
         line_to_file.push(None);
         line_to_hunk.push(None);
     }
@@ -219,6 +237,7 @@ mod tests {
     fn sample_diff() -> CommitDiff {
         CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: ObjectId::empty_tree(gix::hash::Kind::Sha1),
             parent_ids: vec![],
             author_name: Arc::from("Test"),
@@ -255,5 +274,16 @@ mod tests {
             err.to_string().contains("fatal formatter error"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn test_round23_ui_p0_8_external_formatter_uses_diff_context_row_type() {
+        let diff = sample_diff();
+        let caps = TerminalCapabilities::default();
+        let doc =
+            run_external_formatter(&diff, "printf '\\033[32m+formatted\\033[0m\\n'", 80, &caps)
+                .expect("external formatter succeeds");
+        assert_eq!(doc.rows.len(), 1);
+        assert_eq!(doc.rows[0].row_type, DiffLineType::DiffContext);
     }
 }

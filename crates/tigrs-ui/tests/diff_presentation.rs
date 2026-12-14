@@ -124,6 +124,7 @@ fn sample_diff() -> CommitDiff {
 
     CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: make_oid(0x2a),
         parent_ids: vec![make_oid(0x1a)],
         author_name: Arc::from("Tigrs Developer"),
@@ -560,7 +561,7 @@ fn test_external_diff_formatter_and_cap() {
     let cmd = "echo '+formatted addition'";
     let doc = run_external_formatter(&diff, cmd, 80, &caps).expect("formatter should succeed");
     assert!(!doc.rows.is_empty(), "Formatter document must not be empty");
-    assert_eq!(doc.rows[0].row_type, DiffLineType::DiffHeader);
+    assert_eq!(doc.rows[0].row_type, DiffLineType::DiffContext);
     assert!(
         doc.rows[0]
             .left
@@ -1931,6 +1932,7 @@ fn test_diff_view_syntax_highlighting_preserved_at_max_context() {
 
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: gix::ObjectId::from_bytes_or_panic(&[0x99; 20]),
         parent_ids: vec![old_blob_oid],
         author_name: "Alice Developer".into(),
@@ -2084,6 +2086,7 @@ fn test_side_by_side_large_line_numbers_column_alignment() {
     // and Paired (Some, Some) modification rows.
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: make_oid(0x88),
         parent_ids: vec![make_oid(0x87)],
         author_name: Arc::from("Alice Developer"),
@@ -2388,6 +2391,7 @@ fn test_tier1_soft_line_wrapping_and_horizontal_overflow_markers() {
     let long_line = "let very_long_identifier_name = compute_extremely_detailed_configuration_value_with_arguments(alpha, beta, gamma, delta);";
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: oid,
         parent_ids: vec![make_oid(0x33)],
         author_name: Arc::from("Alice Developer"),
@@ -2505,6 +2509,7 @@ fn test_tier1_moved_block_detection_and_highlighting() {
 
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: oid,
         parent_ids: vec![make_oid(0x54)],
         author_name: Arc::from("Alice Developer"),
@@ -2738,6 +2743,7 @@ fn test_continuous_diff_context_toggle_never_freezes_on_huge_files() {
 
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: ObjectId::from_bytes_or_panic(&[0x66; 20]),
         parent_ids: vec![ObjectId::from_bytes_or_panic(&[0x65; 20])],
         author_name: "Alice Developer".into(),
@@ -2961,6 +2967,7 @@ fn test_banner_presentation_p1_to_p11_and_yank_fidelity() {
     // 4. Build a multi-file CommitDiff exercising P1, P3, P4, P6, P7, P9, P10, P11
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: make_oid(0x42),
         parent_ids: vec![make_oid(0x41)],
         author_name: Arc::from("Alice Developer"),
@@ -3577,6 +3584,7 @@ fn test_multi_file_cpp_macro_syntax_highlighting_and_blank_line_bg() {
     let cpp_line_count = u32::try_from(cpp_lines.len()).unwrap();
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: make_oid(0x11),
         parent_ids: vec![],
         author_name: "Alice Developer".into(),

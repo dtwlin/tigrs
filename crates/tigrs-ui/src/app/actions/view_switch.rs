@@ -3,9 +3,7 @@
 
 //! View switching, opening, maximizing, and hierarchy navigation.
 
-use crate::app::dispatch::{
-    compute_changes_diff, main_selection, open_blame, open_diff_for_main_selection_with_mode,
-};
+use crate::app::dispatch::{main_selection, open_blame, open_diff_for_main_selection_with_mode};
 use crate::app::layout::ViewKind;
 use crate::app::{AppState, Flow};
 use crate::prompt::{ModalState, PromptKind};
@@ -28,7 +26,7 @@ pub fn handle_open_view(app: &mut AppState, kind: ViewKind, visible_height: usiz
         ViewKind::Tree => handle_view_tree(app),
         ViewKind::Blob => handle_view_blob(app, visible_height),
         ViewKind::Blame => handle_view_blame(app, visible_height),
-        ViewKind::Diff => handle_view_diff(app),
+        ViewKind::Diff => handle_view_diff(app, visible_height),
         ViewKind::Help => handle_view_help(app),
         ViewKind::Refs => handle_view_refs(app),
         ViewKind::Stash => handle_view_stash(app),
@@ -99,16 +97,18 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
             app.invalidate_screen();
         } else {
             let (_cancel_src, token) = CancellationToken::new();
-            let mut spec = app.config.active_revwalk_spec.clone().unwrap_or_default();
-            spec.order = app.config.options.commit_order;
-            if let Ok(iter) = engine
-                .resolve_spec_tips(spec)
-                .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
-            {
-                for commits in iter.flatten() {
-                    main.append_commits(commits);
+            if let Ok(resolved) = app.resolve_active_revwalk_spec(engine) {
+                if !resolved.display_title.is_empty() {
+                    main.set_branch_name(&resolved.display_title);
+                }
+                if let Ok(iter) = engine.stream_commits_spec(resolved, Some(100), token) {
+                    for commits in iter.flatten() {
+                        main.append_commits(commits);
+                    }
                 }
             }
+            let (head_oid, upstream_mb) = engine.head_and_upstream_merge_base();
+            main.set_head_and_upstream(head_oid, upstream_mb);
             if let Ok(refs) = engine.list_refs() {
                 main.set_ref_badges(&refs);
             }
@@ -143,7 +143,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             let branch = engine
                 .current_branch()
                 .unwrap_or_else(|_| "HEAD".to_string());
-            let mut log = LogView::new(branch);
+            let mut log = LogView::new_with_locale(branch, app.config.options.locale());
             let commit_ids: Vec<ObjectId> = if let Some(main) = app.views.main() {
                 let commits = main.commits();
                 let full_target_idx = target_commit_id
@@ -155,10 +155,8 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             } else {
                 let (_src, token) = CancellationToken::new();
                 let mut ids = Vec::new();
-                let mut spec = app.config.active_revwalk_spec.clone().unwrap_or_default();
-                spec.order = app.config.options.commit_order;
-                if let Ok(iter) = engine
-                    .resolve_spec_tips(spec)
+                if let Ok(iter) = app
+                    .resolve_active_revwalk_spec(&engine)
                     .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
                 {
                     'outer: for batch in iter.flatten() {
@@ -214,6 +212,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                     log.append_commit_placeholder(id, ref_names);
                 }
             }
+            app.tasks.pending_reload_log_commit = None;
             app.views.open_log(log);
             app.views.set_maximized(true);
             app.invalidate_screen();
@@ -249,6 +248,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                                     crate::app::LogWorkerResponse {
                                         request_id: req_id,
                                         diffs: batch,
+                                        is_final: false,
                                     },
                                     &token,
                                 )
@@ -260,6 +260,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                 }
             }
         } else if app.views.log().is_some() {
+            app.tasks.pending_reload_log_commit = None;
             app.push_view(ViewKind::Log);
             app.views.set_maximized(true);
         }
@@ -272,28 +273,154 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                         (height as usize).saturating_sub(crate::app::layout::VIEW_CHROME_ROWS)
                     });
             log.jump_to_commit(&target_id, log_visible_height);
+            app.tasks.pending_reload_log_commit = None;
         }
     }
     Flow::Continue
 }
 
+/// Validates and refreshes any existing dynamic `DiffView` (`StatusItem` or `SyntheticDiffKind`)
+/// whose `source_generation` lags the current repository generation before bringing it into focus.
+///
+/// Always queries live `load_status` so externally cleaned, committed, or staged items (including
+/// formerly untracked files that are now tracked) are cleared instead of resurrected.
+/// Returns `true` if `app.views.diff()` remains valid and ready to focus, or `false` if it was
+/// cleared or absent.
+fn reconcile_stale_diff_before_focus(app: &mut AppState, visible_height: usize) -> bool {
+    let Some((status_item, synthetic_kind, is_worktree, source_gen)) = app.views.diff().map(|dv| {
+        (
+            dv.status_item().cloned(),
+            dv.diff().synthetic_kind.clone(),
+            dv.is_worktree_backed(),
+            dv.source_generation(),
+        )
+    }) else {
+        return false;
+    };
+
+    let cur_gen = app.engine.as_ref().map(tigrs_git::GitEngine::generation);
+    if source_gen == cur_gen || (status_item.is_none() && synthetic_kind.is_none()) {
+        return true;
+    }
+
+    let Some(eng) = app.engine.clone() else {
+        return true;
+    };
+    let (_src, token) = CancellationToken::new();
+    let Ok(report) = eng.load_status(&token) else {
+        app.clear_view(ViewKind::Diff);
+        return false;
+    };
+    app.set_changes_report(report.clone());
+    let _ = app.apply_changes_rows();
+    app.refresh_status_view(report.clone());
+
+    if let Some(item) = status_item {
+        let section_items = match item.section {
+            tigrs_git::StatusSection::Staged => report.staged.as_slice(),
+            tigrs_git::StatusSection::Unstaged => report.unstaged.as_slice(),
+            tigrs_git::StatusSection::Untracked => report.untracked.as_slice(),
+            tigrs_git::StatusSection::Unmerged => report.unmerged.as_slice(),
+        };
+        let Some(updated_item) = section_items
+            .iter()
+            .find(|cand| cand.os_path() == item.os_path())
+            .cloned()
+        else {
+            app.clear_view(ViewKind::Diff);
+            return false;
+        };
+        match eng.compute_status_item_diff(&updated_item) {
+            Ok(new_diff) if !new_diff.files.is_empty() => {
+                let effective_opts = app.effective_diff_options();
+                let caps = &app.config.caps;
+                let eng_ref = app.engine.as_ref();
+                if let Some(dv) = app.views.diff_mut() {
+                    crate::app::with_engine_diff_blob_source(eng_ref, is_worktree, |source| {
+                        dv.replace_status_diff_preserving_state_with_source(
+                            new_diff,
+                            updated_item,
+                            &effective_opts,
+                            caps,
+                            source,
+                            visible_height,
+                        );
+                    });
+                    dv.set_source_generation(cur_gen);
+                }
+                return true;
+            }
+            _ => {
+                app.clear_view(ViewKind::Diff);
+                return false;
+            }
+        }
+    }
+
+    if let Some(kind) = synthetic_kind {
+        let section_opt = match kind {
+            tigrs_git::SyntheticDiffKind::StagedSection => Some(tigrs_git::StatusSection::Staged),
+            tigrs_git::SyntheticDiffKind::UnstagedSection => {
+                Some(tigrs_git::StatusSection::Unstaged)
+            }
+            tigrs_git::SyntheticDiffKind::UntrackedSection => {
+                Some(tigrs_git::StatusSection::Untracked)
+            }
+            tigrs_git::SyntheticDiffKind::UnmergedSection => {
+                Some(tigrs_git::StatusSection::Unmerged)
+            }
+            _ => None,
+        };
+        if let Some(section) = section_opt {
+            let include_unmerged = !app.views.diff().is_some_and(DiffView::excludes_unmerged);
+            let dir_prefix = app
+                .views
+                .diff()
+                .and_then(|d| d.untracked_dir_prefix().map(ToOwned::to_owned));
+            if let Ok(Some(new_diff)) = crate::app::dispatch::recompute_synthetic_section_diff(
+                &eng,
+                &report,
+                section,
+                include_unmerged,
+                dir_prefix.as_deref(),
+                &token,
+            ) {
+                let effective_opts = app.effective_diff_options();
+                let caps = &app.config.caps;
+                let eng_ref = app.engine.as_ref();
+                if let Some(dv) = app.views.diff_mut() {
+                    crate::app::with_engine_diff_blob_source(eng_ref, is_worktree, |source| {
+                        dv.replace_diff_preserving_state_with_source(
+                            new_diff,
+                            &effective_opts,
+                            caps,
+                            source,
+                            visible_height,
+                        );
+                    });
+                    dv.set_source_generation(cur_gen);
+                }
+                return true;
+            }
+            app.clear_view(ViewKind::Diff);
+            return false;
+        }
+    }
+
+    true
+}
+
 /// Handles the `ViewDiff` action: opens or brings focus to the diff view for the selection.
-pub fn handle_view_diff(app: &mut AppState) -> Flow {
+pub fn handle_view_diff(app: &mut AppState, visible_height: usize) -> Flow {
     match app.active_view() {
         Some(ViewKind::Main) => open_diff_for_main_selection_with_mode(app, true),
         Some(ViewKind::Diff) => {
-            if app.views.stack_len() >= 2 && !app.views.is_maximized() {
+            if app.views.split_views().is_some() && !app.views.is_maximized() {
                 app.views.set_maximized(true);
             }
         }
         Some(ViewKind::Status) => {
-            let item = app.views.status().and_then(|s| s.selected_item().cloned());
-            if let Some(item) = item
-                && let Some(view) =
-                    crate::app::dispatch::get_or_create_status_item_diff_view(app, item)
-            {
-                app.open_diff_view(view, true);
-            }
+            crate::app::dispatch::open_status_selection_diff(app, true);
         }
         Some(
             kind @ (ViewKind::Blame
@@ -318,7 +445,7 @@ pub fn handle_view_diff(app: &mut AppState) -> Flow {
             }
         }
         _ => {
-            if app.views.diff().is_some() {
+            if reconcile_stale_diff_before_focus(app, visible_height) {
                 app.push_view(ViewKind::Diff);
                 app.views.set_maximized(true);
             }
@@ -339,63 +466,74 @@ pub fn handle_view_status(app: &mut AppState) -> Flow {
         app.push_view(ViewKind::Status);
     } else if let Some(engine) = &app.engine {
         let (_src, token) = CancellationToken::new();
-        if let Ok(report) = engine.load_status(&token) {
-            app.views.open_status(StatusView::new(report));
-            app.invalidate_screen();
+        match engine.load_status(&token) {
+            Ok(report) => {
+                let tracked_dirs = engine.tracked_ancestor_dirs(&report.untracked);
+                app.set_changes_report(report.clone());
+                app.views
+                    .open_status(StatusView::new_with_options_and_tracked(
+                        report,
+                        app.config.options.show_untracked,
+                        app.config.options.status_show_untracked_dirs,
+                        tracked_dirs,
+                    ));
+                app.invalidate_screen();
+            }
+            Err(err) => {
+                app.ui.status_message = Some(format!("Status failed: {err}"));
+            }
         }
     }
     Flow::Continue
 }
 
+/// Focuses and maximizes an existing staging `DiffView` (one backed by a `StatusItem`),
+/// validating and recomputing it against live `load_status` if its `source_generation`
+/// lags the current repository generation.
+fn focus_existing_stage_diff(app: &mut AppState, visible_height: usize) {
+    if app.views.diff().and_then(DiffView::status_item).is_none() {
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        app.ui.status_message = Some(cat.notices.no_stage_content.to_string());
+        return;
+    }
+    if !reconcile_stale_diff_before_focus(app, visible_height)
+        || app.views.diff().and_then(DiffView::status_item).is_none()
+    {
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        app.ui.status_message = Some(cat.notices.no_stage_content.to_string());
+        return;
+    }
+    app.push_view(ViewKind::Diff);
+    app.views.set_maximized(true);
+}
+
 /// Handles the `ViewStage` action: opens the staging view for the active status item or diff.
-pub fn handle_view_stage(app: &mut AppState) -> Flow {
+pub fn handle_view_stage(app: &mut AppState, visible_height: usize) -> Flow {
     match app.active_view() {
         Some(ViewKind::Status) => {
-            let item = app.views.status().and_then(|s| s.selected_item().cloned());
-            if let Some(item) = item
-                && let Some(view) =
-                    crate::app::dispatch::get_or_create_status_item_diff_view(app, item)
-            {
-                app.open_diff_view(view, true);
-            }
+            crate::app::dispatch::open_status_selection_diff(app, true);
         }
         Some(ViewKind::Main) => {
             let (changes_kind, _) = main_selection(app);
             if let Some(kind) = changes_kind {
-                if let Some(diff_data) = compute_changes_diff(app, kind) {
-                    let view = app.create_diff_view(diff_data);
+                if let Some(view) = crate::app::dispatch::get_or_create_changes_diff_view(app, kind)
+                {
                     app.open_diff_view(view, true);
                 }
-            } else if app.views.diff().and_then(DiffView::status_item).is_some() {
-                app.push_view(ViewKind::Diff);
-                app.views.set_maximized(true);
             } else {
-                app.ui.status_message = Some(
-                    "No stage content, press 's' to open the status view and choose file"
-                        .to_string(),
-                );
+                focus_existing_stage_diff(app, visible_height);
             }
         }
         Some(ViewKind::Diff) => {
             if app.views.diff().and_then(DiffView::status_item).is_some() {
                 app.views.set_maximized(true);
             } else {
-                app.ui.status_message = Some(
-                    "No stage content, press 's' to open the status view and choose file"
-                        .to_string(),
-                );
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.no_stage_content.to_string());
             }
         }
         _ => {
-            if app.views.diff().and_then(DiffView::status_item).is_some() {
-                app.push_view(ViewKind::Diff);
-                app.views.set_maximized(true);
-            } else {
-                app.ui.status_message = Some(
-                    "No stage content, press 's' to open the status view and choose file"
-                        .to_string(),
-                );
-            }
+            focus_existing_stage_diff(app, visible_height);
         }
     }
     Flow::Continue
@@ -452,6 +590,262 @@ pub fn handle_view_tree(app: &mut AppState) -> Flow {
     Flow::Continue
 }
 
+/// Resolves and opens a `BlobView` for a [`SelectedFileTarget`] produced by `active`.
+///
+/// Shared by `ViewBlob` (`b`) and `DiffView`'s `Enter` handler so staged, worktree,
+/// deleted, renamed/copied (`R100`/`C100`), typechanged (`T`), submodule (`0o160_000`),
+/// and unborn-HEAD targets all follow the exact same resolution rules.
+pub(crate) fn open_blob_from_target(
+    app: &mut AppState,
+    target: SelectedFileTarget,
+    active: Option<ViewKind>,
+    visible_height: usize,
+) {
+    let SelectedFileTarget::File {
+        path,
+        commit_id,
+        blob_oid,
+        line,
+        is_submodule,
+        is_deleted,
+    } = target
+    else {
+        return;
+    };
+    let Some(engine) = &app.engine else {
+        return;
+    };
+    let is_non_empty_oid = |oid: tigrs_git::ObjectId| {
+        !oid.is_null() && oid != tigrs_git::ObjectId::empty_tree(oid.kind())
+    };
+    let extract_subproject_line = |file: &tigrs_git::FileDiff, deleted: bool| -> Option<String> {
+        let preferred_kind = if deleted {
+            tigrs_git::DiffLineKind::Remove
+        } else {
+            tigrs_git::DiffLineKind::Add
+        };
+        file.hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .find(|l| l.kind == preferred_kind && l.content.starts_with("Subproject commit "))
+            .or_else(|| {
+                file.hunks
+                    .iter()
+                    .flat_map(|h| h.lines.iter())
+                    .find(|l| l.content.starts_with("Subproject commit "))
+            })
+            .map(|l| l.content.clone())
+    };
+
+    let mut effective_oid = blob_oid.filter(|&oid| is_non_empty_oid(oid));
+    let mut effective_is_submodule = is_submodule;
+    let mut is_worktree_source = false;
+    let mut is_staged_source = false;
+    let mut fallback_cid: Option<tigrs_git::ObjectId> = None;
+    let mut source_path: Option<String> = None;
+    let mut submodule_summary_line: Option<String> = None;
+
+    if active == Some(ViewKind::Diff)
+        && let Some(dv) = app.views.diff()
+    {
+        is_worktree_source = dv.is_worktree_backed();
+        is_staged_source = dv
+            .status_item()
+            .is_some_and(|item| item.section == tigrs_git::StatusSection::Staged)
+            || matches!(
+                dv.diff().synthetic_kind,
+                Some(
+                    tigrs_git::SyntheticDiffKind::StagedSection
+                        | tigrs_git::SyntheticDiffKind::StagedFile(_)
+                )
+            );
+        fallback_cid = Some(dv.commit_id());
+        source_path = dv.selected_file_source_path().map(str::to_owned);
+        if effective_is_submodule {
+            submodule_summary_line = dv.selected_submodule_summary_line(is_deleted);
+        }
+    } else if active == Some(ViewKind::Grep) {
+        is_worktree_source = true;
+    } else if active == Some(ViewKind::Status)
+        && let Some(item) = app.views.status().and_then(|s| s.selected_item())
+    {
+        source_path.clone_from(&item.old_path);
+        is_staged_source = item.section == tigrs_git::StatusSection::Staged;
+        is_worktree_source = matches!(
+            item.section,
+            tigrs_git::StatusSection::Unstaged
+                | tigrs_git::StatusSection::Untracked
+                | tigrs_git::StatusSection::Unmerged
+        );
+        if let Ok(diff) = engine.compute_status_item_diff(item) {
+            fallback_cid = Some(diff.commit_id);
+            // For `TypeChanged` (`T`), git emits two `FileDiff`s (`Deleted` old + `Added` new);
+            // pick the non-deleted entry when opening the new side so we never open the deleted HEAD blob.
+            let relevant_file = if is_deleted {
+                diff.files
+                    .iter()
+                    .find(|f| f.status == tigrs_git::FileChangeStatus::Deleted)
+                    .or_else(|| diff.files.first())
+            } else {
+                diff.files
+                    .iter()
+                    .find(|f| f.status != tigrs_git::FileChangeStatus::Deleted)
+                    .or_else(|| diff.files.first())
+            };
+            if let Some(f) = relevant_file {
+                let mode = if is_deleted {
+                    f.old_mode
+                } else {
+                    f.new_mode.or(f.old_mode)
+                };
+                if mode == Some(0o160_000) {
+                    effective_is_submodule = true;
+                    submodule_summary_line = extract_subproject_line(f, is_deleted);
+                }
+                if effective_oid.is_none() {
+                    effective_oid = (if is_deleted {
+                        f.old_id
+                    } else {
+                        f.new_id.or(f.old_id)
+                    })
+                    .filter(|&oid| is_non_empty_oid(oid));
+                }
+                if source_path.is_none() {
+                    source_path = match &f.status {
+                        tigrs_git::FileChangeStatus::Renamed { source_path, .. }
+                        | tigrs_git::FileChangeStatus::Copied { source_path, .. } => {
+                            Some(source_path.clone())
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+
+    let resolved_commit_opt = match commit_id {
+        Some(cid) => Some(cid),
+        None => engine
+            .head_commit_id()
+            .ok()
+            .or(fallback_cid)
+            .or_else(|| effective_oid.map(|oid| tigrs_git::ObjectId::null(oid.kind()))),
+    };
+    if resolved_commit_opt.is_none() && !is_worktree_source && !effective_is_submodule {
+        return;
+    }
+
+    let read_commit_or_source_blob = |cid: tigrs_git::ObjectId| {
+        engine.read_blob_at_commit_path(cid, &path).or_else(|err| {
+            // Pure 100% staged renames/copies (`git mv`) emit no `index <old>..<new>` line;
+            // their content is byte-identical to `HEAD:<source_path>`.
+            if let Some(ref src) = source_path {
+                engine.read_blob_at_commit_path(cid, src).map(|blob| {
+                    let mut renamed = (*blob).clone();
+                    renamed.path.clone_from(&path);
+                    Arc::new(renamed)
+                })
+            } else {
+                Err(err)
+            }
+        })
+    };
+
+    let mut blob_source = crate::view::BlobSource::CommitPath;
+    let blob_res = if effective_is_submodule {
+        if let Some(oid) = effective_oid {
+            let line_text =
+                submodule_summary_line.unwrap_or_else(|| format!("Subproject commit {oid}"));
+            Ok(Arc::new(tigrs_git::BlobContent {
+                oid,
+                path,
+                size: 0,
+                is_binary: false,
+                lines: tigrs_core::LineBuffer::from(vec![line_text]),
+            }))
+        } else if let Some(line_text) = submodule_summary_line {
+            let synth_oid = resolved_commit_opt.map_or_else(
+                || tigrs_git::ObjectId::from_bytes_or_panic(&[0u8; 20]),
+                |c| tigrs_git::ObjectId::null(c.kind()),
+            );
+            Ok(Arc::new(tigrs_git::BlobContent {
+                oid: synth_oid,
+                path,
+                size: 0,
+                is_binary: false,
+                lines: tigrs_core::LineBuffer::from(vec![line_text]),
+            }))
+        } else if let Some(cid) = resolved_commit_opt {
+            read_commit_or_source_blob(cid)
+        } else {
+            return;
+        }
+    } else if is_worktree_source && !is_deleted {
+        match engine.read_worktree_blob(&path) {
+            Ok(blob) => {
+                blob_source = crate::view::BlobSource::Worktree;
+                Ok(Arc::new(blob))
+            }
+            Err(err) => {
+                if let Some(oid) = effective_oid {
+                    match engine.read_blob(oid, &path) {
+                        Ok(blob) => {
+                            blob_source = crate::view::BlobSource::BlobOid(oid);
+                            Ok(blob)
+                        }
+                        Err(e) => resolved_commit_opt.map_or(Err(e), read_commit_or_source_blob),
+                    }
+                } else {
+                    resolved_commit_opt.map_or(Err(err), read_commit_or_source_blob)
+                }
+            }
+        }
+    } else if is_staged_source && !is_deleted {
+        match engine.read_index_blob(&path) {
+            Ok(blob) => {
+                blob_source = crate::view::BlobSource::IndexStaged;
+                Ok(blob)
+            }
+            Err(err) => {
+                if let Some(oid) = effective_oid {
+                    match engine.read_blob(oid, &path) {
+                        Ok(blob) => {
+                            blob_source = crate::view::BlobSource::BlobOid(oid);
+                            Ok(blob)
+                        }
+                        Err(e) => resolved_commit_opt.map_or(Err(e), read_commit_or_source_blob),
+                    }
+                } else {
+                    resolved_commit_opt.map_or(Err(err), read_commit_or_source_blob)
+                }
+            }
+        }
+    } else if let Some(oid) = effective_oid {
+        match engine.read_blob(oid, &path) {
+            Ok(blob) => {
+                blob_source = crate::view::BlobSource::BlobOid(oid);
+                Ok(blob)
+            }
+            Err(err) => resolved_commit_opt.map_or(Err(err), read_commit_or_source_blob),
+        }
+    } else if let Some(cid) = resolved_commit_opt {
+        read_commit_or_source_blob(cid)
+    } else {
+        return;
+    };
+
+    if let Ok(blob) = blob_res {
+        let resolved_commit =
+            resolved_commit_opt.unwrap_or_else(|| tigrs_git::ObjectId::null(blob.oid.kind()));
+        let mut bv = BlobView::new_with_options(resolved_commit, blob, &app.config.options)
+            .with_source(blob_source);
+        if let Some(line_num) = line {
+            bv.set_cursor(line_num.saturating_sub(1) as usize, visible_height);
+        }
+        app.open_blob_view(bv, false);
+    }
+}
+
 /// Handles the `ViewBlob` action: inspects the selected file blob in `BlobView`
 /// via [`View::selected_file_target`].
 pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
@@ -464,45 +858,8 @@ pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
         .and_then(|kind| app.view_ref(kind))
         .and_then(View::selected_file_target);
 
-    if let Some(SelectedFileTarget::File {
-        path,
-        commit_id,
-        blob_oid,
-        line,
-        is_submodule,
-        ..
-    }) = target
-    {
-        let Some(engine) = &app.engine else {
-            return Flow::Continue;
-        };
-        let resolved_commit = match commit_id {
-            Some(cid) => cid,
-            None => match engine.head_commit_id() {
-                Ok(head) => head,
-                Err(_) => return Flow::Continue,
-            },
-        };
-        let blob_res = if is_submodule && let Some(oid) = blob_oid {
-            Ok(Arc::new(tigrs_git::BlobContent {
-                oid,
-                path,
-                size: 0,
-                is_binary: false,
-                lines: tigrs_core::LineBuffer::from(vec![format!("Subproject commit {oid}")]),
-            }))
-        } else if let Some(oid) = blob_oid {
-            engine.read_blob(oid, &path)
-        } else {
-            engine.read_blob_at_commit_path(resolved_commit, &path)
-        };
-        if let Ok(blob) = blob_res {
-            let mut bv = BlobView::new_with_options(resolved_commit, blob, &app.config.options);
-            if let Some(line_num) = line {
-                bv.set_cursor(line_num.saturating_sub(1) as usize, visible_height);
-            }
-            app.open_blob_view(bv, false);
-        }
+    if let Some(target @ SelectedFileTarget::File { .. }) = target {
+        open_blob_from_target(app, target, active, visible_height);
         return Flow::Continue;
     }
 
@@ -522,7 +879,8 @@ pub fn handle_view_blob(app: &mut AppState, visible_height: usize) -> Flow {
         if app.views.blob().is_some() {
             app.push_view(ViewKind::Blob);
         } else {
-            app.ui.status_message = Some("No file chosen, press 't' to open tree view".to_string());
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.no_file_chosen.to_string());
         }
     }
     Flow::Continue
@@ -544,11 +902,31 @@ pub fn handle_view_blame(app: &mut AppState, visible_height: usize) -> Flow {
         path,
         commit_id,
         line,
+        is_deleted,
         ..
     }) = target
     {
-        let resolved_commit =
-            commit_id.or_else(|| app.engine.as_ref().and_then(|e| e.head_commit_id().ok()));
+        let resolved_commit = if matches!(active, Some(ViewKind::Diff | ViewKind::Log))
+            && is_deleted
+            && let Some(cid) = commit_id
+        {
+            let parent = match active {
+                Some(ViewKind::Diff) => app
+                    .views
+                    .diff()
+                    .and_then(|d| d.diff().parent_ids.first().copied()),
+                Some(ViewKind::Log) => app.views.log().and_then(|l| l.first_parent_of(cid)),
+                _ => None,
+            };
+            if parent.is_none() {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.blame_no_parents.to_string());
+                return Flow::Continue;
+            }
+            parent
+        } else {
+            commit_id.or_else(|| app.engine.as_ref().and_then(|e| e.head_commit_id().ok()))
+        };
         if let Some(cid) = resolved_commit {
             let cursor = line.map_or(0, |l| l.saturating_sub(1) as usize);
             open_blame(app, cid, &path, cursor, visible_height);
@@ -572,7 +950,8 @@ pub fn handle_view_blame(app: &mut AppState, visible_height: usize) -> Flow {
         if app.views.blame().is_some() {
             app.push_view(ViewKind::Blame);
         } else {
-            app.ui.status_message = Some("No file chosen, press 't' to open tree view".to_string());
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.no_file_chosen.to_string());
         }
     }
     Flow::Continue
@@ -585,7 +964,10 @@ pub fn handle_view_help(app: &mut AppState) -> Flow {
             app.pop_active_view();
         }
     } else {
-        app.views.open_help(HelpView::from_keymap(&app.ui.keymap));
+        app.views.open_help(HelpView::from_keymap_with_locale(
+            &app.ui.keymap,
+            app.config.options.locale(),
+        ));
         app.invalidate_screen();
     }
     Flow::Continue
@@ -642,12 +1024,10 @@ pub fn handle_view_reflog(app: &mut AppState) -> Flow {
             app.pop_active_view();
         }
     } else if let Some(ref engine) = app.engine {
-        let branch = engine
-            .current_branch()
-            .unwrap_or_else(|_| "HEAD".to_string());
-        match engine.read_reflog(&branch) {
+        let ref_name = "HEAD".to_string();
+        match engine.read_reflog(&ref_name) {
             Ok(entries) => {
-                app.views.open_reflog(ReflogView::new(branch, entries));
+                app.views.open_reflog(ReflogView::new(ref_name, entries));
                 app.invalidate_screen();
             }
             Err(err) => {
@@ -683,7 +1063,8 @@ pub fn handle_view_pager(app: &mut AppState) -> Flow {
     } else if app.views.pager().is_some() {
         app.push_view(ViewKind::Pager);
     } else {
-        app.ui.status_message = Some("No pager content".to_string());
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        app.ui.status_message = Some(cat.notices.no_pager_content.to_string());
     }
     Flow::Continue
 }
@@ -698,17 +1079,18 @@ pub fn handle_view_next(app: &mut AppState) -> Flow {
 
 /// Handles the `Maximize` action: toggles between split-view and full-screen layout.
 pub fn handle_maximize(app: &mut AppState) -> Flow {
+    let cat = crate::i18n::catalog(app.config.options.locale());
     match app.views.toggle_maximized() {
         Some(maximized) => {
             app.invalidate_screen();
             app.ui.status_message = Some(if maximized {
-                "View maximized".to_string()
+                cat.notices.view_maximized.to_string()
             } else {
-                "View split restored".to_string()
+                cat.notices.view_split_restored.to_string()
             });
         }
         None => {
-            app.ui.status_message = Some("No split view to maximize".to_string());
+            app.ui.status_message = Some(cat.notices.no_split_to_maximize.to_string());
         }
     }
     Flow::Continue

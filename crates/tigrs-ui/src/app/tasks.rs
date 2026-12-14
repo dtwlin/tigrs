@@ -79,6 +79,10 @@ pub struct DiffWorkerResponse {
     pub is_prefetch: bool,
     /// Generation counter when `Changes` or `StatusItem` was computed, for cache insertion.
     pub generation: u64,
+    /// Generation of the `changes_report` snapshot used to build a `DiffRequestTarget::Changes`
+    /// diff (`None` when not applicable or unstamped). Prevents a worker dispatched during a
+    /// watcher debounce window from poisoning `changes_diff_cache` at the newer generation.
+    pub report_generation: Option<u64>,
     /// Monotonic request ID for epoch tracking.
     pub request_id: u64,
     /// Resulting diff (`Arc<CommitDiff>`) or engine error.
@@ -134,6 +138,8 @@ pub struct LogWorkerResponse {
     pub request_id: u64,
     /// Batch of computed commit diffs and optional ref names.
     pub diffs: Vec<(Arc<tigrs_git::CommitDiff>, Option<Vec<String>>)>,
+    /// `true` on the final batch (or EOF sentinel) of a streaming log load.
+    pub is_final: bool,
 }
 
 /// Result of an asynchronous `:grep` repository search executed on `ComputePool`.
@@ -160,11 +166,83 @@ pub enum RefreshWorkerPayload {
         visible_height: usize,
     },
     /// Refreshed reference list when `RefsView` was focused.
-    Refs(Result<Vec<tigrs_git::RefEntry>>),
+    Refs {
+        /// Newly listed repository references.
+        refs: Result<Vec<tigrs_git::RefEntry>>,
+        /// Optional working-tree status report when a buried dynamic diff or status view needs reconciliation.
+        status_report: Option<tigrs_git::StatusReport>,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
     /// Refreshed stash list when `StashView` was focused.
-    Stash(Result<Vec<tigrs_git::StashEntry>>),
+    Stash {
+        /// Newly listed repository stashes.
+        stashes: Result<Vec<tigrs_git::StashEntry>>,
+        /// Optional working-tree status report when a buried dynamic diff or status view needs reconciliation.
+        status_report: Option<tigrs_git::StatusReport>,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
+    /// Refreshed reflog entries when `ReflogView` was focused.
+    Reflog {
+        /// Reference name whose reflog was reloaded (e.g. `"HEAD"`).
+        ref_name: String,
+        /// Newly listed reflog entries.
+        entries: Result<Vec<tigrs_git::ReflogEntry>>,
+        /// Optional working-tree status report when a buried dynamic diff or status view needs reconciliation.
+        status_report: Option<tigrs_git::StatusReport>,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
+    /// Refreshed blob content when `BlobView` was focused.
+    Blob {
+        /// Commit OID associated with the blob view.
+        commit_oid: tigrs_git::ObjectId,
+        /// Repository-relative file path associated with the blob view.
+        path: String,
+        /// Backing source used to load this blob view.
+        source: crate::view::BlobSource,
+        /// Newly read blob content.
+        blob: Result<Arc<tigrs_git::BlobContent>>,
+        /// Optional working-tree status report when a buried dynamic diff or status view needs reconciliation.
+        status_report: Option<tigrs_git::StatusReport>,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
+    /// Refreshed grep matches when `GrepView` was focused.
+    Grep {
+        /// Search pattern re-executed against the repository.
+        pattern: String,
+        /// Whether this grep view is scoped to the invocation subdirectory prefix.
+        scope_to_prefix: bool,
+        /// Newly computed grep matches.
+        matches: Result<Vec<tigrs_git::grep::GrepMatch>>,
+        /// Optional working-tree status report when a buried dynamic diff or status view needs reconciliation.
+        status_report: Option<tigrs_git::StatusReport>,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
+    /// Refreshed blame annotation when `BlameView` was focused.
+    Blame {
+        /// Commit OID blamed.
+        commit_oid: tigrs_git::ObjectId,
+        /// Repository-relative file path blamed.
+        path: String,
+        /// Newly computed blame result.
+        result: Result<Arc<tigrs_git::BlameResult>>,
+        /// Optional working-tree status report when a buried dynamic diff or status view needs reconciliation.
+        status_report: Option<tigrs_git::StatusReport>,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
     /// General background worktree status refresh (for `MainView` changes rows + open `DiffView`).
-    General(Result<tigrs_git::StatusReport>),
+    /// Yields `Ok(None)` on bare repositories where no working tree exists.
+    General {
+        /// Newly scanned worktree status report (`None` on bare repositories).
+        report: Result<Option<tigrs_git::StatusReport>>,
+        /// Viewport height captured before the refresh started.
+        visible_height: usize,
+    },
 }
 
 /// Result of an asynchronous `Action::Refresh` operation.
@@ -172,6 +250,9 @@ pub enum RefreshWorkerPayload {
 pub struct RefreshWorkerResponse {
     /// Monotonic request ID for epoch tracking.
     pub request_id: u64,
+    /// Repository generation captured when this refresh worker started, used to reject
+    /// stale pre-mutation responses after staging, editor handover, or watcher events.
+    pub generation: u64,
     /// View-specific refresh payload.
     pub payload: RefreshWorkerPayload,
 }
@@ -183,6 +264,10 @@ pub struct RefsWorkerResponse {
     pub request_id: u64,
     /// Loaded repository reference entries.
     pub refs: Vec<tigrs_git::RefEntry>,
+    /// Current `HEAD` commit ID, if resolved.
+    pub head_commit: Option<tigrs_git::ObjectId>,
+    /// Merge-base commit ID between `HEAD` and its upstream tracking ref, if resolved.
+    pub upstream_merge_base: Option<tigrs_git::ObjectId>,
 }
 
 /// Single-slot cancellation handle that automatically cancels any superseded
@@ -344,10 +429,16 @@ pub struct TaskCoordinator {
     pub cancels: ActiveTaskCancels,
     /// Pending commit or section diff target awaiting debounce expiry: (`target`, deadline, `request_id`).
     pub pending_diff_target: Option<(DiffRequestTarget, Instant, u64)>,
+    /// Repository generation captured when [`Self::pending_diff_target`] was armed, used to
+    /// drop stale worktree targets if a mutation bumped generation before debounce expiry.
+    pub pending_diff_armed_gen: Option<u64>,
     /// Pending speculative diff prefetch target awaiting idle debounce expiry: (`commit_id`, deadline).
     pub pending_speculative_prefetch: Option<(tigrs_git::ObjectId, Instant)>,
     /// Most recent worktree status scan, used to build the main view's uncommitted-changes rows.
     pub changes_report: Option<tigrs_git::StatusReport>,
+    /// Repository generation at which [`Self::changes_report`] was scanned, if known.
+    /// Used to prevent caching/stamping stale-report section diffs during watcher debounce windows.
+    pub changes_report_generation: Option<u64>,
     /// Bounded LRU cache of generation-scoped uncommitted section diffs and their `DiffView`s.
     pub changes_diff_cache: CLruCache<(ChangesKind, u64), (Arc<tigrs_git::CommitDiff>, DiffView)>,
     /// Bounded LRU cache of generation-scoped per-file `StatusItem` `DiffView`s.
@@ -363,6 +454,12 @@ pub struct TaskCoordinator {
     pub async_history_reload: bool,
     /// Cancellation handle for any in-flight history reload worker spawned by the event loop.
     pub history_reload_cancel: Option<CancellationSource>,
+    /// Selected commit/changes row preserved across an asynchronous `MainView` history reload,
+    /// cleared immediately if the user explicitly navigates while batches are streaming.
+    pub pending_reload_main_selection: Option<(Option<ChangesKind>, Option<tigrs_git::ObjectId>)>,
+    /// Selected commit ID preserved across an asynchronous `LogView` history reload,
+    /// cleared immediately if the user explicitly navigates while batches are streaming.
+    pub pending_reload_log_commit: Option<tigrs_git::ObjectId>,
 }
 
 impl Default for TaskCoordinator {
@@ -377,8 +474,10 @@ impl Default for TaskCoordinator {
             prefetch_tx: None,
             cancels: ActiveTaskCancels::default(),
             pending_diff_target: None,
+            pending_diff_armed_gen: None,
             pending_speculative_prefetch: None,
             changes_report: None,
+            changes_report_generation: None,
             changes_diff_cache: CLruCache::new(
                 NonZeroUsize::new(CHANGES_DIFF_CACHE_CAPACITY).expect("non-zero cache capacity"),
             ),
@@ -391,6 +490,8 @@ impl Default for TaskCoordinator {
             pending_main_refs_reload: false,
             async_history_reload: false,
             history_reload_cancel: None,
+            pending_reload_main_selection: None,
+            pending_reload_log_commit: None,
         }
     }
 }
@@ -425,6 +526,7 @@ impl TaskCoordinator {
             ViewKind::Main => self.refs_task.cancel_in_flight(),
             ViewKind::Diff => {
                 self.pending_diff_target = None;
+                self.pending_diff_armed_gen = None;
                 self.diff_task.cancel_in_flight();
             }
             ViewKind::Blame => self.blame_task.cancel_in_flight(),
@@ -438,6 +540,7 @@ impl TaskCoordinator {
     /// Cancels all active background tasks across every slot and cancel source.
     pub fn cancel_all(&mut self) {
         self.pending_diff_target = None;
+        self.pending_diff_armed_gen = None;
         self.pending_speculative_prefetch = None;
         self.diff_task.cancel_in_flight();
         self.blame_task.cancel_in_flight();

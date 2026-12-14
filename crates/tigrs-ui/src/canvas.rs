@@ -1609,9 +1609,61 @@ fn parse_or_skip_escape(
             // CSI: collect numeric params until final byte 0x40..=0x7E
             let mut j = start + 2;
             let mut params: ArrayVec<u16, 24> = ArrayVec::new();
+            let mut subparams: ArrayVec<u16, 8> = ArrayVec::new();
+            let mut has_colon = false;
             let mut cur: u16 = 0;
             let mut has_digit = false;
             let mut valid_sgr_chars = true;
+
+            let push_sgr_group = |params: &mut ArrayVec<u16, 24>,
+                                  subparams: &mut ArrayVec<u16, 8>,
+                                  has_colon: &mut bool,
+                                  cur: u16,
+                                  has_digit: bool| {
+                let val = if has_digit { cur } else { 0 };
+                if *has_colon {
+                    let _ = subparams.try_push(val);
+                    let lead = subparams.first().copied().unwrap_or(0);
+                    match (lead, subparams.as_slice()) {
+                        // ITU-T T.416 colon-separated extended colors:
+                        // `38:5:idx`, `48:5:idx`, `58:5:idx`
+                        (38 | 48 | 58, [code, 5, idx, ..]) => {
+                            let _ = params.try_push(*code);
+                            let _ = params.try_push(5);
+                            let _ = params.try_push(*idx);
+                        }
+                        // `38:2:cs:r:g:b` (or `38:2::r:g:b`) with colorspace subparam
+                        (38 | 48 | 58, [code, 2, _cs, r, g, b, ..]) => {
+                            let _ = params.try_push(*code);
+                            let _ = params.try_push(2);
+                            let _ = params.try_push(*r);
+                            let _ = params.try_push(*g);
+                            let _ = params.try_push(*b);
+                        }
+                        // `38:2:r:g:b` shorthand without colorspace subparam
+                        (38 | 48 | 58, [code, 2, r, g, b]) => {
+                            let _ = params.try_push(*code);
+                            let _ = params.try_push(2);
+                            let _ = params.try_push(*r);
+                            let _ = params.try_push(*g);
+                            let _ = params.try_push(*b);
+                        }
+                        // Underline sub-styles: `4:0` (none) vs `4:1..=4:5` (single/double/curly/dotted/dashed)
+                        (4, [4, 0, ..]) => {
+                            let _ = params.try_push(24);
+                        }
+                        (4, [4, _, ..]) => {
+                            let _ = params.try_push(4);
+                        }
+                        // Unknown colon-qualified param: never leak sub-parameters as standalone SGR codes.
+                        _ => {}
+                    }
+                    subparams.clear();
+                    *has_colon = false;
+                } else {
+                    let _ = params.try_push(val);
+                }
+            };
 
             while j < len {
                 let b = bytes[j];
@@ -1621,16 +1673,29 @@ fn parse_or_skip_escape(
                         has_digit = true;
                         j += 1;
                     }
+                    b':' => {
+                        let _ = subparams.try_push(if has_digit { cur } else { 0 });
+                        has_colon = true;
+                        cur = 0;
+                        has_digit = false;
+                        j += 1;
+                    }
                     b';' => {
-                        let _ = params.try_push(if has_digit { cur } else { 0 });
+                        push_sgr_group(&mut params, &mut subparams, &mut has_colon, cur, has_digit);
                         cur = 0;
                         has_digit = false;
                         j += 1;
                     }
                     b'm' => {
                         if valid_sgr_chars {
-                            if has_digit || !params.is_empty() {
-                                let _ = params.try_push(if has_digit { cur } else { 0 });
+                            if has_digit || has_colon || !params.is_empty() {
+                                push_sgr_group(
+                                    &mut params,
+                                    &mut subparams,
+                                    &mut has_colon,
+                                    cur,
+                                    has_digit,
+                                );
                             }
                             apply_sgr_params(&params, fg, bg, attrs);
                         }
@@ -1770,6 +1835,8 @@ pub(crate) fn apply_sgr_params(
                         params[i + 4] as u8,
                     ));
                     i += 4;
+                } else if i + 1 < params.len() && (params[i + 1] == 2 || params[i + 1] == 5) {
+                    i = params.len().saturating_sub(1);
                 }
             }
             48 => {
@@ -1783,8 +1850,22 @@ pub(crate) fn apply_sgr_params(
                         params[i + 4] as u8,
                     ));
                     i += 4;
+                } else if i + 1 < params.len() && (params[i + 1] == 2 || params[i + 1] == 5) {
+                    i = params.len().saturating_sub(1);
                 }
             }
+            58 => {
+                // Consume underline color sequence (`58;5;idx` or `58;2;r;g;b`) cleanly so its
+                // sub-parameters never leak as standalone SGR attributes (like `2` = DIM).
+                if i + 2 < params.len() && params[i + 1] == 5 {
+                    i += 2;
+                } else if i + 4 < params.len() && params[i + 1] == 2 {
+                    i += 4;
+                } else if i + 1 < params.len() && (params[i + 1] == 2 || params[i + 1] == 5) {
+                    i = params.len().saturating_sub(1);
+                }
+            }
+            // Unhandled SGR codes (including 59 = reset underline color) are no-ops.
             _ => {}
         }
         i += 1;
@@ -2459,5 +2540,44 @@ mod tests {
             ' ',
             "'E' must not splice into col 2"
         );
+    }
+
+    #[test]
+    fn test_round23_ui_p0_6_canvas_colon_sgr_and_underline_color_and_truncation() {
+        let mut grid = ScreenGrid::new(16, 1);
+        let mut table = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            let input = "\x1b[38:2::255:128:64;48:2::10:20:30mA\x1b[0m\
+                         \x1b[38:2:12:34:56mB\x1b[0m\
+                         \x1b[38:5:196mC\x1b[0m\
+                         \x1b[4:3;58:2::1:2:3mD\x1b[59;4:0mE\x1b[0m\
+                         \x1b[38;2mZ";
+            canvas.put_sgr_str(0, 0, input, 0, 16, Style::default(), 16);
+        }
+        let cell_a = grid.cell(0, 0).unwrap();
+        assert_eq!(cell_a.ch, 'A');
+        assert_eq!(cell_a.fg, Some(Color::Rgb(255, 128, 64)));
+        assert_eq!(cell_a.bg, Some(Color::Rgb(10, 20, 30)));
+
+        let cell_b = grid.cell(1, 0).unwrap();
+        assert_eq!(cell_b.ch, 'B');
+        assert_eq!(cell_b.fg, Some(Color::Rgb(12, 34, 56)));
+
+        let cell_c = grid.cell(2, 0).unwrap();
+        assert_eq!(cell_c.ch, 'C');
+        assert_eq!(cell_c.fg, Some(Color::Ansi256(196)));
+
+        let cell_d = grid.cell(3, 0).unwrap();
+        assert_eq!(cell_d.ch, 'D');
+        assert!(cell_d.attrs.contains(CellAttrs::UNDERLINE));
+
+        let cell_e = grid.cell(4, 0).unwrap();
+        assert_eq!(cell_e.ch, 'E');
+        assert!(!cell_e.attrs.contains(CellAttrs::UNDERLINE));
+
+        let cell_z = grid.cell(5, 0).unwrap();
+        assert_eq!(cell_z.ch, 'Z');
+        assert!(!cell_z.attrs.contains(CellAttrs::DIM));
     }
 }

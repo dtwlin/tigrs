@@ -33,6 +33,9 @@ pub enum PromptKind {
         answers: Vec<String>,
         /// `RunCommand` descriptor if triggered by keybinding.
         run_command: Option<Arc<RunCommand>>,
+        /// Invocation-time [`tigrs_core::macro_ctx::MacroContext`] snapshot so background
+        /// watcher refreshes while typing cannot shift `%(file)`/`%(commit)` to another row.
+        context: Option<Box<tigrs_core::macro_ctx::MacroContext>>,
     },
 }
 
@@ -135,10 +138,28 @@ impl ModalState {
         view: Option<crate::app::layout::ViewKind>,
         config_file_path: Option<std::path::PathBuf>,
     ) -> Self {
-        Self::OptionMenu(crate::options::OptionMenuState::for_view_with_config(
+        Self::option_menu_for_view_with_config_and_locale(
             view,
             config_file_path,
-        ))
+            tigrs_core::Locale::En,
+        )
+    }
+
+    /// Creates a context-aware option menu modal pre-selected on the tab matching `view`,
+    /// remembering `config_file_path` for Save-As (`P`) and using `locale` for display and search.
+    #[must_use]
+    pub fn option_menu_for_view_with_config_and_locale(
+        view: Option<crate::app::layout::ViewKind>,
+        config_file_path: Option<std::path::PathBuf>,
+        locale: tigrs_core::Locale,
+    ) -> Self {
+        Self::OptionMenu(
+            crate::options::OptionMenuState::for_view_with_config_and_locale(
+                view,
+                config_file_path,
+                locale,
+            ),
+        )
     }
 
     /// Creates a Yes/No confirmation modal.
@@ -313,11 +334,12 @@ fn handle_option_menu_key(
     }
 
     if key.code == KeyCode::Esc {
-        if !menu.filter_query.is_empty() {
+        if !menu.filter_query.trim().is_empty() {
             menu.filter_query.clear();
             menu.sync_selection_to_visible();
             return PromptResult::None;
         }
+        menu.filter_query.clear();
         return PromptResult::Cancel;
     }
     if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
@@ -352,6 +374,11 @@ fn handle_option_menu_key(
             return PromptResult::None;
         }
         return PromptResult::OptionChanged(menu.current_item().action);
+    }
+    if key.code == KeyCode::Backspace && !menu.filter_query.trim().is_empty() {
+        menu.filter_query.pop();
+        menu.sync_selection_to_visible();
+        return PromptResult::None;
     }
     if key.code == KeyCode::Left || key.code == KeyCode::Backspace {
         if menu.visible_indices().is_empty() {
@@ -422,6 +449,9 @@ fn handle_option_menu_key(
                 return PromptResult::None;
             }
             'r' => {
+                if menu.visible_indices().is_empty() {
+                    return PromptResult::None;
+                }
                 if let Some(act) = menu.current_reset_action() {
                     return PromptResult::OptionChanged(act);
                 }
@@ -601,7 +631,7 @@ impl ParsedCommand {
             return Self::Builtin(Action::Options);
         }
         if s == "version" {
-            return Self::Echo(format!("tigrs {}", tigrs_core::APP_VERSION));
+            return Self::Builtin(Action::ShowVersion);
         }
         if matches!(
             s.to_ascii_lowercase().as_str(),
@@ -657,9 +687,22 @@ impl ParsedCommand {
             }
         }
 
-        // 6b. Toggle command: e.g. "toggle line-number"
+        // 6b. Toggle command: e.g. "toggle line-number" or parameterized builtin actions like
+        //     "toggle diff-context +1", "toggle diff-context -1", "toggle sort-order", "toggle sort-field".
         if let Some(arg) = s.strip_prefix("toggle ") {
-            return Self::Toggle(arg.trim().to_string());
+            let trimmed_arg = arg.trim();
+            let norm = trimmed_arg.split_whitespace().collect::<Vec<_>>().join(" ");
+            if let Ok(action) = Action::parse(&format!(":toggle {norm}"))
+                && matches!(
+                    action,
+                    Action::ToggleDiffContext(_)
+                        | Action::ToggleSortOrder
+                        | Action::ToggleSortField
+                )
+            {
+                return Self::Builtin(action);
+            }
+            return Self::Toggle(trimmed_arg.to_string());
         }
 
         // 6c. Set command: e.g. "set mouse = true", "set syntax-theme ?", "set syntax-theme Nord",
@@ -755,7 +798,7 @@ impl ParsedCommand {
             return Self::Goto(s.to_string());
         }
 
-        Self::Unknown(format!("Unknown command: '{trimmed}'"))
+        Self::Unknown(trimmed.to_string())
     }
 }
 
@@ -1517,6 +1560,34 @@ mod tests {
         assert_eq!(
             modal.handle_key(&plain_y, &mut hist),
             PromptResult::Confirm(true)
+        );
+    }
+
+    #[test]
+    fn test_round23_ui_p0_5_toggle_builtin_actions_route_properly() {
+        assert_eq!(
+            ParsedCommand::parse("toggle diff-context +1"),
+            ParsedCommand::Builtin(crate::keymap::Action::ToggleDiffContext(1))
+        );
+        assert_eq!(
+            ParsedCommand::parse("toggle diff-context -1"),
+            ParsedCommand::Builtin(crate::keymap::Action::ToggleDiffContext(-1))
+        );
+        assert_eq!(
+            ParsedCommand::parse("toggle   diff-context   -1"),
+            ParsedCommand::Builtin(crate::keymap::Action::ToggleDiffContext(-1))
+        );
+        assert_eq!(
+            ParsedCommand::parse("toggle sort-order"),
+            ParsedCommand::Builtin(crate::keymap::Action::ToggleSortOrder)
+        );
+        assert_eq!(
+            ParsedCommand::parse("toggle sort-field"),
+            ParsedCommand::Builtin(crate::keymap::Action::ToggleSortField)
+        );
+        assert_eq!(
+            ParsedCommand::parse("toggle line-number"),
+            ParsedCommand::Toggle("line-number".to_string())
         );
     }
 }

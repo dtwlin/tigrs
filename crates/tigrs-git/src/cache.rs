@@ -785,6 +785,7 @@ mod tests {
             body: None,
             files: Vec::new(),
             stats: crate::diff::DiffSummaryStats::default(),
+            synthetic_kind: None,
         });
 
         cache.insert_diff(oid1, diff.clone());

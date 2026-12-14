@@ -35,13 +35,51 @@ pub struct StatusView {
     rows: Vec<StatusRow>,
     /// Index of the currently highlighted row and viewport scroll.
     nav: ViewportCursor,
+    /// Whether untracked files are displayed (`show-untracked`).
+    show_untracked: bool,
+    /// Whether individual files inside untracked directories are expanded (`status-show-untracked-dirs`).
+    status_show_untracked_dirs: bool,
+    /// Repository-relative directory prefixes (ending with `'/'`) known to contain at least one
+    /// tracked entry in the Git index, so `status-show-untracked-dirs = false` only collapses
+    /// purely untracked directories (matching `git status --untracked-files=normal`).
+    tracked_dirs: std::collections::HashSet<Vec<u8>>,
 }
 
 impl StatusView {
-    /// Creates a new `StatusView` from a `StatusReport`.
+    /// Creates a new `StatusView` from a `StatusReport` with default display options.
     pub fn new(report: StatusReport) -> Self {
+        Self::new_with_options(report, true, true)
+    }
+
+    /// Creates a new `StatusView` honoring `show_untracked` and `status_show_untracked_dirs`.
+    pub fn new_with_options(
+        report: StatusReport,
+        show_untracked: bool,
+        status_show_untracked_dirs: bool,
+    ) -> Self {
+        Self::new_with_options_and_tracked(
+            report,
+            show_untracked,
+            status_show_untracked_dirs,
+            std::collections::HashSet::new(),
+        )
+    }
+
+    /// Creates a new `StatusView` honoring display options and index-tracked ancestor directories.
+    pub fn new_with_options_and_tracked(
+        report: StatusReport,
+        show_untracked: bool,
+        status_show_untracked_dirs: bool,
+        tracked_dirs: std::collections::HashSet<Vec<u8>>,
+    ) -> Self {
         let mut rows = Vec::new();
-        build_status_rows(&report, &mut rows);
+        build_status_rows_with_options(
+            &report,
+            show_untracked,
+            status_show_untracked_dirs,
+            &tracked_dirs,
+            &mut rows,
+        );
 
         // Find initial cursor: prefer the first item row if present, otherwise row 0.
         let initial_cursor = rows
@@ -53,7 +91,68 @@ impl StatusView {
             report,
             rows,
             nav: ViewportCursor::with_coordinates(initial_cursor, 0),
+            show_untracked,
+            status_show_untracked_dirs,
+            tracked_dirs,
         }
+    }
+
+    /// Updates the set of index-tracked ancestor directories used when collapsing untracked dirs.
+    pub fn set_tracked_dirs(&mut self, tracked_dirs: std::collections::HashSet<Vec<u8>>) {
+        if self.tracked_dirs == tracked_dirs {
+            return;
+        }
+        self.tracked_dirs = tracked_dirs;
+        if self.show_untracked && !self.status_show_untracked_dirs {
+            let report = self.report.clone();
+            self.refresh(report);
+        }
+    }
+
+    /// Refreshes both the status report and index-tracked ancestor directories in one pass.
+    pub fn refresh_with_tracked(
+        &mut self,
+        report: StatusReport,
+        tracked_dirs: std::collections::HashSet<Vec<u8>>,
+    ) {
+        self.tracked_dirs = tracked_dirs;
+        self.refresh(report);
+    }
+
+    /// Returns `true` when `item` is a synthetic collapsed untracked directory entry
+    /// (emitted when `status-show-untracked-dirs` is disabled).
+    #[must_use]
+    pub fn is_collapsed_untracked_dir(item: &StatusItem) -> bool {
+        item.section == StatusSection::Untracked && item.raw_path_bytes().ends_with(b"/")
+    }
+
+    /// Returns `true` when no visible status sections or items are shown under the
+    /// active display options (either the working tree is clean or all items are hidden).
+    #[must_use]
+    pub fn is_visibly_empty(&self) -> bool {
+        !self
+            .rows
+            .iter()
+            .any(|r| matches!(r, StatusRow::Header { .. } | StatusRow::Item(_)))
+    }
+
+    /// Updates `show_untracked` and `status_show_untracked_dirs`, rebuilding display rows
+    /// while preserving cursor position when either flag changes.
+    pub fn set_display_options(
+        &mut self,
+        show_untracked: bool,
+        status_show_untracked_dirs: bool,
+    ) -> bool {
+        if self.show_untracked == show_untracked
+            && self.status_show_untracked_dirs == status_show_untracked_dirs
+        {
+            return false;
+        }
+        self.show_untracked = show_untracked;
+        self.status_show_untracked_dirs = status_show_untracked_dirs;
+        let report = self.report.clone();
+        self.refresh(report);
+        true
     }
 
     /// Returns a reference to the underlying `StatusReport`.
@@ -66,6 +165,10 @@ impl StatusView {
         let prev_selected = self
             .selected_item()
             .map(|item| (item.section, item.path.clone()));
+        let prev_header_section = prev_selected
+            .is_none()
+            .then(|| self.selected_section())
+            .flatten();
         let prev_idx_in_section = prev_selected.as_ref().and_then(|(sec, path)| {
             self.rows
                 .iter()
@@ -77,7 +180,13 @@ impl StatusView {
         });
         let old_cursor = self.nav.cursor();
         self.rows.clear();
-        build_status_rows(&report, &mut self.rows);
+        build_status_rows_with_options(
+            &report,
+            self.show_untracked,
+            self.status_show_untracked_dirs,
+            &self.tracked_dirs,
+            &mut self.rows,
+        );
         self.report = report;
 
         let exact_match = prev_selected.as_ref().and_then(|(sec, path)| {
@@ -122,9 +231,23 @@ impl StatusView {
         } else {
             None
         };
+        let header_section_match = prev_header_section.and_then(|sec| {
+            self.rows
+                .iter()
+                .position(|r| matches!(r, StatusRow::Header { section, .. } if *section == sec))
+        });
+        let first_item_match = if prev_selected.is_none() && prev_header_section.is_none() {
+            self.rows
+                .iter()
+                .position(|r| matches!(r, StatusRow::Item(_)))
+        } else {
+            None
+        };
         let target_cursor = exact_match
             .or(same_section_match)
             .or(nearest_item_match)
+            .or(header_section_match)
+            .or(first_item_match)
             .unwrap_or(old_cursor);
         self.set_cursor(target_cursor, 0);
         if self.nav.scroll_offset > self.nav.cursor {
@@ -137,9 +260,21 @@ impl StatusView {
         self.rows.len()
     }
 
-    /// Returns the textual representation of a row at `idx` for search matching.
+    /// Returns the textual representation of a row at `idx` for search matching (English).
     pub fn row_text(&self, idx: usize) -> Option<String> {
-        self.rows.get(idx).map(format_row_text)
+        self.row_text_localized(idx, tigrs_core::Locale::En)
+    }
+
+    /// Returns the textual representation of a row at `idx` localized for `locale`.
+    #[must_use]
+    pub(crate) fn row_text_localized(
+        &self,
+        idx: usize,
+        locale: tigrs_core::Locale,
+    ) -> Option<String> {
+        self.rows
+            .get(idx)
+            .map(|row| format_row_text_localized(row, locale))
     }
 
     /// Returns the current cursor row index.
@@ -171,6 +306,26 @@ impl StatusView {
         } else {
             None
         }
+    }
+
+    /// Moves the cursor onto the row matching `(section, os_path)` if present.
+    pub fn select_item(
+        &mut self,
+        section: StatusSection,
+        os_path: &std::ffi::OsStr,
+        visible_height: usize,
+    ) -> bool {
+        if let Some(idx) = self.rows.iter().position(|row| {
+            matches!(
+                row,
+                StatusRow::Item(it) if it.section == section && it.os_path() == os_path
+            )
+        }) {
+            self.nav.cursor = idx;
+            self.nav.adjust_scroll(visible_height);
+            return true;
+        }
+        false
     }
 
     /// Moves cursor down by `n` lines, skipping empty separator rows.
@@ -344,17 +499,30 @@ impl StatusView {
         let visible_height = h.saturating_sub(2);
 
         // 1. Title bar (Row 0)
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let branch_clean = if self.report.branch.is_empty() {
             std::borrow::Cow::Borrowed("HEAD")
         } else {
             tigrs_core::ansi::strip_control_chars(&self.report.branch)
         };
-        let total = self.report.total_count();
-        let change_str = if total == 1 { "change" } else { "changes" };
-        let title_raw = format!("[status] {branch_clean} - {total} {change_str}");
+        let total = if self.show_untracked {
+            self.report.total_count()
+        } else {
+            self.report.staged.len() + self.report.unstaged.len() + self.report.unmerged.len()
+        };
+        let title_tpl = crate::i18n::fmt::pick_plural(
+            locale,
+            total,
+            cat.views.status_title_one,
+            cat.views.status_title_many,
+        );
+        let title_raw =
+            crate::i18n::fmt::fmt2(title_tpl, branch_clean.as_ref(), &total.to_string());
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         // 2. Viewport body (Rows 1 .. height - 1)
+        let label_col_w = cat.views.status_label_col_width();
         let base_style = ctx.base_style();
         for row_idx in 0..visible_height {
             let y = row_idx + 1;
@@ -363,7 +531,7 @@ impl StatusView {
             if line_idx < self.rows.len() {
                 let row = &self.rows[line_idx];
                 let is_cursor = line_idx == self.nav.cursor;
-                let (text, style) = format_row(row, ctx, is_cursor);
+                let (text, style) = format_row(row, ctx, is_cursor, label_col_w);
                 if is_cursor {
                     canvas.fill_row(y, style);
                     canvas.put_str(0, y, &text, style);
@@ -386,21 +554,30 @@ impl StatusView {
                 self.nav.cursor + 1
             };
             let pct = (current * 100).checked_div(row_total).unwrap_or(100);
+            let cur_s = current.to_string();
+            let tot_s = row_total.to_string();
+            let pct_s = pct.to_string();
 
             let status_left = if let Some(item) = self.selected_item() {
                 let action_hint = match item.section {
-                    StatusSection::Staged => "u: unstage",
-                    StatusSection::Unstaged => "u: stage, !: discard",
-                    StatusSection::Untracked => "u: stage, !: delete",
-                    StatusSection::Unmerged => "u: stage",
+                    StatusSection::Staged => cat.views.status_hint_staged,
+                    StatusSection::Unstaged => cat.views.status_hint_unstaged,
+                    StatusSection::Untracked => cat.views.status_hint_untracked,
+                    StatusSection::Unmerged => cat.views.status_hint_unmerged,
                 };
                 let clean_path = tigrs_core::ansi::strip_control_chars(&item.path);
-                format!(
-                    "[status] line {current} of {row_total} ({pct}%) - {} {clean_path} [{action_hint}]",
-                    item.label()
+                let label = cat.views.status_item_label(item.status_code);
+                crate::i18n::fmt::fmt6(
+                    cat.views.status_bar_selected,
+                    &cur_s,
+                    &tot_s,
+                    &pct_s,
+                    label,
+                    clean_path.as_ref(),
+                    action_hint,
                 )
             } else {
-                format!("[status] line {current} of {row_total} ({pct}%)")
+                crate::i18n::fmt::fmt3(cat.views.status_bar_plain, &cur_s, &tot_s, &pct_s)
             };
 
             super::chrome::render_status_bar(canvas, ctx, &status_left, None);
@@ -409,7 +586,13 @@ impl StatusView {
 }
 
 /// Converts a [`StatusReport`] into an ordered sequence of display rows.
-fn build_status_rows(report: &StatusReport, rows: &mut Vec<StatusRow>) {
+fn build_status_rows_with_options(
+    report: &StatusReport,
+    show_untracked: bool,
+    status_show_untracked_dirs: bool,
+    tracked_dirs: &std::collections::HashSet<Vec<u8>>,
+    rows: &mut Vec<StatusRow>,
+) {
     if report.is_empty() {
         rows.push(StatusRow::CleanNotice);
         return;
@@ -460,42 +643,120 @@ fn build_status_rows(report: &StatusReport, rows: &mut Vec<StatusRow>) {
     }
 
     // 4. Untracked files
-    if !report.untracked.is_empty() {
+    if show_untracked && !report.untracked.is_empty() {
         if has_previous_section {
             rows.push(StatusRow::Empty);
         }
-        rows.push(StatusRow::Header {
-            section: StatusSection::Untracked,
-            count: report.untracked.len(),
-        });
-        for item in &report.untracked {
-            rows.push(StatusRow::Item(item.clone()));
+        if status_show_untracked_dirs {
+            rows.push(StatusRow::Header {
+                section: StatusSection::Untracked,
+                count: report.untracked.len(),
+            });
+            for item in &report.untracked {
+                rows.push(StatusRow::Item(item.clone()));
+            }
+        } else {
+            // Union index-tracked ancestor dirs with any ancestor directories of tracked
+            // status items (staged/unstaged/unmerged) so tracked directories are never
+            // falsely collapsed even in standalone `StatusView::new_with_options` usage.
+            let mut effective_tracked = tracked_dirs.clone();
+            for item in report
+                .staged
+                .iter()
+                .chain(report.unstaged.iter())
+                .chain(report.unmerged.iter())
+            {
+                let raw = item.raw_path_bytes();
+                for (idx, &b) in raw.iter().enumerate() {
+                    if b == b'/' {
+                        effective_tracked.insert(raw[..=idx].to_vec());
+                    }
+                }
+            }
+
+            let mut seen_dirs: std::collections::HashSet<Vec<u8>> =
+                std::collections::HashSet::new();
+            let mut collapsed: Vec<StatusItem> = Vec::with_capacity(report.untracked.len());
+            for item in &report.untracked {
+                let raw = item.raw_path_bytes();
+                // Find the outermost ancestor directory that contains zero tracked entries
+                // (exact `git status --untracked-files=normal` collapsing rule).
+                let outermost_untracked_dir = raw
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, &b)| (b == b'/').then_some(&raw[..=idx]))
+                    .find(|prefix| !effective_tracked.contains(*prefix));
+                if let Some(dir_prefix) = outermost_untracked_dir {
+                    if seen_dirs.insert(dir_prefix.to_vec()) {
+                        collapsed.push(StatusItem::from_raw_bytes(
+                            '?',
+                            StatusSection::Untracked,
+                            dir_prefix.to_vec(),
+                            None,
+                        ));
+                    }
+                } else {
+                    collapsed.push(item.clone());
+                }
+            }
+            rows.push(StatusRow::Header {
+                section: StatusSection::Untracked,
+                count: collapsed.len(),
+            });
+            for item in collapsed {
+                rows.push(StatusRow::Item(item));
+            }
         }
+        has_previous_section = true;
+    }
+
+    if !has_previous_section {
+        rows.push(StatusRow::CleanNotice);
     }
 }
 
-/// Formats the plain display text of a [`StatusRow`] (used by both rendering and search).
-fn format_row_text(row: &StatusRow) -> String {
+/// Formats the plain display text of a [`StatusRow`] for `locale` with a precomputed label column width.
+fn format_row_text_with_width(
+    row: &StatusRow,
+    locale: tigrs_core::Locale,
+    label_col_w: usize,
+) -> String {
+    let cat = crate::i18n::catalog(locale);
     match row {
-        StatusRow::Header { section, count } => format!("{}: ({count})", section.title()),
+        StatusRow::Header { section, count } => {
+            format!("{}: ({count})", cat.views.status_section_title(*section))
+        }
         StatusRow::Item(item) => {
             let clean_path = tigrs_core::ansi::strip_control_chars(&item.path);
+            let label = cat.views.status_item_label(item.status_code);
+            let padded_label = tigrs_core::ansi::pad_display_width(label, label_col_w);
             if let Some(ref old) = item.old_path {
                 let clean_old = tigrs_core::ansi::strip_control_chars(old);
-                format!("    {:<12} {clean_old} -> {clean_path}", item.label())
+                format!("    {padded_label} {clean_old} -> {clean_path}")
             } else {
-                format!("    {:<12} {clean_path}", item.label())
+                format!("    {padded_label} {clean_path}")
             }
         }
         StatusRow::Empty => String::new(),
-        StatusRow::CleanNotice => "    nothing to commit, working tree clean".to_string(),
+        StatusRow::CleanNotice => cat.views.status_clean_notice.to_string(),
     }
 }
 
+/// Formats the plain display text of a [`StatusRow`] for `locale` (used by tests and search).
+fn format_row_text_localized(row: &StatusRow, locale: tigrs_core::Locale) -> String {
+    let label_col_w = crate::i18n::catalog(locale).views.status_label_col_width();
+    format_row_text_with_width(row, locale, label_col_w)
+}
+
 /// Formats a [`StatusRow`] into display text and semantic [`Style`].
-fn format_row(row: &StatusRow, ctx: &RenderContext<'_>, is_cursor: bool) -> (String, Style) {
+fn format_row(
+    row: &StatusRow,
+    ctx: &RenderContext<'_>,
+    is_cursor: bool,
+    label_col_w: usize,
+) -> (String, Style) {
     let p = ctx.palette;
-    let text = format_row_text(row);
+    let text = format_row_text_with_width(row, ctx.options.locale(), label_col_w);
     let style = match row {
         StatusRow::Header { section, .. } => {
             if is_cursor {
@@ -561,8 +822,18 @@ impl super::View for StatusView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
-        self.row_text(index).is_some_and(|text| pat.is_match(&text))
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        locale: tigrs_core::Locale,
+    ) -> bool {
+        self.row_text_localized(index, locale)
+            .is_some_and(|text| pat.is_match(&text))
+            || (locale != tigrs_core::Locale::En
+                && self
+                    .row_text_localized(index, tigrs_core::Locale::En)
+                    .is_some_and(|text| pat.is_match(&text)))
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
@@ -622,6 +893,9 @@ impl super::View for StatusView {
 
     fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
         let item = self.selected_item()?;
+        if Self::is_collapsed_untracked_dir(item) {
+            return None;
+        }
         Some(super::SelectedFileTarget::File {
             path: item.path.clone(),
             commit_id: None,

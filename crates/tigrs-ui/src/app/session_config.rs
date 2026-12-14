@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 /// Session-scoped configuration, terminal capabilities, and runtime overrides.
 #[derive(Default)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct SessionConfig {
     /// Active display options and configuration toggles.
     pub options: ViewOptions,
@@ -20,6 +21,26 @@ pub struct SessionConfig {
     pub loaded_config: tigrs_core::Config,
     /// Explicit CLI `--read-only` / `--update-mode` override preserved across `:source` and `ResetAll`.
     pub cli_read_only_override: Option<bool>,
+    /// On-disk `general.read_only` value prior to any CLI `--read-only` / `--update-mode` override.
+    pub persisted_read_only: Option<bool>,
+    /// True once the user explicitly edits `read-only` interactively during the session.
+    pub read_only_modified_in_session: bool,
+    /// On-disk `general.line_graphics` value prior to any ephemeral terminal-capability downgrade.
+    pub persisted_line_graphics: Option<tigrs_core::LineGraphics>,
+    /// True once the user explicitly edits `line-graphics` interactively during the session.
+    pub line_graphics_modified_in_session: bool,
+    /// Ephemeral CLI pathspec activation for `view.file_filter` (isolated from `config.toml` saves).
+    pub cli_file_filter_override: Option<bool>,
+    /// On-disk `view.file_filter` value prior to ephemeral CLI pathspec activation.
+    pub persisted_file_filter: Option<bool>,
+    /// True once the user explicitly edits `file-filter` interactively during the session.
+    pub file_filter_modified_in_session: bool,
+    /// Ephemeral CLI revision-arg activation for `view.rev_filter` (isolated from `config.toml` saves).
+    pub cli_rev_filter_override: Option<bool>,
+    /// On-disk `view.rev_filter` value prior to ephemeral CLI revision-arg activation.
+    pub persisted_rev_filter: Option<bool>,
+    /// True once the user explicitly edits `rev-filter` interactively during the session.
+    pub rev_filter_modified_in_session: bool,
     /// Negotiated terminal capabilities.
     pub caps: TerminalCapabilities,
     /// Value of `core.editor` cached from git config at startup.
@@ -31,4 +52,8 @@ pub struct SessionConfig {
     /// Active revwalk specification (range, exclusions, pathspecs) preserved when reloading
     /// commit history on runtime `commit-order` changes.
     pub active_revwalk_spec: Option<tigrs_git::RevwalkSpec>,
+    /// Original unresolved CLI revision tokens paired with normalized repo-root-relative pathspecs
+    /// so `Action::Refresh` (`R`) and shell handover (`:!`) re-resolve moving refs like `HEAD`
+    /// and branch tips without re-prepending subdirectory prefixes or failing on deleted bare paths.
+    pub active_rev_args: Option<tigrs_git::ParsedRevArgs>,
 }

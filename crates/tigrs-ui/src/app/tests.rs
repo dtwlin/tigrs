@@ -66,6 +66,7 @@ fn test_diff() -> CommitDiff {
     let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
     CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: sha1,
         parent_ids: vec![],
         author_name: Arc::from("Alice"),
@@ -2701,6 +2702,7 @@ fn test_split_view_async_debounced_diff_sync() {
         .send(DiffWorkerResponse {
             target: DiffRequestTarget::Commit(c1_id),
             generation: engine.generation(),
+            report_generation: None,
             request_id: req_id,
             is_prefetch: false,
             render_key: Some(crate::diff::DiffRenderKey::from_options(
@@ -2730,6 +2732,7 @@ fn test_split_view_async_debounced_diff_sync() {
 fn test_changes_diff_cache_and_cumulative_highlight_budget() {
     let mut diff = tigrs_git::CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: tigrs_git::ObjectId::from_bytes_or_panic(&[0; 20]),
         parent_ids: Vec::new(),
         author_name: "Tester".into(),
@@ -2850,11 +2853,11 @@ fn test_invalidate_screen_forces_full_repaint() {
 #[test]
 fn test_maximize_and_layout_actions_invalidate_screen() {
     let mut app = AppState::default();
+    app.views.open_main(MainView::new("main".to_string()));
     app.views.open_pager(PagerView::new(
         "pager".to_string(),
         vec!["alpha".to_string(), "beta".to_string()],
     ));
-    app.views.open_help(HelpView::new());
     let mut out = Vec::new();
     render_active(&app, &mut out, 40, 8).unwrap();
     assert!(app.ui.renderer.borrow().has_valid_back_grid());
@@ -3405,7 +3408,10 @@ fn test_all_14_canonical_views_parity() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Log));
-    assert!(app.views.is_maximized());
+    assert!(matches!(
+        app.view_layout(80, 24),
+        Some(ViewLayout::Single(p)) if p.kind == ViewKind::Log
+    ));
 
     assert_eq!(
         execute_action(&mut app, &Action::OpenView(ViewKind::Main), h),
@@ -3469,13 +3475,10 @@ fn test_all_14_canonical_views_parity() {
         .unwrap()
         .compute_status_item_diff(&status_item)
         .unwrap();
-    app.views
-        .set_diff(app.create_status_diff_view(dummy_diff, status_item));
-    // Pop status so we are in Diff view
-    app.pop_active_view();
+    app.open_diff_view(app.create_status_diff_view(dummy_diff, status_item), false);
     assert_eq!(app.active_view(), Some(ViewKind::Diff));
-    // Now 'c' in Diff view with status diff maximizes it
-    app.views.set_maximized(false);
+    // Now 'c' in split `Status | Diff` maximizes the stage diff view
+    assert!(!app.views.is_maximized());
     assert_eq!(
         execute_action(&mut app, &Action::ViewStage, h),
         Flow::Continue
@@ -4199,7 +4202,8 @@ fn test_option_effect_selective_refresh_and_active_macro_context() {
         Some("priority_status_file.rs"),
         "macro_context must reflect active StatusView file rather than background DiffView"
     );
-    assert_eq!(ctx.commit, Some(ids[0].to_string()));
+    assert_eq!(ctx.commit, None);
+    assert_eq!(ctx.head, Some(ids[0].to_string()));
 }
 
 #[test]
@@ -4392,6 +4396,7 @@ fn test_every_registry_option_round_trips_through_set_by_name() {
             OptionId::SyntaxTheme => "github-dark",
             OptionId::UiTheme => "catppuccin-mocha",
             OptionId::CommitTitleOverflow => "50",
+            OptionId::Language => "en",
             _ => "yes",
         };
         let res2 = opts.set_by_name(desc.canonical_name, explicit_val);
@@ -4999,6 +5004,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
         render_key: Some(app.current_diff_render_key()),
         is_prefetch: false,
         generation: 0,
+        report_generation: None,
         request_id: 4,
         result: Ok(Arc::clone(&updated_arc)),
         precomputed_view: None,
@@ -5013,6 +5019,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
         render_key: Some(app.current_diff_render_key()),
         is_prefetch: true,
         generation: 0,
+        report_generation: None,
         request_id: 0,
         result: Ok(Arc::clone(&updated_arc)),
         precomputed_view: Some(pre_view),
@@ -5034,6 +5041,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
         render_key: Some(app.current_diff_render_key()),
         is_prefetch: false,
         generation: 0,
+        report_generation: None,
         request_id: 5,
         result: Ok(Arc::clone(&updated_arc)),
         precomputed_view: None,
@@ -5500,6 +5508,7 @@ fn test_on_diff_result_rejects_stale_render_key_and_stale_worktree_generation() 
         render_key: Some(old_key),
         is_prefetch: false,
         generation: app.engine.as_ref().unwrap().generation(),
+        report_generation: None,
         request_id: 11,
         result: Ok(Arc::clone(&diff_arc)),
         precomputed_view: Some(unified_view),
@@ -5532,6 +5541,7 @@ fn test_on_diff_result_rejects_stale_render_key_and_stale_worktree_generation() 
         render_key: Some(app.current_diff_render_key()),
         is_prefetch: false,
         generation: old_gen,
+        report_generation: None,
         request_id: 11,
         result: Ok(stale_arc),
         precomputed_view: Some(stale_view),
@@ -5610,11 +5620,25 @@ fn test_external_shell_uses_bin_sh_and_worktree_fallback_provider_resolves_null_
 
     let engine = GitEngine::open(Some(dir.path())).expect("open engine");
     let null_oid = ObjectId::null(gix::hash::Kind::Sha1);
-    let lines = resolve_blob_lines_with_worktree_fallback(&engine, Some("wt.txt"), null_oid)
-        .expect("null OID must fall back to worktree file lines");
-    assert_eq!(lines.len(), 2);
-    assert_eq!(&*lines[0], "worktree line 1");
-    assert_eq!(&*lines[1], "worktree line 2");
+    with_engine_diff_blob_source(Some(&engine), true, |source| {
+        assert!(
+            source.oid_provider.and_then(|p| p(null_oid)).is_none(),
+            "null OID must never resolve via oid_provider"
+        );
+        let lines = source
+            .worktree_provider
+            .and_then(|p| p("wt.txt"))
+            .expect("worktree_provider must resolve per-file worktree lines");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(&*lines[0], "worktree line 1");
+        assert_eq!(&*lines[1], "worktree line 2");
+    });
+    with_engine_diff_blob_source(Some(&engine), false, |source| {
+        assert!(
+            source.worktree_provider.is_none(),
+            "non-worktree-backed diffs must not expose worktree_provider"
+        );
+    });
 }
 
 #[test]
@@ -5622,6 +5646,7 @@ fn test_create_diff_view_honors_diff_collapse_generated_false() {
     let sha1 = ObjectId::from_bytes_or_panic(&[0x42; 20]);
     let diff = tigrs_git::CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: sha1,
         parent_ids: vec![],
         author_name: Arc::from("Alice Developer"),
@@ -5818,6 +5843,7 @@ fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and
     let sha1 = ObjectId::from_bytes_or_panic(&[0x44; 20]);
     let diff = tigrs_git::CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: sha1,
         parent_ids: vec![],
         author_name: Arc::from("Alice Developer"),
@@ -5952,6 +5978,7 @@ fn test_refresh_diff_view_toggles_collapse_generated_preserves_manual_unfold_and
             request_id: 9999,
             target: DiffRequestTarget::Changes(crate::view::ChangesKind::Unstaged),
             generation: 0,
+            report_generation: Some(0),
             render_key: Some(stale_key),
             result: Ok(Arc::new(diff)),
             precomputed_view: Some(stale_view),
@@ -6023,10 +6050,8 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
     // Verify reachability and push-status flags survive clear_for_reload() + Reverse order!
     let head_oid = app.engine.as_ref().unwrap().head_commit_id().unwrap();
     let first_oid = app.views.main().unwrap().commits()[0].id;
-    app.views
-        .main_mut()
-        .unwrap()
-        .set_head_and_upstream(Some(head_oid), Some(first_oid));
+    let first_hex = first_oid.to_hex().to_string();
+    run(&["update-ref", "refs/remotes/origin/main", &first_hex]);
     let _ = execute_parsed_command(
         &mut app,
         ParsedCommand::parse("set commit-order = topo"),
@@ -6101,17 +6126,23 @@ fn test_runtime_commit_order_change_reloads_main_and_log_views() {
         "split DiffView paired with LogView must sync to LogView's new selected commit"
     );
 
-    // MenuAction::ResetAll must reload history back to default order and re-sync split DiffView.
+    // MenuAction::ResetAll must reload history back to default order (`head_oid` first)
+    // while keeping the selected commit (`first_oid`) and split DiffView anchored.
     log_app.apply_menu_action(crate::options::MenuAction::ResetAll);
     assert_eq!(
-        log_app.views.log().unwrap().selected_commit_id(),
+        log_app.views.log().unwrap().line_at(0).map(|l| l.commit_id),
         Some(head_oid),
         "MenuAction::ResetAll must reload LogView back to default commit-order"
     );
     assert_eq!(
+        log_app.views.log().unwrap().selected_commit_id(),
+        Some(first_oid),
+        "reloaded LogView must preserve the user's selected commit across commit-order changes"
+    );
+    assert_eq!(
         log_app.views.diff().unwrap().commit_id(),
-        head_oid,
-        "split DiffView paired with LogView must re-sync to HEAD after ResetAll"
+        first_oid,
+        "split DiffView paired with LogView must stay synced to the preserved selection after ResetAll"
     );
 
     // Unrelated split `(Status, Diff)` with background `MainView` must NOT be clobbered
@@ -6708,7 +6739,12 @@ fn test_phase5b_async_grep_refresh_and_view_main_workers() {
         .expect("async refresh response");
     let stale_refresh = RefreshWorkerResponse {
         request_id: refresh_resp.request_id.wrapping_sub(1),
-        payload: RefreshWorkerPayload::Refs(Ok(Vec::new())),
+        generation: refresh_resp.generation,
+        payload: RefreshWorkerPayload::Refs {
+            refs: Ok(Vec::new()),
+            status_report: None,
+            visible_height: 24,
+        },
     };
     assert!(!on_refresh_result(&mut app, stale_refresh));
     assert!(on_refresh_result(&mut app, refresh_resp));
@@ -7017,10 +7053,12 @@ fn test_phase5_p0_sync_split_status_diff_preserves_unrelated_commit_diff() {
         )],
         ..Default::default()
     };
+    let cur_gen = app.engine.as_ref().map_or(0, GitEngine::generation);
     assert!(on_refresh_result(
         &mut app,
         RefreshWorkerResponse {
             request_id: req_id,
+            generation: cur_gen,
             payload: RefreshWorkerPayload::Status {
                 report: Ok(dirty_report),
                 old_cursor: 0,
@@ -7139,6 +7177,8 @@ fn test_phase5_r2_p0_refs_task_rejects_stale_out_of_order_responses() {
         &RefsWorkerResponse {
             request_id: fresh_req_id,
             refs: vec![fresh_entry],
+            head_commit: None,
+            upstream_merge_base: None,
         }
     ));
     assert!(!on_refs_result(
@@ -7146,6 +7186,8 @@ fn test_phase5_r2_p0_refs_task_rejects_stale_out_of_order_responses() {
         &RefsWorkerResponse {
             request_id: stale_req_id,
             refs: vec![stale_entry],
+            head_commit: None,
+            upstream_merge_base: None,
         }
     ));
     let names = app.views.main().unwrap().ref_names_by_commit();
@@ -7385,4 +7427,4307 @@ fn test_phase5_r3_p0_view_stage_from_main_does_not_rebind_diff_owner_or_clobber_
     // Pressing `O` (Maximize) must NOT fabricate a (Main, Diff) split.
     handle_event(&key(KeyCode::Char('O')), &mut app, 24);
     assert_eq!(app.split_views(), None);
+}
+
+#[test]
+fn test_round7_async_refresh_on_bare_repo_and_split_main_diff_tab_in_flight() {
+    use std::process::Command;
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let st = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .expect("git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+
+    // 1. Bare repository + async `Action::Refresh` (R) from MainView in split `Main | Diff`:
+    //    must NOT fail with "must be run in a work tree" and must refresh DiffView cleanly!
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let src = tmp.path().join("src_repo");
+    let bare = tmp.path().join("bare.git");
+    std::fs::create_dir_all(&src).expect("mkdir src");
+    run_git(&src, &["init", "-b", "main"]);
+    std::fs::write(src.join("file.txt"), "bare commit content\n").expect("write");
+    run_git(&src, &["add", "."]);
+    run_git(&src, &["commit", "-m", "bare initial commit"]);
+    run_git(
+        tmp.path(),
+        &[
+            "clone",
+            "--bare",
+            src.to_str().expect("utf8"),
+            bare.to_str().expect("utf8"),
+        ],
+    );
+
+    let bare_eng = GitEngine::open(Some(&bare)).expect("open bare repo");
+    assert!(bare_eng.info().is_bare);
+    let head = bare_eng.head_commit_id().expect("bare head");
+    let head_diff = bare_eng.compute_commit_diff(head).expect("bare head diff");
+
+    let (refresh_tx, refresh_rx) = crossbeam_channel::bounded(4);
+    let mut bare_app = AppState::with_engine_and_config(Some(bare_eng), None);
+    bare_app.tasks.refresh_task.tx = Some(refresh_tx);
+    let mut mv = MainView::new("main".to_string());
+    mv.append_commits(vec![tigrs_git::CommitSummary {
+        id: head,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: Arc::from("Tester"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("bare initial commit"),
+    }]);
+    mv.set_finished();
+    bare_app.views.open_main(mv);
+    let dv = bare_app.create_diff_view(head_diff);
+    bare_app.open_diff_view(dv, false);
+    // Focus MainView in split `Main | Diff` and trigger async `Action::Refresh`.
+    bare_app.push_view(ViewKind::Main);
+    assert_eq!(
+        bare_app.split_views(),
+        Some((ViewKind::Main, ViewKind::Diff))
+    );
+
+    let _ = execute_action(&mut bare_app, &Action::Refresh, 24);
+    let resp = refresh_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("bare async refresh response");
+    assert!(
+        matches!(
+            resp.payload,
+            RefreshWorkerPayload::General {
+                report: Ok(None),
+                ..
+            }
+        ),
+        "bare repo General refresh should yield Ok(None), got: {:?}",
+        resp.payload
+    );
+    assert!(on_refresh_result(&mut bare_app, resp));
+    assert_eq!(bare_app.ui.status_message.as_deref(), Some("Refreshed"));
+    assert_eq!(bare_app.views.diff().map(DiffView::commit_id), Some(head));
+
+    // 2. Non-bare split `Main | Diff` showing UnstagedSection: user presses `R` on MainView,
+    //    then presses `Tab` to focus DiffView BEFORE async refresh completes -> must STILL recompute V2!
+    std::fs::write(src.join("file.txt"), "ASYNC_V1\n").expect("v1");
+    let wt_eng = GitEngine::open(Some(&src)).expect("open wt");
+    let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+    let rep1 = wt_eng.load_status(&tok).expect("status 1");
+    let (wt_tx, wt_rx) = crossbeam_channel::bounded(4);
+    let mut wt_app = AppState::with_engine_and_config(Some(wt_eng), None);
+    wt_app.tasks.refresh_task.tx = Some(wt_tx);
+    let mut mv2 = MainView::new("main".to_string());
+    mv2.append_commits(vec![tigrs_git::CommitSummary {
+        id: head,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: Arc::from("Tester"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("bare initial commit"),
+    }]);
+    mv2.set_finished();
+    wt_app.views.open_main(mv2);
+    wt_app.tasks.changes_report = Some(rep1);
+    wt_app.apply_changes_rows();
+    handle_event(&key(KeyCode::Enter), &mut wt_app, 24);
+    // Focus MainView in split `Main | Diff`.
+    wt_app.push_view(ViewKind::Main);
+    assert_eq!(wt_app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+
+    // Edit file V1 -> V2, fire async `R` from MainView, then switch focus to DiffView BEFORE response lands!
+    std::fs::write(src.join("file.txt"), "ASYNC_V2_TAB_IN_FLIGHT\n").expect("v2");
+    let _ = execute_action(&mut wt_app, &Action::Refresh, 24);
+    wt_app.push_view(ViewKind::Diff);
+    assert_eq!(wt_app.active_view(), Some(ViewKind::Diff));
+    assert_eq!(wt_app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+
+    let resp2 = wt_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("wt async refresh response");
+    assert!(on_refresh_result(&mut wt_app, resp2));
+    assert_eq!(wt_app.ui.status_message.as_deref(), Some("Refreshed"));
+    let diff_dump = format!("{:?}", wt_app.views.diff().expect("dv").diff().files);
+    assert!(
+        diff_dump.contains("ASYNC_V2_TAB_IN_FLIGHT"),
+        "async General refresh after Tab-to-Diff must recompute V2 hunks, got: {diff_dump}"
+    );
+}
+
+#[test]
+fn test_round9_async_refresh_cancels_pending_diff_and_prevents_stale_short_circuit() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(rp.join("file.txt"), "BASE_R9\n").expect("base");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+    std::fs::write(rp.join("file.txt"), "R9_UNSTAGED_V1\n").expect("v1");
+
+    let eng = GitEngine::open(Some(rp)).expect("open");
+    let head = eng.head_commit_id().expect("head");
+    let head_diff = eng.compute_commit_diff(head).expect("head diff");
+    let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+    let rep1 = eng.load_status(&tok).expect("status 1");
+
+    let (refresh_tx, refresh_rx) = crossbeam_channel::bounded(4);
+    let (diff_tx, _diff_rx) = crossbeam_channel::bounded(4);
+    let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app.tasks.refresh_task.tx = Some(refresh_tx);
+    app.tasks.diff_task.tx = Some(diff_tx);
+    let mut mv = MainView::new("main".to_string());
+    mv.append_commits(vec![tigrs_git::CommitSummary {
+        id: head,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: Arc::from("Tester"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("initial"),
+    }]);
+    mv.set_finished();
+    app.views.open_main(mv);
+    app.tasks.changes_report = Some(rep1);
+    app.apply_changes_rows();
+    // Open `Main | Diff` on UnstagedSection (V1), then focus MainView.
+    handle_event(&key(KeyCode::Enter), &mut app, 24);
+    app.push_view(ViewKind::Main);
+    assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+    let gen_before = eng.generation();
+    assert_eq!(
+        app.views.diff().and_then(DiffView::source_generation),
+        Some(gen_before)
+    );
+
+    // 1. P0-1a: Arm pending_diff_target + pending_speculative_prefetch + in-flight diff_task
+    //    before pressing `R` on MainView -> `Action::Refresh` must unconditionally cancel/clear all!
+    let (old_req, old_tok, _) = app.tasks.diff_task.begin_request();
+    app.tasks.pending_diff_target = Some((
+        DiffRequestTarget::Commit(head),
+        Instant::now() + Duration::from_secs(30),
+        old_req,
+    ));
+    app.tasks.pending_speculative_prefetch = Some((head, Instant::now() + Duration::from_secs(30)));
+
+    // Edit V1 -> V2 and trigger async `Action::Refresh` from MainView.
+    std::fs::write(rp.join("file.txt"), "R9_UNSTAGED_V2_FRESH\n").expect("v2");
+    let _ = execute_action(&mut app, &Action::Refresh, 24);
+    assert!(
+        old_tok.is_cancelled(),
+        "Action::Refresh from MainView must cancel in-flight diff_task token"
+    );
+    assert!(
+        app.tasks.pending_diff_target.is_none(),
+        "Action::Refresh from MainView must clear pending_diff_target"
+    );
+    assert!(
+        app.tasks.pending_speculative_prefetch.is_none(),
+        "Action::Refresh from MainView must clear pending_speculative_prefetch"
+    );
+    assert_ne!(
+        app.tasks.diff_task.active_request_id, old_req,
+        "Action::Refresh must invalidate prior diff_task request_id"
+    );
+
+    // 2. P0-1b: A pre-refresh `Commit` DiffWorkerResponse (old generation) delivered after the
+    //    generation bump MUST be rejected by `on_diff_result` and must NOT poison `diff_document_cache`.
+    let rkey = app.current_diff_render_key();
+    let stale_commit_view =
+        DiffView::new_with_options(Arc::clone(&head_diff), &app.config.options, None);
+    assert!(
+        app.tasks
+            .diff_document_cache
+            .borrow_mut()
+            .get(head, &rkey)
+            .is_none()
+    );
+    let cur_req = app.tasks.diff_task.active_request_id;
+    let stale_applied = on_diff_result(
+        &mut app,
+        DiffWorkerResponse {
+            request_id: cur_req,
+            target: DiffRequestTarget::Commit(head),
+            generation: gen_before,
+            report_generation: None,
+            render_key: Some(rkey.clone()),
+            result: Ok(Arc::clone(&head_diff)),
+            precomputed_view: Some(stale_commit_view),
+            is_prefetch: true,
+        },
+    );
+    assert!(
+        !stale_applied,
+        "on_diff_result must reject stale-generation Commit response"
+    );
+    assert!(
+        app.tasks
+            .diff_document_cache
+            .borrow_mut()
+            .get(head, &rkey)
+            .is_none(),
+        "stale-generation Commit response must NOT poison diff_document_cache"
+    );
+
+    // 3. P0-2 (async): Deliver the async refresh response -> schedules debounced Changes(Unstaged).
+    //    Pressing `Enter` BEFORE the debounce fires must NOT short-circuit on stale V1!
+    let resp = refresh_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("async refresh response");
+    assert!(on_refresh_result(&mut app, resp));
+    assert!(
+        matches!(
+            app.tasks.pending_diff_target,
+            Some((
+                DiffRequestTarget::Changes(crate::view::ChangesKind::Unstaged),
+                _,
+                _
+            ))
+        ),
+        "async refresh on Main|Diff with diff_task wired should arm debounced Changes(Unstaged)"
+    );
+    // Immediately press Enter before debounce fires.
+    handle_event(&key(KeyCode::Enter), &mut app, 24);
+    let diff_dump = format!("{:?}", app.views.diff().expect("dv").diff().files);
+    assert!(
+        diff_dump.contains("R9_UNSTAGED_V2_FRESH"),
+        "Enter during pending async refresh debounce must compute fresh V2, not short-circuit on V1: {diff_dump}"
+    );
+    assert_eq!(
+        app.views.diff().and_then(DiffView::source_generation),
+        Some(eng.generation())
+    );
+}
+
+#[test]
+fn test_round10_watcher_preserves_staging_state_and_syncs_main_split_diff() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    let base_lines: Vec<String> = (1..=30).map(|i| format!("line_{i:02}")).collect();
+    std::fs::write(rp.join("multi.txt"), format!("{}\n", base_lines.join("\n"))).expect("base");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    // Modify two far-apart hunks in multi.txt + add an untracked multi-line file.
+    let mut mod_lines = base_lines.clone();
+    mod_lines[1] = "line_02_hunk1_edit".to_string();
+    mod_lines[25] = "line_26_hunk2_edit".to_string();
+    std::fs::write(rp.join("multi.txt"), format!("{}\n", mod_lines.join("\n"))).expect("mod");
+    std::fs::write(
+        rp.join("new_multi.txt"),
+        "untracked_1\nuntracked_2\nuntracked_3\n",
+    )
+    .expect("untracked");
+
+    let mut eng = GitEngine::open(Some(rp)).expect("open");
+    let head = eng.head_commit_id().expect("head");
+    let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+    let rep1 = eng.load_status(&tok).expect("status 1");
+
+    // 1. P0-2a: Interactive hunk staging (`u`) + expanded context (`+`) in `Status | Diff`
+    //    must survive a subsequent `RepoWatcher` bounce (`purge_worktree_caches` + `on_changes_result` + `on_diff_result`).
+    let (diff_tx, _diff_rx) = crossbeam_channel::bounded(4);
+    let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app.tasks.diff_task.tx = Some(diff_tx);
+    app.views.open_status(StatusView::new(rep1));
+    if let Some(sv) = app.views.status_mut() {
+        assert!(sv.select_item(
+            tigrs_git::StatusSection::Unstaged,
+            std::ffi::OsStr::new("multi.txt"),
+            24
+        ));
+    }
+    handle_event(&key(KeyCode::Enter), &mut app, 24);
+    assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Diff)));
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+
+    // Move to hunk 2, expand hunk 1's context first or expand current hunk context, then stage hunk 1.
+    // Move to hunk 1 (`line_02_hunk1_edit`) and stage hunk 2 so hunk 1 remains with expanded context!
+    let hunk2_row = {
+        let dv = app.views.diff_mut().expect("dv");
+        // Expand hunk 0 first so `has_custom_fold_or_hunk_state()` is true on the remaining hunk!
+        for i in 0..dv.line_count() {
+            dv.set_cursor(i, 24);
+            if dv.selected_hunk().is_some() {
+                break;
+            }
+        }
+        let _ = execute_action(&mut app, &Action::ExpandHunkContext, 24);
+        let dv = app.views.diff_mut().expect("dv");
+        assert!(dv.has_custom_fold_or_hunk_state());
+        (0..dv.line_count())
+            .find(|&i| {
+                dv.set_cursor(i, 24);
+                dv.selected_line()
+                    .is_some_and(|(_, h, li)| h.lines[li].content == "line_26_hunk2_edit")
+            })
+            .expect("find hunk 2 edit row")
+    };
+    app.views.diff_mut().expect("dv").set_cursor(hunk2_row, 24);
+    let _ = execute_action(&mut app, &Action::StatusUpdate, 24);
+    // Position cursor on a non-zero row of remaining hunk 1 to verify watcher doesn't snap to 0.
+    let target_row = {
+        let dv = app.views.diff_mut().expect("dv");
+        let r = (0..dv.line_count())
+            .find(|&i| {
+                dv.set_cursor(i, 24);
+                dv.selected_line()
+                    .is_some_and(|(_, h, li)| h.lines[li].content == "line_02_hunk1_edit")
+            })
+            .expect("remaining hunk 1 edit row");
+        dv.set_cursor(r, 10);
+        r
+    };
+    let cursor_before = app.views.diff().expect("dv").cursor();
+    let scroll_before = app.views.diff().expect("dv").scroll_offset();
+    assert_eq!(cursor_before, target_row);
+    assert!(cursor_before > 0);
+    assert!(
+        app.views
+            .diff()
+            .expect("dv")
+            .has_custom_fold_or_hunk_state()
+    );
+
+    // Simulate RepoWatcher bouncing 150ms later after our `.git/index` write!
+    let _ = eng.purge_worktree_caches();
+    let new_gen = eng.generation();
+    let (_cs2, tok2) = tigrs_core::cancel::CancellationToken::new();
+    let rep2 = eng.load_status(&tok2).expect("status 2");
+    assert!(on_changes_result(&mut app, rep2, 100, 24));
+    let (pending_target, _, req_id) = app
+        .tasks
+        .pending_diff_target
+        .take()
+        .expect("watcher should schedule debounced StatusItem diff");
+    let DiffRequestTarget::StatusItem(pending_item) = pending_target else {
+        panic!("expected StatusItem target");
+    };
+    let recomputed = eng
+        .compute_status_item_diff(&pending_item)
+        .expect("recompute status item");
+    let precomputed = app.create_status_diff_view(recomputed.clone(), pending_item.clone());
+    let rkey = app.current_diff_render_key();
+    assert!(on_diff_result_with_height(
+        &mut app,
+        DiffWorkerResponse {
+            request_id: req_id,
+            target: DiffRequestTarget::StatusItem(pending_item),
+            generation: new_gen,
+            report_generation: None,
+            render_key: Some(rkey),
+            result: Ok(Arc::new(recomputed)),
+            precomputed_view: Some(precomputed),
+            is_prefetch: false,
+        },
+        10,
+    ));
+    let dv = app.views.diff().expect("dv");
+    assert_eq!(
+        dv.cursor(),
+        cursor_before,
+        "RepoWatcher bounce must NOT snap cursor back to row 0"
+    );
+    assert_eq!(
+        dv.scroll_offset(),
+        scroll_before,
+        "RepoWatcher bounce must NOT reset scroll_offset"
+    );
+    assert!(
+        dv.has_custom_fold_or_hunk_state(),
+        "RepoWatcher bounce must NOT wipe expanded hunk context"
+    );
+    assert_eq!(dv.source_generation(), Some(new_gen));
+
+    // 2. P0-2b: Partial line staging (`1`) on an untracked file transitions DiffView to Unstaged,
+    //    syncs StatusView onto `(Unstaged, new_multi.txt)`, and survives a RepoWatcher bounce!
+    let mut app_untr = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let (_cs3, tok3) = tigrs_core::cancel::CancellationToken::new();
+    let rep3 = eng.load_status(&tok3).expect("status 3");
+    app_untr.views.open_status(StatusView::new(rep3));
+    assert!(app_untr.views.status_mut().expect("sv").select_item(
+        tigrs_git::StatusSection::Untracked,
+        std::ffi::OsStr::new("new_multi.txt"),
+        24,
+    ));
+    handle_event(&key(KeyCode::Enter), &mut app_untr, 24);
+    let untr_line_row = {
+        let dv = app_untr.views.diff_mut().expect("dv");
+        (0..dv.line_count())
+            .find(|&i| {
+                dv.set_cursor(i, 24);
+                dv.selected_line()
+                    .is_some_and(|(_, h, li)| h.lines[li].content == "untracked_1")
+            })
+            .expect("find untracked_1 row")
+    };
+    app_untr
+        .views
+        .diff_mut()
+        .expect("dv")
+        .set_cursor(untr_line_row, 24);
+    let _ = execute_action(&mut app_untr, &Action::StageUpdateLine, 24);
+    assert_eq!(
+        app_untr
+            .views
+            .diff()
+            .and_then(DiffView::status_item)
+            .map(|i| (i.section, i.path.as_str())),
+        Some((tigrs_git::StatusSection::Unstaged, "new_multi.txt"))
+    );
+    assert_eq!(
+        app_untr
+            .views
+            .status()
+            .and_then(StatusView::selected_item)
+            .map(|i| (i.section, i.path.as_str())),
+        Some((tigrs_git::StatusSection::Unstaged, "new_multi.txt")),
+        "StatusView must follow transitioned Untracked -> Unstaged item after partial line staging"
+    );
+    let _ = eng.purge_worktree_caches();
+    let (_cs4, tok4) = tigrs_core::cancel::CancellationToken::new();
+    let rep4 = eng.load_status(&tok4).expect("status 4");
+    assert!(on_changes_result(&mut app_untr, rep4, 100, 24));
+    assert_eq!(
+        app_untr
+            .views
+            .diff()
+            .and_then(DiffView::status_item)
+            .map(|i| (i.section, i.path.as_str())),
+        Some((tigrs_git::StatusSection::Unstaged, "new_multi.txt")),
+        "RepoWatcher bounce after partial untracked line stage must NOT hijack DiffView"
+    );
+
+    // 3. P0-4: `on_changes_result` reconciles split `Main | Diff` showing `Unstaged changes`
+    //    AND sets `needs_render = true` even while `Diff` is the focused split pane!
+    let mut app_main = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv = MainView::new("main".to_string());
+    mv.append_commits(vec![tigrs_git::CommitSummary {
+        id: head,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: Arc::from("Tester"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("initial"),
+    }]);
+    mv.set_finished();
+    app_main.views.open_main(mv);
+    let (_cs5, tok5) = tigrs_core::cancel::CancellationToken::new();
+    let rep5 = eng.load_status(&tok5).expect("status 5");
+    app_main.tasks.changes_report = Some(rep5);
+    app_main.apply_changes_rows();
+    // Move to Unstaged changes row and open split `Main | Diff` (Diff focused!).
+    if let Some(m) = app_main.views.main_mut() {
+        for i in 0..m.line_count() {
+            m.set_cursor(i, 24);
+            if matches!(
+                m.selected_row(),
+                Some(crate::view::MainRow::Changes(c)) if c.kind == crate::view::ChangesKind::Unstaged
+            ) {
+                break;
+            }
+        }
+    }
+    handle_event(&key(KeyCode::Enter), &mut app_main, 24);
+    assert_eq!(
+        app_main.split_views(),
+        Some((ViewKind::Main, ViewKind::Diff))
+    );
+    assert_eq!(app_main.active_view(), Some(ViewKind::Diff));
+
+    // Edit multi.txt externally -> watcher purge -> `on_changes_result` while Diff is focused!
+    std::fs::write(rp.join("multi.txt"), "R10_WATCHER_MAIN_DIFF_V2\n").expect("v2");
+    let _ = eng.purge_worktree_caches();
+    let (_cs6, tok6) = tigrs_core::cancel::CancellationToken::new();
+    let rep6 = eng.load_status(&tok6).expect("status 6");
+    assert!(
+        on_changes_result(&mut app_main, rep6, 100, 24),
+        "on_changes_result must return needs_render=true when Main|Diff updates with Diff focused"
+    );
+    let dump_v2 = format!("{:?}", app_main.views.diff().expect("dv").diff().files);
+    assert!(
+        dump_v2.contains("R10_WATCHER_MAIN_DIFF_V2"),
+        "on_changes_result must reconcile split Main|Diff UnstagedSection to V2, got: {dump_v2}"
+    );
+
+    // Clean working tree completely -> watcher -> `on_changes_result` must switch Main|Diff to HEAD!
+    run(&["reset", "--hard", "HEAD"]);
+    let _ = std::fs::remove_file(rp.join("new_multi.txt"));
+    let _ = eng.purge_worktree_caches();
+    let (_cs7, tok7) = tigrs_core::cancel::CancellationToken::new();
+    let rep7 = eng.load_status(&tok7).expect("status 7");
+    assert!(rep7.is_empty());
+    assert!(on_changes_result(&mut app_main, rep7, 100, 24));
+    assert_eq!(
+        app_main.views.diff().map(DiffView::commit_id),
+        Some(head),
+        "when Unstaged changes disappear in Main|Diff, on_changes_result must switch DiffView to HEAD"
+    );
+}
+
+#[test]
+fn test_round11_sole_diff_stack_watcher_debounce_stage_guard_and_focused_section() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(rp.join("a.txt"), "base_a\n").expect("a");
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    // 1. P0-1a: Staging last hunk or reverting untracked file when `DiffView` is the SOLE view
+    //    on `view_stack` (`stack_len() == 1`) must NEVER leave `view_stack` empty!
+    std::fs::write(rp.join("a.txt"), "modified_a\n").expect("a mod");
+    std::fs::write(rp.join("u.txt"), "untracked_u\n").expect("u");
+    let mut eng = GitEngine::open(Some(rp)).expect("open");
+    let head = eng.head_commit_id().expect("head");
+    let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+    let rep1 = eng.load_status(&tok).expect("status 1");
+
+    let mut sole_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let a_item = rep1
+        .unstaged
+        .iter()
+        .find(|i| i.path == "a.txt")
+        .expect("a.txt")
+        .clone();
+    let a_diff = eng.compute_status_item_diff(&a_item).expect("a diff");
+    sole_app
+        .views
+        .set_diff(sole_app.create_status_diff_view(a_diff, a_item));
+    sole_app.views.focus_only(ViewKind::Diff);
+    assert_eq!(sole_app.views.stack(), &[ViewKind::Diff]);
+    if let Some(dv) = sole_app.views.diff_mut() {
+        for i in 0..dv.line_count() {
+            dv.set_cursor(i, 24);
+            if dv.selected_hunk().is_some() {
+                break;
+            }
+        }
+    }
+    let _ = execute_action(&mut sole_app, &Action::StatusUpdate, 24);
+    assert_eq!(
+        sole_app.views.stack(),
+        &[ViewKind::Diff],
+        "staging last hunk in sole DiffView must NOT empty view_stack"
+    );
+    assert!(sole_app.views.diff().expect("dv").diff().files.is_empty());
+
+    // Sole `[Diff]` reverting an untracked file (`!`) must ALSO keep `[Diff]` non-empty!
+    let u_item = rep1
+        .untracked
+        .iter()
+        .find(|i| i.path == "u.txt")
+        .expect("u.txt")
+        .clone();
+    let u_diff = eng.compute_status_item_diff(&u_item).expect("u diff");
+    sole_app
+        .views
+        .set_diff(sole_app.create_status_diff_view(u_diff, u_item));
+    sole_app.views.focus_only(ViewKind::Diff);
+    if let Some(dv) = sole_app.views.diff_mut() {
+        for i in 0..dv.line_count() {
+            dv.set_cursor(i, 24);
+            if dv.selected_hunk().is_some() {
+                break;
+            }
+        }
+    }
+    let _ = execute_action(&mut sole_app, &Action::StatusRevert, 24);
+    assert_eq!(
+        sole_app.views.stack(),
+        &[ViewKind::Diff],
+        "reverting untracked file in sole DiffView must NOT empty view_stack"
+    );
+    assert!(sole_app.views.diff().expect("dv").diff().files.is_empty());
+
+    // 2. P0-1b: Async refresh race where stack drops to sole `[Diff]` before `on_refresh_result`
+    //    lands for a cleaned item must empty `DiffView` in place instead of emptying `view_stack`!
+    run(&["reset", "--hard", "HEAD"]);
+    std::fs::write(rp.join("a.txt"), "async_race_mod\n").expect("a mod 2");
+    let (_cs_r, tok_r) = tigrs_core::cancel::CancellationToken::new();
+    let rep_r = eng.load_status(&tok_r).expect("status race");
+    let a_item_r = rep_r
+        .unstaged
+        .iter()
+        .find(|i| i.path == "a.txt")
+        .expect("a.txt")
+        .clone();
+    let a_diff_r = eng.compute_status_item_diff(&a_item_r).expect("a diff r");
+    let (r_tx, r_rx) = crossbeam_channel::bounded(4);
+    let mut race_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    race_app.tasks.refresh_task.tx = Some(r_tx);
+    race_app.views.open_status(StatusView::new(rep_r));
+    race_app
+        .views
+        .open_diff(race_app.create_status_diff_view(a_diff_r, a_item_r));
+    race_app.push_view(ViewKind::Status);
+    // Clean `a.txt`, trigger async refresh on Status, then close Status leaving sole `[Diff]`.
+    std::fs::write(rp.join("a.txt"), "base_a\n").expect("clean a");
+    let _ = execute_action(&mut race_app, &Action::Refresh, 24);
+    race_app.pop_active_view();
+    assert_eq!(race_app.views.stack(), &[ViewKind::Diff]);
+    let worker_msg = r_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("async refresh resp");
+    assert!(on_refresh_result(&mut race_app, worker_msg));
+    assert_eq!(
+        race_app.views.stack(),
+        &[ViewKind::Diff],
+        "async refresh landing on sole DiffView for cleaned item must NOT empty view_stack"
+    );
+    assert!(race_app.views.diff().expect("dv").diff().files.is_empty());
+
+    // 3. P0-4: Watcher debounce window (`on_watcher_event` bumps generation BEFORE `on_changes_result`)
+    //    must NOT poison `changes_diff_cache[(Untracked, G+1)]` or stamp `source_generation = G+1`!
+    std::fs::write(rp.join("old_untr.txt"), "OLD_UNTR\n").expect("old untr");
+    let _ = eng.purge_worktree_caches();
+    let gen_g = eng.generation();
+    let (_cs_g, tok_g) = tigrs_core::cancel::CancellationToken::new();
+    let rep_g = eng.load_status(&tok_g).expect("status g");
+    let mut deb_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv = MainView::new("main".to_string());
+    mv.append_commits(vec![tigrs_git::CommitSummary {
+        id: head,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: Arc::from("Tester"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("initial"),
+    }]);
+    mv.set_finished();
+    deb_app.views.open_main(mv);
+    let _ = on_changes_result(&mut deb_app, rep_g, 100, 24);
+    assert_eq!(deb_app.tasks.changes_report_generation, Some(gen_g));
+
+    // External event creates `new_untr.txt`; watcher fires `on_watcher_event` (bumps gen to G+1).
+    std::fs::write(rp.join("new_untr.txt"), "NEW_UNTR_R11\n").expect("new untr");
+    let mut debounce = Debounce::new(Duration::from_millis(150));
+    on_watcher_event(&mut deb_app, None, &mut debounce);
+    let gen_g1 = eng.generation();
+    assert_ne!(gen_g, gen_g1);
+
+    // Inside the 150ms debounce window (before `on_changes_result` arrives), user opens `Untracked changes`!
+    handle_event(&key(KeyCode::Enter), &mut deb_app, 24);
+    assert_eq!(
+        deb_app.split_views(),
+        Some((ViewKind::Main, ViewKind::Diff))
+    );
+    assert!(
+        !deb_app
+            .tasks
+            .changes_diff_cache
+            .contains(&(crate::view::ChangesKind::Untracked, gen_g1)),
+        "stale-report diff computed during watcher debounce must NOT poison changes_diff_cache at G+1"
+    );
+    assert_eq!(
+        deb_app.views.diff().and_then(DiffView::source_generation),
+        Some(gen_g),
+        "stale-report diff during watcher debounce must be stamped with report generation G, not G+1"
+    );
+
+    // Now the 150ms debounce scan completes and `on_changes_result` lands with `[old_untr.txt, new_untr.txt]`.
+    let (_cs_g1, tok_g1) = tigrs_core::cancel::CancellationToken::new();
+    let rep_g1 = eng.load_status(&tok_g1).expect("status g1");
+    assert!(on_changes_result(&mut deb_app, rep_g1, 100, 24));
+    let dump_g1 = format!("{:?}", deb_app.views.diff().expect("dv").diff().files);
+    assert!(
+        dump_g1.contains("old_untr.txt") && dump_g1.contains("new_untr.txt"),
+        "on_changes_result after watcher debounce must refresh DiffView with new_untr.txt, got: {dump_g1}"
+    );
+    assert_eq!(
+        deb_app.views.diff().and_then(DiffView::source_generation),
+        Some(gen_g1)
+    );
+
+    // 4. P1 #1: `Action::StageUpdateLine` must no-op when a non-Diff view is active!
+    std::fs::write(rp.join("a.txt"), "guard_line_1\n").expect("guard a");
+    let (_cs_guard, guard_tok) = tigrs_core::cancel::CancellationToken::new();
+    let guard_status = eng.load_status(&guard_tok).expect("status guard");
+    let a_p1 = guard_status
+        .unstaged
+        .iter()
+        .find(|i| i.path == "a.txt")
+        .expect("a.txt")
+        .clone();
+    let a_p1_diff = eng.compute_status_item_diff(&a_p1).expect("a p1 diff");
+    let mut guard_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv_g = MainView::new("main".to_string());
+    mv_g.set_finished();
+    guard_app.views.open_main(mv_g);
+    guard_app.views.open_status(StatusView::new(guard_status));
+    guard_app
+        .views
+        .open_diff(guard_app.create_status_diff_view(a_p1_diff, a_p1));
+    if let Some(dv) = guard_app.views.diff_mut() {
+        for i in 0..dv.line_count() {
+            dv.set_cursor(i, 24);
+            if dv.selected_lines().is_some() {
+                break;
+            }
+        }
+    }
+    // Switch focus away from Diff to Main, then fire StageUpdateLine -> must NOT mutate index or pop Main!
+    guard_app.push_view(ViewKind::Main);
+    assert_eq!(guard_app.active_view(), Some(ViewKind::Main));
+    let _ = execute_action(&mut guard_app, &Action::StageUpdateLine, 24);
+    assert_eq!(guard_app.active_view(), Some(ViewKind::Main));
+    let (_cs_chk, tok_chk) = tigrs_core::cancel::CancellationToken::new();
+    let rep_chk = eng.load_status(&tok_chk).expect("status chk");
+    assert!(
+        rep_chk.staged.is_empty(),
+        "StageUpdateLine while MainView is active must NOT stage lines from a buried DiffView"
+    );
+
+    // 5. P1 #2: Focused non-split synthetic section DiffView reconciles on `on_changes_result`!
+    let mut non_split_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let sec_diff1 = eng
+        .compute_status_section_diff(tigrs_git::StatusSection::Unstaged, &rep_chk.unstaged)
+        .expect("sec diff 1");
+    non_split_app
+        .views
+        .set_diff(non_split_app.create_diff_view(sec_diff1));
+    non_split_app.views.focus_only(ViewKind::Diff);
+    assert_eq!(non_split_app.split_views(), None);
+    std::fs::write(rp.join("a.txt"), "NON_SPLIT_SECTION_V2\n").expect("v2");
+    let _ = eng.purge_worktree_caches();
+    let (_cs_ns, tok_ns) = tigrs_core::cancel::CancellationToken::new();
+    let rep_ns = eng.load_status(&tok_ns).expect("status ns");
+    assert!(on_changes_result(&mut non_split_app, rep_ns, 100, 24));
+    let dump_ns = format!("{:?}", non_split_app.views.diff().expect("dv").diff().files);
+    assert!(
+        dump_ns.contains("NON_SPLIT_SECTION_V2"),
+        "focused non-split synthetic section DiffView must reconcile on on_changes_result, got: {dump_ns}"
+    );
+}
+
+#[test]
+fn test_round12_changes_scan_gen_guard_async_debounce_no_poison_editor_reconcile_and_goto_sync() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(rp.join("a.txt"), "base_a\n").expect("a");
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 1"]);
+    std::fs::write(rp.join("a.txt"), "commit_2_a\n").expect("a2");
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 2"]);
+
+    let mut eng = GitEngine::open(Some(rp)).expect("open");
+    let c2 = eng.head_commit_id().expect("c2");
+    let c1 = eng.resolve_revision("HEAD~1").expect("c1");
+    let load_status_now = |e: &GitEngine| {
+        let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+        e.load_status(&tok).expect("status")
+    };
+
+    // 1. P0-1: Stale `on_changes_result_with_gen` tagged with old `scan_gen` is rejected after staging!
+    std::fs::write(rp.join("a.txt"), "unstaged_r12\n").expect("mod a");
+    let gen_before_stage = eng.generation();
+    let stale_report = load_status_now(&eng);
+    assert_eq!(stale_report.unstaged.len(), 1);
+    let mut app1 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app1.views
+        .open_status(StatusView::new(stale_report.clone()));
+    app1.set_changes_report(stale_report.clone());
+    // Stage a.txt via `u` -> bumps generation and updates StatusView to Staged.
+    assert!(app1.views.status_mut().expect("sv").select_item(
+        tigrs_git::StatusSection::Unstaged,
+        std::ffi::OsStr::new("a.txt"),
+        24,
+    ));
+    let _ = execute_action(&mut app1, &Action::StatusUpdate, 24);
+    assert!(
+        app1.views
+            .status()
+            .expect("sv")
+            .report()
+            .unstaged
+            .is_empty()
+    );
+    assert_eq!(app1.views.status().expect("sv").report().staged.len(), 1);
+    // Late stale scan from `gen_before_stage` arrives -> MUST be rejected!
+    assert!(
+        !on_changes_result_with_gen(&mut app1, stale_report, Some(gen_before_stage), 100, 24),
+        "on_changes_result_with_gen must reject stale scan_gen after staging"
+    );
+    assert!(
+        app1.views
+            .status()
+            .expect("sv")
+            .report()
+            .unstaged
+            .is_empty(),
+        "stale scan must NOT revert staged StatusView back to unstaged"
+    );
+
+    // 2. P0-2: Async `DiffWorkerResponse` for `Changes` dispatched with stale `report_generation = G`
+    //    landing AFTER `on_changes_result` installed `G+1` must NOT poison `changes_diff_cache`!
+    run(&["reset", "--hard", "HEAD"]);
+    std::fs::write(rp.join("old_u.txt"), "OLD_U\n").expect("old_u");
+    let _ = eng.purge_worktree_caches();
+    let gen_g = eng.generation();
+    let rep_g = load_status_now(&eng);
+    let stale_untr_diff = Arc::new(
+        eng.compute_status_section_diff(tigrs_git::StatusSection::Untracked, &rep_g.untracked)
+            .expect("stale untr diff"),
+    );
+
+    std::fs::write(rp.join("new_u.txt"), "NEW_U\n").expect("new_u");
+    let _ = eng.purge_worktree_caches();
+    let gen_g1 = eng.generation();
+    let rep_g1 = load_status_now(&eng);
+
+    let mut app2 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv2 = MainView::new("main".to_string());
+    mv2.set_finished();
+    app2.views.open_main(mv2);
+    // `on_changes_result` already installed fresh G+1 report!
+    assert!(on_changes_result_with_gen(
+        &mut app2,
+        rep_g1,
+        Some(gen_g1),
+        100,
+        24
+    ));
+    let stale_view = app2.create_diff_view(Arc::clone(&stale_untr_diff));
+    let rkey = app2.current_diff_render_key();
+    let cur_req = app2.tasks.diff_task.active_request_id;
+    let applied = on_diff_result_with_height(
+        &mut app2,
+        DiffWorkerResponse {
+            target: DiffRequestTarget::Changes(crate::view::ChangesKind::Untracked),
+            render_key: Some(rkey),
+            is_prefetch: false,
+            generation: gen_g1,
+            report_generation: Some(gen_g),
+            request_id: cur_req,
+            result: Ok(stale_untr_diff),
+            precomputed_view: Some(stale_view),
+        },
+        24,
+    );
+    assert!(!applied);
+    assert!(
+        !app2
+            .tasks
+            .changes_diff_cache
+            .contains(&(crate::view::ChangesKind::Untracked, gen_g1)),
+        "async Changes response with stale report_generation must NOT poison changes_diff_cache at G+1"
+    );
+
+    // 3. P0-3a & P0-3b: `tigrs status` (`changes_report_generation == None`) -> `on_watcher_event`
+    //    -> `Enter` on `StatusRow::Header` during debounce must NOT poison cache or stamp G+1!
+    let mut app3 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let rep_st1 = load_status_now(&eng);
+    app3.views.open_status(StatusView::new(rep_st1));
+    // Note: `changes_report` and `changes_report_generation` are both `None` (exact `tigrs status` state).
+    assert!(app3.tasks.changes_report.is_none());
+    assert!(app3.tasks.changes_report_generation.is_none());
+    std::fs::write(rp.join("third_u.txt"), "THIRD_U\n").expect("third_u");
+    let gen_before_w = eng.generation();
+    let mut deb3 = Debounce::new(Duration::from_millis(150));
+    on_watcher_event(&mut app3, None, &mut deb3);
+    let gen_after_w = eng.generation();
+    assert_eq!(app3.tasks.changes_report_generation, Some(gen_before_w));
+    // Move cursor to row 0 (StatusRow::Header { Untracked }) and press Enter during debounce window.
+    app3.views.status_mut().expect("sv").set_cursor(0, 24);
+    assert_eq!(
+        app3.views.status().expect("sv").selected_section(),
+        Some(tigrs_git::StatusSection::Untracked)
+    );
+    handle_event(&key(KeyCode::Enter), &mut app3, 24);
+    assert_eq!(
+        app3.views.diff().and_then(DiffView::source_generation),
+        Some(gen_before_w),
+        "StatusRow::Header Enter during watcher debounce must stamp pre-watcher generation"
+    );
+    assert!(
+        !app3
+            .tasks
+            .changes_diff_cache
+            .contains(&(crate::view::ChangesKind::Untracked, gen_after_w))
+    );
+    let rep_st2 = load_status_now(&eng);
+    assert!(on_changes_result_with_gen(
+        &mut app3,
+        rep_st2,
+        Some(gen_after_w),
+        100,
+        24
+    ));
+    let dump3 = format!("{:?}", app3.views.diff().expect("dv").diff().files);
+    assert!(
+        dump3.contains("third_u.txt"),
+        "on_changes_result must refresh Status|Diff header diff with third_u.txt, got: {dump3}"
+    );
+
+    // 4. P0-4 & P1 #3 & P1 #5: `refresh_after_editor` reconciles split `Main | Diff` when `Main`
+    //    is focused; maximized `Main | Diff` closes on clean; `:goto` syncs split `Main | Diff`!
+    let _ = std::fs::remove_file(rp.join("old_u.txt"));
+    let _ = std::fs::remove_file(rp.join("new_u.txt"));
+    let _ = std::fs::remove_file(rp.join("third_u.txt"));
+    std::fs::write(rp.join("a.txt"), "EDITOR_V1\n").expect("ed v1");
+    let _ = eng.purge_worktree_caches();
+    let mut app4 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv4 = MainView::new("main".to_string());
+    mv4.append_commits(vec![
+        tigrs_git::CommitSummary {
+            id: c2,
+            parents: tigrs_git::ParentIds::from_slice(&[c1]),
+            author_name: Arc::from("Tester"),
+            author_time_secs: 1_700_000_002,
+            summary: Box::from("commit 2"),
+        },
+        tigrs_git::CommitSummary {
+            id: c1,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Tester"),
+            author_time_secs: 1_700_000_001,
+            summary: Box::from("commit 1"),
+        },
+    ]);
+    mv4.set_finished();
+    app4.views.open_main(mv4);
+    let rep4 = load_status_now(&eng);
+    app4.set_changes_report(rep4);
+    app4.apply_changes_rows();
+    // Open split `Main | Diff` on Unstaged changes (`EDITOR_V1`), then focus `Main`.
+    handle_event(&key(KeyCode::Enter), &mut app4, 24);
+    app4.push_view(ViewKind::Main);
+    assert_eq!(app4.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+    // Edit file on disk (simulating `:! echo EDITOR_V2 > a.txt`) and run `refresh_after_editor`!
+    std::fs::write(rp.join("a.txt"), "EDITOR_V2_SHELL_HANDOVER\n").expect("ed v2");
+    refresh_after_editor(&mut app4, (100, 24));
+    let dump4 = format!("{:?}", app4.views.diff().expect("dv").diff().files);
+    assert!(
+        dump4.contains("EDITOR_V2_SHELL_HANDOVER"),
+        "refresh_after_editor with Main focused must reconcile split Main|Diff to V2, got: {dump4}"
+    );
+
+    // P1 #5: `:goto <c1>` from `Main | Diff` must sync split `DiffView` to `c1`!
+    let _ = execute_parsed_command(&mut app4, ParsedCommand::Goto(c1.to_string()), 24);
+    assert_eq!(
+        app4.views.diff().map(DiffView::commit_id),
+        Some(c1),
+        "`:goto <rev>` must sync split Main|Diff to target commit"
+    );
+
+    // P1 #3: Maximized `Main | Diff` (`d` on Unstaged changes) closes when worktree becomes clean!
+    app4.views.main_mut().expect("mv").set_cursor(0, 24);
+    handle_event(&key(KeyCode::Char('d')), &mut app4, 24);
+    assert!(app4.views.is_maximized());
+    assert_eq!(app4.active_view(), Some(ViewKind::Diff));
+    run(&["reset", "--hard", "HEAD"]);
+    let _ = eng.purge_worktree_caches();
+    let rep_clean = load_status_now(&eng);
+    assert!(rep_clean.is_empty());
+    assert!(on_changes_result(&mut app4, rep_clean, 100, 24));
+    assert_eq!(
+        app4.active_view(),
+        Some(ViewKind::Main),
+        "maximized Main|Diff synthetic section must close back to Main when clean, not morph into HEAD"
+    );
+    assert!(app4.views.diff().is_none());
+}
+
+#[test]
+fn test_round13_editor_pop_status_latest_slot_commit_survives_watcher_refresh_gen_and_buried_diff()
+{
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(rp.join("a.txt"), "base_a\n").expect("a");
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 1"]);
+    std::fs::write(rp.join("a.txt"), "commit_2_a\n").expect("a2");
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit 2"]);
+
+    let eng = GitEngine::open(Some(rp)).expect("open");
+    let c2 = eng.head_commit_id().expect("c2");
+    let c1 = eng.resolve_revision("HEAD~1").expect("c1");
+    let load_status_now = |e: &GitEngine| {
+        let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+        e.load_status(&tok).expect("status")
+    };
+
+    // 1. P0-1: `refresh_after_editor` popping a cleaned `DiffView` back to `StatusView`
+    //    MUST refresh `StatusView` (never leave stale pre-edit rows on screen!).
+    std::fs::write(rp.join("a.txt"), "dirty_for_editor\n").expect("dirty");
+    let mut app1 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let rep1 = load_status_now(&eng);
+    app1.views.open_status(StatusView::new(rep1));
+    handle_event(&key(KeyCode::Enter), &mut app1, 24);
+    assert_eq!(app1.active_view(), Some(ViewKind::Diff));
+    // Clean `a.txt` (simulating `$EDITOR` or `:!git checkout -- a.txt`) and call `refresh_after_editor`.
+    std::fs::write(rp.join("a.txt"), "commit_2_a\n").expect("clean");
+    refresh_after_editor(&mut app1, (100, 24));
+    assert_eq!(app1.active_view(), Some(ViewKind::Status));
+    assert!(
+        app1.views.status().expect("sv").report().is_empty(),
+        "StatusView revealed when refresh_after_editor pops DiffView must be freshly refreshed!"
+    );
+
+    // 2. P0-2: Monotonic `publish_latest_changes_scan` slot prevents a preempted older worker
+    //    (scan_gen = G) from overwriting or destroying a newer worker's (G+1) report!
+    let slot: LatestChangesSlot = Arc::new(std::sync::Mutex::new(None));
+    let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+    let fresh_rep = tigrs_git::StatusReport {
+        staged: vec![tigrs_git::StatusItem::new(
+            'M',
+            tigrs_git::StatusSection::Staged,
+            "fresh.txt",
+            None,
+        )],
+        ..Default::default()
+    };
+    let stale_rep = tigrs_git::StatusReport {
+        unstaged: vec![tigrs_git::StatusItem::new(
+            'M',
+            tigrs_git::StatusSection::Unstaged,
+            "stale.txt",
+            None,
+        )],
+        ..Default::default()
+    };
+    assert!(publish_latest_changes_scan(&slot, &wake_tx, 10, fresh_rep));
+    assert!(
+        !publish_latest_changes_scan(&slot, &wake_tx, 9, stale_rep),
+        "older worker (gen 9) must NEVER overwrite newer buffered scan (gen 10)"
+    );
+    assert!(wake_rx.try_recv().is_ok());
+    let (got_gen, got_rep) = slot.lock().unwrap().take().expect("buffered scan");
+    assert_eq!(got_gen, 10);
+    assert_eq!(got_rep.staged.len(), 1);
+    assert!(got_rep.unstaged.is_empty());
+
+    // 3. P0-3: Foreground `DiffRequestTarget::Commit(c1)` survives worktree `on_watcher_event`
+    //    generation bump instead of stranding split `Main | Diff` on `c2`!
+    let mut app3 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv3 = MainView::new("main".to_string());
+    mv3.append_commits(vec![
+        tigrs_git::CommitSummary {
+            id: c2,
+            parents: tigrs_git::ParentIds::from_slice(&[c1]),
+            author_name: Arc::from("Tester"),
+            author_time_secs: 1_700_000_002,
+            summary: Box::from("commit 2"),
+        },
+        tigrs_git::CommitSummary {
+            id: c1,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Tester"),
+            author_time_secs: 1_700_000_001,
+            summary: Box::from("commit 1"),
+        },
+    ]);
+    mv3.set_finished();
+    app3.views.open_main(mv3);
+    handle_event(&key(KeyCode::Enter), &mut app3, 24);
+    app3.push_view(ViewKind::Main);
+    assert_eq!(app3.views.diff().map(DiffView::commit_id), Some(c2));
+    let (diff_tx3, _diff_rx3) = crossbeam_channel::bounded(4);
+    app3.tasks.diff_task.tx = Some(diff_tx3);
+    let gen_before_watcher = eng.generation();
+    let (req_c1, _tok_c1, _) = app3.tasks.diff_task.begin_request();
+    // Watcher fires worktree cache purge while `Commit(c1)` is in flight!
+    let mut deb3 = Debounce::new(Duration::from_millis(150));
+    on_watcher_event(&mut app3, None, &mut deb3);
+    let gen_after_watcher = eng.generation();
+    assert_ne!(gen_before_watcher, gen_after_watcher);
+
+    let c1_diff = eng.compute_commit_diff(c1).expect("c1 diff");
+    let c1_view = DiffView::new_with_options(Arc::clone(&c1_diff), &app3.config.options, None);
+    let rkey3 = app3.current_diff_render_key();
+    assert!(
+        on_diff_result_with_height(
+            &mut app3,
+            DiffWorkerResponse {
+                target: DiffRequestTarget::Commit(c1),
+                render_key: Some(rkey3),
+                is_prefetch: false,
+                generation: gen_before_watcher,
+                report_generation: None,
+                request_id: req_c1,
+                result: Ok(c1_diff),
+                precomputed_view: Some(c1_view),
+            },
+            24,
+        ),
+        "foreground Commit diff must NOT be dropped by a worktree watcher generation bump"
+    );
+    assert_eq!(app3.views.diff().map(DiffView::commit_id), Some(c1));
+    assert_eq!(
+        app3.views.diff().and_then(DiffView::source_generation),
+        Some(gen_after_watcher)
+    );
+
+    // 4. P0-4: Async `Action::Refresh` (`refresh_task`) is cancelled on staging AND rejects
+    //    stale `generation` in `on_refresh_result`!
+    std::fs::write(rp.join("a.txt"), "stage_race_r13\n").expect("stage race");
+    let (refresh_sender, refresh_receiver) = crossbeam_channel::bounded(4);
+    let mut app4 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app4.tasks.refresh_task.tx = Some(refresh_sender);
+    app4.views
+        .open_status(StatusView::new(load_status_now(&eng)));
+    let _ = execute_action(&mut app4, &Action::Refresh, 24);
+    let pre_stage_resp = refresh_receiver
+        .recv_timeout(Duration::from_secs(5))
+        .expect("pre-stage refresh resp");
+    let pre_stage_gen = pre_stage_resp.generation;
+    // Stage `a.txt` via `u` -> cancels refresh_task & bumps generation.
+    let _ = execute_action(&mut app4, &Action::StatusUpdate, 24);
+    assert_eq!(app4.views.status().expect("sv").report().staged.len(), 1);
+    assert!(
+        app4.views
+            .status()
+            .expect("sv")
+            .report()
+            .unstaged
+            .is_empty()
+    );
+    // Stale pre-stage RefreshWorkerResponse arrives (even with forged current request_id!) -> rejected!
+    let forged_stale = RefreshWorkerResponse {
+        request_id: app4.tasks.refresh_task.active_request_id,
+        generation: pre_stage_gen,
+        payload: pre_stage_resp.payload,
+    };
+    assert!(
+        !on_refresh_result(&mut app4, forged_stale),
+        "on_refresh_result must reject stale-generation RefreshWorkerResponse"
+    );
+    assert_eq!(app4.views.status().expect("sv").report().staged.len(), 1);
+    assert!(
+        app4.views
+            .status()
+            .expect("sv")
+            .report()
+            .unstaged
+            .is_empty()
+    );
+
+    // 5. P0-5: Buried dynamic `DiffView` under `Help` (`[Main, Status, Diff, Help]`) is cleared
+    //    on `on_changes_result_with_gen` when cleaned externally, so `q` returns to clean `Status`!
+    run(&["reset", "--hard", "HEAD"]);
+    std::fs::write(rp.join("a.txt"), "buried_under_help\n").expect("buried");
+    let mut app5 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app5.views
+        .open_status(StatusView::new(load_status_now(&eng)));
+    handle_event(&key(KeyCode::Enter), &mut app5, 24);
+    handle_event(&key(KeyCode::Char('h')), &mut app5, 24);
+    assert_eq!(app5.active_view(), Some(ViewKind::Help));
+    assert!(app5.views.diff().is_some());
+    // Clean `a.txt` externally and deliver watcher `on_changes_result_with_gen`.
+    std::fs::write(rp.join("a.txt"), "commit_2_a\n").expect("clean buried");
+    let rep_clean5 = load_status_now(&eng);
+    assert!(rep_clean5.is_empty());
+    let _ = on_changes_result_with_gen(&mut app5, rep_clean5, Some(eng.generation()), 100, 24);
+    assert!(
+        app5.views.diff().is_none(),
+        "buried dynamic DiffView under Help must be cleared when item becomes clean"
+    );
+    handle_event(&key(KeyCode::Char('q')), &mut app5, 24);
+    assert_eq!(app5.active_view(), Some(ViewKind::Status));
+
+    // 6. P1 #3: Maximized `Main | Diff` showing `UntrackedSection` closes when `Untracked`
+    //    becomes clean even while `Unstaged` shifts into row 0!
+    std::fs::write(rp.join("a.txt"), "still_unstaged\n").expect("unstaged");
+    std::fs::write(rp.join("temp_untr.txt"), "temp_untr\n").expect("untr");
+    let mut app6 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv6 = MainView::new("main".to_string());
+    mv6.set_finished();
+    app6.views.open_main(mv6);
+    app6.set_changes_report(load_status_now(&eng));
+    app6.apply_changes_rows();
+    // Row 0 is `Untracked changes`; maximize via `d`.
+    handle_event(&key(KeyCode::Char('d')), &mut app6, 24);
+    assert!(app6.views.is_maximized());
+    assert_eq!(
+        app6.views
+            .diff()
+            .and_then(|d| d.diff().synthetic_kind.as_ref()),
+        Some(&tigrs_git::SyntheticDiffKind::UntrackedSection)
+    );
+    // Delete `temp_untr.txt` while `a.txt` remains unstaged -> `Unstaged` shifts into row 0!
+    std::fs::remove_file(rp.join("temp_untr.txt")).expect("rm untr");
+    let rep6_after = load_status_now(&eng);
+    assert!(rep6_after.untracked.is_empty() && !rep6_after.unstaged.is_empty());
+    assert!(on_changes_result_with_gen(
+        &mut app6,
+        rep6_after,
+        Some(eng.generation()),
+        100,
+        24
+    ));
+    assert_eq!(
+        app6.active_view(),
+        Some(ViewKind::Main),
+        "maximized UntrackedSection must close when untracked becomes clean, not morph into Unstaged"
+    );
+    assert!(app6.views.diff().is_none());
+}
+
+#[test]
+fn test_round14_pending_diff_cancelled_on_stage_editor_sole_diff_cache_and_refresh() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .current_dir(rp)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run(&["init", "-b", "main"]);
+    std::fs::write(rp.join("a.txt"), "a1\n").unwrap();
+    std::fs::write(rp.join("b.txt"), "b1\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial commit"]);
+    run(&["tag", "-a", "v1.0", "-m", "annotated v1.0"]);
+    let eng = GitEngine::open(Some(rp)).unwrap();
+    let load_status_now = |e: &GitEngine| {
+        let (_s, tok) = CancellationToken::new();
+        e.load_status(&tok).expect("status")
+    };
+
+    // 1. P0-1: Staging `a.txt` in `Status | Diff`, `refresh_after_editor`, and sole-view
+    //    `close_or_empty_diff_view` MUST cancel armed `pending_diff_target` and `diff_task`.
+    std::fs::write(rp.join("a.txt"), "a2\n").unwrap();
+    std::fs::write(rp.join("b.txt"), "b2\n").unwrap();
+    let (dtx, _drx) = crossbeam_channel::bounded(4);
+    let mut app1 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app1.tasks.diff_task.tx = Some(dtx);
+    app1.views
+        .open_status(StatusView::new(load_status_now(&eng)));
+    handle_event(&key(KeyCode::Enter), &mut app1, 24);
+    assert_eq!(app1.active_view(), Some(ViewKind::Diff));
+    // Move back to Status, step to `b.txt` (arms pending_diff_target for b.txt), Tab back to Diff.
+    handle_event(&key(KeyCode::Tab), &mut app1, 24);
+    handle_event(&key(KeyCode::Char('j')), &mut app1, 24);
+    assert!(app1.tasks.pending_diff_target.is_some());
+    assert!(app1.tasks.pending_diff_armed_gen.is_some());
+    let armed_req = app1.tasks.diff_task.active_request_id;
+    handle_event(&key(KeyCode::Tab), &mut app1, 24);
+    // Stage `a.txt` hunk via `u` -> must cancel the armed `b.txt` pending_diff_target!
+    // Position on hunk line first.
+    if let Some(dv) = app1.views.diff_mut() {
+        for i in 0..dv.line_count() {
+            dv.set_cursor(i, 24);
+            if dv.selected_hunk().is_some() {
+                break;
+            }
+        }
+    }
+    let _ = execute_action(&mut app1, &Action::StatusUpdate, 24);
+    assert!(
+        !app1.tasks.diff_task.is_current(armed_req),
+        "staging in DiffView must invalidate previously armed diff_task request_id"
+    );
+
+    // Editor refresh also clears pending_diff_target & cancels diff_task.
+    app1.tasks.pending_diff_target = Some((
+        DiffRequestTarget::Commit(eng.head_commit_id().unwrap()),
+        Instant::now(),
+        app1.tasks.diff_task.active_request_id,
+    ));
+    let pre_ed_req = app1.tasks.diff_task.active_request_id;
+    refresh_after_editor(&mut app1, (100, 24));
+    assert!(app1.tasks.pending_diff_target.is_none());
+    assert!(!app1.tasks.diff_task.is_current(pre_ed_req));
+
+    // Sole-view close_or_empty_diff_view also cancels pending_diff_target & diff_task.
+    let mut sole_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let item_b = load_status_now(&eng).unstaged[0].clone();
+    let diff_b = eng.compute_status_item_diff(&item_b).unwrap();
+    sole_app
+        .views
+        .open_diff(sole_app.create_status_diff_view(diff_b, item_b));
+    let sole_req = sole_app.tasks.diff_task.active_request_id;
+    sole_app.tasks.pending_diff_target = Some((
+        DiffRequestTarget::Commit(eng.head_commit_id().unwrap()),
+        Instant::now(),
+        sole_req,
+    ));
+    sole_app.close_or_empty_diff_view(24);
+    assert!(sole_app.tasks.pending_diff_target.is_none());
+    assert!(!sole_app.tasks.diff_task.is_current(sole_req));
+
+    // 2. P0-2: StatusView `Unstaged` header must NOT poison `changes_diff_cache` with
+    //    `excludes_unmerged = true` for `MainView`, and `install_diff_preserving_same_target`
+    //    must update `excludes_unmerged`.
+    run(&["reset", "--hard", "HEAD"]);
+    std::fs::write(rp.join("a.txt"), "unstaged_clean\n").unwrap();
+    let mut app2 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv2 = MainView::new("main".to_string());
+    mv2.set_finished();
+    app2.views.open_main(mv2);
+    let rep2 = load_status_now(&eng);
+    app2.set_changes_report(rep2.clone());
+    app2.apply_changes_rows();
+    app2.views.open_status(StatusView::new(rep2));
+    app2.views.status_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Enter), &mut app2, 24);
+    assert!(
+        app2.views.diff().unwrap().excludes_unmerged(),
+        "StatusView Unstaged header must set excludes_unmerged = true"
+    );
+    // Switch to MainView and open "Unstaged changes" -> MUST get excludes_unmerged = false!
+    handle_event(&key(KeyCode::Char('m')), &mut app2, 24);
+    app2.views.main_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Enter), &mut app2, 24);
+    assert!(
+        !app2.views.diff().unwrap().excludes_unmerged(),
+        "MainView Unstaged changes must NOT receive poisoned excludes_unmerged = true from cache"
+    );
+
+    // 3. P0-6 & P1-4: Action::Refresh reloads new external commits, branch checkout, Reflog,
+    //    worktree Blob, and `:goto <annotated-tag>` updates split `Main | Diff` even from Diff!
+    run(&["reset", "--hard", "HEAD"]);
+    let mut app3 = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app3.config.active_rev_args = Some(tigrs_git::ParsedRevArgs::default());
+    let mut mv3 = MainView::new("main".to_string());
+    mv3.set_finished();
+    app3.views.open_main(mv3);
+    app3.reload_history_sync();
+    assert_eq!(app3.views.main().unwrap().commit_count(), 1);
+
+    // Create a new commit on a new branch `feature` externally.
+    run(&["checkout", "-b", "feature"]);
+    std::fs::write(rp.join("a.txt"), "feature_commit\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "second commit on feature"]);
+    let _ = execute_action(&mut app3, &Action::Refresh, 24);
+    assert_eq!(
+        app3.views.main().unwrap().commit_count(),
+        2,
+        "Action::Refresh must reload newly added commits into MainView"
+    );
+    assert_eq!(
+        app3.views.main().unwrap().branch_name(),
+        "feature",
+        "Action::Refresh must update MainView branch_name after git checkout"
+    );
+
+    // Open split `Main | Diff` on HEAD (commit 2 at row 0), focus Diff, run `:goto v1.0` (annotated tag!).
+    let c1 = eng.resolve_commit("v1.0").unwrap();
+    app3.views.main_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Enter), &mut app3, 24);
+    assert_eq!(app3.active_view(), Some(ViewKind::Diff));
+    assert_ne!(app3.views.diff().unwrap().commit_id(), c1);
+    commands::execute_parsed_command(
+        &mut app3,
+        crate::prompt::ParsedCommand::Goto("v1.0".to_string()),
+        24,
+    );
+    assert_eq!(
+        app3.views.diff().unwrap().commit_id(),
+        c1,
+        ":goto <annotated-tag> from focused Diff pane must resolve tag AND sync split DiffView"
+    );
+
+    // Worktree BlobView refresh reloads updated disk content.
+    std::fs::write(rp.join("a.txt"), "BLOB_BEFORE_REFRESH\n").unwrap();
+    let blob_before = Arc::new(eng.read_worktree_blob("a.txt").unwrap());
+    app3.views.open_blob(
+        BlobView::new_with_options(c1, blob_before, &app3.config.options)
+            .with_worktree_backed(true),
+    );
+    std::fs::write(rp.join("a.txt"), "BLOB_AFTER_REFRESH\n").unwrap();
+    let _ = execute_action(&mut app3, &Action::Refresh, 24);
+    assert!(
+        app3.views
+            .blob()
+            .unwrap()
+            .raw_lines()
+            .get(0)
+            .is_some_and(|l| l.contains("BLOB_AFTER_REFRESH")),
+        "Action::Refresh on worktree-backed BlobView must reload from disk"
+    );
+
+    // 4. P1-8: Pressing `s` in a bare repository surfaces an error message.
+    let bare_dir = tempfile::TempDir::new().unwrap();
+    let out_bare = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["init", "--bare"])
+        .current_dir(bare_dir.path())
+        .output()
+        .expect("git init bare");
+    assert!(out_bare.status.success());
+    let bare_eng = GitEngine::open(Some(bare_dir.path())).unwrap();
+    let mut bare_app = AppState::with_engine_and_config(Some(bare_eng), None);
+    bare_app.views.open_main(MainView::new("HEAD".to_string()));
+    handle_event(&key(KeyCode::Char('s')), &mut bare_app, 24);
+    assert!(
+        bare_app
+            .ui
+            .status_message
+            .as_deref()
+            .is_some_and(|m| m.contains("Status failed")),
+        "pressing `s` in bare repo must report status error, got: {:?}",
+        bare_app.ui.status_message
+    );
+}
+
+#[test]
+fn test_round15_ui_p0_and_p1_regressions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Tigrs Tester"]);
+    run(&["config", "user.email", "tester@example.com"]);
+    std::fs::write(rp.join("a.txt"), "line1\nline2\n").unwrap();
+    std::fs::write(rp.join("b.txt"), "beta1\nbeta2\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+    run(&["branch", "topic"]);
+    std::fs::write(rp.join("a.txt"), "stashed\n").unwrap();
+    run(&["stash", "push", "-m", "s1"]);
+    std::fs::write(rp.join("a.txt"), "stashed2\n").unwrap();
+    run(&["stash", "push", "-m", "s2"]);
+
+    let eng = GitEngine::open(Some(rp)).unwrap();
+    let c1 = eng.resolve_commit("HEAD").unwrap();
+    let c1_diff = eng.compute_commit_diff(c1).unwrap();
+
+    // 1. UI P0-1: Forced refresh during async Main reload (`is_loading() == true`) must NOT destroy
+    //    split `DiffView`; once finished with 0 commits, forced refresh clears stale `DiffView`.
+    let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut mv = MainView::new("main".to_string());
+    mv.clear_for_reload();
+    assert!(mv.is_loading());
+    app.views.open_main(mv);
+    app.open_diff_view(app.create_diff_view(Arc::clone(&c1_diff)), false);
+    assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+    dispatch::refresh_diff_for_main_selection_with_force(&mut app, true);
+    assert!(
+        app.views.diff().is_some(),
+        "DiffView must survive forced refresh while MainView is reloading"
+    );
+    app.views.main_mut().unwrap().set_finished();
+    dispatch::refresh_diff_for_main_selection_with_force(&mut app, true);
+    assert!(
+        app.views.diff().is_none(),
+        "DiffView must clear once MainView finishes with 0 commits"
+    );
+
+    // 2. UI P0-2: Emptied sole-view DiffView (`files == []`) must NOT vacuously run whole-file `!` or `u`.
+    std::fs::write(rp.join("a.txt"), "UNSTAGED_EDIT_KEEP_ME\n").unwrap();
+    let mut sole_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let (_cs, tok) = CancellationToken::new();
+    let report = eng.load_status(&tok).unwrap();
+    let unstaged_a = report
+        .unstaged
+        .iter()
+        .find(|i| i.path == "a.txt")
+        .unwrap()
+        .clone();
+    let mut empty_diff = (*c1_diff).clone();
+    empty_diff.files.clear();
+    let sole_dv = sole_app.create_status_diff_view(empty_diff, unstaged_a);
+    sole_app.views.open_diff(sole_dv);
+    assert_eq!(sole_app.views.stack_len(), 1);
+    let _ = execute_action(&mut sole_app, &Action::StatusRevert, 24);
+    assert_eq!(
+        std::fs::read_to_string(rp.join("a.txt")).unwrap(),
+        "UNSTAGED_EDIT_KEEP_ME\n",
+        "emptied sole-view DiffView must NOT revert file on `!`"
+    );
+    let _ = execute_action(&mut sole_app, &Action::StatusUpdate, 24);
+    let report_after = eng.load_status(&tok).unwrap();
+    assert!(
+        report_after.staged.is_empty(),
+        "emptied sole-view DiffView must NOT stage file on `u`"
+    );
+
+    // 3. UI P0-3: Mode-only change (0 hunks, `old_mode != new_mode`) keeps DiffView open after staging.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        run(&["checkout", "--", "a.txt"]);
+        let mut perms = std::fs::metadata(rp.join("a.txt")).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(rp.join("a.txt"), perms).unwrap();
+        std::fs::write(rp.join("a.txt"), "line1\nline2\nadded_hunk\n").unwrap();
+
+        let mut mode_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let rep_mode = eng.load_status(&tok).unwrap();
+        let mode_item = rep_mode
+            .unstaged
+            .iter()
+            .find(|i| i.path == "a.txt")
+            .unwrap()
+            .clone();
+        mode_app.views.open_status(StatusView::new(rep_mode));
+        let mode_diff = eng.compute_status_item_diff(&mode_item).unwrap();
+        mode_app.open_diff_view(mode_app.create_status_diff_view(mode_diff, mode_item), true);
+        // Move to first hunk and stage ONLY the hunk — mode change still remains in unstaged diff!
+        let _ = execute_action(&mut mode_app, &Action::NextHunk, 24);
+        let _ = execute_action(&mut mode_app, &Action::StatusUpdate, 24);
+        assert!(
+            mode_app.views.diff().is_some(),
+            "DiffView must remain open when a 0-hunk mode change still remains after staging the last hunk"
+        );
+        run(&["reset", "--hard", "HEAD"]);
+    }
+
+    // 4. UI P0-4: `refresh_after_editor` from GrepView reloads visible/buried worktree-backed BlobView.
+    std::fs::write(rp.join("a.txt"), "BEFORE_EDITOR_EDIT\n").unwrap();
+    let mut ed_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let grep_matches = eng.grep("BEFORE_EDITOR_EDIT").unwrap();
+    ed_app.views.open_grep(GrepView::new(
+        "BEFORE_EDITOR_EDIT".to_string(),
+        grep_matches,
+    ));
+    let wt_blob = Arc::new(eng.read_worktree_blob("a.txt").unwrap());
+    ed_app.views.open_blob(
+        BlobView::new_with_options(c1, wt_blob, &ed_app.config.options).with_worktree_backed(true),
+    );
+    // Focus GrepView in the `Grep | Blob` split (`Tab`).
+    ed_app.views.cycle_next();
+    assert_eq!(ed_app.active_view(), Some(ViewKind::Grep));
+    std::fs::write(rp.join("a.txt"), "BEFORE_EDITOR_EDIT AFTER_EDITOR_EDIT\n").unwrap();
+    refresh_after_editor(&mut ed_app, (100, 30));
+    assert!(
+        ed_app
+            .views
+            .blob()
+            .unwrap()
+            .raw_lines()
+            .get(0)
+            .is_some_and(|l| l.contains("AFTER_EDITOR_EDIT")),
+        "refresh_after_editor from non-Blob active view must reload open worktree BlobView"
+    );
+    run(&["checkout", "--", "a.txt"]);
+
+    // 5. UI P0-5: `toggle_option("read-only")` refreshes open DiffView and clears `changes_diff_cache`
+    //    when `diff_formatter` is set.
+    let mut ro_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    ro_app.config.options.diff_formatter = "cat".to_string();
+    ro_app
+        .views
+        .open_diff(ro_app.create_diff_view(Arc::clone(&c1_diff)));
+    assert!(
+        ro_app.views.diff().unwrap().is_external_formatter(),
+        "formatter should be active while writable"
+    );
+    ro_app.tasks.changes_diff_cache.put(
+        (ChangesKind::Unstaged, eng.generation()),
+        (
+            Arc::clone(&c1_diff),
+            ro_app.create_diff_view(Arc::clone(&c1_diff)),
+        ),
+    );
+    ro_app.toggle_option("read-only");
+    assert!(ro_app.config.options.read_only);
+    assert!(
+        !ro_app.views.diff().unwrap().is_external_formatter(),
+        ":toggle read-only must disable external diff_formatter on open DiffView"
+    );
+    assert!(
+        ro_app.tasks.changes_diff_cache.is_empty(),
+        ":toggle read-only must invalidate changes_diff_cache"
+    );
+    // Restore writable mode on the shared GitEngine handle for subsequent subtests.
+    ro_app.toggle_option("read-only");
+    assert!(!ro_app.config.options.read_only);
+    assert!(ro_app.views.diff().unwrap().is_external_formatter());
+
+    // 6. UI P1-1: `Action::parse` accepts `<`, `+`, and `>` run-command flag prefixes.
+    for (raw, expected_flag) in [
+        ("+!echo hello", crate::keymap::RunFlags::ECHO),
+        ("<!echo bye", crate::keymap::RunFlags::EXIT),
+        (">!echo fast", crate::keymap::RunFlags::QUICK),
+    ] {
+        match Action::parse(raw).unwrap_or_else(|e| panic!("Action::parse({raw:?}) failed: {e}")) {
+            Action::Run(cmd) => {
+                assert!(cmd.flags.contains(expected_flag), "missing flag for {raw}");
+                assert!(cmd.command.starts_with("echo "));
+            }
+            other => panic!("expected Action::Run for {raw:?}, got {other:?}"),
+        }
+    }
+
+    // 7. UI P1-2: `RunFlags::ECHO` (`:+...`) refreshes views while preserving echoed output.
+    let mut echo_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    echo_app.config.active_rev_args = Some(tigrs_git::ParsedRevArgs::default());
+    let mut echo_mv = MainView::new("main".to_string());
+    echo_mv.set_finished();
+    echo_app.views.open_main(echo_mv);
+    echo_app.reload_history_sync();
+    assert_eq!(echo_app.views.main().unwrap().commit_count(), 1);
+    let echo_action =
+        Action::parse("+!git commit --allow-empty -m echo_commit && echo ECHO_OK").unwrap();
+    let _ = execute_action(&mut echo_app, &echo_action, 24);
+    assert_eq!(
+        echo_app.views.main().unwrap().commit_count(),
+        2,
+        "RunFlags::ECHO command must reload repository history after running; status_message={:?}",
+        echo_app.ui.status_message
+    );
+    assert!(
+        echo_app
+            .ui
+            .status_message
+            .as_deref()
+            .is_some_and(|m| !m.is_empty()),
+        "RunFlags::ECHO command must preserve its echoed stdout status message"
+    );
+
+    // 8. UI P1-4: Action::Refresh preserves cursor in RefsView and StashView.
+    let mut cur_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut refs_view = RefsView::new(eng.list_refs().unwrap());
+    refs_view.set_cursor(1, 24);
+    assert_eq!(refs_view.cursor(), 1);
+    cur_app.views.open_refs(refs_view);
+    let _ = execute_action(&mut cur_app, &Action::Refresh, 24);
+    assert_eq!(
+        cur_app.views.refs().unwrap().cursor(),
+        1,
+        "Action::Refresh must preserve RefsView cursor"
+    );
+    let mut stash_view = StashView::new(eng.list_stashes().unwrap());
+    stash_view.set_cursor(1, 24);
+    assert_eq!(stash_view.cursor(), 1);
+    cur_app.views.open_stash(stash_view);
+    let _ = execute_action(&mut cur_app, &Action::Refresh, 24);
+    assert_eq!(
+        cur_app.views.stash().unwrap().cursor(),
+        1,
+        "Action::Refresh must preserve StashView cursor"
+    );
+
+    // 9. UI P1-5: `toggle_maximized` returns `None` on non-split `[Main, Status]` and
+    //    preserves buried `[Main, Diff]` maximization when `O` is pressed on `Help`.
+    let mut max_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    max_app.views.open_main(MainView::new("main".to_string()));
+    max_app
+        .views
+        .open_status(StatusView::new(eng.load_status(&tok).unwrap()));
+    assert_eq!(max_app.split_views(), None);
+    assert_eq!(max_app.views.toggle_maximized(), None);
+    assert!(!max_app.views.is_maximized());
+
+    max_app.pop_active_view();
+    max_app.open_diff_view(max_app.create_diff_view(Arc::clone(&c1_diff)), false);
+    assert_eq!(max_app.views.toggle_maximized(), Some(true));
+    max_app.views.open_help(HelpView::new());
+    assert_eq!(max_app.views.toggle_maximized(), None);
+    assert!(
+        max_app.views.is_maximized(),
+        "pressing O on Help over maximized split must not clobber buried split maximization"
+    );
+
+    // 10. UI P1-7: `on_watcher_event` clears stale `"Refreshing..."` status notice.
+    let mut watch_app = AppState::with_engine_and_config(Some(eng), None);
+    let cat = crate::i18n::catalog(watch_app.config.options.locale());
+    watch_app.ui.status_message = Some(cat.notices.refreshing.to_string());
+    let mut debounce = Debounce::new(std::time::Duration::from_millis(50));
+    on_watcher_event(&mut watch_app, None, &mut debounce);
+    assert_eq!(
+        watch_app.ui.status_message, None,
+        "on_watcher_event must clear stale Refreshing... notice when cancelling refresh_task"
+    );
+}
+
+#[test]
+fn test_round16_unmerged_diff_and_ui_p1_regressions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Tigrs Tester"]);
+    run(&["config", "user.email", "tester@example.com"]);
+    std::fs::write(rp.join("conflict.txt"), "line1\nBASE\nline3\n").unwrap();
+    std::fs::write(rp.join("blame.txt"), "alpha\nbeta\n").unwrap();
+    std::fs::write(rp.join("no_nl.txt"), "old_line_no_nl").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "base"]);
+
+    run(&["checkout", "-b", "theirs"]);
+    std::fs::write(rp.join("conflict.txt"), "line1\nTHEIRS\nline3\n").unwrap();
+    run(&["add", "conflict.txt"]);
+    run(&["commit", "-m", "theirs edit"]);
+
+    run(&["checkout", "main"]);
+    std::fs::write(rp.join("conflict.txt"), "line1\nOURS\nline3\n").unwrap();
+    std::fs::write(rp.join("blame.txt"), "alpha\nbeta_v2\n").unwrap();
+    std::fs::write(rp.join("no_nl.txt"), "new_line_no_nl").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "ours edit"]);
+
+    // 1. UI P0-1: Real merge conflict resolved to `ours` (`count(" +") == count(" -") == 1`):
+    //    `!` in DiffView must NOT silently corrupt the worktree file to `THEIRS`;
+    //    `1` must refuse line-level staging; `u` must cleanly stage the resolved file!
+    let merge_out = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["merge", "theirs"])
+        .current_dir(rp)
+        .output()
+        .expect("git merge");
+    assert!(
+        !merge_out.status.success(),
+        "expected merge conflict on conflict.txt"
+    );
+    // Resolve conflict in worktree to keep OURS (`diff --cc` has ` +OURS` and ` -THEIRS`).
+    std::fs::write(rp.join("conflict.txt"), "line1\nOURS\nline3\n").unwrap();
+
+    let eng = GitEngine::open(Some(rp)).unwrap();
+    let (_cs, tok) = CancellationToken::new();
+    let report = eng.load_status(&tok).unwrap();
+    let unmerged_item = report
+        .unmerged
+        .iter()
+        .find(|i| i.path == "conflict.txt")
+        .expect("conflict.txt must be Unmerged")
+        .clone();
+    let unmerged_diff = eng.compute_status_item_diff(&unmerged_item).unwrap();
+
+    let mut conflict_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    conflict_app.views.open_status(StatusView::new(report));
+    conflict_app.open_diff_view(
+        conflict_app.create_status_diff_view(unmerged_diff, unmerged_item),
+        true,
+    );
+    let _ = execute_action(&mut conflict_app, &Action::NextHunk, 24);
+    let cat = crate::i18n::catalog(conflict_app.config.options.locale());
+
+    // `!` must block and leave resolved working-tree content completely untouched!
+    let _ = execute_action(&mut conflict_app, &Action::StatusRevert, 24);
+    assert_eq!(
+        conflict_app.ui.status_message.as_deref(),
+        Some(cat.notices.revert_unmerged_blocked),
+        "reverting Unmerged in DiffView must display revert_unmerged_blocked"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rp.join("conflict.txt")).unwrap(),
+        "line1\nOURS\nline3\n",
+        "live worktree resolution must NOT be corrupted by `!` on diff --cc"
+    );
+
+    // `1` must refuse line-level staging cleanly.
+    let _ = execute_action(&mut conflict_app, &Action::StageUpdateLine, 24);
+    assert_eq!(
+        conflict_app.ui.status_message.as_deref(),
+        Some(cat.notices.stage_line_unmerged_blocked)
+    );
+
+    // `u` must stage the resolved file cleanly (moving it out of unmerged).
+    let _ = execute_action(&mut conflict_app, &Action::StatusUpdate, 24);
+    let report_after = eng.load_status(&tok).unwrap();
+    assert!(
+        report_after.unmerged.is_empty(),
+        "pressing `u` on Unmerged in DiffView must resolve/stage the conflict"
+    );
+    run(&["merge", "--abort"]);
+
+    // 2. UI P1-4: Pressing `Enter` on `\ No newline at end of file` must NOT fold the file.
+    let head_oid = eng.resolve_commit("HEAD").unwrap();
+    let head_diff = eng.compute_commit_diff(head_oid).unwrap();
+    let nl_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut nl_dv = nl_app.create_diff_view(Arc::clone(&head_diff));
+    let no_nl_idx = nl_dv
+        .document_arc()
+        .rows
+        .iter()
+        .position(|r| {
+            r.left
+                .as_ref()
+                .is_some_and(|c| c.text.starts_with("\\ No newline"))
+        })
+        .expect("head commit diff should contain a No newline row for no_nl.txt");
+    nl_dv.set_cursor(no_nl_idx, 24);
+    let before_lines = nl_dv.line_count();
+    let enter_msg = nl_dv.handle_enter(&nl_app.config.options, None, 24);
+    assert_eq!(
+        enter_msg, None,
+        "Enter on \\ No newline row must NOT toggle file fold"
+    );
+    assert_eq!(
+        nl_dv.line_count(),
+        before_lines,
+        "line count must remain unchanged after Enter on \\ No newline"
+    );
+
+    // 3. UI P1-2: `Main | Diff` open on HEAD stays anchored on HEAD when dirty worktree changes appear,
+    //    and `on_changes_result_with_gen` must NOT hijack a maximized commit DiffView.
+    let mut pin_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut pin_mv = MainView::new("main".to_string());
+    let spec = eng
+        .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+        .unwrap();
+    for b in eng
+        .stream_commits_spec(spec, Some(10), tok.clone())
+        .unwrap()
+    {
+        pin_mv.append_commits(b.unwrap());
+    }
+    pin_mv.set_finished();
+    pin_app.views.open_main(pin_mv);
+    pin_app.open_diff_view(pin_app.create_diff_view(Arc::clone(&head_diff)), true);
+    assert_eq!(pin_app.views.main().unwrap().cursor(), 0);
+    assert_eq!(pin_app.views.diff().unwrap().commit_id(), head_oid);
+
+    std::fs::write(rp.join("blame.txt"), "dirty_for_watcher\n").unwrap();
+    let dirty_rep = eng.load_status(&tok).unwrap();
+    let _ = on_changes_result_with_gen(&mut pin_app, dirty_rep, Some(eng.generation()), 100, 30);
+    assert_eq!(
+        pin_app.views.main().unwrap().selected_commit_id(),
+        Some(head_oid),
+        "MainView must keep selection anchored on HEAD when Diff is open"
+    );
+    assert_eq!(
+        pin_app.views.diff().unwrap().commit_id(),
+        head_oid,
+        "maximized commit DiffView must NOT be hijacked by background changes scan"
+    );
+    run(&["checkout", "--", "blame.txt"]);
+
+    // 4. UI P1-3: BlameView history survives `Action::Refresh` (sync & async) and `refresh_after_editor`,
+    //    and stale async Refresh payloads for a different Blame/Blob target are ignored.
+    let mut bl_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let blame_head = eng.blame_file(head_oid, "blame.txt").unwrap();
+    let parent_oid = eng.resolve_commit("HEAD~1").unwrap();
+    let mut bv = BlameView::from_result_with_options(blame_head, &bl_app.config.options);
+    bv.set_cursor(1, 24);
+    bl_app.views.open_blame(bv);
+    // Press `,` (`Parent`) to push blame history and navigate to `parent_oid`.
+    let _ = execute_action(&mut bl_app, &Action::Parent, 24);
+    assert_eq!(bl_app.views.blame().unwrap().commit_oid(), parent_oid);
+
+    let _ = execute_action(&mut bl_app, &Action::Refresh, 24);
+    refresh_after_editor(&mut bl_app, (100, 30));
+    // Stale async refresh for `head_oid` must NOT overwrite `parent_oid`!
+    let (rtx, _rrx) = crossbeam_channel::bounded(2);
+    bl_app.tasks.refresh_task.tx = Some(rtx);
+    let (req_id, _t, _) = bl_app.tasks.refresh_task.begin_request();
+    let _ = on_refresh_result(
+        &mut bl_app,
+        RefreshWorkerResponse {
+            request_id: req_id,
+            generation: eng.generation(),
+            payload: RefreshWorkerPayload::Blame {
+                commit_oid: head_oid,
+                path: "blame.txt".to_string(),
+                result: Ok(eng.blame_file(head_oid, "blame.txt").unwrap()),
+                status_report: None,
+                visible_height: 24,
+            },
+        },
+    );
+    assert_eq!(
+        bl_app.views.blame().unwrap().commit_oid(),
+        parent_oid,
+        "stale async Blame refresh must not overwrite navigated BlameView"
+    );
+    // Pressing `<` (`Back`) must still pop back to `head_oid` (history preserved!).
+    let _ = execute_action(&mut bl_app, &Action::Back, 24);
+    assert_eq!(
+        bl_app.views.blame().unwrap().commit_oid(),
+        head_oid,
+        "BlameView history stack must survive Action::Refresh and refresh_after_editor"
+    );
+
+    // 5. UI P1-5: `Action::Refresh` on GrepView re-runs grep and updates live matches.
+    std::fs::write(rp.join("grep_target.txt"), "NEEDLE_R16_ALPHA\n").unwrap();
+    run(&["add", "grep_target.txt"]);
+    let mut gr_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let m1 = eng.grep("NEEDLE_R16").unwrap();
+    assert_eq!(m1.len(), 1);
+    gr_app
+        .views
+        .open_grep(GrepView::new("NEEDLE_R16".to_string(), m1));
+    std::fs::write(
+        rp.join("grep_target.txt"),
+        "NEEDLE_R16_ALPHA\nNEEDLE_R16_BETA\n",
+    )
+    .unwrap();
+    let _ = execute_action(&mut gr_app, &Action::Refresh, 24);
+    assert_eq!(
+        gr_app.views.grep().unwrap().line_count(),
+        2,
+        "Action::Refresh on GrepView must re-run grep and pick up new matches"
+    );
+
+    // 6. UI P1-6: Refreshing a BlobView opened on a staged index-only file reloads the updated index blob.
+    let mut idx_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    std::fs::write(rp.join("index_only.txt"), "INDEX_V1\n").unwrap();
+    run(&["add", "index_only.txt"]);
+    let st_rep = eng.load_status(&tok).unwrap();
+    let mut sv = StatusView::new(st_rep);
+    assert!(sv.select_item(
+        tigrs_git::StatusSection::Staged,
+        std::ffi::OsStr::new("index_only.txt"),
+        24
+    ));
+    idx_app.views.open_status(sv);
+    let _ = execute_action(&mut idx_app, &Action::OpenView(ViewKind::Blob), 24);
+    assert_eq!(idx_app.active_view(), Some(ViewKind::Blob));
+    assert_eq!(
+        idx_app.views.blob().unwrap().source(),
+        crate::view::BlobSource::IndexStaged
+    );
+    assert_eq!(
+        idx_app.views.blob().unwrap().raw_lines().get(0),
+        Some("INDEX_V1")
+    );
+    // Update & re-stage the file, then press `R` -> must show `INDEX_V2`, not fail looking up `HEAD:index_only.txt`!
+    std::fs::write(rp.join("index_only.txt"), "INDEX_V2\n").unwrap();
+    run(&["add", "index_only.txt"]);
+    let _ = execute_action(&mut idx_app, &Action::Refresh, 24);
+    assert_eq!(
+        idx_app.views.blob().unwrap().raw_lines().get(0),
+        Some("INDEX_V2"),
+        "Action::Refresh on staged BlobView must reload updated index blob"
+    );
+
+    // 7. UI P1-1: `on_log_batch` restores `pending_reload_log_commit` and preserves maximized focused DiffView.
+    let mut log_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let (ltx, _lrx) = crossbeam_channel::bounded(4);
+    log_app.tasks.log_task.tx = Some(ltx);
+    let (log_req_id, _ltok, _) = log_app.tasks.log_task.begin_request();
+    let parent_diff = eng.compute_commit_diff(parent_oid).unwrap();
+    log_app.views.open_log(LogView::new("main".to_string()));
+    log_app.open_diff_view(log_app.create_diff_view(Arc::clone(&parent_diff)), true);
+    log_app.tasks.pending_reload_log_commit = Some(parent_oid);
+    let _ = on_log_batch(
+        &mut log_app,
+        LogWorkerResponse {
+            request_id: log_req_id,
+            diffs: vec![
+                (Arc::clone(&head_diff), None),
+                (Arc::clone(&parent_diff), None),
+            ],
+            is_final: true,
+        },
+    );
+    assert_eq!(
+        log_app.views.log().unwrap().selected_commit_id(),
+        Some(parent_oid),
+        "on_log_batch must restore pending_reload_log_commit selection"
+    );
+    assert_eq!(
+        log_app.views.diff().unwrap().commit_id(),
+        parent_oid,
+        "maximized focused DiffView must remain on parent_oid across log reload"
+    );
+}
+
+#[test]
+fn test_round17_ui_p1_regressions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Tigrs Tester"]);
+    run(&["config", "user.email", "tester@example.com"]);
+    std::fs::write(rp.join("a.txt"), "R17_MATCH_LINE\nline2\n").unwrap();
+    std::fs::write(rp.join("b.txt"), "b1\nb2\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "c1"]);
+    std::fs::write(rp.join("a.txt"), "R17_MATCH_LINE\nline2_v2\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "c2"]);
+
+    let eng = GitEngine::open(Some(rp)).unwrap();
+    let head_oid = eng.resolve_commit("HEAD").unwrap();
+    let parent_oid = eng.resolve_commit("HEAD~1").unwrap();
+    let head_diff = eng.compute_commit_diff(head_oid).unwrap();
+    let (_cs, tok) = CancellationToken::new();
+
+    // 1. UI P1-1: `MainView::set_changes_preserving_selection` keeps `scroll_offset <= cursor`.
+    let mut mv = MainView::new("main".to_string());
+    let spec = eng
+        .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+        .unwrap();
+    for b in eng
+        .stream_commits_spec(spec, Some(10), tok.clone())
+        .unwrap()
+    {
+        mv.append_commits(b.unwrap());
+    }
+    mv.set_finished();
+    mv.set_changes(vec![ChangesRow::new(ChangesKind::Unstaged, 1)]);
+    assert_eq!(mv.cursor(), 0);
+    assert_eq!(mv.scroll_offset(), 0);
+    // Append Staged after Unstaged with `pin_top = false` (split Main|Diff): cursor stays 0, scroll must stay 0!
+    mv.set_changes_preserving_selection(
+        vec![
+            ChangesRow::new(ChangesKind::Unstaged, 1),
+            ChangesRow::new(ChangesKind::Staged, 1),
+        ],
+        false,
+    );
+    assert_eq!(mv.cursor(), 0);
+    assert!(
+        mv.scroll_offset() <= mv.cursor(),
+        "scroll_offset ({}) must never exceed cursor ({})",
+        mv.scroll_offset(),
+        mv.cursor()
+    );
+
+    // 2. UI P1-2: `Grep | Blob` split reloads worktree `BlobView` on `R` and clears when 0 matches remain,
+    //    and `refresh_after_editor` refreshes `GrepView` + split `BlobView`.
+    let mut g_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let gm = eng.grep("R17_MATCH_LINE").unwrap();
+    assert_eq!(gm.len(), 1);
+    g_app.views.open_grep(GrepView::new("R17_MATCH_LINE", gm));
+    handle_event(&key(KeyCode::Enter), &mut g_app, 24);
+    assert_eq!(g_app.split_views(), Some((ViewKind::Grep, ViewKind::Blob)));
+    g_app.views.cycle_next(); // Focus Grep
+    assert_eq!(g_app.active_view(), Some(ViewKind::Grep));
+
+    std::fs::write(rp.join("a.txt"), "R17_MATCH_LINE_UPDATED\nline2_v2\n").unwrap();
+    let _ = execute_action(&mut g_app, &Action::Refresh, 24);
+    assert!(
+        g_app
+            .views
+            .blob()
+            .unwrap()
+            .raw_lines()
+            .get(0)
+            .is_some_and(|l| l.contains("R17_MATCH_LINE_UPDATED")),
+        "R in Grep | Blob split must reload worktree BlobView from disk"
+    );
+
+    // Removing the match and returning from editor must update GrepView to 0 matches and clear stale BlobView.
+    std::fs::write(rp.join("a.txt"), "NO_LONGER_MATCHING\n").unwrap();
+    refresh_after_editor(&mut g_app, (100, 30));
+    assert_eq!(g_app.views.grep().unwrap().line_count(), 0);
+    assert!(
+        g_app.views.blob().is_none(),
+        "refresh_after_editor must clear stale split BlobView when GrepView has 0 matches"
+    );
+    run(&["checkout", "--", "a.txt"]);
+
+    // 3. UI P1-3: `on_log_batch` EOF with 0 commits clears stale split `DiffView`, and toggling
+    //    `show-changes` re-syncs split `Main | Diff` away from the hidden synthetic section.
+    let mut log_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let (ltx, _lrx) = crossbeam_channel::bounded(4);
+    log_app.tasks.log_task.tx = Some(ltx);
+    let (lreq, _ltok, _) = log_app.tasks.log_task.begin_request();
+    log_app
+        .views
+        .open_log(LogView::new("main..main".to_string()));
+    log_app.open_diff_view(log_app.create_diff_view(Arc::clone(&head_diff)), false);
+    assert_eq!(log_app.split_views(), Some((ViewKind::Log, ViewKind::Diff)));
+    let _ = on_log_batch(
+        &mut log_app,
+        LogWorkerResponse {
+            request_id: lreq,
+            diffs: Vec::new(),
+            is_final: true,
+        },
+    );
+    assert!(
+        log_app.views.diff().is_none(),
+        "on_log_batch final empty reload must clear stale split DiffView"
+    );
+
+    std::fs::write(rp.join("a.txt"), "DIRTY_FOR_TOGGLE\n").unwrap();
+    let mut sc_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut sc_mv = MainView::new("main".to_string());
+    let spec2 = eng
+        .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+        .unwrap();
+    for b in eng
+        .stream_commits_spec(spec2, Some(10), tok.clone())
+        .unwrap()
+    {
+        sc_mv.append_commits(b.unwrap());
+    }
+    sc_mv.set_finished();
+    sc_app.views.open_main(sc_mv);
+    sc_app.set_changes_report(eng.load_status(&tok).unwrap());
+    let _ = sc_app.apply_changes_rows();
+    sc_app.views.main_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Enter), &mut sc_app, 24);
+    assert!(sc_app.views.diff().unwrap().diff().synthetic_kind.is_some());
+    sc_app.views.cycle_next(); // Focus Main
+    sc_app.toggle_option("show-changes");
+    assert_eq!(
+        sc_app.views.diff().unwrap().diff().synthetic_kind,
+        None,
+        "toggling show-changes off must re-sync split DiffView away from hidden changes row"
+    );
+    assert_eq!(sc_app.views.diff().unwrap().commit_id(), head_oid);
+    run(&["checkout", "--", "a.txt"]);
+
+    // 4. UI P1-4: Explicit navigation clears `pending_reload_main_selection` & `pending_reload_log_commit`.
+    let mut nav_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    nav_app.views.open_main(mv);
+    nav_app.tasks.pending_reload_main_selection = Some((None, Some(parent_oid)));
+    dispatch::dispatch_nav_motion_for_view(
+        &mut nav_app,
+        ViewKind::Main,
+        dispatch::NavMotion::Down(1),
+        24,
+    );
+    assert_eq!(nav_app.tasks.pending_reload_main_selection, None);
+
+    nav_app.views.open_log(LogView::new("main".to_string()));
+    nav_app.tasks.pending_reload_log_commit = Some(parent_oid);
+    dispatch::dispatch_nav_motion_for_view(
+        &mut nav_app,
+        ViewKind::Log,
+        dispatch::NavMotion::Down(1),
+        24,
+    );
+    assert_eq!(nav_app.tasks.pending_reload_log_commit, None);
+
+    // 5. UI P1-5: Narrow `SideBySide` DiffView downgraded to Unified via `effective_diff_options()`
+    //    still renders the `[unified layout: ...]` status-bar badge.
+    let mut sbs_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    sbs_app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+    sbs_app.config.options.side_by_side_min_width = 100;
+    sbs_app.ui.last_terminal_size = Some((70, 24));
+    let sbs_dv = sbs_app.create_diff_view(Arc::clone(&head_diff));
+    assert!(!sbs_dv.is_side_by_side_document());
+    sbs_app.views.open_diff(sbs_dv);
+    let mut out = Vec::new();
+    render_active(&sbs_app, &mut out, 70, 24).unwrap();
+    let rendered = String::from_utf8_lossy(&out);
+    assert!(
+        rendered.contains("[unified layout:"),
+        "narrow SideBySide DiffView must show [unified layout: ...] badge even after primary doc downgrade"
+    );
+
+    // 6. UI P1-6: `DiffView` for `StatusSection::Unmerged` renders `"u: stage"`, NOT `"u: stage hunk"`.
+    let unmerged_item =
+        tigrs_git::StatusItem::new('U', tigrs_git::StatusSection::Unmerged, "a.txt", None);
+    let mut um_app = AppState::with_engine_and_config(Some(eng), None);
+    um_app
+        .views
+        .open_diff(um_app.create_status_diff_view((*head_diff).clone(), unmerged_item));
+    let mut um_out = Vec::new();
+    render_active(&um_app, &mut um_out, 120, 24).unwrap();
+    let um_rendered = String::from_utf8_lossy(&um_out);
+    assert!(
+        um_rendered.contains("u: stage") && !um_rendered.contains("u: stage hunk"),
+        "Unmerged DiffView status bar must show 'u: stage', not 'u: stage hunk'"
+    );
+}
+
+#[test]
+fn test_round18_ui_p0_and_p1_regressions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Alice"]);
+    run(&["config", "user.email", "alice@example.com"]);
+    std::fs::write(rp.join("a.txt"), "ALPHA_ONE\nline2\nline3\n").unwrap();
+    std::fs::write(rp.join("b.txt"), "BETA_TWO\nline2\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "c1"]);
+    std::fs::write(rp.join("a.txt"), "ALPHA_ONE\nline2_v2\nline3\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "c2"]);
+
+    let eng = GitEngine::open(Some(rp)).unwrap();
+    let head_oid = eng.resolve_commit("HEAD").unwrap();
+    let parent_oid = eng.resolve_commit("HEAD~1").unwrap();
+    let head_diff = eng.compute_commit_diff(head_oid).unwrap();
+    let (_cs, tok) = CancellationToken::new();
+
+    // 1. UI P0-1: Stage DiffView (`status_item.is_some()`) ignores `diff_formatter` so interactive
+    //    `u`, `1`, `!`, `]`/`[` keep working, while commit diffs still use `diff_formatter`.
+    #[cfg(unix)]
+    {
+        std::fs::write(rp.join("a.txt"), "ALPHA_ONE\nline2_dirty\nline3\n").unwrap();
+        let mut fmt_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        fmt_app.config.options.read_only = false;
+        fmt_app.config.options.diff_formatter = "cat".to_string();
+
+        let commit_dv = fmt_app.create_diff_view(Arc::clone(&head_diff));
+        assert!(
+            commit_dv.is_external_formatter(),
+            "commit DiffView must still honor diff_formatter when configured"
+        );
+
+        let st = eng.load_status(&tok).unwrap();
+        let unstaged_item = st
+            .unstaged
+            .iter()
+            .find(|i| i.path == "a.txt")
+            .unwrap()
+            .clone();
+        let item_diff = eng.compute_status_item_diff(&unstaged_item).unwrap();
+        let stage_dv = fmt_app.create_status_diff_view(item_diff.clone(), unstaged_item.clone());
+        assert!(
+            !stage_dv.is_external_formatter(),
+            "Stage DiffView (create_status_diff_view) must bypass diff_formatter"
+        );
+
+        let cancel_dv = DiffView::new_cancellable_with_caps_and_source(
+            Arc::new(item_diff),
+            Some(unstaged_item),
+            &fmt_app.config.options,
+            Some(&fmt_app.config.caps),
+            crate::view::diff_view::DiffBlobSource::default(),
+            &tok,
+        )
+        .unwrap();
+        assert!(
+            !cancel_dv.is_external_formatter(),
+            "Stage DiffView (new_cancellable_with_caps_and_source) must bypass diff_formatter"
+        );
+
+        fmt_app.views.open_diff(stage_dv);
+        fmt_app.refresh_diff_view();
+        assert!(
+            !fmt_app.views.diff().unwrap().is_external_formatter(),
+            "refresh_diff_view must keep Stage DiffView on native DiffDocument"
+        );
+        // Move to hunk and stage it interactively with `u`.
+        let _ = execute_action(&mut fmt_app, &Action::NextHunk, 24);
+        assert!(
+            fmt_app.views.diff().unwrap().selected_hunk().is_some(),
+            "NextHunk must locate a structured hunk on Stage DiffView even when diff_formatter is set"
+        );
+        let _ = execute_action(&mut fmt_app, &Action::StatusUpdate, 24);
+        let st_after = eng.load_status(&tok).unwrap();
+        assert!(
+            st_after.staged.iter().any(|i| i.path == "a.txt"),
+            "interactive `u` must stage hunk even when diff_formatter is configured"
+        );
+        run(&["reset", "HEAD", "--", "a.txt"]);
+        run(&["checkout", "--", "a.txt"]);
+    }
+
+    // 2. UI P1-1: `:grep` (sync & async `on_grep_result`) updates or clears an open `Grep | Blob` split.
+    let mut g_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let m_alpha = eng.grep("ALPHA_ONE").unwrap();
+    g_app.views.open_grep(GrepView::new("ALPHA_ONE", m_alpha));
+    handle_event(&key(KeyCode::Enter), &mut g_app, 24);
+    assert_eq!(g_app.split_views(), Some((ViewKind::Grep, ViewKind::Blob)));
+    assert_eq!(g_app.views.blob().unwrap().path(), "a.txt");
+    g_app.views.cycle_next(); // Focus Grep
+    let _ = crate::app::commands::execute_parsed_command(
+        &mut g_app,
+        crate::ParsedCommand::Grep("BETA_TWO".to_string()),
+        24,
+    );
+    assert_eq!(
+        g_app.views.blob().unwrap().path(),
+        "b.txt",
+        "sync :grep must update open Grep | Blob split to new first match"
+    );
+    // Async `on_grep_result` returning 0 matches must clear the stale split BlobView.
+    let (gtx, _grx) = crossbeam_channel::bounded(4);
+    g_app.tasks.grep_task.tx = Some(gtx);
+    let (greq, _gtok, _) = g_app.tasks.grep_task.begin_request();
+    let _ = on_grep_result(
+        &mut g_app,
+        GrepWorkerResponse {
+            pattern: "NO_SUCH_NEEDLE_R18".to_string(),
+            request_id: greq,
+            result: Ok(Vec::new()),
+        },
+    );
+    assert!(
+        g_app.views.blob().is_none(),
+        "async on_grep_result with 0 matches must clear stale split BlobView"
+    );
+
+    // 3. UI P1-2: `:source` and `MenuAction::ResetAll` toggling `show_changes` re-sync `Main | Diff`.
+    std::fs::write(rp.join("a.txt"), "ALPHA_ONE\nDIRTY_R18\nline3\n").unwrap();
+    let mut sc_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut sc_mv = MainView::new("main".to_string());
+    let spec = eng
+        .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+        .unwrap();
+    for b in eng
+        .stream_commits_spec(spec, Some(10), tok.clone())
+        .unwrap()
+    {
+        sc_mv.append_commits(b.unwrap());
+    }
+    sc_mv.set_finished();
+    sc_app.views.open_main(sc_mv);
+    sc_app.set_changes_report(eng.load_status(&tok).unwrap());
+    let _ = sc_app.apply_changes_rows();
+    sc_app.views.main_mut().unwrap().set_cursor(0, 24);
+    handle_event(&key(KeyCode::Enter), &mut sc_app, 24);
+    assert!(sc_app.views.diff().unwrap().diff().synthetic_kind.is_some());
+    sc_app.views.cycle_next(); // Focus Main
+
+    let cfg_file = rp.join("hide_changes.toml");
+    std::fs::write(&cfg_file, "[view]\nshow_changes = false\n").unwrap();
+    sc_app.source_config_from_toml(cfg_file.to_str().unwrap());
+    assert!(
+        !sc_app.config.options.show_changes,
+        ":source must apply [view].show_changes = false"
+    );
+    assert_eq!(
+        sc_app.views.diff().unwrap().diff().synthetic_kind,
+        None,
+        ":source with show_changes = false must re-sync Main | Diff to HEAD commit"
+    );
+    assert_eq!(sc_app.views.diff().unwrap().commit_id(), head_oid);
+
+    // `ResetAll` restores `show_changes = true` and keeps `Main | Diff` synced.
+    sc_app.apply_menu_action(crate::options::MenuAction::ResetAll);
+    assert!(sc_app.config.options.show_changes);
+    assert!(!sc_app.views.main().unwrap().changes().is_empty());
+    assert_eq!(
+        sc_app.views.main().unwrap().selected_commit_id(),
+        Some(head_oid),
+        "ResetAll in Main | Diff must keep MainView selection anchored to HEAD"
+    );
+    let _ = std::fs::remove_file(&cfg_file);
+    run(&["checkout", "--", "a.txt"]);
+
+    // 4. UI P1-3: `handle_view_log` clears `pending_reload_log_commit` on both fresh open and jump.
+    let mut vl_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    vl_app.views.open_main(MainView::new("main".to_string()));
+    vl_app.tasks.pending_reload_log_commit = Some(parent_oid);
+    let _ = execute_action(&mut vl_app, &Action::OpenView(ViewKind::Log), 24);
+    assert_eq!(
+        vl_app.tasks.pending_reload_log_commit, None,
+        "opening LogView via ViewLog must clear pending_reload_log_commit"
+    );
+    vl_app.push_view(ViewKind::Main);
+    vl_app.tasks.pending_reload_log_commit = Some(parent_oid);
+    let _ = execute_action(&mut vl_app, &Action::OpenView(ViewKind::Log), 24);
+    assert_eq!(
+        vl_app.tasks.pending_reload_log_commit, None,
+        "re-focusing LogView via ViewLog must clear pending_reload_log_commit"
+    );
+
+    // 5. UI P1-4: DiffView-only handlers no-op when MainView is focused in a `Main | Diff` split.
+    let mut nf_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut nf_mv = MainView::new("main".to_string());
+    let spec_nf = eng
+        .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+        .unwrap();
+    for b in eng
+        .stream_commits_spec(spec_nf, Some(10), tok.clone())
+        .unwrap()
+    {
+        nf_mv.append_commits(b.unwrap());
+    }
+    nf_mv.set_finished();
+    nf_app.views.open_main(nf_mv);
+    nf_app.open_diff_view(nf_app.create_diff_view(Arc::clone(&head_diff)), false);
+    nf_app.views.cycle_next(); // Focus Main
+    assert_eq!(nf_app.active_view(), Some(ViewKind::Main));
+    let before_cursor = nf_app.views.diff().unwrap().cursor();
+    let before_details = nf_app.views.diff().unwrap().is_showing_file_details();
+    for act in [
+        Action::NextHunk,
+        Action::PrevHunk,
+        Action::NextFile,
+        Action::PrevFile,
+        Action::ToggleFileFold,
+        Action::FoldAllFiles,
+        Action::UnfoldAllFiles,
+        Action::ExpandHunkContext,
+        Action::ShrinkHunkContext,
+        Action::ToggleDiffFileDetails,
+        Action::YankDiffText,
+    ] {
+        let _ = execute_action(&mut nf_app, &act, 24);
+    }
+    assert_eq!(nf_app.views.diff().unwrap().cursor(), before_cursor);
+    assert_eq!(
+        nf_app.views.diff().unwrap().is_showing_file_details(),
+        before_details
+    );
+    assert!(nf_app.ui.pending_clipboard_yank.borrow().is_none());
+
+    // 6. UI P1-5: `macro_context()` omits null OID on status diffs, populates `GrepView` file/lineno,
+    //    and unborn `BlobView` returns `None` for `selected_commit_id()` and `selected_file_target().commit_id`.
+    std::fs::write(rp.join("a.txt"), "ALPHA_ONE\nMACRO_DIRTY\nline3\n").unwrap();
+    let mut mc_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let st_mc = eng.load_status(&tok).unwrap();
+    let item_mc = st_mc
+        .unstaged
+        .iter()
+        .find(|i| i.path == "a.txt")
+        .unwrap()
+        .clone();
+    let item_diff_mc = eng.compute_status_item_diff(&item_mc).unwrap();
+    mc_app.views.open_status(StatusView::new(st_mc));
+    mc_app.open_diff_view(mc_app.create_status_diff_view(item_diff_mc, item_mc), false);
+    let ctx_status_diff = mc_app.macro_context();
+    assert_ne!(
+        ctx_status_diff.commit.as_deref(),
+        Some("0000000000000000000000000000000000000000"),
+        "macro_context() must never emit a 40-zero null OID for a StatusItem DiffView"
+    );
+    let mut grep_mc_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    grep_mc_app.views.open_grep(GrepView::new(
+        "BETA_TWO",
+        vec![GrepMatch {
+            path: "b.txt".to_string(),
+            line_num: 7,
+            content: "BETA_TWO".to_string(),
+        }],
+    ));
+    let grep_ctx = grep_mc_app.macro_context();
+    assert_eq!(grep_ctx.file.as_deref(), Some("b.txt"));
+    assert_eq!(grep_ctx.lineno, Some(7));
+
+    let null_oid = ObjectId::null(gix::hash::Kind::Sha1);
+    let unborn_blob = BlobView::new(
+        null_oid,
+        Arc::new(tigrs_git::BlobContent {
+            oid: null_oid,
+            path: "unborn.txt".to_string(),
+            size: 3,
+            is_binary: false,
+            lines: tigrs_core::LineBuffer::from(vec!["hi".to_string()]),
+        }),
+    );
+    assert_eq!(crate::view::View::selected_commit_id(&unborn_blob), None);
+    assert!(matches!(
+        crate::view::View::selected_file_target(&unborn_blob),
+        Some(crate::view::SelectedFileTarget::File {
+            commit_id: None,
+            ..
+        })
+    ));
+    let mut unborn_app = AppState::with_engine_and_config(None, None);
+    unborn_app.views.open_blob(unborn_blob);
+    assert_eq!(unborn_app.macro_context().commit, None);
+    run(&["checkout", "--", "a.txt"]);
+
+    // 7. UI P1-6: Sync `Action::Refresh` on `Blob`, `Blame`, and `Reflog` reconciles buried
+    //    `StatusView` and clears stale `DiffView`.
+    for target_kind in [ViewKind::Blob, ViewKind::Blame, ViewKind::Reflog] {
+        std::fs::write(rp.join("a.txt"), "ALPHA_ONE\nSYNC_REFRESH_DIRTY\nline3\n").unwrap();
+        let mut r_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let st_r = eng.load_status(&tok).unwrap();
+        let item_r = st_r
+            .unstaged
+            .iter()
+            .find(|i| i.path == "a.txt")
+            .unwrap()
+            .clone();
+        let diff_r = eng.compute_status_item_diff(&item_r).unwrap();
+        r_app.views.open_status(StatusView::new(st_r));
+        r_app.open_diff_view(r_app.create_status_diff_view(diff_r, item_r), false);
+        match target_kind {
+            ViewKind::Blob => {
+                let b = eng.read_blob_at_commit_path(head_oid, "a.txt").unwrap();
+                r_app.views.open_blob(BlobView::new(head_oid, b));
+            }
+            ViewKind::Blame => {
+                let bl = eng.blame_file(head_oid, "a.txt").unwrap();
+                r_app.views.open_blame(BlameView::from_result(bl));
+            }
+            ViewKind::Reflog => {
+                let rl = eng.read_reflog("HEAD").unwrap();
+                r_app
+                    .views
+                    .open_reflog(ReflogView::new("HEAD".to_string(), rl));
+            }
+            _ => unreachable!(),
+        }
+        // Clean the worktree externally and press sync `R` from Blob/Blame/Reflog.
+        run(&["checkout", "--", "a.txt"]);
+        let _ = execute_action(&mut r_app, &Action::Refresh, 24);
+        assert!(
+            r_app.views.diff().is_none(),
+            "sync Action::Refresh on {target_kind:?} must clear stale buried StatusItem DiffView"
+        );
+        assert!(
+            r_app.views.status().unwrap().report().unstaged.is_empty()
+                && r_app.views.status().unwrap().selected_item().is_none(),
+            "sync Action::Refresh on {target_kind:?} must refresh buried StatusView"
+        );
+    }
+}
+
+#[test]
+fn test_round19_ui_p0_and_p1_regressions() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rp = dir.path();
+    let run = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Alice"]);
+    run(&["config", "user.email", "alice@example.com"]);
+    std::fs::write(
+        rp.join("repro.rs"),
+        "let alpha_value = 100;\nlet beta_value = 200;\nlet gamma_value = 300;\n",
+    )
+    .unwrap();
+    std::fs::write(rp.join("delete_me.txt"), "l1\nl2\nl3\nl4\nl5\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "c1"]);
+    std::fs::write(rp.join("other.txt"), "second\n").unwrap();
+    std::fs::remove_file(rp.join("delete_me.txt")).unwrap();
+    run(&["add", "-A"]);
+    run(&["commit", "-m", "c2"]);
+    run(&["branch", "old-feature"]);
+    run(&["tag", "v1.0"]);
+
+    let eng = GitEngine::open(Some(rp)).unwrap();
+    let head_oid = eng.resolve_commit("HEAD").unwrap();
+    let parent_oid = eng.resolve_commit("HEAD~1").unwrap();
+    let head_diff = eng.compute_commit_diff(head_oid).unwrap();
+    let (_cs, tok) = CancellationToken::new();
+
+    // 1. UI P0-1 end-to-end: Side-by-Side Similarity alignment + `1` (`StageUpdateLine`) stages
+    //    `alpha_value = 101` in-place before `beta_value = 200` without reordering.
+    std::fs::write(
+        rp.join("repro.rs"),
+        "let header_comment = 0;\nlet alpha_value = 101;\nlet beta_value = 201;\nlet gamma_value = 301;\n",
+    )
+    .unwrap();
+    let mut sbs_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    sbs_app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+    sbs_app.config.options.word_diff_pairing = tigrs_core::WordDiffPairing::Similarity;
+    sbs_app.ui.last_terminal_size = Some((140, 30));
+    let st = eng.load_status(&tok).unwrap();
+    let repro_item = st
+        .unstaged
+        .iter()
+        .find(|i| i.path == "repro.rs")
+        .unwrap()
+        .clone();
+    let repro_diff = eng.compute_status_item_diff(&repro_item).unwrap();
+    sbs_app
+        .views
+        .open_diff(sbs_app.create_status_diff_view(repro_diff, repro_item));
+    // Locate the Similarity-paired row containing `alpha_value = 100` / `alpha_value = 101`.
+    let alpha_row = sbs_app
+        .views
+        .diff()
+        .unwrap()
+        .document()
+        .rows
+        .iter()
+        .position(|r| {
+            r.left
+                .as_ref()
+                .is_some_and(|lt| lt.text.contains("alpha_value = 100"))
+                && r.right
+                    .as_ref()
+                    .is_some_and(|rt| rt.text.contains("alpha_value = 101"))
+        })
+        .expect("Similarity-paired alpha_value row in Side-by-Side DiffView");
+    sbs_app.views.diff_mut().unwrap().set_cursor(alpha_row, 24);
+    let _ = execute_action(&mut sbs_app, &Action::StageUpdateLine, 24);
+    assert_eq!(
+        run(&["show", ":repro.rs"]),
+        "let alpha_value = 101;\nlet beta_value = 200;\nlet gamma_value = 300;\n",
+        "Side-by-Side Similarity + `1` must replace alpha_value in-place without reordering"
+    );
+    run(&["reset", "HEAD", "--", "repro.rs"]);
+    run(&["checkout", "--", "repro.rs"]);
+
+    // 2. UI P0-2: `macro_context()` targets selected ref in `RefsView` (not checked-out `main`),
+    //    populates `%(stash)`/`%(refname)`/`%(tag)`/`%(remote)`/`LogView` `%(file)`, and never
+    //    leaks buried `DiffView` commits on uncommitted-changes rows.
+    let mut mc_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    mc_app.views.open_refs(RefsView::new(vec![
+        tigrs_git::RefEntry {
+            name: "old-feature".to_string(),
+            full_name: "refs/heads/old-feature".to_string(),
+            kind: tigrs_git::RefKind::LocalBranch,
+            commit_id: head_oid,
+            summary: "c2".to_string(),
+            author_name: "Alice".to_string(),
+            author_time_secs: 0,
+        },
+        tigrs_git::RefEntry {
+            name: "origin/topic".to_string(),
+            full_name: "refs/remotes/origin/topic".to_string(),
+            kind: tigrs_git::RefKind::RemoteBranch,
+            commit_id: head_oid,
+            summary: "c2".to_string(),
+            author_name: "Alice".to_string(),
+            author_time_secs: 0,
+        },
+        tigrs_git::RefEntry {
+            name: "v1.0".to_string(),
+            full_name: "refs/tags/v1.0".to_string(),
+            kind: tigrs_git::RefKind::Tag,
+            commit_id: head_oid,
+            summary: "c2".to_string(),
+            author_name: "Alice".to_string(),
+            author_time_secs: 0,
+        },
+    ]));
+    let ctx_local = mc_app.macro_context();
+    assert_eq!(ctx_local.branch.as_deref(), Some("old-feature"));
+    assert_eq!(ctx_local.refname.as_deref(), Some("refs/heads/old-feature"));
+    mc_app.views.refs_mut().unwrap().move_down(1, 24);
+    let ctx_remote = mc_app.macro_context();
+    assert_eq!(ctx_remote.branch.as_deref(), Some("origin/topic"));
+    assert_eq!(ctx_remote.remote.as_deref(), Some("origin"));
+    assert_eq!(
+        ctx_remote.refname.as_deref(),
+        Some("refs/remotes/origin/topic")
+    );
+    mc_app.views.refs_mut().unwrap().move_down(1, 24);
+    let ctx_tag = mc_app.macro_context();
+    assert_eq!(ctx_tag.tag.as_deref(), Some("v1.0"));
+    assert_eq!(
+        ctx_tag.branch, None,
+        "highlighting a tag must clear %(branch)"
+    );
+    assert_eq!(ctx_tag.refname.as_deref(), Some("refs/tags/v1.0"));
+
+    mc_app
+        .views
+        .open_stash(StashView::new(vec![tigrs_git::StashEntry {
+            index: 2,
+            commit_id: head_oid,
+            summary: "WIP".to_string(),
+            time_secs: 0,
+        }]));
+    assert_eq!(mc_app.macro_context().stash.as_deref(), Some("stash@{2}"));
+
+    // Uncommitted-changes row in MainView must NOT leak a buried DiffView's commit.
+    let mut leak_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut leak_mv = MainView::new("main".to_string());
+    leak_mv.set_changes(vec![ChangesRow::new(ChangesKind::Unstaged, 1)]);
+    leak_app
+        .views
+        .open_diff(leak_app.create_diff_view(Arc::clone(&head_diff)));
+    leak_app.views.open_main(leak_mv);
+    assert_eq!(leak_app.macro_context().commit, None);
+
+    // LogView populates %(file) on diffstat rows and does not leak buried files on header rows.
+    let mut lv = LogView::new("main".to_string());
+    lv.append_commit_diff(&head_diff, None);
+    let mut lv_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    lv_app.views.open_grep(GrepView::new(
+        "x",
+        vec![GrepMatch {
+            path: "buried_stale.txt".to_string(),
+            line_num: 1,
+            content: "x".to_string(),
+        }],
+    ));
+    lv_app.views.open_log(lv);
+    assert_eq!(
+        lv_app.macro_context().file,
+        None,
+        "LogView commit header must not leak buried GrepView file"
+    );
+    let file_row = (0..lv_app.views.log().unwrap().line_count())
+        .find(|&i| {
+            lv_app.views.log_mut().unwrap().set_cursor(i, 24);
+            lv_app.views.log().unwrap().selected_file().is_some()
+        })
+        .expect("diffstat file row in LogView");
+    lv_app.views.log_mut().unwrap().set_cursor(file_row, 24);
+    assert!(lv_app.macro_context().file.is_some());
+
+    // 3. UI P0-4: Blame cache-hit fast paths cancel any in-flight `blame_task`.
+    let mut bl_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let (btx, _brx) = crossbeam_channel::bounded(4);
+    bl_app.tasks.blame_task.tx = Some(btx);
+    let _ = eng.blame_file(head_oid, "repro.rs").unwrap(); // populate cache
+    let (stale_req, _tok, _) = bl_app.tasks.blame_task.begin_request();
+    assert!(bl_app.tasks.blame_task.is_current(stale_req));
+    dispatch::open_blame(&mut bl_app, head_oid, "repro.rs", 0, 24);
+    assert!(
+        !bl_app.tasks.blame_task.is_current(stale_req),
+        "open_blame cache hit must cancel in-flight blame_task"
+    );
+
+    // 4. UI P0-5: `handle_view_reflog` (`L`) opens `"HEAD"` even on detached HEAD.
+    run(&["checkout", "--detach", "HEAD"]);
+    let eng_detached = GitEngine::open(Some(rp)).unwrap();
+    let mut rl_app = AppState::with_engine_and_config(Some(eng_detached), None);
+    let _ = execute_action(&mut rl_app, &Action::OpenView(ViewKind::Reflog), 24);
+    let rl = rl_app
+        .views
+        .reflog()
+        .expect("ReflogView opened on detached HEAD");
+    assert_eq!(rl.ref_name(), "HEAD");
+    assert!(
+        rl.line_count() > 0,
+        "ReflogView on detached HEAD must contain HEAD reflog entries"
+    );
+    run(&["checkout", "main"]);
+
+    // 5. UI P1-3 & P1-4: Internal `:goto %(commit)` expands unquoted; `InteractiveMacro`
+    //    preserves invocation-time `MacroContext`.
+    let mut im_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let mut im_mv = MainView::new("main".to_string());
+    let spec = eng
+        .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+        .unwrap();
+    for b in eng
+        .stream_commits_spec(spec, Some(10), tok.clone())
+        .unwrap()
+    {
+        im_mv.append_commits(b.unwrap());
+    }
+    im_mv.set_finished();
+    im_app.views.open_main(im_mv);
+    let goto_cmd = Arc::new(crate::keymap::RunCommand {
+        flags: crate::keymap::RunFlags::INTERNAL,
+        command: format!("goto {parent_oid}"),
+    });
+    let _ = execute_action(&mut im_app, &Action::Run(goto_cmd), 24);
+    assert_eq!(
+        im_app.views.main().unwrap().selected_commit_id(),
+        Some(parent_oid)
+    );
+    // Verify `expand_unquoted` does not wrap tokens in POSIX single quotes.
+    let mut raw_ctx = tigrs_core::macro_ctx::MacroContext::new();
+    raw_ctx.commit = Some(head_oid.to_string());
+    assert_eq!(
+        raw_ctx.expand_unquoted("goto %(commit)", |_| None).unwrap(),
+        format!("goto {head_oid}")
+    );
+    // Invocation-time MacroContext snapshot on InteractiveMacro survives StatusView mutation.
+    let mut snap_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let st_snap1 = tigrs_git::StatusReport {
+        branch: "main".to_string(),
+        head_commit: Some(head_oid),
+        staged: vec![],
+        unstaged: vec![
+            tigrs_git::StatusItem::new('M', tigrs_git::StatusSection::Unstaged, "first.rs", None),
+            tigrs_git::StatusItem::new('M', tigrs_git::StatusSection::Unstaged, "second.rs", None),
+        ],
+        untracked: vec![],
+        unmerged: vec![],
+    };
+    snap_app.views.open_status(StatusView::new(st_snap1));
+    let prompt_cmd = Arc::new(crate::keymap::RunCommand {
+        flags: crate::keymap::RunFlags::INTERNAL,
+        command: "echo %(file) %(prompt Note)".to_string(),
+    });
+    let _ = execute_action(&mut snap_app, &Action::Run(prompt_cmd), 24);
+    // Simulate background watcher removing `first.rs` while the user is typing into `%(prompt)`.
+    snap_app
+        .views
+        .status_mut()
+        .unwrap()
+        .refresh(tigrs_git::StatusReport {
+            branch: "main".to_string(),
+            head_commit: Some(head_oid),
+            staged: vec![],
+            unstaged: vec![tigrs_git::StatusItem::new(
+                'M',
+                tigrs_git::StatusSection::Unstaged,
+                "second.rs",
+                None,
+            )],
+            untracked: vec![],
+            unmerged: vec![],
+        });
+    assert_eq!(
+        snap_app
+            .views
+            .status()
+            .unwrap()
+            .selected_item()
+            .unwrap()
+            .path,
+        "second.rs"
+    );
+    // Type "ok" and press Enter: must expand %(file) as "first.rs" from invocation snapshot!
+    for ch in ['o', 'k'] {
+        handle_event(&key(KeyCode::Char(ch)), &mut snap_app, 24);
+    }
+    handle_event(&key(KeyCode::Enter), &mut snap_app, 24);
+    assert_eq!(snap_app.ui.status_message.as_deref(), Some("first.rs ok"));
+
+    // 6. UI P1-5, P1-7, P1-15, P1-18, P1-20, P1-27, P1-28, P1-30 quick assertions.
+    let parsed_style = crate::diff::theme::style_from_spec(&tigrs_core::ColorSpec::String(
+        "white blue bold".to_string(),
+    ));
+    assert_eq!(parsed_style.fg, Some(crate::canvas::Color::White));
+    assert_eq!(parsed_style.bg, Some(crate::canvas::Color::Blue));
+    assert!(parsed_style.attrs.contains(crate::canvas::CellAttrs::BOLD));
+
+    // P1-15: StopLoading clears BlameView::is_loading.
+    let mut bl_stop_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let blob_repro = eng.read_blob_at_commit_path(head_oid, "repro.rs").unwrap();
+    bl_stop_app
+        .views
+        .open_blame(BlameView::from_blob_with_options(
+            head_oid,
+            &blob_repro,
+            &bl_stop_app.config.options,
+        ));
+    assert!(bl_stop_app.views.blame().unwrap().is_loading());
+    let _ = execute_action(&mut bl_stop_app, &Action::StopLoading, 24);
+    assert!(!bl_stop_app.views.blame().unwrap().is_loading());
+
+    // P1-18: HalfPageDown/Up on visible_height == 1 moves 1 row.
+    let mut hp_mv = MainView::new("main".to_string());
+    let spec_hp = eng
+        .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+        .unwrap();
+    for b in eng
+        .stream_commits_spec(spec_hp, Some(10), tok.clone())
+        .unwrap()
+    {
+        hp_mv.append_commits(b.unwrap());
+    }
+    hp_mv.set_finished();
+    assert_eq!(hp_mv.cursor(), 0);
+    dispatch::dispatch_motion(&mut hp_mv, dispatch::NavMotion::HalfPageDown, 1);
+    assert_eq!(hp_mv.cursor(), 1);
+    dispatch::dispatch_motion(&mut hp_mv, dispatch::NavMotion::HalfPageUp, 1);
+    assert_eq!(hp_mv.cursor(), 0);
+
+    // P1-20: Deleted 5-line file Banner hunk header displays `1..5` (NOT `1..1`).
+    let del_dv = DiffView::new(Arc::clone(&head_diff));
+    let all_rows: String = (0..del_dv.line_count())
+        .filter_map(|i| del_dv.line_text(i))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        all_rows.contains("1..5"),
+        "deleted 5-line file hunk header must display 1..5, got:\n{all_rows}"
+    );
+
+    // P1-27: StatusView::refresh clean -> dirty lands cursor on first item, not section header.
+    let mut sv = StatusView::new(tigrs_git::StatusReport {
+        branch: "main".to_string(),
+        head_commit: Some(head_oid),
+        staged: vec![],
+        unstaged: vec![],
+        untracked: vec![],
+        unmerged: vec![],
+    });
+    assert!(sv.selected_item().is_none());
+    sv.refresh(tigrs_git::StatusReport {
+        branch: "main".to_string(),
+        head_commit: Some(head_oid),
+        staged: vec![],
+        unstaged: vec![tigrs_git::StatusItem::new(
+            'M',
+            tigrs_git::StatusSection::Unstaged,
+            "repro.rs",
+            None,
+        )],
+        untracked: vec![],
+        unmerged: vec![],
+    });
+    assert_eq!(
+        sv.selected_item().map(|i| i.path.as_str()),
+        Some("repro.rs"),
+        "StatusView::refresh clean->dirty must select first item instead of header"
+    );
+
+    // P1-28: `clear_for_reload` resets `total_commits`; `set_ref_badges` does not over-merge nested remote.
+    hp_mv.set_total_commits(50_000);
+    assert_eq!(hp_mv.total_commits(), Some(50_000));
+    hp_mv.clear_for_reload();
+    assert_eq!(hp_mv.total_commits(), None);
+    hp_mv.set_ref_badges(&[
+        tigrs_git::RefEntry {
+            name: "fix".to_string(),
+            full_name: "refs/heads/fix".to_string(),
+            kind: tigrs_git::RefKind::LocalBranch,
+            commit_id: head_oid,
+            summary: String::new(),
+            author_name: String::new(),
+            author_time_secs: 0,
+        },
+        tigrs_git::RefEntry {
+            name: "origin/team/fix".to_string(),
+            full_name: "refs/remotes/origin/team/fix".to_string(),
+            kind: tigrs_git::RefKind::RemoteBranch,
+            commit_id: head_oid,
+            summary: String::new(),
+            author_name: String::new(),
+            author_time_secs: 0,
+        },
+    ]);
+    let badges = hp_mv.ref_names_by_commit();
+    let head_badges = badges.get(&head_oid).expect("badges for head_oid");
+    assert!(
+        head_badges.iter().any(|b| b == "fix")
+            && head_badges.iter().any(|b| b == "origin/team/fix")
+            && !head_badges.iter().any(|b| b.contains("⇄")),
+        "origin/team/fix must NOT merge into local branch fix, got: {head_badges:?}"
+    );
+
+    // P1-7: `:source` resets custom keybindings removed from the sourced config.
+    let mut km_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let cfg1 = rp.join("km1.toml");
+    let cfg2 = rp.join("km2.toml");
+    std::fs::write(&cfg1, "[keybindings]\n\"generic.Z\" = \":echo custom_z\"\n").unwrap();
+    std::fs::write(&cfg2, "[view]\nshow_changes = true\n").unwrap();
+    km_app.source_config_from_toml(cfg1.to_str().unwrap());
+    assert!(matches!(
+        km_app.ui.keymap.lookup(
+            crate::keymap::KeymapScope::Generic,
+            &[crate::keymap::Key::from_char('Z')]
+        ),
+        crate::keymap::KeymapLookupResult::Match(Action::Run(_))
+    ));
+    km_app.source_config_from_toml(cfg2.to_str().unwrap());
+    assert!(
+        !matches!(
+            km_app.ui.keymap.lookup(
+                crate::keymap::KeymapScope::Generic,
+                &[crate::keymap::Key::from_char('Z')]
+            ),
+            crate::keymap::KeymapLookupResult::Match(Action::Run(_))
+        ),
+        ":source must reset removed custom keybindings"
+    );
+    let _ = std::fs::remove_file(&cfg1);
+    let _ = std::fs::remove_file(&cfg2);
+
+    // P1-30: HeadlessTerminal handles OSC `ESC \` terminator split across two `write()` calls.
+    let mut term = crate::headless::HeadlessTerminal::new(20, 2);
+    std::io::Write::write_all(&mut term, b"\x1b]0;title\x1b").unwrap();
+    std::io::Write::write_all(&mut term, b"\\OK").unwrap();
+    assert!(
+        term.line_text(0).contains("OK"),
+        "HeadlessTerminal must exit OSC state when ESC and \\ arrive in separate writes"
+    );
+}
+
+#[test]
+fn test_round20_ui_p0_and_p1_regressions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Author One"]);
+    run(&["config", "user.email", "author@example.com"]);
+    std::fs::write(rp.join("a.txt"), "hello world\nkeep\n").unwrap();
+    std::fs::write(rp.join("del me.txt"), "delete target\nline two\n").unwrap();
+    run(&["add", "a.txt", "del me.txt"]);
+    run(&["commit", "-m", "initial commit"]);
+    let c1_hex = run(&["rev-parse", "HEAD"]);
+    let c1_oid = tigrs_git::ObjectId::from_hex(c1_hex.as_bytes()).unwrap();
+
+    // Commit 2 deletes `del me.txt` with distinct committer identity.
+    std::fs::remove_file(rp.join("del me.txt")).unwrap();
+    std::fs::write(rp.join("a.txt"), "hello   world  \nkeep\n").unwrap();
+    run(&["add", "-A"]);
+    let commit2_status = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_COMMITTER_NAME", "Committer Two")
+        .env("GIT_COMMITTER_EMAIL", "committer@example.com")
+        .env("GIT_COMMITTER_DATE", "2026-06-15T10:20:30+00:00")
+        .args(["commit", "-m", "delete and ws tweak"])
+        .current_dir(rp)
+        .status()
+        .expect("git commit");
+    assert!(commit2_status.success());
+    let c2_hex = run(&["rev-parse", "HEAD"]);
+    let c2_oid = tigrs_git::ObjectId::from_hex(c2_hex.as_bytes()).unwrap();
+
+    let eng = GitEngine::open(Some(rp)).expect("open engine");
+
+    // 1. UI P0-3: `:+...` shell-quotes macro expansions AND `:!...` with `%(prompt)` does NOT
+    //    double-expand user input or enter an infinite prompt loop.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let diff2 = eng.compute_commit_diff(c2_oid).unwrap();
+        let mut log_v = crate::view::LogView::new("main");
+        log_v.append_commit_diff(&diff2, None);
+        let del_row = (0..log_v.line_count())
+            .find(|&i| log_v.line_at(i).and_then(|l| l.file_path.as_deref()) == Some("del me.txt"))
+            .expect("del me.txt diffstat row");
+        log_v.set_cursor(del_row, 24);
+        app.views.open_log(log_v);
+
+        // `:+printf '[%s]' %(file)` must shell-quote `del me.txt` so the space stays in one arg
+        // (`[del me.txt]`, NOT `[del][me.txt]`).
+        let plus_cmd = std::sync::Arc::new(crate::keymap::RunCommand {
+            flags: crate::keymap::RunFlags::INTERNAL,
+            command: "+printf '[%s]' %(file)".to_string(),
+        });
+        let _ = crate::app::actions::prompt::handle_run_command_action(&mut app, &plus_cmd);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some("[del me.txt]"),
+            ":+ binding must shell-quote %(file) into a single argument"
+        );
+
+        // `:!echo %(prompt)` with user input containing `%(prompt) %(file)` must expand ONCE
+        // and queue handover directly instead of re-prompting infinitely.
+        let bang_prompt = std::sync::Arc::new(crate::keymap::RunCommand {
+            flags: crate::keymap::RunFlags::INTERNAL,
+            command: "!echo %(prompt)".to_string(),
+        });
+        let _ = crate::app::actions::prompt::handle_run_command_action(&mut app, &bang_prompt);
+        assert!(
+            matches!(
+                app.modal,
+                Some(crate::app::ModalState::Prompt(ref p))
+                    if matches!(p.kind, crate::prompt::PromptKind::InteractiveMacro { .. })
+            ),
+            ":!echo %(prompt) must open InteractiveMacro prompt"
+        );
+        // Type literal `%(prompt) %(file)` and submit Enter.
+        for ch in "%(prompt) %(file)".chars() {
+            let _ = handle_event_with_dimensions(
+                &Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE)),
+                &mut app,
+                80,
+                24,
+            );
+        }
+        let _ = handle_event_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            app.modal.is_none(),
+            "submitting %(prompt) containing literal %(prompt) must NOT re-prompt infinitely"
+        );
+        let (handover_line, _) = app
+            .ui
+            .pending_handover
+            .take()
+            .expect("expanded :! command must queue handover");
+        assert!(
+            handover_line.contains("'%(prompt) %(file)'"),
+            "user prompt input must not be double-expanded, got: {handover_line:?}"
+        );
+    }
+
+    // 2. UI P0-6: Diverged/ahead remote upstream must NOT mark all commits `↑`, detaching clears
+    //    stale flags, and pathspec-filtered view without HEAD must NOT dim all rows.
+    {
+        let mut mv = crate::view::MainView::new("main -- a.txt".to_string());
+        let (_cs, tok) = CancellationToken::new();
+        let commits: Vec<_> = eng
+            .stream_commits(Some(c2_oid), Some(10), tok)
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        mv.append_commits(commits);
+        mv.set_finished();
+
+        // Simulate origin/main pointing at a diverged remote commit NOT present in `mv`.
+        let diverged_remote_oid =
+            tigrs_git::ObjectId::from_hex(b"9999999999999999999999999999999999999999").unwrap();
+        mv.set_ref_badges(&[
+            tigrs_git::RefEntry {
+                name: "main".to_string(),
+                full_name: "refs/heads/main".to_string(),
+                kind: tigrs_git::RefKind::LocalBranch,
+                commit_id: c2_oid,
+                summary: String::new(),
+                author_name: String::new(),
+                author_time_secs: 0,
+            },
+            tigrs_git::RefEntry {
+                name: "origin/main".to_string(),
+                full_name: "refs/remotes/origin/main".to_string(),
+                kind: tigrs_git::RefKind::RemoteBranch,
+                commit_id: diverged_remote_oid,
+                summary: String::new(),
+                author_name: String::new(),
+                author_time_secs: 0,
+            },
+        ]);
+        for i in 0..mv.commits().len() {
+            assert_eq!(
+                mv.highlight_meta(i).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+                0,
+                "diverged/unloaded upstream tip must NOT falsely mark commit {i} as FLAG_UNPUSHED"
+            );
+        }
+
+        // Now set exact merge-base (c1_oid) via `set_head_and_upstream`: only c2 is unpushed.
+        mv.set_head_and_upstream(Some(c2_oid), Some(c1_oid));
+        assert_ne!(
+            mv.highlight_meta(0).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+            0
+        );
+        assert_eq!(
+            mv.highlight_meta(1).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+            0
+        );
+
+        // Detach HEAD (`upstream = None`) -> stale `FLAG_UNPUSHED` must clear.
+        mv.set_head_and_upstream(Some(c2_oid), None);
+        assert_eq!(
+            mv.highlight_meta(0).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+            0
+        );
+
+        // Non-HEAD commit view: HEAD (`diverged_remote_oid`) absent -> rows must NOT be dimmed.
+        mv.set_head_and_upstream(Some(diverged_remote_oid), None);
+        mv.set_cursor(1, 10);
+        let opts = crate::options::ViewOptions {
+            main_dim_unreachable: true,
+            ..Default::default()
+        };
+        let mut buf = Vec::new();
+        mv.render_with_options(&mut buf, 100, 10, &opts).unwrap();
+        let rendered = String::from_utf8_lossy(&buf);
+        assert!(
+            !rendered.contains("\x1b[2m"),
+            "when HEAD is not present in walked commits, rows must not be falsely dimmed"
+        );
+    }
+
+    // 3. UI P0-7 + P0-8 (`committer`): LogView diffstat metadata (`is_deleted`, `is_submodule`,
+    //    `blob_oid`, `first_parent_of`) enables ViewBlob, ViewBlame parent fallback, and Edit refusal,
+    //    and `committer = true` renders `Committer:` and `CommitDate:`.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let mut diff2 = (*eng.compute_commit_diff(c2_oid).unwrap()).clone();
+        diff2.files.push(tigrs_git::FileDiff {
+            path: "submod".to_string(),
+            status: tigrs_git::FileChangeStatus::Modified,
+            old_id: Some(c1_oid),
+            new_id: Some(c2_oid),
+            old_mode: Some(0o160_000),
+            new_mode: Some(0o160_000),
+            ..Default::default()
+        });
+        let mut log_v = crate::view::LogView::new("main");
+        log_v.append_commit_diff(&diff2, None);
+        assert_eq!(log_v.first_parent_of(c2_oid), Some(c1_oid));
+
+        // Render with `committer = true` on both selected and unselected rows.
+        let opts_committer = crate::options::ViewOptions {
+            committer: true,
+            ..Default::default()
+        };
+        let mut out_sel = Vec::new();
+        log_v.set_cursor(1, 20); // Author/Committer row selected
+        crate::canvas::render_view_to_writer(
+            &log_v,
+            &mut out_sel,
+            100,
+            20,
+            &opts_committer,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+        .unwrap();
+        let rendered_committer =
+            tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&out_sel)).into_owned();
+        assert!(
+            rendered_committer.contains("Committer: Committer Two <committer@example.com>"),
+            "selected Author row must render Committer when committer=true:\n{rendered_committer}"
+        );
+        assert!(
+            rendered_committer.contains("CommitDate:"),
+            "unselected Date row must render CommitDate when committer=true:\n{rendered_committer}"
+        );
+
+        // Select deleted file `del me.txt` -> `is_deleted`, `blob_oid`, `EditRefusal::Deleted`,
+        // `ViewBlame` resolves against parent commit `c1_oid`, and `ViewBlob` opens old blob!
+        let del_row = (0..log_v.line_count())
+            .find(|&i| log_v.line_at(i).and_then(|l| l.file_path.as_deref()) == Some("del me.txt"))
+            .unwrap();
+        let sub_row = (0..log_v.line_count())
+            .find(|&i| log_v.line_at(i).and_then(|l| l.file_path.as_deref()) == Some("submod"))
+            .unwrap();
+        log_v.set_cursor(del_row, 24);
+        app.views.open_log(log_v);
+
+        match crate::view::View::selected_file_target(app.views.log().unwrap()) {
+            Some(crate::view::SelectedFileTarget::File {
+                path,
+                blob_oid,
+                is_deleted,
+                is_submodule,
+                ..
+            }) => {
+                assert_eq!(path, "del me.txt");
+                assert!(blob_oid.is_some(), "deleted file must expose old blob_oid");
+                assert!(is_deleted);
+                assert!(!is_submodule);
+            }
+            other => panic!("unexpected target: {other:?}"),
+        }
+        assert_eq!(
+            crate::editor::resolve_edit_target(&app),
+            Err(crate::editor::EditRefusal::Deleted)
+        );
+        let _ = crate::app::actions::view_switch::handle_view_blame(&mut app, 24);
+        assert_eq!(
+            app.active_view(),
+            Some(ViewKind::Blame),
+            "ViewBlame on deleted LogView diffstat row must fall back to parent commit"
+        );
+        assert_eq!(
+            app.views.blame().unwrap().commit_oid(),
+            c1_oid,
+            "deleted-file blame from LogView must target first parent"
+        );
+        app.pop_active_view();
+        let _ = crate::app::actions::view_switch::handle_view_blob(&mut app, 24);
+        assert_eq!(
+            app.active_view(),
+            Some(ViewKind::Blob),
+            "ViewBlob on deleted LogView diffstat row must open old blob via blob_oid"
+        );
+        app.pop_active_view();
+
+        // Select submodule row -> `EditRefusal::NotAFile`.
+        app.views.log_mut().unwrap().set_cursor(sub_row, 24);
+        assert_eq!(
+            crate::editor::resolve_edit_target(&app),
+            Err(crate::editor::EditRefusal::NotAFile)
+        );
+    }
+
+    // 4. UI P0-8: `ignore-space` (`All`/`Some`/`AtEol`), `file-name` in `GrepView`,
+    //    `file-filter`/`rev-filter` history reloads, `show-untracked` & `status-show-untracked-dirs`,
+    //    and P1-11 (`:set editor-line-number`).
+    {
+        // 4a. `ignore-space` collapses whitespace-only change in `a.txt` (`"hello world"` -> `"hello   world  "`).
+        let diff2 = eng.compute_commit_diff(c2_oid).unwrap();
+        let opts_no = crate::options::ViewOptions {
+            ignore_space: tigrs_core::IgnoreSpace::No,
+            ..Default::default()
+        };
+        let doc_no = crate::diff::build_diff_document(
+            &diff2,
+            &opts_no,
+            &crate::term_cap::TerminalCapabilities::default(),
+            None,
+        );
+        let has_a_add_no = doc_no.rows.iter().any(|r| {
+            r.row_type == crate::diff::DiffLineType::DiffAdd
+                && r.left.as_ref().is_some_and(|c| c.text.contains("hello"))
+        });
+        assert!(
+            has_a_add_no,
+            "with ignore-space=no, whitespace change is shown as DiffAdd"
+        );
+
+        let mut opts_some = opts_no.clone();
+        opts_some.ignore_space = tigrs_core::IgnoreSpace::Some;
+        let doc_some = crate::diff::build_diff_document(
+            &diff2,
+            &opts_some,
+            &crate::term_cap::TerminalCapabilities::default(),
+            None,
+        );
+        let has_a_add_some = doc_some.rows.iter().any(|r| {
+            r.row_type == crate::diff::DiffLineType::DiffAdd
+                && r.left.as_ref().is_some_and(|c| c.text.contains("hello"))
+        });
+        assert!(
+            !has_a_add_some,
+            "with ignore-space=some, whitespace-only change must collapse into Context"
+        );
+
+        // 4b. `file-name = false` hides `<path>:` prefix in `GrepView`.
+        let gv = crate::view::GrepView::new(
+            "hello",
+            vec![tigrs_git::grep::GrepMatch {
+                path: "src/secret_path.rs".to_string(),
+                line_num: 42,
+                content: "hello world".to_string(),
+            }],
+        );
+        let opts_fn_off = crate::options::ViewOptions {
+            file_name: false,
+            ..Default::default()
+        };
+        let mut gbuf = Vec::new();
+        crate::canvas::render_view_to_writer(
+            &gv,
+            &mut gbuf,
+            80,
+            6,
+            &opts_fn_off,
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+        .unwrap();
+        let gtxt =
+            tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&gbuf)).into_owned();
+        assert!(
+            gtxt.contains("42: hello world") && !gtxt.contains("src/secret_path.rs"),
+            "GrepView with file-name=false must hide path prefix:\n{gtxt}"
+        );
+
+        // 4c. `file-filter` and `rev-filter` reload history when toggled.
+        let mut fapp = AppState::with_engine_and_config(Some(eng.clone()), None);
+        fapp.config.active_rev_args = Some(tigrs_git::ParsedRevArgs {
+            rev_tokens: vec![c1_hex.clone()],
+            pathspecs: vec!["del me.txt".to_string()],
+        });
+        fapp.config.options.file_filter = true;
+        fapp.config.options.rev_filter = true;
+        let _ = crate::app::actions::view_switch::handle_view_main(&mut fapp);
+        assert_eq!(fapp.views.main().unwrap().commits().len(), 1);
+        assert_eq!(fapp.views.main().unwrap().commits()[0].id, c1_oid);
+        // Disable rev-filter -> now walks HEAD (`c2_oid` + `c1_oid`) filtered by `del me.txt` (both touch it).
+        let _ = execute_parsed_command(&mut fapp, ParsedCommand::parse("set rev-filter = no"), 24);
+        assert_eq!(
+            fapp.views.main().unwrap().commits().len(),
+            2,
+            "disabling rev-filter must reload MainView with HEAD instead of active rev_tokens"
+        );
+        // Disable file-filter -> still 2 commits, title no longer includes ` -- del me.txt`.
+        let _ = execute_parsed_command(&mut fapp, ParsedCommand::parse("set file-filter = no"), 24);
+        assert!(
+            !fapp
+                .views
+                .main()
+                .unwrap()
+                .branch_name()
+                .contains("del me.txt"),
+            "disabling file-filter must remove pathspec from active revwalk title"
+        );
+
+        // 4d. `show-untracked` and `status-show-untracked-dirs` in `StatusView` (and safe staging!).
+        // Tracked directory `u_dir/` keeps its direct untracked child `u_dir/loose.txt` uncollapsed
+        // (matching `git status --untracked-files=normal`), while purely untracked nested subdir
+        // `u_dir/pure_sub/` collapses to `u_dir/pure_sub/`.
+        std::fs::create_dir_all(rp.join("u_dir/pure_sub")).unwrap();
+        std::fs::write(rp.join("u_dir/loose.txt"), "loose\n").unwrap();
+        std::fs::write(rp.join("u_dir/pure_sub/one.txt"), "u1\n").unwrap();
+        std::fs::write(rp.join("u_dir/pure_sub/two.txt"), "u2\n").unwrap();
+        std::fs::write(rp.join("u_dir/tracked.txt"), "v1\n").unwrap();
+        run(&["add", "u_dir/tracked.txt"]);
+        run(&["commit", "-m", "track file in u_dir"]);
+        std::fs::write(rp.join("u_dir/tracked.txt"), "v2_unstaged\n").unwrap();
+
+        let eng_u = GitEngine::open(Some(rp)).unwrap();
+        let mut sapp = AppState::with_engine_and_config(Some(eng_u), None);
+        let _ = crate::app::actions::view_switch::handle_view_status(&mut sapp);
+        assert_eq!(sapp.views.status().unwrap().report().untracked.len(), 3);
+
+        // Collapse untracked dirs (`status-show-untracked-dirs = no`):
+        // - `u_dir/loose.txt` stays individual (parent `u_dir/` is tracked!)
+        // - `u_dir/pure_sub/` appears collapsed once (purely untracked!)
+        let _ = execute_parsed_command(
+            &mut sapp,
+            ParsedCommand::parse("set status-show-untracked-dirs = no"),
+            24,
+        );
+        let sv = sapp.views.status().unwrap();
+        assert!(
+            (0..sv.line_count()).any(|i| sv
+                .row_text(i)
+                .is_some_and(|t| t.contains("u_dir/loose.txt"))),
+            "untracked file inside tracked directory u_dir/ must NOT be collapsed into u_dir/"
+        );
+        let collapsed_row = (0..sv.line_count())
+            .find(|&i| {
+                sv.row_text(i)
+                    .is_some_and(|t| t.trim_end().ends_with("u_dir/pure_sub/"))
+            })
+            .expect("collapsed u_dir/pure_sub/ row must appear");
+        assert!(
+            !(0..sv.line_count()).any(|i| sv
+                .row_text(i)
+                .is_some_and(|t| t.contains("u_dir/pure_sub/one.txt"))),
+            "individual untracked files under purely untracked u_dir/pure_sub/ must be collapsed"
+        );
+        sapp.views
+            .status_mut()
+            .unwrap()
+            .set_cursor(collapsed_row, 24);
+        assert_eq!(
+            crate::view::View::selected_file_target(sapp.views.status().unwrap()),
+            None,
+            "collapsed directory row must not expose a single-file edit/blame target"
+        );
+        // Pressing `u` on collapsed `u_dir/pure_sub/` stages ONLY `pure_sub/one.txt` & `two.txt`
+        // WITHOUT staging `u_dir/tracked.txt` or `u_dir/loose.txt`!
+        let _ = crate::app::actions::staging::handle_status_update(&mut sapp, 24);
+        let rep_after = sapp.views.status().unwrap().report();
+        assert_eq!(
+            rep_after.untracked.len(),
+            1,
+            "only u_dir/loose.txt should remain untracked after staging u_dir/pure_sub/"
+        );
+        assert_eq!(rep_after.untracked[0].path, "u_dir/loose.txt");
+        assert!(
+            rep_after
+                .unstaged
+                .iter()
+                .any(|it| it.path == "u_dir/tracked.txt"),
+            "staging collapsed u_dir/pure_sub/ must NOT stage u_dir/tracked.txt"
+        );
+
+        // Test `show-untracked = no` hides the Untracked section.
+        let _ = execute_parsed_command(
+            &mut sapp,
+            ParsedCommand::parse("set show-untracked = no"),
+            24,
+        );
+        let sv2 = sapp.views.status().unwrap();
+        assert!(
+            !(0..sv2.line_count()).any(|i| sv2
+                .row_text(i)
+                .is_some_and(|t| t.contains("u_dir/loose.txt"))),
+            "show-untracked=no must hide Untracked section in StatusView"
+        );
+
+        // 4e. P1-11: `:set editor-line-number` and `:toggle editor-line-number` work cleanly.
+        assert!(sapp.config.options.editor_line_number);
+        let _ = execute_parsed_command(
+            &mut sapp,
+            ParsedCommand::parse("set editor-line-number = no"),
+            24,
+        );
+        assert!(!sapp.config.options.editor_line_number);
+        sapp.toggle_option("editor-line-number");
+        assert!(sapp.config.options.editor_line_number);
+    }
+}
+
+#[test]
+fn test_round21_ui_p0_and_p1_regressions() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Author Alpha"]);
+    run(&["config", "user.email", "alpha@example.com"]);
+    std::fs::write(
+        rp.join("code.txt"),
+        "old_a\nold_b\nsame  ws\nold_c\nold_d\n",
+    )
+    .unwrap();
+    run(&["add", "code.txt"]);
+    run(&["commit", "-m", "c1"]);
+
+    std::fs::write(rp.join("code.txt"), "new_x\nnew_y\nsame ws\nnew_z\nnew_w\n").unwrap();
+    run(&["add", "code.txt"]);
+    let st = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_COMMITTER_NAME", "Committer Zebra")
+        .env("GIT_COMMITTER_EMAIL", "zebra@example.com")
+        .env("GIT_COMMITTER_DATE", "2026-07-20T15:30:00+00:00")
+        .args(["commit", "-m", "c2 multiline replacement"])
+        .current_dir(rp)
+        .status()
+        .expect("git commit");
+    assert!(st.success());
+    let c2_hex = run(&["rev-parse", "HEAD"]);
+    let c2_oid = tigrs_git::ObjectId::from_hex(c2_hex.as_bytes()).unwrap();
+
+    // Create two purely untracked directories for P0-1, P1-2, and P1-7.
+    std::fs::create_dir_all(rp.join("dir1")).unwrap();
+    std::fs::create_dir_all(rp.join("dir2")).unwrap();
+    std::fs::write(rp.join("dir1/f1.txt"), "dir1 file\n").unwrap();
+    std::fs::write(rp.join("dir2/f2.txt"), "dir2 file\n").unwrap();
+
+    let eng = GitEngine::open(Some(rp)).expect("open engine");
+
+    // 1. UI P0-1 + P1-2: `Enter` on collapsed untracked dir opens non-binary multi-file diff
+    //    with `status_item == None` and `untracked_dir_prefix == Some(b"dir1/")`; async
+    //    render-key fallback preserves `status_item == None` + `untracked_dir_prefix`;
+    //    switching to `dir2/` resets target; refreshing keeps ONLY `dir1/` scope!
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.config.options.status_show_untracked_dirs = false;
+        let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+        let dir1_row = (0..app.views.status().unwrap().line_count())
+            .find(|&i| {
+                app.views
+                    .status()
+                    .unwrap()
+                    .row_text(i)
+                    .is_some_and(|t| t.trim_end().ends_with("dir1/"))
+            })
+            .expect("collapsed dir1/ row");
+        app.views.status_mut().unwrap().set_cursor(dir1_row, 24);
+        let _ = crate::app::actions::navigation::handle_enter(&mut app, 24);
+        let dv = app
+            .views
+            .diff()
+            .expect("Enter must open DiffView for dir1/");
+        assert_eq!(
+            dv.status_item(),
+            None,
+            "collapsed untracked dir DiffView must NOT attach status_item"
+        );
+        assert_eq!(dv.untracked_dir_prefix(), Some(&b"dir1/"[..]));
+        assert_eq!(dv.diff().files.len(), 1);
+        assert_eq!(dv.diff().files[0].path, "dir1/f1.txt");
+        assert!(!dv.diff().files[0].is_binary);
+
+        // Refreshing via `reconcile_open_diff_after_status_refresh` must keep ONLY `dir1/`
+        // (must NOT expand to include `dir2/f2.txt`).
+        let (_cs, tok) = CancellationToken::new();
+        let report = eng.load_status(&tok).unwrap();
+        let _ = crate::app::dispatch::reconcile_open_diff_after_status_refresh(
+            &mut app,
+            Some(&report),
+            24,
+        );
+        let dv_refreshed = app.views.diff().unwrap();
+        assert_eq!(dv_refreshed.untracked_dir_prefix(), Some(&b"dir1/"[..]));
+        assert_eq!(dv_refreshed.diff().files.len(), 1);
+        assert_eq!(dv_refreshed.diff().files[0].path, "dir1/f1.txt");
+
+        // Switching to `dir2/` via `install_diff_preserving_same_target` must reset cursor/scroll
+        // (different `untracked_dir_prefix`), NOT treat `dir1/` and `dir2/` as the same target.
+        app.views.diff_mut().unwrap().set_cursor(5, 24);
+        let dir2_item =
+            tigrs_git::StatusItem::new('?', tigrs_git::StatusSection::Untracked, "dir2/", None);
+        let dir2_view = crate::app::dispatch::get_or_create_status_item_diff_view_result(
+            &mut app,
+            dir2_item.clone(),
+        )
+        .unwrap()
+        .unwrap();
+        app.install_diff_preserving_same_target(dir2_view, 24);
+        let dv2 = app.views.diff().unwrap();
+        assert_eq!(dv2.untracked_dir_prefix(), Some(&b"dir2/"[..]));
+        assert_eq!(
+            dv2.cursor(),
+            0,
+            "switching dir1/ -> dir2/ must reset cursor"
+        );
+
+        // Async render-key-mismatch fallback for `DiffRequestTarget::StatusItem("dir2/")` must
+        // ALSO construct a directory-scoped diff (`status_item == None`, `untracked_dir_prefix == Some(b"dir2/")`).
+        let req_id = app.tasks.diff_task.active_request_id;
+        let dir2_diff = eng
+            .compute_status_section_diff(
+                tigrs_git::StatusSection::Untracked,
+                &[tigrs_git::StatusItem::new(
+                    '?',
+                    tigrs_git::StatusSection::Untracked,
+                    "dir2/f2.txt",
+                    None,
+                )],
+            )
+            .unwrap();
+        let applied = on_diff_result_with_height(
+            &mut app,
+            DiffWorkerResponse {
+                target: DiffRequestTarget::StatusItem(dir2_item),
+                render_key: None,
+                is_prefetch: false,
+                generation: eng.generation(),
+                report_generation: None,
+                request_id: req_id,
+                result: Ok(std::sync::Arc::new(dir2_diff)),
+                precomputed_view: None,
+            },
+            24,
+        );
+        assert!(applied);
+        let dv_async = app.views.diff().unwrap();
+        assert_eq!(dv_async.status_item(), None);
+        assert_eq!(dv_async.untracked_dir_prefix(), Some(&b"dir2/"[..]));
+    }
+
+    // 2. UI P0-2: `apply_ignore_space_filter` must NEVER interleave `DiffDel` / `DiffAdd` in
+    //    multi-line replacement blocks (must preserve contiguous `Del*` followed by `Add*`).
+    {
+        let diff2 = eng.compute_commit_diff(c2_oid).unwrap();
+        let opts_ws = crate::options::ViewOptions {
+            ignore_space: tigrs_core::IgnoreSpace::Some,
+            ..Default::default()
+        };
+        let doc = crate::diff::build_diff_document(
+            &diff2,
+            &opts_ws,
+            &crate::term_cap::TerminalCapabilities::default(),
+            None,
+        );
+        let patch_kinds: Vec<(crate::diff::DiffLineType, &str)> = doc
+            .rows
+            .iter()
+            .filter(|r| {
+                matches!(
+                    r.row_type,
+                    crate::diff::DiffLineType::DiffDel
+                        | crate::diff::DiffLineType::DiffAdd
+                        | crate::diff::DiffLineType::DiffContext
+                )
+            })
+            .map(|r| (r.row_type, r.left.as_ref().map_or("", |c| c.text.as_ref())))
+            .collect();
+        assert_eq!(
+            patch_kinds,
+            vec![
+                (crate::diff::DiffLineType::DiffDel, "old_a"),
+                (crate::diff::DiffLineType::DiffDel, "old_b"),
+                (crate::diff::DiffLineType::DiffAdd, "new_x"),
+                (crate::diff::DiffLineType::DiffAdd, "new_y"),
+                (crate::diff::DiffLineType::DiffContext, "same ws"),
+                (crate::diff::DiffLineType::DiffDel, "old_c"),
+                (crate::diff::DiffLineType::DiffDel, "old_d"),
+                (crate::diff::DiffLineType::DiffAdd, "new_z"),
+                (crate::diff::DiffLineType::DiffAdd, "new_w"),
+            ],
+            "apply_ignore_space_filter must emit contiguous Del* then Add* around matched Context"
+        );
+    }
+
+    // 3. UI P1-1: Mid-stream `set_head_and_upstream` before `upstream` arrives recomputes
+    //    `FLAG_UNPUSHED` for early batches once `upstream` streams in!
+    {
+        let make_oid = |b: u8| {
+            let mut bytes = [0u8; 20];
+            bytes[0] = b;
+            bytes[19] = b;
+            tigrs_git::ObjectId::from_bytes_or_panic(&bytes)
+        };
+        let o0 = make_oid(0x10);
+        let o1 = make_oid(0x11);
+        let o2 = make_oid(0x12);
+        let o3 = make_oid(0x13);
+        let mk = |id, parent: Option<tigrs_git::ObjectId>| tigrs_git::CommitSummary {
+            id,
+            parents: parent.into_iter().collect(),
+            author_name: std::sync::Arc::from("Alice"),
+            author_time_secs: 1000,
+            summary: Box::from("msg"),
+        };
+        let mut mv = crate::view::MainView::new("main".to_string());
+        // Batch 1 arrives (HEAD + 1 commit), then `refs_task` sets `upstream = o3` (not loaded yet).
+        mv.append_commits(vec![mk(o0, Some(o1)), mk(o1, Some(o2))]);
+        mv.set_head_and_upstream(Some(o0), Some(o3));
+        assert_eq!(
+            mv.highlight_meta(0).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+            0,
+            "before upstream arrives, FLAG_UNPUSHED stays 0"
+        );
+        // Batch 2 arrives containing `o3` (the merge-base).
+        mv.append_commits(vec![mk(o2, Some(o3)), mk(o3, None)]);
+        mv.set_finished();
+        for idx in 0..3 {
+            assert_ne!(
+                mv.highlight_meta(idx).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+                0,
+                "commit {idx} ahead of merge-base must have FLAG_UNPUSHED once merge-base arrives"
+            );
+        }
+        assert_eq!(
+            mv.highlight_meta(3).unwrap().flags & crate::view::main_view::FLAG_UNPUSHED,
+            0,
+            "merge-base commit itself must NOT have FLAG_UNPUSHED"
+        );
+    }
+
+    // 4. UI P1-5: Ephemeral CLI `file_filter`/`rev_filter` activation does NOT leak into
+    //    `effective_disk_options()` or `:save-config`!
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.config.cli_file_filter_override = Some(true);
+        app.config.options.file_filter = true;
+        app.config.cli_rev_filter_override = Some(true);
+        app.config.options.rev_filter = true;
+        let disk_opts = app.effective_disk_options();
+        assert!(!disk_opts.file_filter);
+        assert!(!disk_opts.rev_filter);
+        assert_eq!(
+            disk_opts.count_modified_from(&app.config.saved_options_baseline),
+            0,
+            "ephemeral CLI file_filter/rev_filter must not report unsaved modifications"
+        );
+        assert_eq!(
+            disk_opts.count_modified_from(&crate::options::ViewOptions::default()),
+            0,
+            "ephemeral CLI file_filter/rev_filter must not report custom badges"
+        );
+        let cfg_out = rp.join("saved_r21.toml");
+        app.save_config_to_toml(Some(cfg_out.to_str().unwrap()), true);
+        let saved = std::fs::read_to_string(&cfg_out).unwrap();
+        assert!(
+            !saved.contains("file_filter = true") && !saved.contains("rev_filter = true"),
+            ":save-config must not leak ephemeral CLI file_filter/rev_filter:\n{saved}"
+        );
+        let _ = std::fs::remove_file(&cfg_out);
+    }
+
+    // 5. UI P1-6: `execute_run_command` preserves `RunFlags::EXIT` on internal `:!` bindings.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let cmd = crate::keymap::RunCommand {
+            flags: crate::keymap::RunFlags::INTERNAL | crate::keymap::RunFlags::EXIT,
+            command: "!echo exiting".to_string(),
+        };
+        let _ = crate::app::commands::execute_run_command(&mut app, &cmd.command, &cmd);
+        let (_, queued_cmd) = app
+            .ui
+            .pending_handover
+            .take()
+            .expect("<! internal shell command must queue handover");
+        assert!(
+            queued_cmd.flags.contains(crate::keymap::RunFlags::EXIT),
+            "RunFlags::EXIT must be preserved on <:!cmd bindings"
+        );
+    }
+
+    // 6. UI P1-7: `StatusView` title bar excludes hidden untracked files when `show_untracked = false`.
+    {
+        let (_cs, tok) = CancellationToken::new();
+        let rep = eng.load_status(&tok).unwrap();
+        assert_eq!(rep.untracked.len(), 2);
+        let sv = crate::view::StatusView::new_with_options(rep, false, true);
+        let mut buf = Vec::new();
+        crate::canvas::render_view_to_writer(
+            &sv,
+            &mut buf,
+            80,
+            6,
+            &crate::options::ViewOptions::default(),
+            &crate::term_cap::TerminalCapabilities::default(),
+        )
+        .unwrap();
+        let rendered =
+            tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&buf)).into_owned();
+        assert!(
+            rendered.contains("0 changes"),
+            "StatusView title bar must show 0 changes when all changes are hidden untracked files:\n{rendered}"
+        );
+    }
+
+    // 7. UI P1-8: `LogView::matches_search` matches `Committer` name and `CommitDate`.
+    {
+        let diff2 = eng.compute_commit_diff(c2_oid).unwrap();
+        let mut lv = crate::view::LogView::new("main");
+        lv.append_commit_diff(&diff2, None);
+        let pat_committer = crate::search::SearchPattern::new("Committer Zebra", Some(true));
+        let pat_cdate = crate::search::SearchPattern::new("CommitDate:", Some(true));
+        assert!(
+            (0..lv.line_count()).any(|i| crate::view::View::matches_search(
+                &lv,
+                i,
+                &pat_committer,
+                tigrs_core::Locale::En
+            )),
+            "LogView search must match Committer name"
+        );
+        assert!(
+            (0..lv.line_count()).any(|i| crate::view::View::matches_search(
+                &lv,
+                i,
+                &pat_cdate,
+                tigrs_core::Locale::En
+            )),
+            "LogView search must match Committer date prefix"
+        );
+    }
+}
+
+#[test]
+fn test_round22_maximized_dir_emptied_exit_internal_header_diff_and_revert_notice() {
+    use tigrs_core::cancel::CancellationToken;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let rp = tmp.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(rp)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Tigrs Tester"]);
+    run(&["config", "user.email", "tester@example.com"]);
+    std::fs::write(rp.join("tracked.txt"), "base\n").unwrap();
+    run(&["add", "tracked.txt"]);
+    run(&["commit", "-m", "initial"]);
+
+    std::fs::create_dir_all(rp.join("dir_a")).unwrap();
+    std::fs::create_dir_all(rp.join("dir_b")).unwrap();
+    std::fs::write(rp.join("dir_a/a.txt"), "alpha\n").unwrap();
+    std::fs::write(rp.join("dir_b/b.txt"), "beta\n").unwrap();
+
+    let eng = tigrs_git::GitEngine::open(Some(rp)).expect("open");
+    let (_cs, tok) = CancellationToken::new();
+
+    // 1. UI P0-1 + P1-2: Collapsed untracked dir `dir_b/` in `Status | Diff`:
+    //    (a) unmaximized refresh while cursor is on `StatusRow::Header` preserves `dir_b/` scope;
+    //    (b) maximized `dir_b/` empties/closes when `dir_b/` is deleted even though `dir_a/` remains.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.config.options.status_show_untracked_dirs = false;
+        let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+        // Move cursor to collapsed `dir_b/` and press Enter to open split diff.
+        let dir_b_idx = (0..app.views.status().unwrap().line_count())
+            .find(|&i| {
+                app.views
+                    .status()
+                    .unwrap()
+                    .row_text(i)
+                    .is_some_and(|t| t.trim_end().ends_with("dir_b/"))
+            })
+            .expect("collapsed dir_b/ row");
+        app.views.status_mut().unwrap().set_cursor(dir_b_idx, 24);
+        let _ = crate::app::actions::execute_action(&mut app, &Action::Enter, 24);
+        assert_eq!(
+            app.views
+                .diff()
+                .and_then(crate::view::DiffView::untracked_dir_prefix),
+            Some(b"dir_b/".as_slice())
+        );
+
+        // Move StatusView cursor back to the Untracked `StatusRow::Header` (row 0), edit `dir_b/b.txt`,
+        // bump generation, and refresh: split DiffView must preserve `dir_b/` scope (NOT leak `dir_a/`).
+        app.views.status_mut().unwrap().set_cursor(0, 24);
+        assert!(app.views.status().unwrap().selected_item().is_none());
+        std::fs::write(rp.join("dir_b/b.txt"), "beta_v2\n").unwrap();
+        let _ = app.engine.as_mut().unwrap().purge_caches();
+        let rep2 = app.engine.as_ref().unwrap().load_status(&tok).unwrap();
+        let tracked2 = app
+            .engine
+            .as_ref()
+            .unwrap()
+            .tracked_ancestor_dirs(&rep2.untracked);
+        app.views
+            .status_mut()
+            .unwrap()
+            .refresh_with_tracked(rep2, tracked2);
+        crate::app::dispatch::sync_split_status_diff_if_open(&mut app);
+        let dv = app.views.diff().expect("diff still open");
+        assert_eq!(dv.untracked_dir_prefix(), Some(b"dir_b/".as_slice()));
+        assert!(
+            dv.diff().files.iter().all(|f| f.path.starts_with("dir_b/")),
+            "header refresh must preserve dir_b/ prefix scope, got {:?}",
+            dv.diff().files.iter().map(|f| &f.path).collect::<Vec<_>>()
+        );
+
+        // Now maximize `dir_b/` diff, delete `dir_b/`, and deliver live `on_changes_result_with_gen`:
+        // maximized `dir_b/` must close/empty instead of hijacking with sibling `dir_a/`.
+        app.push_view(ViewKind::Diff);
+        app.views.set_maximized(true);
+        std::fs::remove_dir_all(rp.join("dir_b")).unwrap();
+        let _ = app.engine.as_mut().unwrap().purge_caches();
+        let rep3 = app.engine.as_ref().unwrap().load_status(&tok).unwrap();
+        let gen3 = app.engine.as_ref().unwrap().generation();
+        let _ = crate::app::on_changes_result_with_gen(&mut app, rep3, Some(gen3), 80, 24);
+        let dir_a_hijacked = app
+            .views
+            .diff()
+            .is_some_and(|d| d.diff().files.iter().any(|f| f.path.starts_with("dir_a/")));
+        assert!(
+            !dir_a_hijacked,
+            "deleting maximized dir_b/ must NOT silently hijack DiffView with sibling dir_a/"
+        );
+    }
+
+    // 2. UI P0-2: `RunFlags::EXIT | RunFlags::INTERNAL` (`<:echo`, `<:edit`).
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let echo_cmd = crate::keymap::RunCommand {
+            flags: crate::keymap::RunFlags::INTERNAL | crate::keymap::RunFlags::EXIT,
+            command: "echo bye".to_string(),
+        };
+        let flow =
+            crate::app::commands::execute_run_command(&mut app, &echo_cmd.command, &echo_cmd);
+        assert_eq!(flow, Flow::Quit, "<:echo must return Flow::Quit");
+
+        // `<:edit` on a real status file must queue `pending_editor` AND set `pending_exit_after_editor`.
+        let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+        let file_idx = (0..app.views.status().unwrap().line_count())
+            .find(|&i| {
+                app.views
+                    .status()
+                    .unwrap()
+                    .row_text(i)
+                    .is_some_and(|t| t.trim_end().ends_with("dir_a/a.txt"))
+            })
+            .expect("untracked file row");
+        app.views.status_mut().unwrap().set_cursor(file_idx, 24);
+        let edit_cmd = crate::keymap::RunCommand {
+            flags: crate::keymap::RunFlags::INTERNAL | crate::keymap::RunFlags::EXIT,
+            command: "edit".to_string(),
+        };
+        let edit_flow =
+            crate::app::commands::execute_run_command(&mut app, &edit_cmd.command, &edit_cmd);
+        assert_eq!(
+            edit_flow,
+            Flow::Continue,
+            "<:edit must defer quit until editor handover finishes"
+        );
+        assert!(app.ui.pending_editor.is_some());
+        assert!(app.ui.pending_exit_after_editor);
+    }
+
+    // 3. UI P1-3 + P1-4: `d` (`ViewDiff`) and `c` (`ViewStage`) on `StatusRow::Header` open the
+    //    section diff maximized; pressing `!` (`StatusRevert`) on that synthetic section diff
+    //    shows `revert_section_diff_blocked` rather than `revert_commit_diff_blocked`.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng), None);
+        let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+        app.views.status_mut().unwrap().set_cursor(0, 24);
+        assert!(app.views.status().unwrap().selected_item().is_none());
+        assert!(app.views.status().unwrap().selected_section().is_some());
+
+        let _ =
+            crate::app::actions::execute_action(&mut app, &Action::OpenView(ViewKind::Diff), 24);
+        assert_eq!(app.active_view(), Some(ViewKind::Diff));
+        assert!(app.views.is_maximized());
+        assert!(app.views.diff().unwrap().diff().synthetic_kind.is_some());
+
+        let _ = crate::app::actions::execute_action(&mut app, &Action::StatusRevert, 24);
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.revert_section_diff_blocked),
+            "StatusRevert on synthetic section diff must show section-diff notice, not commit-diff notice"
+        );
+
+        // Return to StatusView header and verify `c` (`ViewStage`) also opens maximized section diff.
+        app.pop_active_view();
+        assert_eq!(app.active_view(), Some(ViewKind::Status));
+        let _ = crate::app::actions::execute_action(&mut app, &Action::ViewStage, 24);
+        assert_eq!(app.active_view(), Some(ViewKind::Diff));
+        assert!(app.views.is_maximized());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_round23_ui_p0_1_atomic_typechange_staging_and_revert() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let rp = dir.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(rp)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "Tigrs Tester"]);
+    run(&["config", "user.email", "tester@example.com"]);
+    std::fs::write(rp.join("target.txt"), "hello\n").unwrap();
+    std::fs::write(rp.join("item"), "regular file content\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "initial"]);
+
+    // Replace regular file `item` with symlink -> TypeChanged ('T').
+    std::fs::remove_file(rp.join("item")).unwrap();
+    std::os::unix::fs::symlink("target.txt", rp.join("item")).unwrap();
+
+    let eng = tigrs_git::GitEngine::open(Some(rp)).unwrap();
+    let mut app = AppState::with_engine_and_config(Some(eng), None);
+    let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+
+    let item_idx = (0..app.views.status().unwrap().line_count())
+        .find(|&i| {
+            app.views
+                .status()
+                .unwrap()
+                .row_text(i)
+                .is_some_and(|t| t.trim_end().ends_with("item"))
+        })
+        .expect("typechange item row in StatusView");
+    app.views.status_mut().unwrap().set_cursor(item_idx, 24);
+
+    // Open stage/diff view on the typechange item.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::ViewStage, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+
+    // Move cursor to first content row (`DiffDel` / `DiffAdd`) inside the hunk.
+    let dv = app.views.diff().unwrap();
+    let content_row = (0..dv.line_count())
+        .find(|&i| {
+            matches!(
+                dv.document().rows[i].row_type,
+                crate::view::DiffLineType::DiffDel | crate::view::DiffLineType::DiffAdd
+            )
+        })
+        .expect("content row in typechange diff");
+    app.views
+        .diff_mut()
+        .unwrap()
+        .set_cursor_wrap(content_row, 24);
+
+    // 1. Line staging on a typechange item must be blocked with notice.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StageUpdateLine, 24);
+    let cat = crate::i18n::catalog(app.config.options.locale());
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.stage_line_typechange_blocked)
+    );
+    for &loc in tigrs_core::Locale::ALL {
+        assert!(
+            !crate::i18n::catalog(loc)
+                .notices
+                .stage_line_typechange_blocked
+                .is_empty()
+        );
+    }
+
+    // 2. Hunk staging (`StatusUpdate`, bound to `'u'`) stages the typechange atomically as whole-file.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusUpdate, 24);
+    let (_cs, tok) = CancellationToken::new();
+    let rep_staged = app.engine.as_ref().unwrap().load_status(&tok).unwrap();
+    assert!(
+        rep_staged
+            .staged
+            .iter()
+            .any(|it| it.path == "item" && it.status_code == 'T'),
+        "typechange must stage atomically: {:?}",
+        rep_staged.staged
+    );
+    assert!(!rep_staged.unstaged.iter().any(|it| it.path == "item"));
+
+    // 3. `StatusUpdate` on the now-staged item unstages it atomically back to Unstaged.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusUpdate, 24);
+    let rep_unstaged = app.engine.as_ref().unwrap().load_status(&tok).unwrap();
+    assert!(
+        rep_unstaged
+            .unstaged
+            .iter()
+            .any(|it| it.path == "item" && it.status_code == 'T'),
+        "typechange must unstage atomically: {:?}",
+        rep_unstaged.unstaged
+    );
+
+    // 4. Reverting (`StatusRevert`) restores `item` from symlink back to regular file.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusRevert, 24);
+    let meta = std::fs::symlink_metadata(rp.join("item")).unwrap();
+    assert!(
+        meta.file_type().is_file(),
+        "reverted typechange must be regular file"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rp.join("item")).unwrap(),
+        "regular file content\n"
+    );
 }

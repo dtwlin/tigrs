@@ -25,20 +25,23 @@ pub struct HeadState {
     pub commit: Option<ObjectId>,
     /// Branch name, or the abbreviated hash when `HEAD` is detached.
     pub branch: String,
+    /// `true` when `HEAD` is detached rather than pointing at a symbolic branch ref.
+    pub is_detached: bool,
 }
 
 /// Resolves both the `HEAD` commit and its branch name in a single `git` invocation.
 ///
-/// `git rev-parse HEAD --abbrev-ref HEAD` prints the full hash on the first line
-/// and the symbolic name on the second, halving the process-spawn cost compared
-/// with issuing the two queries separately.
+/// `git rev-parse HEAD^{commit} --symbolic-full-name HEAD` prints the full hash on the
+/// first line and the full symbolic ref name (e.g. `refs/heads/main`, or `HEAD` when
+/// detached) on the second, avoiding branch/tag ambiguity and halving the process-spawn
+/// cost compared with issuing two separate queries.
 ///
 /// An unborn `HEAD` is reported as `Ok` with `commit: None` rather than as an
 /// error, so a freshly initialized repository opens and renders an empty log
 /// exactly like one using the files ref backend.
 pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
     let output = crate::path_security::safe_git_command_metadata_only(repo_dir)?
-        .args(["rev-parse", "HEAD^{commit}", "--abbrev-ref", "HEAD"])
+        .args(["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"])
         .output()
         .map_err(|err| TigError::Git(format!("Failed to execute 'git rev-parse': {err}")))?;
 
@@ -50,6 +53,7 @@ pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
             return Ok(HeadState {
                 commit: None,
                 branch,
+                is_detached: false,
             });
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -59,8 +63,7 @@ pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
         )));
     }
 
-    let stdout = std::str::from_utf8(&output.stdout)
-        .map_err(|err| TigError::Git(format!("Invalid UTF-8 from git rev-parse: {err}")))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
 
     let mut lines = stdout.lines();
 
@@ -73,18 +76,23 @@ pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
     let commit = ObjectId::from_hex(hex.as_bytes())
         .map_err(|err| TigError::Git(format!("Failed to parse commit hash '{hex}': {err}")))?;
 
-    // A detached HEAD makes `--abbrev-ref` echo "HEAD"; fall back to the short hash
-    // so the status bar shows something meaningful.
-    let branch = match lines.next().map(str::trim) {
-        Some(name) if !name.is_empty() && name != "HEAD" => {
-            tigrs_core::ansi::strip_control_chars(name).into_owned()
+    // A detached HEAD makes `--symbolic-full-name HEAD` echo "HEAD" (or empty);
+    // fall back to the short hash and record `is_detached = true`.
+    let (branch, is_detached) = match lines.next().map(str::trim) {
+        Some(full_ref) if !full_ref.is_empty() && full_ref != "HEAD" => {
+            let short = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+            (
+                tigrs_core::ansi::strip_control_chars(short).into_owned(),
+                false,
+            )
         }
-        _ => hex.chars().take(7).collect(),
+        _ => (hex.chars().take(7).collect(), true),
     };
 
     Ok(HeadState {
         commit: Some(commit),
         branch,
+        is_detached,
     })
 }
 
@@ -95,7 +103,7 @@ pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
 fn symbolic_head_via_cli(repo_dir: &Path) -> Option<String> {
     let output = crate::path_security::safe_git_command_metadata_only(repo_dir)
         .ok()?
-        .args(["symbolic-ref", "--short", "HEAD"])
+        .args(["symbolic-ref", "-q", "HEAD"])
         .output()
         .ok()?;
 
@@ -103,8 +111,13 @@ fn symbolic_head_via_cli(repo_dir: &Path) -> Option<String> {
         return None;
     }
 
-    let name = std::str::from_utf8(&output.stdout).ok()?.trim();
-    (!name.is_empty()).then(|| tigrs_core::ansi::strip_control_chars(name).into_owned())
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let full_ref = raw.trim();
+    if full_ref.is_empty() {
+        return None;
+    }
+    let short = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
+    (!short.is_empty()).then(|| tigrs_core::ansi::strip_control_chars(short).into_owned())
 }
 
 /// Resolves an arbitrary Git revision specification to an `ObjectId` via git CLI.

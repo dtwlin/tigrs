@@ -39,17 +39,23 @@ pub enum LogLineKind {
         /// Parent commit object IDs of the merge commit.
         parents: Vec<ObjectId>,
     },
-    /// Author line: `Author: <name> <<email>>`
+    /// Author line: `Author: <name> <<email>>` (or `Committer:` when `committer` option is enabled)
     Author {
         /// Author display name.
         name: String,
         /// Author email address.
         email: String,
+        /// Committer display name.
+        committer_name: String,
+        /// Committer email address.
+        committer_email: String,
     },
-    /// Date line: `Date:   <formatted_date>`
+    /// Date line: `Date:   <formatted_date>` (or `CommitDate:` when `committer` option is enabled)
     Date {
-        /// Formatted commit timestamp string.
+        /// Formatted author timestamp string.
         date: String,
+        /// Formatted committer timestamp string.
+        committer_date: String,
     },
     /// Commit subject: indented 4 spaces
     Subject(String),
@@ -70,6 +76,12 @@ pub enum LogLineKind {
         minus_count: usize,
         /// Whether the file is binary.
         is_binary: bool,
+        /// Resolved blob object ID (old blob for deleted files, new/old blob otherwise).
+        blob_oid: Option<ObjectId>,
+        /// Whether the file was deleted in this commit.
+        is_deleted: bool,
+        /// Whether the entry is a Git submodule gitlink (`0o160000`).
+        is_submodule: bool,
     },
     /// Diffstat aggregate summary line:
     /// ` <N> files changed, <X> insertions(+), <Y> deletions(-)`
@@ -97,6 +109,8 @@ pub struct LogView {
     /// Per-commit line blocks so [`Self::fill_commit_diff`] replaces a commit block in
     /// $O(1)$ without splicing a flat `Vec<LogLine>`.
     blocks: Vec<Vec<LogLine>>,
+    /// Parallel flag indicating whether each block is still an unfilled placeholder.
+    is_placeholder: Vec<bool>,
     /// Total number of logical lines across all blocks.
     total_lines: usize,
     nav: ViewportCursor,
@@ -104,26 +118,55 @@ pub struct LogView {
     commit_indices: Vec<usize>,
     /// Fast O(1) lookup from commit OID to index within `blocks` / `commit_indices`.
     commit_pos_by_id: std::collections::HashMap<ObjectId, usize>,
+    /// First parent commit OID recorded per loaded commit (used by `ViewBlame` on deleted files).
+    first_parent_by_commit: std::collections::HashMap<ObjectId, Option<ObjectId>>,
     branch_name: String,
+    locale: tigrs_core::Locale,
 }
 
 impl LogView {
-    /// Creates an empty `LogView`.
+    /// Creates an empty `LogView` with English display locale.
     pub fn new(branch_name: impl Into<String>) -> Self {
+        Self::new_with_locale(branch_name, tigrs_core::Locale::En)
+    }
+
+    /// Creates an empty `LogView` localized for `locale`.
+    pub fn new_with_locale(branch_name: impl Into<String>, locale: tigrs_core::Locale) -> Self {
         let raw_branch = branch_name.into();
         Self {
             blocks: Vec::new(),
+            is_placeholder: Vec::new(),
             total_lines: 0,
             nav: ViewportCursor::new(),
             commit_indices: Vec::new(),
             commit_pos_by_id: std::collections::HashMap::new(),
+            first_parent_by_commit: std::collections::HashMap::new(),
             branch_name: tigrs_core::ansi::strip_control_chars(&raw_branch).into_owned(),
+            locale,
         }
     }
 
     /// Associated branch or reference name.
     pub fn branch_name(&self) -> &str {
         &self.branch_name
+    }
+
+    /// Updates the displayed branch or revision title.
+    pub fn set_branch_name(&mut self, branch_name: impl Into<String>) {
+        let raw_branch = branch_name.into();
+        self.branch_name = tigrs_core::ansi::strip_control_chars(&raw_branch).into_owned();
+    }
+
+    /// Returns commit IDs whose blocks are still unfilled placeholders awaiting background diffstat loading.
+    #[must_use]
+    pub fn placeholder_commit_ids(&self) -> Vec<ObjectId> {
+        self.blocks
+            .iter()
+            .zip(self.is_placeholder.iter())
+            .filter_map(|(block, &is_ph)| {
+                is_ph.then(|| block.first().map(|l| l.commit_id)).flatten()
+            })
+            .collect()
     }
 
     /// Total number of lines.
@@ -185,12 +228,23 @@ impl LogView {
         &self.commit_indices
     }
 
+    /// Returns the first parent commit ID recorded for `commit_id`, if loaded and non-root.
+    #[must_use]
+    pub fn first_parent_of(&self, commit_id: ObjectId) -> Option<ObjectId> {
+        self.first_parent_by_commit
+            .get(&commit_id)
+            .copied()
+            .flatten()
+    }
+
     /// Clears all lines and resets the cursor.
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.is_placeholder.clear();
         self.total_lines = 0;
         self.commit_indices.clear();
         self.commit_pos_by_id.clear();
+        self.first_parent_by_commit.clear();
         self.nav.reset();
     }
 
@@ -231,6 +285,7 @@ impl LogView {
         ];
         self.total_lines += block.len();
         self.blocks.push(block);
+        self.is_placeholder.push(true);
     }
 
     /// Replaces a placeholder commit block (or updates an existing block) with full diffstat lines.
@@ -248,10 +303,15 @@ impl LogView {
         let start_idx = self.commit_indices[commit_pos];
         let old_len = self.blocks[commit_pos].len();
         let end_idx = start_idx + old_len;
-        let new_lines = Self::build_commit_lines(diff, ref_names);
+        let new_lines = Self::build_commit_lines(diff, ref_names, self.locale);
         let new_len = new_lines.len();
+        self.first_parent_by_commit
+            .insert(commit_id, diff.parent_ids.first().copied());
 
         self.blocks[commit_pos] = new_lines;
+        if let Some(flag) = self.is_placeholder.get_mut(commit_pos) {
+            *flag = false;
+        }
         self.total_lines = self
             .total_lines
             .saturating_sub(old_len)
@@ -299,12 +359,20 @@ impl LogView {
         let commit_pos = self.blocks.len();
         self.commit_indices.push(start_idx);
         self.commit_pos_by_id.insert(diff.commit_id, commit_pos);
-        let block = Self::build_commit_lines(diff, ref_names);
+        self.first_parent_by_commit
+            .insert(diff.commit_id, diff.parent_ids.first().copied());
+        let block = Self::build_commit_lines(diff, ref_names, self.locale);
         self.total_lines += block.len();
         self.blocks.push(block);
+        self.is_placeholder.push(false);
     }
 
-    fn build_commit_lines(diff: &CommitDiff, ref_names: Option<&[String]>) -> Vec<LogLine> {
+    fn build_commit_lines(
+        diff: &CommitDiff,
+        ref_names: Option<&[String]>,
+        locale: tigrs_core::Locale,
+    ) -> Vec<LogLine> {
+        let cat = crate::i18n::catalog(locale);
         let commit_id = diff.commit_id;
         let mut lines = Vec::new();
 
@@ -312,7 +380,7 @@ impl LogView {
         let refs_str = {
             let mut decorations: Vec<&str> = Vec::new();
             if diff.is_shallow {
-                decorations.push("grafted");
+                decorations.push(cat.chrome.grafted);
             }
             if let Some(names) = ref_names {
                 decorations.extend(names.iter().map(String::as_str));
@@ -361,12 +429,18 @@ impl LogView {
             tigrs_core::ansi::strip_control_chars(&diff.author_name).into_owned();
         let safe_author_email =
             tigrs_core::ansi::strip_control_chars(&diff.author_email).into_owned();
+        let safe_committer_name =
+            tigrs_core::ansi::strip_control_chars(&diff.committer_name).into_owned();
+        let safe_committer_email =
+            tigrs_core::ansi::strip_control_chars(&diff.committer_email).into_owned();
         let author_text = format!("Author: {safe_author_name} <{safe_author_email}>");
         lines.push(LogLine {
             commit_id,
             kind: LogLineKind::Author {
                 name: safe_author_name,
                 email: safe_author_email,
+                committer_name: safe_committer_name,
+                committer_email: safe_committer_email,
             },
             file_path: None,
             raw_text: author_text,
@@ -375,11 +449,14 @@ impl LogView {
         // 4. Date Line
         let safe_author_date =
             tigrs_core::ansi::strip_control_chars(&diff.author_date).into_owned();
+        let safe_committer_date =
+            tigrs_core::ansi::strip_control_chars(&diff.committer_date).into_owned();
         let date_text = format!("Date:   {safe_author_date}");
         lines.push(LogLine {
             commit_id,
             kind: LogLineKind::Date {
                 date: safe_author_date,
+                committer_date: safe_committer_date,
             },
             file_path: None,
             raw_text: date_text,
@@ -451,7 +528,7 @@ impl LogView {
                 file_path: None,
                 raw_text: String::new(),
             });
-            let note = crate::diff::SHALLOW_BOUNDARY_NOTICE.to_string();
+            let note = cat.diff.shallow_boundary_notice.to_string();
             lines.push(LogLine {
                 commit_id,
                 kind: LogLineKind::DiffStatSummary(note.clone()),
@@ -488,10 +565,21 @@ impl LogView {
 
             for file in &diff.files {
                 let path = tigrs_core::ansi::strip_control_chars(&file.path).into_owned();
+                let path_w = UnicodeWidthStr::width(path.as_str());
+                let pad = " ".repeat(max_path_len.saturating_sub(path_w));
                 let file_path_clone = Some(path.clone());
+                let is_deleted = matches!(file.status, tigrs_git::FileChangeStatus::Deleted);
+                let is_submodule =
+                    file.new_mode == Some(0o160_000) || file.old_mode == Some(0o160_000);
+                let blob_oid = if is_deleted {
+                    file.old_id
+                } else {
+                    file.new_id.or(file.old_id)
+                }
+                .filter(|oid| !oid.is_null() && *oid != ObjectId::empty_tree(oid.kind()));
 
                 if file.is_binary {
-                    let raw_text = format!(" {path:<max_path_len$} | Bin");
+                    let raw_text = format!(" {path}{pad} | {}", cat.views.log_bin);
                     lines.push(LogLine {
                         commit_id,
                         kind: LogLineKind::DiffStatFile {
@@ -500,6 +588,9 @@ impl LogView {
                             plus_count: 0,
                             minus_count: 0,
                             is_binary: true,
+                            blob_oid,
+                            is_deleted,
+                            is_submodule,
                         },
                         file_path: file_path_clone,
                         raw_text,
@@ -509,7 +600,7 @@ impl LogView {
                     let (plus_count, minus_count) =
                         scale_diffstat_bars(file.additions, file.deletions, MAX_DIFFSTAT_BAR_WIDTH);
                     let bars = format!("{}{}", "+".repeat(plus_count), "-".repeat(minus_count));
-                    let raw_text = format!(" {path:<max_path_len$} | {total:>count_width$} {bars}");
+                    let raw_text = format!(" {path}{pad} | {total:>count_width$} {bars}");
                     lines.push(LogLine {
                         commit_id,
                         kind: LogLineKind::DiffStatFile {
@@ -518,6 +609,9 @@ impl LogView {
                             plus_count,
                             minus_count,
                             is_binary: false,
+                            blob_oid,
+                            is_deleted,
+                            is_submodule,
                         },
                         file_path: file_path_clone,
                         raw_text,
@@ -527,38 +621,13 @@ impl LogView {
 
             // Summary line
             let files_changed = diff.stats.files_changed.max(diff.files.len());
-            let files_str = if files_changed == 1 {
-                "1 file changed".to_string()
-            } else {
-                format!("{files_changed} files changed")
-            };
-
-            let ins_str = if diff.stats.insertions > 0 {
-                if diff.stats.insertions == 1 {
-                    Some("1 insertion(+)".to_string())
-                } else {
-                    Some(format!("{} insertions(+)", diff.stats.insertions))
-                }
-            } else {
-                None
-            };
-
-            let del_str = if diff.stats.deletions > 0 {
-                if diff.stats.deletions == 1 {
-                    Some("1 deletion(-)".to_string())
-                } else {
-                    Some(format!("{} deletions(-)", diff.stats.deletions))
-                }
-            } else {
-                None
-            };
-
-            let summary_text = match (ins_str, del_str) {
-                (Some(ins), Some(del)) => format!(" {files_str}, {ins}, {del}"),
-                (Some(ins), None) => format!(" {files_str}, {ins}"),
-                (None, Some(del)) => format!(" {files_str}, {del}"),
-                (None, None) => format!(" {files_str}"),
-            };
+            let summary_text = crate::i18n::format_diffstat_summary(
+                locale,
+                files_changed,
+                diff.stats.insertions,
+                diff.stats.deletions,
+                false,
+            );
 
             lines.push(LogLine {
                 commit_id,
@@ -673,25 +742,27 @@ impl LogView {
         let end = (start + content_height).min(self.total_lines);
 
         // 1. Title bar (Row 0)
+        let cat = crate::i18n::catalog(ctx.options.locale());
         let selected_short_oid = self.selected_commit_id().map(|oid| {
             let hex = oid.to_hex().to_string();
             hex[..7.min(hex.len())].to_string()
         });
         let title_raw = match selected_short_oid {
             Some(short_oid) => {
-                format!(
-                    " [log] {} - commit {} (line {} of {})",
-                    self.branch_name,
-                    short_oid,
-                    if self.total_lines == 0 {
-                        0
-                    } else {
-                        self.cursor() + 1
-                    },
-                    self.total_lines
+                let cur = if self.total_lines == 0 {
+                    0
+                } else {
+                    self.cursor() + 1
+                };
+                crate::i18n::fmt::fmt4(
+                    cat.views.log_title_commit,
+                    &self.branch_name,
+                    &short_oid,
+                    &cur.to_string(),
+                    &self.total_lines.to_string(),
                 )
             }
-            None => format!(" [log] {} - 0 commits", self.branch_name),
+            None => crate::i18n::fmt::fmt1(cat.views.log_title_empty, &self.branch_name),
         };
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
@@ -702,7 +773,7 @@ impl LogView {
                 canvas,
                 ctx,
                 content_height,
-                "  No commits found.",
+                cat.views.log_empty,
             );
         } else {
             let mut block_pos = self
@@ -729,7 +800,8 @@ impl LogView {
                         if is_selected {
                             let cur_style = ctx.cursor_style();
                             canvas.fill_row(y, cur_style);
-                            canvas.put_str(0, y, &line.raw_text, cur_style);
+                            let text = Self::display_line_text(line, ctx.options.committer);
+                            canvas.put_str(0, y, &text, cur_style);
                         } else {
                             canvas.fill_row(y, base_style);
                             Self::render_styled_line(canvas, y, line, ctx);
@@ -748,18 +820,49 @@ impl LogView {
         let total = self.total_lines;
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
+        let cur_s = current.to_string();
+        let tot_s = total.to_string();
+        let pct_s = pct.to_string();
         let status_left = if let Some((file, _)) = self.selected_file() {
-            format!(
-                " [{}] line {current} of {total} ({pct}%) - file: {file} - press 'Enter' for diff, 'e' to edit",
-                self.branch_name
+            crate::i18n::fmt::fmt5(
+                cat.views.log_status_file,
+                &self.branch_name,
+                &cur_s,
+                &tot_s,
+                &pct_s,
+                file,
             )
         } else {
-            format!(
-                " [{}] line {current} of {total} ({pct}%) - press 'q' to quit, 'Enter' for diff, 'j'/'k' to move",
-                self.branch_name
+            crate::i18n::fmt::fmt4(
+                cat.views.log_status_plain,
+                &self.branch_name,
+                &cur_s,
+                &tot_s,
+                &pct_s,
             )
         };
         super::chrome::render_status_bar(canvas, ctx, &status_left, None);
+    }
+
+    fn display_line_text(line: &LogLine, show_committer: bool) -> std::borrow::Cow<'_, str> {
+        if show_committer {
+            match &line.kind {
+                LogLineKind::Author {
+                    committer_name,
+                    committer_email,
+                    ..
+                } => {
+                    return std::borrow::Cow::Owned(format!(
+                        "Committer: {committer_name} <{committer_email}>"
+                    ));
+                }
+                LogLineKind::Date { committer_date, .. } => {
+                    return std::borrow::Cow::Owned(format!("CommitDate: {committer_date}"));
+                }
+                _ => {}
+            }
+        }
+        std::borrow::Cow::Borrowed(&line.raw_text)
     }
 
     /// Renders a single non-selected line directly onto `canvas` using `UiPalette` colors.
@@ -787,17 +890,32 @@ impl LogView {
                 let st = ctx.semantic_style(p.author_fg, CellAttrs::empty(), false);
                 canvas.put_str(0, y, &line.raw_text, st);
             }
-            LogLineKind::Author { .. } => {
+            LogLineKind::Author {
+                committer_name,
+                committer_email,
+                ..
+            } => {
                 let prefix_st = ctx.semantic_style(p.author_fg, CellAttrs::empty(), false);
-                let col = canvas.put_str(0, y, "Author: ", prefix_st);
-                let rest = line.raw_text.strip_prefix("Author: ").unwrap_or("");
-                canvas.put_str(col, y, rest, base);
+                if ctx.options.committer {
+                    let col = canvas.put_str(0, y, "Committer: ", prefix_st);
+                    let rest = format!("{committer_name} <{committer_email}>");
+                    canvas.put_str(col, y, &rest, base);
+                } else {
+                    let col = canvas.put_str(0, y, "Author: ", prefix_st);
+                    let rest = line.raw_text.strip_prefix("Author: ").unwrap_or("");
+                    canvas.put_str(col, y, rest, base);
+                }
             }
-            LogLineKind::Date { .. } => {
+            LogLineKind::Date { committer_date, .. } => {
                 let prefix_st = ctx.semantic_style(p.date_fg, CellAttrs::empty(), false);
-                let col = canvas.put_str(0, y, "Date:   ", prefix_st);
-                let rest = line.raw_text.strip_prefix("Date:   ").unwrap_or("");
-                canvas.put_str(col, y, rest, base);
+                if ctx.options.committer {
+                    let col = canvas.put_str(0, y, "CommitDate: ", prefix_st);
+                    canvas.put_str(col, y, committer_date, base);
+                } else {
+                    let col = canvas.put_str(0, y, "Date:   ", prefix_st);
+                    let rest = line.raw_text.strip_prefix("Date:   ").unwrap_or("");
+                    canvas.put_str(col, y, rest, base);
+                }
             }
             LogLineKind::Subject(_) => {
                 let st = if ctx.options.no_color {
@@ -823,8 +941,10 @@ impl LogView {
                 is_binary,
                 ..
             } => {
-                let path_prefix_end = (1 + path.len()).min(line.raw_text.len());
-                if let Some(rel_pipe) = line.raw_text[path_prefix_end..].find('|') {
+                let path_prefix_end = 1 + path.len();
+                if let Some(rest) = line.raw_text.get(path_prefix_end..)
+                    && let Some(rel_pipe) = rest.find('|')
+                {
                     let pipe_pos = path_prefix_end + rel_pipe;
                     let before_pipe = &line.raw_text[..pipe_pos];
                     let after_pipe = &line.raw_text[pipe_pos + 1..];
@@ -931,8 +1051,26 @@ impl super::View for LogView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
-        self.row_text(index).is_some_and(|text| pat.is_match(&text))
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
+        let Some(line) = self.line_at(index) else {
+            return false;
+        };
+        if pat.is_match(&line.raw_text) {
+            return true;
+        }
+        if matches!(
+            line.kind,
+            LogLineKind::Author { .. } | LogLineKind::Date { .. }
+        ) {
+            let committer_text = Self::display_line_text(line, true);
+            return pat.is_match(&committer_text);
+        }
+        false
     }
 
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
@@ -940,15 +1078,31 @@ impl super::View for LogView {
     }
 
     fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
-        let (path, commit_id) = self.selected_file()?;
+        let line = self.selected_line()?;
+        let path = line.file_path.as_deref()?;
+        let (blob_oid, is_deleted, is_submodule) = match &line.kind {
+            LogLineKind::DiffStatFile {
+                blob_oid,
+                is_deleted,
+                is_submodule,
+                ..
+            } => (*blob_oid, *is_deleted, *is_submodule),
+            _ => (None, false, false),
+        };
         Some(super::SelectedFileTarget::File {
             path: path.to_string(),
-            commit_id: Some(commit_id),
-            blob_oid: None,
+            commit_id: Some(line.commit_id),
+            blob_oid,
             line: None,
-            is_submodule: false,
-            is_deleted: false,
+            is_submodule,
+            is_deleted,
         })
+    }
+
+    fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        if let Some((path, _)) = self.selected_file() {
+            ctx.file = Some(path.to_string());
+        }
     }
 }
 
@@ -963,6 +1117,7 @@ mod tests {
         let parent = ObjectId::from_hex(b"0000000000000000000000000000000000000000").unwrap();
         CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: oid,
             parent_ids: vec![parent],
             author_name: Arc::from("Alice Developer"),
@@ -1225,6 +1380,7 @@ mod tests {
         let shallow_oid = ObjectId::from_bytes_or_panic(&[0x77; 20]);
         let shallow_diff = CommitDiff {
             is_shallow: true,
+            synthetic_kind: None,
             commit_id: shallow_oid,
             parent_ids: Vec::new(),
             author_name: Arc::from("Bob Maintainer"),
@@ -1290,6 +1446,7 @@ mod tests {
 
         let shallow_diff = CommitDiff {
             is_shallow: true,
+            synthetic_kind: None,
             commit_id: shallow_oid,
             parent_ids: Vec::new(),
             author_name: Arc::from("Alice Developer"),

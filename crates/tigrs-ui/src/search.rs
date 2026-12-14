@@ -105,14 +105,15 @@ impl SearchPattern {
         }
     }
 
-    /// Returns `true` if `id`'s 40-character hex representation matches this search pattern
-    /// without allocating a heap `String`.
+    /// Returns `true` if `id`'s hex representation (40 chars for SHA-1, 64 chars for SHA-256)
+    /// matches this search pattern without allocating a heap `String`.
     #[must_use]
     pub fn is_match_oid(&self, id: &tigrs_git::ObjectId) -> bool {
-        let mut buf = [0u8; 40];
-        let mut slice: &mut [u8] = &mut buf;
+        let mut buf = [0u8; 64];
+        let hex_len = id.kind().len_in_hex().min(buf.len());
+        let mut slice: &mut [u8] = &mut buf[..hex_len];
         if id.write_hex_to(&mut slice).is_ok()
-            && let Ok(s) = std::str::from_utf8(&buf)
+            && let Ok(s) = std::str::from_utf8(&buf[..hex_len])
         {
             return self.is_match(s);
         }

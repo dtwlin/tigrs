@@ -149,18 +149,32 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
     let effective_start = start_path
         .canonicalize()
         .unwrap_or_else(|_| start_path.clone());
+    let discover_start = if effective_start.is_file() {
+        effective_start.parent().unwrap_or(&effective_start)
+    } else {
+        effective_start.as_path()
+    };
 
     // Validate `.git` / bare metadata (HEAD symref chain, config + includes, packed-refs,
     // reftable, alternates, and packfiles) non-blockingly BEFORE `gix` opens any file so
     // planted FIFOs or procfs symlinks fail closed immediately instead of hanging startup.
-    crate::path_security::verify_discovery_metadata_nonblocking(&effective_start)?;
+    crate::path_security::verify_discovery_metadata_nonblocking(discover_start)?;
 
     let repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
-        &effective_start,
+        discover_start,
         gix::discover::upwards::Options::default(),
         harden_open_options,
     )
-    .map_err(|_err| TigError::RepoNotFound(start_path.clone()))?
+    .map_err(|err| {
+        if gix::discover::upwards(discover_start).is_err() {
+            TigError::RepoNotFound(start_path.clone())
+        } else {
+            TigError::Git(format!(
+                "Failed to open repository at '{}': {err}",
+                start_path.display()
+            ))
+        }
+    })?
     .into();
 
     let raw_git_dir = repo.git_dir();
@@ -193,10 +207,32 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
         crate::path_security::verify_repo_head_objects_nonblocking(&repo, &git_dir, &common_dir)?;
     }
 
+    let canon_git_dir = git_dir.canonicalize().unwrap_or_else(|_| git_dir.clone());
+    let start_dir = if effective_start.is_dir() {
+        effective_start.as_path()
+    } else {
+        effective_start.parent().unwrap_or(&effective_start)
+    };
+    let prefix = if start_dir.starts_with(&canon_git_dir) {
+        std::path::PathBuf::new()
+    } else {
+        work_dir
+            .as_deref()
+            .and_then(|wd| start_dir.strip_prefix(wd).ok())
+            .filter(|rel| {
+                !rel.components().any(|c| {
+                    matches!(c, std::path::Component::Normal(s) if s.eq_ignore_ascii_case(".git"))
+                })
+            })
+            .map(Path::to_path_buf)
+            .unwrap_or_default()
+    };
+
     let info = RepoInfo {
         git_dir,
         common_dir,
         work_dir,
+        prefix,
         is_reftable,
         is_bare,
     };

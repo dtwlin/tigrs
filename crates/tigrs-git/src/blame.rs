@@ -346,11 +346,18 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
             }
             if hdr.kind == gix::objs::Kind::Blob {
                 if hdr.size > crate::diff::MAX_DIFF_BLOB_BYTES as u64 {
+                    let mut guard = self.state.lock();
+                    if guard.rename_similarity_active {
+                        guard.rename_budget_exceeded = true;
+                        return Err(
+                            gix::error::message("blame rename similarity budget exceeded").into(),
+                        );
+                    }
                     let msg = format!(
                         "Untrusted repository blob object {oid} exceeds maximum safe size ({} bytes)",
                         crate::diff::MAX_DIFF_BLOB_BYTES
                     );
-                    self.state.lock().security_error = Some(msg);
+                    guard.security_error = Some(msg);
                     return Err(gix::error::message("blame security violation").into());
                 }
                 let mut guard = self.state.lock();
@@ -399,19 +406,25 @@ impl<O: gix::objs::Find + gix::objs::FindHeader> gix::objs::Find for Cancellable
                         guard.total_rename_blob_bytes =
                             guard.total_rename_blob_bytes.saturating_add(len);
                     }
-                    let check_lines =
-                        !guard.rename_similarity_active || guard.per_step_blob_finds <= 2;
+                    let rename_active = guard.rename_similarity_active;
                     drop(guard);
-                    if check_lines
-                        && memchr::memchr_iter(b'\n', d.data)
-                            .take(MAX_BLAME_BLOB_LINES + 1)
-                            .count()
-                            > MAX_BLAME_BLOB_LINES
+                    if memchr::memchr_iter(b'\n', d.data)
+                        .take(MAX_BLAME_BLOB_LINES + 1)
+                        .count()
+                        > MAX_BLAME_BLOB_LINES
                     {
+                        let mut guard = self.state.lock();
+                        if rename_active {
+                            guard.rename_budget_exceeded = true;
+                            return Err(gix::error::message(
+                                "blame rename similarity budget exceeded",
+                            )
+                            .into());
+                        }
                         let msg = format!(
                             "Untrusted repository blame blob object {oid} exceeds maximum safe line count ({MAX_BLAME_BLOB_LINES})"
                         );
-                        self.state.lock().security_error = Some(msg);
+                        guard.security_error = Some(msg);
                         return Err(gix::error::message("blame security violation").into());
                     }
                 }
@@ -549,6 +562,117 @@ impl<O: gix::objs::FindHeader> gix::objs::FindHeader for CancellableOdb<'_, O> {
     }
 }
 
+fn preflight_blame_target_binary(
+    repo: &gix::Repository,
+    obj_dirs: &[std::path::PathBuf],
+    has_loose_bucket: &[bool; 256],
+    commit_oid: ObjectId,
+    clean_path: &str,
+) -> Result<Option<BlameResult>> {
+    let verify_oid = |oid: ObjectId| -> Result<()> {
+        if !has_loose_bucket[usize::from(oid.as_bytes()[0])] {
+            return Ok(());
+        }
+        let res = if obj_dirs.is_empty() {
+            crate::path_security::verify_loose_object_in_repo_nonblocking(repo, oid)
+        } else {
+            crate::path_security::verify_loose_object_nonblocking(obj_dirs, oid)
+        };
+        res.map_err(TigError::Security)
+    };
+
+    verify_oid(commit_oid)?;
+    let Ok(commit_obj) = crate::path_security::peel_object_to_kind_bounded(
+        repo,
+        commit_oid,
+        gix::objs::Kind::Commit,
+    ) else {
+        return Ok(None);
+    };
+    let Ok(commit) = commit_obj.try_into_commit() else {
+        return Ok(None);
+    };
+    let Ok(root_tree_id) = commit.tree_id() else {
+        return Ok(None);
+    };
+
+    let mut current_id = root_tree_id.detach();
+    let mut parts = clean_path.split('/').peekable();
+    while let Some(part) = parts.next() {
+        verify_oid(current_id)?;
+        let Ok(hdr) = repo.find_header(current_id) else {
+            return Ok(None);
+        };
+        if hdr.kind() != gix::objs::Kind::Tree
+            || hdr.size() > crate::path_security::MAX_SINGLE_TREE_OBJECT_BYTES
+        {
+            return Ok(None);
+        }
+        let Ok(tree_obj) = repo.find_object(current_id) else {
+            return Ok(None);
+        };
+        if tree_obj.kind != gix::objs::Kind::Tree {
+            return Ok(None);
+        }
+        if let Err(msg) =
+            crate::path_security::verify_tree_entries_sorted(&tree_obj.data, current_id.kind())
+        {
+            return Err(TigError::Security(msg));
+        }
+
+        let mut matched = None;
+        for entry_res in gix::objs::TreeRefIter::from_bytes(&tree_obj.data, current_id.kind()) {
+            let Ok(entry) = entry_res else {
+                return Ok(None);
+            };
+            if entry.filename == part.as_bytes() {
+                matched = Some((entry.mode, entry.oid.to_owned()));
+                break;
+            }
+        }
+        let Some((mode, next_id)) = matched else {
+            return Ok(None);
+        };
+        let is_last = parts.peek().is_none();
+        if is_last {
+            if !mode.is_blob() {
+                return Ok(None);
+            }
+            verify_oid(next_id)?;
+            let Ok(blob_hdr) = repo.find_header(next_id) else {
+                return Ok(None);
+            };
+            if blob_hdr.kind() != gix::objs::Kind::Blob {
+                return Ok(None);
+            }
+            if blob_hdr.size() > crate::diff::MAX_DIFF_BLOB_BYTES as u64 {
+                return Ok(Some(BlameResult {
+                    commit_id: commit_oid,
+                    path: clean_path.to_string(),
+                    is_binary: true,
+                    lines: Vec::new(),
+                }));
+            }
+            if let Ok(blob_obj) = repo.find_object(next_id)
+                && is_binary_data(&blob_obj.data)
+            {
+                return Ok(Some(BlameResult {
+                    commit_id: commit_oid,
+                    path: clean_path.to_string(),
+                    is_binary: true,
+                    lines: Vec::new(),
+                }));
+            }
+            return Ok(None);
+        } else if !mode.is_tree() {
+            return Ok(None);
+        }
+        current_id = next_id;
+    }
+
+    Ok(None)
+}
+
 /// Cancellable in-process blame via `gix`.
 pub fn compute_blame_gix_cancellable(
     repo: &gix::Repository,
@@ -556,12 +680,22 @@ pub fn compute_blame_gix_cancellable(
     path: &str,
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<BlameResult> {
+    let clean_rel = crate::path_security::RepoRelPath::parse(path)?;
     let obj_dirs = crate::path_security::verify_objects_and_alternates_nonblocking(
         repo.git_dir(),
         repo.common_dir(),
     )
     .map_err(TigError::Security)?;
     let has_loose_bucket = scan_loose_object_buckets(&obj_dirs);
+    if let Some(binary_res) = preflight_blame_target_binary(
+        repo,
+        &obj_dirs,
+        &has_loose_bucket,
+        commit_oid,
+        clean_rel.as_str(),
+    )? {
+        return Ok(binary_res);
+    }
     let guard_state = Arc::new(parking_lot::Mutex::new(BlameOdbGuardState::new(true)));
     let odb = CancellableOdb {
         inner: &repo.objects,
@@ -1919,5 +2053,74 @@ filename current_file.txt\n\
             parse_line_porcelain_blame(quoted_porcelain.as_bytes(), fallback, "has\"quote.txt")
                 .unwrap();
         assert_eq!(qres.lines[0].source_path.as_deref(), Some("has\"quote.txt"));
+    }
+
+    #[test]
+    fn test_round23_p0_6_blame_target_binary_and_unrelated_overlong_rename_candidate() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(path)
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+
+        // C1: add target source, a binary blob, and an unrelated >500k-line file.
+        std::fs::write(
+            path.join("orig_src.rs"),
+            "fn one() {}\nfn two() {}\nfn three() {}\nfn four() {}\n",
+        )
+        .unwrap();
+        std::fs::write(path.join("bin.dat"), b"ELF\x00\x01\x02binary\x00").unwrap();
+        std::fs::write(path.join("huge_unrelated.txt"), "x\n".repeat(520_000)).unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-qm", "initial"]);
+
+        // C2: delete the >500k-line unrelated file while moving/tweaking orig_src.rs -> moved_src.rs
+        // (and adding an unrelated destination so similarity search inspects huge_unrelated.txt).
+        std::fs::remove_file(path.join("huge_unrelated.txt")).unwrap();
+        std::fs::remove_file(path.join("orig_src.rs")).unwrap();
+        std::fs::write(
+            path.join("moved_src.rs"),
+            "fn one() {}\nfn two_modified() {}\nfn three() {}\nfn four() {}\n",
+        )
+        .unwrap();
+        std::fs::write(path.join("other_new.txt"), "different\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-qm", "move with huge unrelated deletion"]);
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+        let tok = tigrs_core::CancellationToken::none();
+
+        // 1. Target binary blob returns Ok(BlameResult { is_binary: true, lines: [] }).
+        let bin_res = compute_blame_cancellable(&repo, Some(path), head, "bin.dat", &tok)
+            .expect("binary blame must not error");
+        assert!(bin_res.is_binary);
+        assert!(bin_res.lines.is_empty());
+
+        // 2. Blaming moved_src.rs succeeds even though huge_unrelated.txt (>500k lines)
+        //    participated as a deleted rename candidate in C2.
+        let txt_res = compute_blame_cancellable(&repo, Some(path), head, "moved_src.rs", &tok)
+            .expect(
+                "blame must fall back cleanly when unrelated rename candidate exceeds line cap",
+            );
+        assert!(!txt_res.is_binary);
+        assert_eq!(txt_res.lines.len(), 4);
     }
 }

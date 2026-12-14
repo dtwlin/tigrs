@@ -10,6 +10,11 @@ use super::{
     LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, MenuAction, OptionCategory,
     SplitSize, TOGGLE_MENU_ITEMS, UiThemeId, VerticalSplitMode, ViewOptions, WordDiffPairing,
 };
+use crate::i18n::{
+    catalog,
+    fmt::{fmt_plural1, fmt1, fmt2},
+};
+use tigrs_core::{Language, Locale, LocaleSource};
 
 /// Side effect required by the application state after an option is modified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +76,7 @@ struct WidgetStyles {
     dim: crate::canvas::Style,
     slot_width: usize,
     limit: usize,
+    locale: Locale,
 }
 
 fn write_bool_pill(
@@ -80,10 +86,11 @@ fn write_bool_pill(
     value: bool,
     styles: &WidgetStyles,
 ) -> usize {
+    let cat = catalog(styles.locale);
     if value {
-        canvas.put_str_max(x, y, " ● ON  ", styles.limit, styles.on)
+        canvas.put_str_max(x, y, cat.options.bool_on_pill, styles.limit, styles.on)
     } else {
-        canvas.put_str_max(x, y, " ○ OFF ", styles.limit, styles.off)
+        canvas.put_str_max(x, y, cat.options.bool_off_pill, styles.limit, styles.off)
     }
 }
 
@@ -605,8 +612,8 @@ define_options! {
         category: OptionCategory::Appearance,
         toml: ("general", "line_graphics"),
         description: "Box-drawing character style (utf-8 or ascii)",
-        effect: OptionEffect::None,
-        invalidates_screen: false,
+        effect: OptionEffect::RefreshDiff,
+        invalidates_screen: true,
         toggle_fn: toggle_line_graphics,
         prev_fn: prev_line_graphics,
         set_fn: set_line_graphics,
@@ -814,7 +821,7 @@ define_options! {
         category: OptionCategory::Files,
         toml: ("view", "file_filter"),
         description: "Filter commits and diffs by active path filter",
-        effect: OptionEffect::None,
+        effect: OptionEffect::ReloadHistory,
         invalidates_screen: false,
         toggle_fn: toggle_file_filter,
         prev_fn: toggle_file_filter,
@@ -833,7 +840,7 @@ define_options! {
         category: OptionCategory::Files,
         toml: ("view", "rev_filter"),
         description: "Filter main view commits by active revision arguments",
-        effect: OptionEffect::None,
+        effect: OptionEffect::ReloadHistory,
         invalidates_screen: false,
         toggle_fn: toggle_rev_filter,
         prev_fn: toggle_rev_filter,
@@ -1340,6 +1347,56 @@ define_options! {
         prev_fn: toggle_main_dim_merges,
         set_fn: set_main_dim_merges,
     },
+    /// UI display language (`language`, applied on restart).
+    Language {
+        field: language,
+        kind: custom(value_language, widget_language),
+        action: "toggle-language",
+        canonical: "language",
+        aliases: &["lang", "locale"],
+        hotkey: 'i',
+        menu_label: "language",
+        human_title: "Language",
+        category: OptionCategory::Appearance,
+        toml: ("general", "language"),
+        description: "UI display language (restart tigrs to apply)",
+        effect: OptionEffect::None,
+        invalidates_screen: false,
+        toggle_fn: toggle_language,
+        prev_fn: prev_language,
+        set_fn: set_language,
+    },
+}
+
+/// Returns `true` if `variable` names `read-only` or any read-only / update-mode alias.
+#[must_use]
+pub fn targets_read_only(variable: &str) -> bool {
+    let lower = variable.trim().to_ascii_lowercase();
+    if matches!(lower.as_str(), "update-mode" | "update_mode" | "rw") {
+        return true;
+    }
+    find_descriptor(&lower).is_some_and(|desc| desc.id == OptionId::ReadOnly)
+}
+
+/// Returns `true` if `variable` names `line-graphics` or any of its aliases.
+#[must_use]
+pub fn targets_line_graphics(variable: &str) -> bool {
+    let lower = variable.trim().to_ascii_lowercase();
+    find_descriptor(&lower).is_some_and(|desc| desc.id == OptionId::LineGraphics)
+}
+
+/// Returns `true` if `variable` names `file-filter` or any of its aliases.
+#[must_use]
+pub fn targets_file_filter(variable: &str) -> bool {
+    let lower = variable.trim().to_ascii_lowercase();
+    find_descriptor(&lower).is_some_and(|desc| desc.id == OptionId::FileFilter)
+}
+
+/// Returns `true` if `variable` names `rev-filter` or any of its aliases.
+#[must_use]
+pub fn targets_rev_filter(variable: &str) -> bool {
+    let lower = variable.trim().to_ascii_lowercase();
+    find_descriptor(&lower).is_some_and(|desc| desc.id == OptionId::RevFilter)
 }
 
 /// Looks up an [`OptionDescriptor`] in [`OPTIONS_REGISTRY`] by canonical name or alias (case-insensitive).
@@ -1372,17 +1429,39 @@ impl ViewOptions {
         let def = Self::default();
         let val = def.option_value_string(id);
         let desc = id.descriptor();
-        let _ = (desc.set)(self, desc.canonical_name, &val);
+        let set_msg = (desc.set)(self, desc.canonical_name, &val)
+            .ok()
+            .map(|(m, _)| m);
         let new_val = self.option_value_string(id);
         let effect = if new_val == prev_val && desc.effect == OptionEffect::ReloadHistory {
             OptionEffect::None
         } else {
             desc.effect
         };
-        (
-            format!(":reset {} = {new_val}", desc.canonical_name),
-            effect,
-        )
+        let msg = match id {
+            OptionId::Language => {
+                let cat = catalog(self.locale());
+                if self.active_locale_source() != LocaleSource::Config {
+                    fmt2(
+                        cat.options.lang_set_override_toast,
+                        self.language.as_str(),
+                        self.locale().native_name(),
+                    )
+                    .replacen(":set ", ":reset ", 1)
+                } else if self.has_pending_language_change() {
+                    fmt1(cat.options.lang_set_restart_toast, self.language.as_str())
+                        .replacen(":set ", ":reset ", 1)
+                } else {
+                    format!(":reset {} = {new_val}", desc.canonical_name)
+                }
+            }
+            OptionId::ReadOnly if new_val != prev_val => set_msg.map_or_else(
+                || format!(":reset {} = {new_val}", desc.canonical_name),
+                |m| m.replacen(":set ", ":reset ", 1),
+            ),
+            _ => format!(":reset {} = {new_val}", desc.canonical_name),
+        };
+        (msg, effect)
     }
 
     /// Applies an option menu entry activation, returning the status message and
@@ -1401,21 +1480,43 @@ impl ViewOptions {
                 };
                 (msg, effect)
             }
+            MenuAction::ResetDiffContext => {
+                let prev = self.diff_context;
+                let default_ctx = Self::default().diff_context;
+                self.diff_context = default_ctx;
+                let effect = if self.diff_context == prev {
+                    OptionEffect::None
+                } else {
+                    OptionEffect::RefreshDiff
+                };
+                (format!(":reset diff-context = {default_ctx}"), effect)
+            }
             MenuAction::Reset(id) => self.reset_by_id(id),
             MenuAction::ResetAll => {
                 let preserved_colors = self.colors.clone();
                 let preserved_author_colors = self.author_colors.clone();
                 let preserved_subject_rules = self.custom_subject_rules.clone();
                 let preserved_no_color = self.no_color;
+                let preserved_system_locale = self.system_locale;
+                let preserved_active_locale = self.active_locale;
+                let preserved_active_locale_source = self.active_locale_source;
+                let preserved_startup_config_locale = self.startup_config_locale;
                 *self = Self::default();
                 self.colors = preserved_colors;
                 self.author_colors = preserved_author_colors;
                 self.custom_subject_rules = preserved_subject_rules;
                 self.no_color = preserved_no_color;
-                (
-                    "Reset all view options to built-in defaults".to_string(),
-                    OptionEffect::RefreshSyntax,
-                )
+                self.system_locale = preserved_system_locale;
+                self.active_locale = preserved_active_locale;
+                self.active_locale_source = preserved_active_locale_source;
+                self.startup_config_locale = preserved_startup_config_locale;
+                let cat = catalog(self.locale());
+                let msg = if self.has_pending_language_change() {
+                    cat.options.reset_all_restart_toast
+                } else {
+                    cat.options.reset_all_toast
+                };
+                (msg.to_string(), OptionEffect::RefreshSyntax)
             }
         }
     }
@@ -1440,6 +1541,10 @@ impl ViewOptions {
         self.ui_theme.as_str().to_string()
     }
 
+    fn value_language(&self) -> String {
+        self.language.as_str().to_string()
+    }
+
     fn widget_commit_title_overflow(
         &self,
         canvas: &mut crate::canvas::Canvas<'_>,
@@ -1447,12 +1552,13 @@ impl ViewOptions {
         y: usize,
         styles: &WidgetStyles,
     ) -> usize {
+        let cat = catalog(styles.locale);
         match self.commit_title_overflow {
             Some(limit_col) => {
-                let p = format!(" ● {limit_col} col ");
+                let p = fmt1(cat.options.overflow_col_pill, &limit_col.to_string());
                 canvas.put_str_max(x, y, &p, styles.limit, styles.on)
             }
-            None => canvas.put_str_max(x, y, " ○ OFF ", styles.limit, styles.off),
+            None => canvas.put_str_max(x, y, cat.options.bool_off_pill, styles.limit, styles.off),
         }
     }
 
@@ -1493,13 +1599,50 @@ impl ViewOptions {
         y: usize,
         styles: &WidgetStyles,
     ) -> usize {
+        let cat = catalog(styles.locale);
         let suffix = format!(
             " {} {}/{} ▶",
-            self.ui_theme.family_label(),
+            cat.options.theme_family_label(self.ui_theme),
             self.ui_theme.position(),
             UiThemeId::ALL.len()
         );
         let pill = format!(" {} ", self.ui_theme.as_str());
+        let mut col = 0usize;
+        col += canvas.put_str_max(x + col, y, "◀ ", styles.limit - col, styles.dim);
+        if col < styles.limit {
+            col += canvas.put_str_max(x + col, y, &pill, styles.limit - col, styles.active);
+        }
+        if col < styles.limit {
+            col += canvas.put_str_max(x + col, y, &suffix, styles.limit - col, styles.dim);
+        }
+        col
+    }
+
+    fn widget_language(
+        &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        x: usize,
+        y: usize,
+        styles: &WidgetStyles,
+    ) -> usize {
+        use crate::canvas::display_width_graphemes;
+
+        let cat = catalog(styles.locale);
+        let label = match self.language {
+            Language::Auto => fmt1(
+                cat.options.lang_auto_label,
+                self.system_locale().native_name(),
+            ),
+            explicit => explicit
+                .resolve(self.system_locale())
+                .native_name()
+                .to_string(),
+        };
+        let suffix = format!(" {}/{} ▶", self.language.position(), Language::ALL.len());
+        let suffix_w = display_width_graphemes(&suffix);
+        let max_label = styles.slot_width.saturating_sub(4 + suffix_w).max(6);
+        let short_label = tigrs_core::ansi::truncate_display_width(&label, max_label);
+        let pill = format!(" {short_label} ");
         let mut col = 0usize;
         col += canvas.put_str_max(x + col, y, "◀ ", styles.limit - col, styles.dim);
         if col < styles.limit {
@@ -1567,14 +1710,21 @@ impl ViewOptions {
             dim: dim_style,
             slot_width,
             limit,
+            locale: self.locale(),
         };
 
+        let cat = catalog(self.locale());
         let written = match action {
-            MenuAction::DiffContext(_) => {
+            MenuAction::DiffContext(_) | MenuAction::ResetDiffContext => {
                 let val = if self.diff_context == Self::DIFF_CONTEXT_FULL {
-                    "full".to_string()
+                    cat.options.diff_context_full.to_string()
                 } else {
-                    format!("{} lines", self.diff_context)
+                    fmt_plural1(
+                        self.locale(),
+                        self.diff_context,
+                        cat.options.diff_context_lines_one,
+                        cat.options.diff_context_lines_many,
+                    )
                 };
                 let mut col = 0usize;
                 col += canvas.put_str_max(x + col, y, "◀ ", limit - col, dim_style);
@@ -1583,7 +1733,13 @@ impl ViewOptions {
                     col += canvas.put_str_max(x + col, y, &pill, limit - col, active_style);
                 }
                 if col < limit {
-                    col += canvas.put_str_max(x + col, y, " (0..full) ▶", limit - col, dim_style);
+                    col += canvas.put_str_max(
+                        x + col,
+                        y,
+                        cat.options.diff_context_range_suffix,
+                        limit - col,
+                        dim_style,
+                    );
                 }
                 col
             }
@@ -1603,7 +1759,9 @@ impl ViewOptions {
     #[must_use]
     pub fn option_differs_from(&self, other: &Self, action: MenuAction) -> bool {
         match action {
-            MenuAction::DiffContext(_) => self.diff_context != other.diff_context,
+            MenuAction::DiffContext(_) | MenuAction::ResetDiffContext => {
+                self.diff_context != other.diff_context
+            }
             MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => {
                 self.option_value_string(id) != other.option_value_string(id)
             }
@@ -1657,6 +1815,16 @@ impl ViewOptions {
                     format!(
                         ":set wrap-search = {}",
                         if self.wrap_search { "yes" } else { "no" }
+                    ),
+                    OptionEffect::None,
+                ))
+            }
+            "editor-line-number" | "editor_line_number" => {
+                self.editor_line_number = !self.editor_line_number;
+                Ok((
+                    format!(
+                        ":set editor-line-number = {}",
+                        if self.editor_line_number { "yes" } else { "no" }
                     ),
                     OptionEffect::None,
                 ))
@@ -1732,6 +1900,19 @@ impl ViewOptions {
                 } else {
                     Err(format!(
                         "Invalid value for 'wrap-search': '{value}' (expected yes/no/on/off)"
+                    ))
+                }
+            }
+            "editor-line-number" | "editor_line_number" => {
+                if let Some(b) = parse_bool(value) {
+                    self.editor_line_number = b;
+                    Ok((
+                        format!(":set editor-line-number = {}", if b { "yes" } else { "no" }),
+                        OptionEffect::None,
+                    ))
+                } else {
+                    Err(format!(
+                        "Invalid value for 'editor-line-number': '{value}' (expected yes/no/on/off)"
                     ))
                 }
             }
@@ -1817,7 +1998,7 @@ impl ViewOptions {
                     ))
                 }
             }
-            "tab-size" => {
+            "tab-size" | "tab_size" => {
                 if let Ok(n) = value.trim().parse::<usize>() {
                     if (1..=32).contains(&n) {
                         self.tab_size = n;
@@ -1884,7 +2065,11 @@ impl ViewOptions {
         let val_text = value.trim().to_ascii_lowercase();
         match key_lower.as_str() {
             "side-by-side" | "side-to-side" => {
-                let b = parse_bool(value).unwrap_or(true);
+                let Some(b) = parse_bool(value) else {
+                    return Err(format!(
+                        "Invalid value for '{key_lower}': '{value}' (expected yes/no/true/false/1/0)"
+                    ));
+                };
                 self.diff_layout = if b {
                     DiffLayout::SideBySide
                 } else {
@@ -1896,7 +2081,11 @@ impl ViewOptions {
                 ))
             }
             "single" | "unified" => {
-                let b = parse_bool(value).unwrap_or(true);
+                let Some(b) = parse_bool(value) else {
+                    return Err(format!(
+                        "Invalid value for '{key_lower}': '{value}' (expected yes/no/true/false/1/0)"
+                    ));
+                };
                 self.diff_layout = if b {
                     DiffLayout::Unified
                 } else {
@@ -1945,10 +2134,11 @@ impl ViewOptions {
         value: &str,
     ) -> Result<(String, OptionEffect), String> {
         let val_text = value.trim().to_ascii_lowercase();
+        let cat = catalog(self.locale());
         if value == "?" || val_text == "list" {
             let themes = crate::highlight::available_theme_names().join(", ");
             Ok((
-                format!("Available syntax themes: {themes}"),
+                fmt1(cat.options.available_syntax_themes, &themes),
                 OptionEffect::None,
             ))
         } else if let Some((canonical, _)) = crate::highlight::resolve_theme(value) {
@@ -1965,12 +2155,13 @@ impl ViewOptions {
     }
 
     fn set_read_only(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
+        let cat = catalog(self.locale());
         if let Some(b) = parse_bool(value) {
             self.read_only = b;
             let status = if b {
-                ":set read-only = yes (Read-Only Mode ENABLED)"
+                cat.options.read_only_enabled_set
             } else {
-                ":set read-only = no (Update Mode ENABLED — repository modifications allowed)"
+                cat.options.read_only_disabled_set
             };
             Ok((status.to_string(), OptionId::ReadOnly.descriptor().effect))
         } else {
@@ -1982,13 +2173,14 @@ impl ViewOptions {
 
     fn set_ui_theme(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
         let val_text = value.trim().to_ascii_lowercase();
+        let cat = catalog(self.locale());
         if val_text == "?" || val_text == "list" {
             let names: Vec<String> = UiThemeId::ALL
                 .iter()
-                .map(|t| format!("{} ({})", t.as_str(), t.family_label()))
+                .map(|t| format!("{} ({})", t.as_str(), cat.options.theme_family_label(*t)))
                 .collect();
             return Ok((
-                format!("Available UI color themes: {}", names.join(", ")),
+                fmt1(cat.options.available_ui_themes, &names.join(", ")),
                 OptionEffect::None,
             ));
         }
@@ -1997,10 +2189,10 @@ impl ViewOptions {
             self.syntax_theme =
                 crate::highlight::canonical_theme_name(theme.paired_syntax_theme()).to_string();
             Ok((
-                format!(
-                    ":set ui-theme = {} ({})",
+                fmt2(
+                    cat.options.ui_theme_set_toast,
                     theme.as_str(),
-                    theme.family_label()
+                    cat.options.theme_family_label(theme),
                 ),
                 OptionId::UiTheme.descriptor().effect,
             ))
@@ -2008,6 +2200,57 @@ impl ViewOptions {
             Err(format!(
                 "Unknown UI color theme: '{value}' (use ':set ui-theme ?' to list available themes)"
             ))
+        }
+    }
+
+    fn format_language_change_toast(&self) -> String {
+        let cat = catalog(self.locale());
+        if self.active_locale_source() != LocaleSource::Config {
+            fmt2(
+                cat.options.lang_set_override_toast,
+                self.language.as_str(),
+                self.locale().native_name(),
+            )
+        } else if self.has_pending_language_change() {
+            fmt1(cat.options.lang_set_restart_toast, self.language.as_str())
+        } else {
+            format!(":set language = {}", self.language.as_str())
+        }
+    }
+
+    /// Cycles the configured UI display language forward (`i` / `:toggle language`).
+    pub fn toggle_language(&mut self) -> String {
+        self.language = self.language.next();
+        self.format_language_change_toast()
+    }
+
+    /// Cycles the configured UI display language backward (`Left` / `[` in Options Panel).
+    pub fn prev_language(&mut self) -> String {
+        self.language = self.language.prev();
+        self.format_language_change_toast()
+    }
+
+    fn set_language(&mut self, _var: &str, value: &str) -> Result<(String, OptionEffect), String> {
+        let val_text = value.trim();
+        let cat = catalog(self.locale());
+        if val_text == "?" || val_text.eq_ignore_ascii_case("list") {
+            return Ok((
+                fmt1(cat.options.lang_list_toast, &Language::EXPECTED.join(", ")),
+                OptionEffect::None,
+            ));
+        }
+        match val_text.parse::<Language>() {
+            Ok(lang) => {
+                self.language = lang;
+                Ok((
+                    self.format_language_change_toast(),
+                    OptionId::Language.descriptor().effect,
+                ))
+            }
+            Err(_) => Err(format!(
+                "Invalid value for 'language': '{value}' (expected {})",
+                Language::EXPECTED.join("/")
+            )),
         }
     }
 }

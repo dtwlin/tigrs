@@ -113,7 +113,7 @@ _tigrs() {
 
     case "${cmd}" in
         tigrs)
-            opts="-v -C -c -h --version --directory --config --read-only --update-mode --debug-frame-stats --help main log status show blame tree blob refs stash reflog grep completions man version help"
+            opts="-v -C -c -h --version --directory --config --read-only --update-mode --lang --debug-frame-stats --help main log status show blame tree blob refs stash reflog grep completions man version help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0
@@ -133,6 +133,13 @@ _tigrs() {
                     ;;
                 -c)
                     COMPREPLY=($(compgen -f "${cur}"))
+                    return 0
+                    ;;
+                --lang)
+                    COMPREPLY=("${cur}")
+                    if [[ "${BASH_VERSINFO[0]}" -ge 4 ]]; then
+                        compopt -o nospace
+                    fi
                     return 0
                     ;;
                 *)

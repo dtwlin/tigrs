@@ -33,6 +33,8 @@ pub struct HistoryManager {
     draft: String,
     /// Path to file where history is persisted.
     path: Option<PathBuf>,
+    /// Set when `load_from_path` fails on an existing file so `save()` does not overwrite it.
+    load_failed: bool,
 }
 
 impl Default for HistoryManager {
@@ -50,6 +52,7 @@ impl HistoryManager {
             cursor: None,
             draft: String::new(),
             path: None,
+            load_failed: false,
         }
     }
 
@@ -61,6 +64,7 @@ impl HistoryManager {
             cursor: None,
             draft: String::new(),
             path: Some(path),
+            load_failed: false,
         }
     }
 
@@ -285,12 +289,19 @@ impl HistoryManager {
             self.entries.clear();
             self.cursor = None;
             self.draft.clear();
+            self.load_failed = false;
             return Ok(());
         }
         let bytes = match crate::fs::read_bounded_file(path, MAX_HISTORY_FILE_BYTES, "history") {
             Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(TigError::Io(err)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                self.load_failed = false;
+                return Ok(());
+            }
+            Err(err) => {
+                self.load_failed = true;
+                return Err(TigError::Io(err));
+            }
         };
 
         let mut loaded = VecDeque::with_capacity(self.max_entries.min(1024));
@@ -312,12 +323,13 @@ impl HistoryManager {
         self.entries = Vec::from(loaded);
         self.cursor = None;
         self.draft.clear();
+        self.load_failed = false;
         Ok(())
     }
 
     /// Saves the current history entries atomically to the configured persistent file path.
     pub fn save(&self) -> Result<()> {
-        if self.max_entries == 0 {
+        if self.max_entries == 0 || self.load_failed {
             return Ok(());
         }
         if let Some(path) = &self.path {
@@ -615,5 +627,40 @@ mod tests {
             Some("/home/user"),
         );
         assert_eq!(p, Some(PathBuf::from("/xdg/data/tigrs/history")));
+    }
+
+    #[test]
+    fn test_round23_p0_1_failed_load_preserves_history_until_successful_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist_path = dir.path().join("history");
+        fs::write(&hist_path, "keep_me\nstill_here\n").unwrap();
+
+        let bad_dir = dir.path().join("not_a_file_dir");
+        fs::create_dir(&bad_dir).unwrap();
+
+        // Simulate a non-NotFound load failure (loading from a directory).
+        let mut hist = HistoryManager::with_path(bad_dir, 10);
+        assert!(hist.load().is_err());
+        assert!(hist.load_failed);
+
+        // Even after pointing back to the real history path and adding a new command,
+        // `save()` must refuse to overwrite the on-disk file while `load_failed` is set.
+        hist.path = Some(hist_path.clone());
+        hist.add("transient_cmd");
+        hist.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(&hist_path).unwrap(),
+            "keep_me\nstill_here\n",
+            "P0-1: save() must not wipe existing history after failed load"
+        );
+
+        // A clean reload clears `load_failed`, allowing subsequent saves again.
+        hist.load().unwrap();
+        assert!(!hist.load_failed);
+        hist.add("newly_persisted");
+        hist.save().unwrap();
+        let saved = fs::read_to_string(&hist_path).unwrap();
+        assert!(saved.contains("keep_me"));
+        assert!(saved.contains("newly_persisted"));
     }
 }

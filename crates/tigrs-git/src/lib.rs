@@ -35,9 +35,9 @@ pub use blame::{
 pub use cache::GitLruCache;
 pub use diff::{
     CommitDiff, DiffHunk, DiffLineKind, DiffSummaryStats, FileChangeStatus, FileDiff, HunkLine,
-    compute_commit_diff,
+    SyntheticDiffKind, compute_commit_diff,
 };
-pub use engine::GitEngine;
+pub use engine::{GitEngine, ParsedRevArgs};
 pub use gix::ObjectId;
 pub use graph_table::GraphOidTable;
 pub use grep::{
@@ -67,7 +67,8 @@ pub use tree::{
 };
 pub use types::{
     CommitSummary, ParentIds, RefEntry, RefKind, ReflogEntry, RepoInfo, StashEntry,
-    format_epoch_date_buf, format_relative_date, format_timestamp,
+    format_epoch_date_buf, format_relative_date, format_relative_date_into,
+    format_relative_date_localized, format_timestamp,
 };
 pub use watcher::{HEARTBEAT_INTERVAL, RepoChangeEvent, RepoWatcher};
 pub use worddiff::{CharSpan, MAX_WORD_DIFF_LINE_CHARS, WordDiff, word_diff};

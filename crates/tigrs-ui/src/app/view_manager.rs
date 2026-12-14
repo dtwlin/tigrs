@@ -151,19 +151,19 @@ impl ViewManager {
 
     /// Sets whether the active view is maximized over a split layout.
     ///
-    /// Maximization is automatically cleared whenever fewer than two views are on the stack.
+    /// Only applies when an owned split layout is currently active.
     pub fn set_maximized(&mut self, maximized: bool) {
-        self.maximized = maximized && self.view_stack.len() >= 2;
+        self.maximized = maximized && self.split_views().is_some();
     }
 
-    /// Toggles maximized mode when at least two views are on the stack, returning
-    /// `Some(new_state)` or `None` if no split layout is available.
+    /// Toggles maximized mode when an owned split layout is currently active, returning
+    /// `Some(new_state)` or `None` if no split layout is available (leaving any buried
+    /// split maximization state intact).
     pub fn toggle_maximized(&mut self) -> Option<bool> {
-        if self.view_stack.len() >= 2 {
+        if self.split_views().is_some() {
             self.maximized = !self.maximized;
             Some(self.maximized)
         } else {
-            self.maximized = false;
             None
         }
     }
@@ -306,6 +306,13 @@ impl ViewManager {
             ViewKind::Pager => !Self::is_split_secondary(owner),
             _ => false,
         }
+    }
+
+    /// Returns the split owner of `ViewKind::Diff`, if any.
+    #[inline]
+    #[must_use]
+    pub const fn diff_owner(&self) -> Option<ViewKind> {
+        self.diff_owner
     }
 
     #[inline]

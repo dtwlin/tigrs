@@ -8,7 +8,7 @@
 
 use super::document::{HunkLocation, LineMarker};
 use std::sync::Arc;
-use tigrs_git::{DiffHunk, DiffLineKind, FileDiff};
+use tigrs_git::{DiffHunk, DiffLineKind, FileChangeStatus, FileDiff};
 
 /// A display line produced by context expansion or trimming.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +76,9 @@ pub fn expand_file_items_with_hunk_context(
     }
 
     let hunk_ctx = |h_idx: usize| -> usize {
+        if is_full {
+            return usize::MAX;
+        }
         let extra = hunk_extra_context
             .and_then(|m| m.get(&(file_idx, h_idx)).copied())
             .unwrap_or(0);
@@ -92,108 +95,212 @@ pub fn expand_file_items_with_hunk_context(
 
     let mut out = Vec::new();
 
-    // Splicing before first hunk
-    if let Some(blob) = validated_blob {
-        let first_hunk = &file.hunks[0];
-        let first_new_start = first_hunk.new_start as usize;
-        let prefix_count = if is_full {
-            first_new_start.saturating_sub(1)
-        } else {
-            let extra = hunk_ctx(0).saturating_sub(3);
-            extra.min(first_new_start.saturating_sub(1))
+    // Helper: determines how many gap lines between `left_idx` and `left_idx + 1` are
+    // spliced onto the tail of `left_idx`, onto the head of `left_idx + 1`, and whether
+    // the boundary is completely bridged. Also handles abutting `-U3` hunks (`gap_end <= gap_start`)
+    // where canonical context was trimmed below 3 (e.g. `diff-context < 3`) and one side expands
+    // past its own trimmed context into the abutting hunk's trimmed canonical lines.
+    let gap_plan = |left_idx: usize| -> (usize, usize, bool) {
+        let Some(left_hunk) = file.hunks.get(left_idx) else {
+            return (0, 0, false);
         };
-
-        let end_0 = first_new_start.saturating_sub(1).min(blob.len());
-        let start_0 = end_0.saturating_sub(prefix_count);
-        for (offset, line) in blob[start_0..end_0].iter().enumerate() {
-            let lineno = (start_0 + offset + 1) as u32;
-            out.push(ExpandedItem::Line(ExpandedLine {
-                marker: LineMarker::Context,
-                content: sanitize_blob_line(line),
-                old_lineno: Some(lineno),
-                new_lineno: Some(lineno),
-                anchor: None,
-                no_newline_at_eof: false,
-            }));
+        let Some(right_hunk) = file.hunks.get(left_idx + 1) else {
+            return (0, 0, false);
+        };
+        let gap_start = (left_hunk.new_start + left_hunk.new_len) as usize;
+        let gap_end = right_hunk.new_start as usize;
+        let prev_canon_trail = left_hunk
+            .lines
+            .iter()
+            .rev()
+            .take_while(|l| l.kind == DiffLineKind::Context)
+            .count();
+        let curr_canon_lead = right_hunk
+            .lines
+            .iter()
+            .take_while(|l| l.kind == DiffLineKind::Context)
+            .count();
+        let prev_ctx = hunk_ctx(left_idx);
+        let curr_ctx = hunk_ctx(left_idx + 1);
+        if gap_end <= gap_start {
+            let prev_missing = prev_canon_trail.saturating_sub(prev_ctx);
+            let curr_missing = curr_canon_lead.saturating_sub(curr_ctx);
+            if is_full {
+                return (0, 0, true);
+            }
+            let prev_spill = prev_ctx.saturating_sub(prev_canon_trail);
+            let curr_spill = curr_ctx.saturating_sub(curr_canon_lead);
+            let prev_take = prev_spill.min(curr_missing);
+            let next_take = curr_spill.min(prev_missing);
+            let bridged = prev_missing.saturating_sub(next_take) == 0
+                && curr_missing.saturating_sub(prev_take) == 0;
+            return (prev_take, next_take, bridged);
         }
-    }
+        let total_gap = gap_end - gap_start;
+        if is_full {
+            return (total_gap, 0, true);
+        }
+        let prev_extra = prev_ctx.saturating_sub(prev_canon_trail);
+        let next_extra = curr_ctx.saturating_sub(curr_canon_lead);
+        let prev_take = prev_extra.min(total_gap);
+        let remaining = total_gap.saturating_sub(prev_take);
+        let next_take = next_extra.min(remaining);
+        let bridged = prev_take.saturating_add(next_take) >= total_gap;
+        (prev_take, next_take, bridged)
+    };
 
     for (h_idx, hunk) in file.hunks.iter().enumerate() {
-        // Emit hunk header
+        // Emit hunk header first so any leading spliced context for this hunk (including
+        // hunk 0's prefix lines) sits below its gap banner / `@@` header rather than above it.
         out.push(ExpandedItem::HunkHeader { hunk_idx: h_idx });
 
-        // If this hunk (h_idx > 0) requested extra leading context that was not covered
-        // by the previous hunk's trailing gap splice, emit its leading gap lines here.
-        if h_idx > 0
-            && !is_full
+        if h_idx == 0
             && let Some(blob) = validated_blob
         {
-            let prev_hunk = &file.hunks[h_idx - 1];
-            let gap_start = (prev_hunk.new_start + prev_hunk.new_len) as usize;
-            let gap_end = hunk.new_start as usize;
-            if gap_end > gap_start {
-                let total_gap = gap_end - gap_start;
-                let prev_extra = hunk_ctx(h_idx - 1).saturating_sub(3);
-                let curr_extra = hunk_ctx(h_idx).saturating_sub(3);
-                if curr_extra > 0 && prev_extra.saturating_add(curr_extra) < total_gap {
-                    let splice_start = gap_end.saturating_sub(curr_extra).max(gap_start);
-                    let start_0 = splice_start.saturating_sub(1);
-                    let end_0 = gap_end.saturating_sub(1).min(blob.len());
-                    if end_0 > start_0 {
-                        for (offset, line) in blob[start_0..end_0].iter().enumerate() {
-                            let lineno = (start_0 + offset + 1) as u32;
-                            out.push(ExpandedItem::Line(ExpandedLine {
-                                marker: LineMarker::Context,
-                                content: sanitize_blob_line(line),
-                                old_lineno: Some(lineno),
-                                new_lineno: Some(lineno),
-                                anchor: None,
-                                no_newline_at_eof: false,
-                            }));
-                        }
-                    }
-                }
+            let first_new_start = hunk.new_start as usize;
+            let prefix_delta = i64::from(hunk.old_start) - i64::from(hunk.new_start);
+            let prefix_count = if is_full {
+                first_new_start.saturating_sub(1)
+            } else {
+                let extra = hunk_ctx(0).saturating_sub(3);
+                extra.min(first_new_start.saturating_sub(1))
+            };
+            let end_0 = first_new_start.saturating_sub(1).min(blob.len());
+            let start_0 = end_0.saturating_sub(prefix_count);
+            for (offset, line) in blob[start_0..end_0].iter().enumerate() {
+                let new_ln = (start_0 + offset + 1) as u32;
+                let old_ln = u32::try_from(i64::from(new_ln) + prefix_delta)
+                    .ok()
+                    .filter(|&n| n > 0);
+                out.push(ExpandedItem::Line(ExpandedLine {
+                    marker: LineMarker::Context,
+                    content: sanitize_blob_line(line),
+                    old_lineno: old_ln,
+                    new_lineno: Some(new_ln),
+                    anchor: None,
+                    no_newline_at_eof: false,
+                }));
             }
         }
 
-        // Collect lines for this hunk
-        let hunk_expanded = expand_single_hunk(file_idx, h_idx, hunk, hunk_ctx(h_idx));
-        out.extend(hunk_expanded.into_iter().map(ExpandedItem::Line));
-
-        // Splice gap between this hunk and next hunk
-        if let Some(blob) = validated_blob
-            && let Some(next_hunk) = file.hunks.get(h_idx + 1)
-        {
-            let gap_start = (hunk.new_start + hunk.new_len) as usize;
-            let gap_end = next_hunk.new_start as usize;
-            if gap_end > gap_start {
-                let total_gap = gap_end - gap_start;
-                let (splice_start, splice_end) = if is_full {
-                    (gap_start, gap_end)
+        let prev_gap_bridged = if h_idx > 0 && validated_blob.is_some() {
+            let (prev_take, next_take, bridged) = gap_plan(h_idx - 1);
+            if !is_full
+                && next_take > 0
+                && let Some(blob) = validated_blob
+            {
+                let prev_hunk = &file.hunks[h_idx - 1];
+                let gap_start = (prev_hunk.new_start + prev_hunk.new_len) as usize;
+                let gap_end = hunk.new_start as usize;
+                let prev_delta = i64::from(prev_hunk.old_start + prev_hunk.old_len)
+                    - i64::from(prev_hunk.new_start + prev_hunk.new_len);
+                let (start_0, end_0) = if gap_end <= gap_start {
+                    // Abutting hunks: reveal lines from `prev_hunk`'s trimmed canonical tail
+                    // immediately before `gap_start` (just above this hunk's displayed leading lines).
+                    let curr_lead = hunk
+                        .lines
+                        .iter()
+                        .take_while(|l| l.kind == DiffLineKind::Context)
+                        .count();
+                    let shown_lead = hunk_ctx(h_idx).min(curr_lead);
+                    let end_ln = gap_start.saturating_sub(curr_lead.saturating_sub(shown_lead));
+                    let start_ln = end_ln.saturating_sub(next_take);
+                    (
+                        start_ln.saturating_sub(1),
+                        end_ln.saturating_sub(1).min(blob.len()),
+                    )
                 } else {
-                    let extra = hunk_ctx(h_idx).saturating_sub(3);
-                    let next_extra = hunk_ctx(h_idx + 1).saturating_sub(3);
-                    if extra.saturating_add(next_extra) >= total_gap {
-                        (gap_start, gap_end)
-                    } else {
-                        (gap_start, (gap_start + extra).min(gap_end))
-                    }
+                    let remaining_start = gap_start.saturating_add(prev_take);
+                    let splice_start = gap_end.saturating_sub(next_take).max(remaining_start);
+                    (
+                        splice_start.saturating_sub(1),
+                        gap_end.saturating_sub(1).min(blob.len()),
+                    )
                 };
-
-                let start_0 = splice_start.saturating_sub(1);
-                let end_0 = splice_end.saturating_sub(1).min(blob.len());
                 if end_0 > start_0 {
                     for (offset, line) in blob[start_0..end_0].iter().enumerate() {
-                        let lineno = (start_0 + offset + 1) as u32;
+                        let new_ln = (start_0 + offset + 1) as u32;
+                        let old_ln = u32::try_from(i64::from(new_ln) + prev_delta)
+                            .ok()
+                            .filter(|&n| n > 0);
                         out.push(ExpandedItem::Line(ExpandedLine {
                             marker: LineMarker::Context,
                             content: sanitize_blob_line(line),
-                            old_lineno: Some(lineno),
-                            new_lineno: Some(lineno),
+                            old_lineno: old_ln,
+                            new_lineno: Some(new_ln),
                             anchor: None,
                             no_newline_at_eof: false,
                         }));
                     }
+                }
+            }
+            bridged
+        } else {
+            false
+        };
+
+        let (next_prev_take, _, next_gap_bridged) =
+            if h_idx + 1 < file.hunks.len() && validated_blob.is_some() {
+                gap_plan(h_idx)
+            } else {
+                (0, 0, false)
+            };
+
+        let base_ctx = hunk_ctx(h_idx);
+        let leading_ctx = if prev_gap_bridged {
+            base_ctx.max(3)
+        } else {
+            base_ctx
+        };
+        let trailing_ctx = if next_gap_bridged {
+            base_ctx.max(3)
+        } else {
+            base_ctx
+        };
+
+        // Collect lines for this hunk
+        let hunk_expanded = expand_single_hunk(file_idx, h_idx, hunk, leading_ctx, trailing_ctx);
+        out.extend(hunk_expanded.into_iter().map(ExpandedItem::Line));
+
+        // Splice trailing gap requested by this hunk between `h_idx` and `h_idx + 1`
+        if next_prev_take > 0
+            && let Some(blob) = validated_blob
+            && let Some(next_hunk) = file.hunks.get(h_idx + 1)
+        {
+            let gap_start = (hunk.new_start + hunk.new_len) as usize;
+            let gap_end = next_hunk.new_start as usize;
+            let cur_delta =
+                i64::from(hunk.old_start + hunk.old_len) - i64::from(hunk.new_start + hunk.new_len);
+            let (start_0, end_0) = if gap_end <= gap_start {
+                // Abutting hunks: reveal lines from `next_hunk`'s trimmed canonical leading
+                // context immediately starting at `gap_end`.
+                let splice_start = gap_end;
+                let splice_end = splice_start.saturating_add(next_prev_take);
+                (
+                    splice_start.saturating_sub(1),
+                    splice_end.saturating_sub(1).min(blob.len()),
+                )
+            } else {
+                let splice_end = gap_start.saturating_add(next_prev_take).min(gap_end);
+                (
+                    gap_start.saturating_sub(1),
+                    splice_end.saturating_sub(1).min(blob.len()),
+                )
+            };
+            if end_0 > start_0 {
+                for (offset, line) in blob[start_0..end_0].iter().enumerate() {
+                    let new_ln = (start_0 + offset + 1) as u32;
+                    let old_ln = u32::try_from(i64::from(new_ln) + cur_delta)
+                        .ok()
+                        .filter(|&n| n > 0);
+                    out.push(ExpandedItem::Line(ExpandedLine {
+                        marker: LineMarker::Context,
+                        content: sanitize_blob_line(line),
+                        old_lineno: old_ln,
+                        new_lineno: Some(new_ln),
+                        anchor: None,
+                        no_newline_at_eof: false,
+                    }));
                 }
             }
         }
@@ -205,7 +312,9 @@ pub fn expand_file_items_with_hunk_context(
     {
         let last_idx = file.hunks.len().saturating_sub(1);
         let last_new_end = (last_hunk.new_start + last_hunk.new_len) as usize;
-        if last_new_end <= blob.len() {
+        let last_delta = i64::from(last_hunk.old_start + last_hunk.old_len)
+            - i64::from(last_hunk.new_start + last_hunk.new_len);
+        if last_new_end > 0 && last_new_end <= blob.len() {
             let suffix_count = if is_full {
                 blob.len().saturating_sub(last_new_end.saturating_sub(1))
             } else {
@@ -217,12 +326,15 @@ pub fn expand_file_items_with_hunk_context(
             let end_0 = (start_0 + suffix_count).min(blob.len());
             if end_0 > start_0 {
                 for (offset, line) in blob[start_0..end_0].iter().enumerate() {
-                    let lineno = (start_0 + offset + 1) as u32;
+                    let new_ln = (start_0 + offset + 1) as u32;
+                    let old_ln = u32::try_from(i64::from(new_ln) + last_delta)
+                        .ok()
+                        .filter(|&n| n > 0);
                     out.push(ExpandedItem::Line(ExpandedLine {
                         marker: LineMarker::Context,
                         content: sanitize_blob_line(line),
-                        old_lineno: Some(lineno),
-                        new_lineno: Some(lineno),
+                        old_lineno: old_ln,
+                        new_lineno: Some(new_ln),
                         anchor: None,
                         no_newline_at_eof: false,
                     }));
@@ -260,7 +372,8 @@ fn expand_single_hunk(
     file_idx: usize,
     hunk_idx: usize,
     hunk: &DiffHunk,
-    context: usize,
+    leading_ctx: usize,
+    trailing_ctx: usize,
 ) -> Vec<ExpandedLine> {
     let mut out = Vec::with_capacity(hunk.lines.len());
     let mut cur_old = hunk.old_start;
@@ -302,16 +415,16 @@ fn expand_single_hunk(
             }
         };
 
-        // Context trimming for context < 3
-        if context < 3 && line.kind == DiffLineKind::Context {
-            if l_idx < leading_context_len {
-                let skip_count = leading_context_len.saturating_sub(context);
+        // Context trimming when leading or trailing context is below canonical 3 lines
+        if line.kind == DiffLineKind::Context {
+            if leading_ctx < 3 && l_idx < leading_context_len {
+                let skip_count = leading_context_len.saturating_sub(leading_ctx);
                 if l_idx < skip_count {
                     continue;
                 }
-            } else if l_idx >= total.saturating_sub(trailing_context_len) {
-                let keep_start = total.saturating_sub(context);
-                if l_idx < keep_start {
+            } else if trailing_ctx < 3 && l_idx >= total.saturating_sub(trailing_context_len) {
+                let trailing_start = total.saturating_sub(trailing_context_len);
+                if l_idx >= trailing_start.saturating_add(trailing_ctx) {
                     continue;
                 }
             }
@@ -335,25 +448,41 @@ fn expand_single_hunk(
     out
 }
 
-/// Verifies that the blob lines match the diff hunks by checking the first hunk line.
-fn validate_blob_match(file: &FileDiff, blob: &[Arc<str>]) -> bool {
-    let Some(first_hunk) = file.hunks.first() else {
-        return true;
-    };
-    if first_hunk.new_start == 0 {
-        return true;
-    }
-    let check_idx = (first_hunk.new_start as usize).saturating_sub(1);
-    let Some(blob_line) = blob.get(check_idx) else {
-        return false;
-    };
-    if let Some(first_line) = first_hunk.lines.first()
-        && first_line.kind != tigrs_git::DiffLineKind::Remove
+/// Verifies that `blob` represents the new-side file matching `file`'s hunks.
+///
+/// Rejects deleted or emptied files (no new-side lines to splice) and checks the
+/// first non-`Remove` (`Context` or `Add`) line against the corresponding 1-based
+/// `new_lineno` in `blob`.
+pub(super) fn validate_blob_match(file: &FileDiff, blob: &[Arc<str>]) -> bool {
+    if file.status == FileChangeStatus::Deleted
+        || blob.is_empty()
+        || file.hunks.iter().all(|h| h.new_len == 0)
     {
-        return blob_line.as_ref()
-            == tigrs_core::ansi::strip_control_chars(&first_line.content).as_ref();
+        return false;
     }
-    true
+    for hunk in &file.hunks {
+        if hunk.new_start == 0 || hunk.new_len == 0 {
+            continue;
+        }
+        let mut cur_new = hunk.new_start as usize;
+        for line in &hunk.lines {
+            match line.kind {
+                DiffLineKind::Remove => {}
+                DiffLineKind::Context | DiffLineKind::Add => {
+                    let idx = cur_new.saturating_sub(1);
+                    let Some(blob_line) = blob.get(idx) else {
+                        return false;
+                    };
+                    return sanitize_blob_line(blob_line).as_ref()
+                        == tigrs_core::ansi::strip_control_chars(&line.content).as_ref();
+                }
+            }
+            if line.kind != DiffLineKind::Remove {
+                cur_new = cur_new.saturating_add(1);
+            }
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -453,11 +582,95 @@ mod tests {
         assert!(expanded[2].anchor.is_some());
         assert_eq!(expanded[2].content.as_ref(), "line 3");
 
-        // Suffix spliced lines
+        // Suffix spliced lines carry cumulative old_lineno delta (+1 line inserted => old = new - 1)
         assert_eq!(expanded[7].anchor, None);
         assert_eq!(expanded[7].content.as_ref(), "line 6");
+        assert_eq!(expanded[7].new_lineno, Some(7));
+        assert_eq!(expanded[7].old_lineno, Some(6));
         assert_eq!(expanded[8].anchor, None);
         assert_eq!(expanded[8].content.as_ref(), "line 7");
+        assert_eq!(expanded[8].new_lineno, Some(8));
+        assert_eq!(expanded[8].old_lineno, Some(7));
+    }
+
+    #[test]
+    fn test_deleted_and_emptied_files_never_splice_phantom_context() {
+        let blob: Vec<Arc<str>> = vec![
+            Arc::from("line 1"),
+            Arc::from("line 2"),
+            Arc::from("line 3"),
+        ];
+
+        // Deleted file (both `new_start: 0` and `new_start: 1, new_len: 0` shapes)
+        for new_start in [0u32, 1u32] {
+            let deleted = FileDiff {
+                path: "gone.rs".to_string(),
+                status: FileChangeStatus::Deleted,
+                deletions: 3,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 3,
+                    new_start,
+                    new_len: 0,
+                    lines: vec![
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "line 1".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "line 2".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "line 3".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let lines = expand_file_lines(0, &deleted, Some(&blob), 10, true);
+            assert_eq!(
+                lines.len(),
+                3,
+                "deleted file spliced phantom context: {lines:?}"
+            );
+            assert!(lines.iter().all(|l| l.marker == LineMarker::Del));
+        }
+
+        // Emptied tracked file (`status: Modified`, `new_start: 0, new_len: 0`)
+        let emptied = FileDiff {
+            path: "emptied.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            deletions: 2,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_len: 2,
+                new_start: 0,
+                new_len: 0,
+                lines: vec![
+                    HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content: "line 1".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content: "line 2".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let emptied_lines = expand_file_lines(0, &emptied, Some(&blob), 10, true);
+        assert_eq!(emptied_lines.len(), 2);
+        assert!(emptied_lines.iter().all(|l| l.marker == LineMarker::Del));
     }
 
     #[test]
@@ -468,5 +681,76 @@ mod tests {
         let short_blob: Vec<Arc<str>> = vec![Arc::from("short 1"), Arc::from("short 2")];
         let items = expand_file_items(0, &file, Some(&short_blob), 6, true);
         assert!(!items.is_empty());
+    }
+
+    #[test]
+    fn test_round23_ui_p0_10_abutting_u3_hunks_trim_and_expand_cleanly_without_duplication() {
+        let blob: Vec<Arc<str>> = (1..=20).map(|i| Arc::from(format!("line {i}"))).collect();
+        let mk_lines = |start: u32, mod_ln: u32| -> Vec<HunkLine> {
+            (start..start + 7)
+                .map(|n| HunkLine {
+                    kind: if n == mod_ln {
+                        DiffLineKind::Add
+                    } else {
+                        DiffLineKind::Context
+                    },
+                    content: format!("line {n}"),
+                    no_newline_at_eof: false,
+                })
+                .collect()
+        };
+        let file = FileDiff {
+            path: "abut.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            hunks: vec![
+                DiffHunk {
+                    old_start: 2,
+                    old_len: 6,
+                    new_start: 2,
+                    new_len: 7,
+                    func_context: None,
+                    lines: mk_lines(2, 5),
+                    ..Default::default()
+                },
+                DiffHunk {
+                    old_start: 8,
+                    old_len: 6,
+                    new_start: 9,
+                    new_len: 7,
+                    func_context: None,
+                    lines: mk_lines(9, 12),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Trimmed -U1 leaves gap of 4 context lines (7, 8, 9, 10) between lines 6 and 11.
+        let items_u1 = expand_file_items(0, &file, Some(&blob), 1, false);
+        let linos_u1: Vec<u32> = items_u1
+            .iter()
+            .filter_map(|it| match it {
+                ExpandedItem::Line(l) => l.new_lineno,
+                ExpandedItem::HunkHeader { .. } => None,
+            })
+            .collect();
+        assert_eq!(linos_u1, vec![4, 5, 6, 11, 12, 13]);
+
+        // 2. Expanded context 5 spills across abutting -U3 hunks without duplicating overlapping lines.
+        let items_u5 = expand_file_items(0, &file, Some(&blob), 5, false);
+        let linos_u5: Vec<u32> = items_u5
+            .iter()
+            .filter_map(|it| match it {
+                ExpandedItem::Line(l) => l.new_lineno,
+                ExpandedItem::HunkHeader { .. } => None,
+            })
+            .collect();
+        let mut dedup = linos_u5.clone();
+        dedup.dedup();
+        assert_eq!(
+            linos_u5, dedup,
+            "expanded abutting hunks must never duplicate overlapping lines: {linos_u5:?}"
+        );
+        assert!(linos_u5.windows(2).all(|w| w[0] < w[1]));
     }
 }

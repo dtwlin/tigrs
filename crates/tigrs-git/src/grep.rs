@@ -35,6 +35,21 @@ pub struct GrepMatch {
 /// Returns [`TigError::Git`] or [`TigError::Security`] if the hardened `git` command cannot
 /// be constructed, spawned, or fails with a non-match error exit code (`!= 0` and `!= 1`).
 pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMatch>> {
+    run_git_grep_in_prefix(pattern, work_dir, None)
+}
+
+/// Runs a sandboxed `git grep` in `work_dir`, optionally scoped to a subdirectory `prefix`,
+/// and returns sanitized [`GrepMatch`] entries with repo-root-relative paths (`--full-name`).
+///
+/// # Errors
+///
+/// Returns [`TigError::Git`] or [`TigError::Security`] if the hardened `git` command cannot
+/// be constructed, spawned, or fails with a non-match error exit code (`!= 0` and `!= 1`).
+pub fn run_git_grep_in_prefix(
+    pattern: &str,
+    work_dir: Option<&Path>,
+    prefix: Option<&Path>,
+) -> Result<Vec<GrepMatch>> {
     let dir = work_dir.unwrap_or_else(|| Path::new("."));
     let mut cmd = crate::path_security::safe_git_command(dir)?;
     cmd.args([
@@ -54,6 +69,11 @@ pub fn run_git_grep(pattern: &str, work_dir: Option<&Path>) -> Result<Vec<GrepMa
         pattern,
         "--",
     ]);
+    if let Some(pfx) = prefix
+        && !pfx.as_os_str().is_empty()
+    {
+        cmd.arg(pfx);
+    }
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());

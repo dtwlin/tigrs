@@ -45,6 +45,13 @@ history_size = 500
 # the repository into Read-Only Mode (`[RO]`).
 read_only = false
 
+# UI display language (default: "auto").
+# Supported values: "auto", "en", "zh-CN", "zh-TW", "es", "ja", "fr", "de", "pt-BR"
+# ("auto" detects from LC_ALL / LC_MESSAGES / LANGUAGE / LANG when UTF-8 is enabled; pt_PT maps to pt-BR).
+# Language changes saved in-app take effect after restarting tigrs.
+# One-off session overrides: `--lang <LANG>` or `TIGRS_LANG=<LANG>` (do not overwrite this setting).
+language = "auto"
+
 [view]
 # Commit ordering in main/log views: "default" ("auto"), "date", "author-date", "topo", "reverse"
 commit_order = "default"

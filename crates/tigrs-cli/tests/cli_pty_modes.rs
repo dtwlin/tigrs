@@ -5,14 +5,13 @@
 
 #![cfg(target_os = "linux")]
 
-use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode, OFlags, open as open_raw};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
@@ -24,15 +23,19 @@ struct Pty {
 }
 
 fn open_pty() -> Option<Pty> {
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).ok()?;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).ok()?;
     grantpt(&master).ok()?;
     unlockpt(&master).ok()?;
     let name = ptsname(&master, Vec::new()).ok()?;
-    let slave = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(OsStr::from_bytes(name.as_bytes()))
-        .ok()?;
+    // Open with O_NOCTTY | O_CLOEXEC so the test runner never adopts this PTY
+    // as its own controlling terminal when running as a headless session leader.
+    let slave_fd = open_raw(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let slave = File::from(slave_fd);
 
     let _ = tcsetwinsize(
         &slave,
@@ -48,6 +51,28 @@ fn open_pty() -> Option<Pty> {
         master: File::from(master),
         slave,
     })
+}
+
+fn wait_child_bounded(
+    child: &mut std::process::Child,
+    screen: &Screen,
+    context: &str,
+) -> std::process::ExitStatus {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match child.try_wait().expect("poll child") {
+            Some(status) => return status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "{context} did not exit within timeout; output: {:?}",
+                    screen.contents()
+                );
+            }
+            None => std::thread::sleep(Duration::from_millis(30)),
+        }
+    }
 }
 
 struct Screen {
@@ -89,12 +114,18 @@ impl Screen {
 }
 
 fn tool_exists(name: &str) -> bool {
-    Command::new(name)
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
+    let Ok(out) = Command::new(name).arg("--help").output() else {
+        return false;
+    };
+    if name == "setsid" {
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return text.contains("--ctty") && text.contains("--wait");
+    }
+    true
 }
 
 fn init_comprehensive_repo(dir: &std::path::Path) {
@@ -153,6 +184,7 @@ fn isolate_tigrs_env(cmd: &mut Command, home: &std::path::Path) {
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", xdg_config)
         .env("XDG_DATA_HOME", xdg_data)
+        .env("TIGRS_LANG", "en")
         .env_remove("TIGRS_CONFIG")
         .env_remove("TIGRS_HISTORY")
         .env_remove("TIGRS_FRAME_STATS");
@@ -183,6 +215,7 @@ fn test_subcommand_in_pty(args: &[&str], repo_dir: &std::path::Path) {
         .env_remove("GIT_EDITOR");
 
     let mut child = cmd.spawn().expect("spawn tigrs under setsid");
+    drop(cmd);
     drop(pty.slave);
 
     let mut master = pty.master.try_clone().expect("clone pty master");
@@ -301,6 +334,7 @@ fn test_pty_piped_mode() {
         .spawn()
         .expect("spawn tigrs piped under setsid");
 
+    drop(cmd);
     drop(pty.slave);
 
     let mut master = pty.master.try_clone().expect("clone pty master");
@@ -377,6 +411,7 @@ fn test_pty_piped_stdin_with_explicit_log_subcommand_opens_log_view() {
         .spawn()
         .expect("spawn tigrs log with piped stdin");
 
+    drop(cmd);
     drop(pty.slave);
     let mut master = pty.master.try_clone().expect("clone pty master");
     let screen = Screen::capture(pty.master);
@@ -396,7 +431,7 @@ fn test_pty_piped_stdin_with_explicit_log_subcommand_opens_log_view() {
 
     master.write_all(b"Q").expect("send quit");
     master.flush().expect("flush");
-    let status = child.wait().expect("wait child");
+    let status = wait_child_bounded(&mut child, &screen, "tigrs log with piped stdin");
     assert!(status.success(), "tigrs log failed: {status}");
 
     let raw = screen.contents();
@@ -454,6 +489,7 @@ fn test_pty_piped_mode_preserves_non_utf8_and_long_lines_in_pager() {
         .spawn()
         .expect("spawn tigrs piped with non-utf8 + long line");
 
+    drop(cmd);
     drop(pty.slave);
     let mut master = pty.master.try_clone().expect("clone pty master");
     let screen = Screen::capture(pty.master);
@@ -475,7 +511,7 @@ fn test_pty_piped_mode_preserves_non_utf8_and_long_lines_in_pager() {
 
     master.write_all(b"Q").expect("send quit");
     master.flush().expect("flush");
-    let status = child.wait().expect("wait child");
+    let status = wait_child_bounded(&mut child, &screen, "tigrs piped mode");
     assert!(status.success(), "tigrs piped mode failed: {status}");
 
     let raw = screen.contents();
@@ -549,6 +585,7 @@ fn test_pty_main_view_propagates_revwalk_error_to_nonzero_exit() {
         .spawn()
         .expect("spawn tigrs on corrupt repo");
 
+    drop(cmd);
     drop(pty.slave);
     let mut master = pty.master.try_clone().expect("clone pty master");
     let screen = Screen::capture(pty.master);
@@ -575,9 +612,215 @@ fn test_pty_main_view_propagates_revwalk_error_to_nonzero_exit() {
 
     master.write_all(b"Q").expect("send quit");
     master.flush().expect("flush");
-    let status = child.wait().expect("wait child");
+    let status = wait_child_bounded(&mut child, &screen, "tigrs on corrupt repo");
     assert!(
         !status.success(),
         "tigrs must exit non-zero when background revwalk reports a walk_error, got: {status}"
+    );
+}
+
+#[test]
+fn test_pty_round18_ambient_git_dir_and_index_do_not_hijack_target_repo() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let root = tempfile::tempdir().expect("temp root");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    let r1 = root.path().join("repo_target");
+    let r2 = root.path().join("repo_ambient");
+    std::fs::create_dir_all(&r1).unwrap();
+    std::fs::create_dir_all(&r2).unwrap();
+
+    let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    run_git(&r1, &["init", "-b", "main"]);
+    std::fs::write(r1.join("target.txt"), "v1\n").unwrap();
+    run_git(&r1, &["add", "target.txt"]);
+    run_git(&r1, &["commit", "-m", "target initial"]);
+    std::fs::write(r1.join("target.txt"), "v2_modified\n").unwrap();
+
+    run_git(&r2, &["init", "-b", "main"]);
+    std::fs::write(r2.join("ambient.txt"), "clean_r2\n").unwrap();
+    run_git(&r2, &["add", "ambient.txt"]);
+    run_git(&r2, &["commit", "-m", "ambient initial"]);
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let mut child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg(env!("CARGO_BIN_EXE_tigrs"))
+        .arg("-C")
+        .arg(&r1)
+        .arg("status")
+        .env("GIT_DIR", r2.join(".git"))
+        .env("GIT_COMMON_DIR", r2.join(".git"))
+        .env("GIT_INDEX_FILE", r2.join(".git/index"))
+        .env("GIT_OBJECT_DIRECTORY", r2.join(".git/objects"))
+        .env("TERM", "xterm-256color")
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .spawn()
+        .expect("spawn tigrs status with ambient GIT_DIR/GIT_INDEX_FILE");
+
+    drop(cmd);
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    if !screen.wait_for("target.txt", 1, Duration::from_secs(10)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "tigrs -C r1 status did not show target.txt under ambient GIT_DIR=r2/.git, screen:\n{}",
+            tigrs_core::ansi::strip_control_chars(&screen.contents())
+        );
+    }
+
+    // Move to target.txt if needed and press `u` to stage it via Tier-2 git subprocess.
+    master.write_all(b"u").expect("send stage");
+    master.flush().expect("flush");
+    let stage_deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < stage_deadline {
+        let st = run_git(&r1, &["status", "--porcelain"]);
+        if st.starts_with("M  target.txt") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    master.write_all(b"Q").expect("send quit");
+    master.flush().expect("flush");
+    let status = wait_child_bounded(&mut child, &screen, "tigrs -C r1 status with ambient env");
+    assert!(status.success(), "tigrs exited non-zero: {status}");
+
+    let r1_status = run_git(&r1, &["status", "--porcelain"]);
+    assert!(
+        r1_status.starts_with("M  target.txt"),
+        "expected target.txt to be staged in r1, got r1 status: {r1_status:?}"
+    );
+    let r2_status = run_git(&r2, &["status", "--porcelain"]);
+    assert!(
+        r2_status.trim().is_empty(),
+        "ambient GIT_DIR/GIT_INDEX_FILE repo r2 must remain completely untouched, got: {r2_status:?}"
+    );
+    let _ = run_git(&r2, &["fsck", "--full"]);
+}
+
+#[test]
+fn test_pty_round19_ambient_glob_and_icase_pathspecs_do_not_break_tigrs() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let root = tempfile::tempdir().expect("temp root");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(root.path())
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(root.path().join("alpha.txt"), "v1\n").unwrap();
+    run_git(&["add", "alpha.txt"]);
+    run_git(&["commit", "-m", "initial"]);
+    std::fs::write(root.path().join("alpha.txt"), "v2_edited\n").unwrap();
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let mut child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg(env!("CARGO_BIN_EXE_tigrs"))
+        .arg("-C")
+        .arg(root.path())
+        .arg("status")
+        .env("GIT_GLOB_PATHSPECS", "1")
+        .env("GIT_ICASE_PATHSPECS", "1")
+        .env("TERM", "xterm-256color")
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .spawn()
+        .expect("spawn tigrs status with ambient GIT_GLOB_PATHSPECS/GIT_ICASE_PATHSPECS");
+
+    drop(cmd);
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    if !screen.wait_for("alpha.txt", 1, Duration::from_secs(10)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "tigrs status did not show alpha.txt under ambient GIT_GLOB_PATHSPECS=1, screen:\n{}",
+            tigrs_core::ansi::strip_control_chars(&screen.contents())
+        );
+    }
+
+    master.write_all(b"u").expect("send stage");
+    master.flush().expect("flush");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if run_git(&["status", "--porcelain"]).starts_with("M  alpha.txt") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    master.write_all(b"Q").expect("send quit");
+    master.flush().expect("flush");
+    let status = wait_child_bounded(&mut child, &screen, "tigrs status with glob/icase env");
+    assert!(status.success(), "tigrs exited non-zero: {status}");
+
+    let st = run_git(&["status", "--porcelain"]);
+    assert!(
+        st.starts_with("M  alpha.txt"),
+        "expected alpha.txt staged under ambient GIT_GLOB_PATHSPECS/GIT_ICASE_PATHSPECS, got: {st:?}"
     );
 }

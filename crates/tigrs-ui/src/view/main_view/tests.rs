@@ -1222,6 +1222,7 @@ fn test_subject_wide_char_clip_never_splices_issue_or_conventional_suffix() {
             8,
             &opts,
             &palette,
+            None,
             meta,
             base_style,
             false,
@@ -1326,4 +1327,128 @@ fn test_phase5c_ancestry_lineage_borrows_cache_without_cloning() {
         first_ptr, second_ptr,
         "repeated ancestry lookups for the same cursor must borrow the cached HashSet in place"
     );
+}
+
+#[test]
+fn test_round22_custom_subject_rules_regex_attrs_and_reload_upstream_pending() {
+    use crate::canvas::{Canvas, CellAttrs, Color, GraphemeTable, ScreenGrid, Style};
+    use crate::options::{MainSubjectRuleConfig, ViewOptions};
+
+    // 1. UI P0-3: `[[main.subject-rules]]` compiles real regexes (e.g. `^SECURITY:`), applies
+    //    `italic` and `underline` alongside `bold`/`fg`, and skips invalid regexes safely.
+    let opts = ViewOptions {
+        custom_subject_rules: vec![
+            MainSubjectRuleConfig {
+                pattern: "[unclosed".to_string(),
+                fg: "yellow".to_string(),
+                bold: true,
+                dim: false,
+                italic: false,
+                underline: false,
+            },
+            MainSubjectRuleConfig {
+                pattern: "^SECURITY:".to_string(),
+                fg: "red".to_string(),
+                bold: true,
+                dim: false,
+                italic: true,
+                underline: true,
+            },
+        ],
+        ..Default::default()
+    };
+    let palette = opts.ui_palette();
+    let compiled = opts.compiled_subject_rules();
+    assert_eq!(
+        compiled.len(),
+        1,
+        "invalid regex must be skipped while valid regex compiles"
+    );
+    let mut grid = ScreenGrid::new(40, 4);
+    let mut table = GraphemeTable::new();
+    let base_style = Style::default();
+    let meta = CommitHighlightMeta::default();
+    {
+        let mut canvas = Canvas::new(&mut grid, &mut table);
+        MainView::paint_styled_subject(
+            &mut canvas,
+            0,
+            0,
+            "SECURITY: patch CVE",
+            40,
+            &opts,
+            &palette,
+            Some(&compiled),
+            meta,
+            base_style,
+            true,
+            false,
+            false,
+            false,
+        );
+        MainView::paint_styled_subject(
+            &mut canvas,
+            0,
+            1,
+            "note about SECURITY: not anchored",
+            40,
+            &opts,
+            &palette,
+            Some(&compiled),
+            meta,
+            base_style,
+            true,
+            false,
+            false,
+            false,
+        );
+    }
+    let matched_cell = grid.cell(0, 0).expect("row 0 col 0");
+    assert_eq!(matched_cell.ch, 'S');
+    assert_eq!(matched_cell.fg, Some(Color::Red));
+    assert!(matched_cell.attrs.contains(CellAttrs::BOLD));
+    assert!(matched_cell.attrs.contains(CellAttrs::ITALIC));
+    assert!(matched_cell.attrs.contains(CellAttrs::UNDERLINE));
+
+    let unmatched_cell = grid.cell(0, 1).expect("row 1 col 0");
+    assert_eq!(unmatched_cell.ch, 'n');
+    assert!(!unmatched_cell.attrs.contains(CellAttrs::ITALIC));
+    assert!(!unmatched_cell.attrs.contains(CellAttrs::UNDERLINE));
+    assert_ne!(unmatched_cell.fg, Some(Color::Red));
+
+    // 2. UI P1-1: `clear_for_reload()` with a retained `upstream_commit_id` must defer
+    //    `FLAG_UNPUSHED` across streaming batches until `upstream_commit_id` actually arrives.
+    let oid_head = ObjectId::from_bytes_or_panic(&[0x11; 20]);
+    let oid_mid = ObjectId::from_bytes_or_panic(&[0x22; 20]);
+    let oid_up = ObjectId::from_bytes_or_panic(&[0x33; 20]);
+    let mk_commit = |id: ObjectId, parents: &[ObjectId], msg: &str| CommitSummary {
+        id,
+        parents: tigrs_git::ParentIds::from_slice(parents),
+        author_name: Arc::from("Alice"),
+        author_time_secs: 100,
+        summary: Box::from(msg),
+    };
+    let mut view = MainView::new("main".to_string());
+    view.set_head_and_upstream(Some(oid_head), Some(oid_up));
+    view.clear_for_reload();
+
+    // Batch 1 and Batch 2 arrive before `oid_up` is in view: neither may flash `FLAG_UNPUSHED`.
+    view.append_commits(vec![mk_commit(oid_head, &[oid_mid], "head")]);
+    assert_eq!(
+        view.highlight_meta(0).unwrap().flags & FLAG_UNPUSHED,
+        0,
+        "Batch 1 must not flash false FLAG_UNPUSHED before upstream commit streams in"
+    );
+    view.append_commits(vec![mk_commit(oid_mid, &[oid_up], "mid")]);
+    assert_eq!(
+        view.highlight_meta(1).unwrap().flags & FLAG_UNPUSHED,
+        0,
+        "Batch 2 must not flash false FLAG_UNPUSHED before upstream commit streams in"
+    );
+
+    // Batch 3 delivers `oid_up`: BFS recomputes and marks `oid_head` + `oid_mid` unpushed, NOT `oid_up`.
+    view.append_commits(vec![mk_commit(oid_up, &[], "upstream")]);
+    assert_ne!(view.highlight_meta(0).unwrap().flags & FLAG_UNPUSHED, 0);
+    assert_ne!(view.highlight_meta(1).unwrap().flags & FLAG_UNPUSHED, 0);
+    assert_eq!(view.highlight_meta(2).unwrap().flags & FLAG_UNPUSHED, 0);
 }

@@ -361,6 +361,7 @@ mod tests {
             body: None,
             files,
             stats: DiffSummaryStats::default(),
+            synthetic_kind: None,
         }
     }
 

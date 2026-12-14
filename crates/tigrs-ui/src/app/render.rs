@@ -163,12 +163,18 @@ fn paint_overlay_to_canvas(
         match modal {
             crate::prompt::ModalState::OptionMenu(menu) if height >= 8 && width >= 30 => {
                 let max_panel_rows = (height * 3 / 5).clamp(6, 18);
-                let panel_h = menu.panel_height(width, max_panel_rows);
+                let panel_h = menu.panel_height_for_locale(
+                    width,
+                    max_panel_rows,
+                    app.config.options.locale(),
+                );
                 let start_y = height.saturating_sub(panel_h);
-                menu.render_panel_to_canvas(
+                let disk_current = app.effective_disk_options();
+                menu.render_panel_to_canvas_with_disk(
                     canvas,
                     start_y,
                     &app.config.options,
+                    &disk_current,
                     &app.config.saved_options_baseline,
                     &DEFAULT_VIEW_OPTIONS,
                     &app.ui.keymap,

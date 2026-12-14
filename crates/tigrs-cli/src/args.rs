@@ -92,6 +92,15 @@ pub struct CliArgs {
     )]
     pub update_mode: bool,
 
+    /// Override UI display language for this session (auto, en, zh-CN, zh-TW, es, ja, fr, de, pt-BR).
+    #[arg(
+        long = "lang",
+        value_name = "LANG",
+        value_hint = clap::ValueHint::Other,
+        help = "Override UI display language for this session (auto, en, zh-CN, zh-TW, es, ja, fr, de, pt-BR)"
+    )]
+    pub lang: Option<String>,
+
     /// Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows).
     #[arg(long = "debug-frame-stats", hide = true)]
     pub debug_frame_stats: bool,
@@ -124,9 +133,9 @@ impl CliArgs {
     }
 }
 
-/// Translates a top-level `-- <path>...` invocation (before any subcommand or bare rev arg)
-/// into `main -- <path>...` so Clap preserves `--` instead of stripping it when entering
-/// `CliCommand::BareRevArgs`.
+/// Translates a top-level `-- <path>...` separator or `-..` / `-...` previous-branch range
+/// token (before any subcommand or bare rev arg) into `main ...` so Clap preserves `--` instead of
+/// stripping it and does not mistake `-..HEAD` for a short flag cluster.
 fn normalize_top_level_double_dash(raw: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
     let mut i = 1usize;
     while i < raw.len() {
@@ -141,10 +150,22 @@ fn normalize_top_level_double_dash(raw: Vec<std::ffi::OsString>) -> Vec<std::ffi
             }
             return raw;
         }
-        if tok == "-C" || tok == "--directory" || tok == "-c" || tok == "--config" {
+        if tok == "-C"
+            || tok == "--directory"
+            || tok == "-c"
+            || tok == "--config"
+            || tok == "--lang"
+        {
             // Skip this option and its value argument (even if the value is literally `"--"`).
             i += 2;
             continue;
+        }
+        if tok.as_encoded_bytes().starts_with(b"-..") {
+            let mut out = Vec::with_capacity(raw.len() + 1);
+            out.extend_from_slice(&raw[..i]);
+            out.push(std::ffi::OsString::from("main"));
+            out.extend_from_slice(&raw[i..]);
+            return out;
         }
         if tok.as_encoded_bytes().starts_with(b"-") && tok != "-" {
             i += 1;
@@ -475,7 +496,9 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(
-                !err_str.contains("--read-only") && !err_str.contains("--directory"),
+                !err_str.contains("--read-only")
+                    && !err_str.contains("--directory")
+                    && !err_str.contains("--lang"),
                 "Utility subcommand '{utility}' should not advertise top-level flags:\n{err_str}"
             );
         }
@@ -859,6 +882,141 @@ mod tests {
             Some(CliCommand::Main {
                 rev_args: vec![],
                 pathspecs: vec!["deleted_file.txt".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn test_lang_flag_non_global_and_double_dash_normalization() {
+        // Top-level --lang before subcommand works.
+        let top = CliArgs::try_parse_cli_from(["tigrs", "--lang", "zh-CN", "grep", "needle"])
+            .expect("top-level --lang before subcommand");
+        assert_eq!(top.lang.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            top.command,
+            Some(CliCommand::Grep {
+                args: vec!["needle".to_string()],
+                literal_pattern: None,
+            })
+        );
+
+        // Non-global invariant: `tigrs grep --lang` searches for literal "--lang".
+        let grep_pat = CliArgs::try_parse_cli_from(["tigrs", "grep", "--lang"])
+            .expect("grep --lang must not be hijacked");
+        assert_eq!(grep_pat.lang, None);
+        assert_eq!(
+            grep_pat.command,
+            Some(CliCommand::Grep {
+                args: vec!["--lang".to_string()],
+                literal_pattern: None,
+            })
+        );
+
+        // Double-dash normalization skips `--lang <VAL>` and `--lang=<VAL>`.
+        let sep = CliArgs::try_parse_cli_from(["tigrs", "--lang", "zh-CN", "--", "deleted.txt"])
+            .expect("--lang <VAL> -- <PATH>");
+        assert_eq!(sep.lang.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            sep.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["deleted.txt".to_string()],
+            })
+        );
+
+        let attached = CliArgs::try_parse_cli_from(["tigrs", "--lang=es", "--", "deleted.txt"])
+            .expect("--lang=<VAL> -- <PATH>");
+        assert_eq!(attached.lang.as_deref(), Some("es"));
+        assert_eq!(
+            attached.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["deleted.txt".to_string()],
+            })
+        );
+
+        // Attached `--lang=zh-CN` without `--` works as top-level option.
+        let attached_plain =
+            CliArgs::try_parse_cli_from(["tigrs", "--lang=zh-CN", "status"]).expect("--lang=zh-CN");
+        assert_eq!(attached_plain.lang.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            attached_plain.command,
+            Some(CliCommand::Status { line: None })
+        );
+
+        // Empty `--lang=` parses as Some("") (rejected later by strict Language parser).
+        let empty_val = CliArgs::try_parse_cli_from(["tigrs", "--lang="]).expect("--lang=");
+        assert_eq!(empty_val.lang.as_deref(), Some(""));
+
+        // Missing value after `--lang` is rejected by Clap.
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "--lang"]).is_err());
+
+        // Non-global invariant: `tigrs status --lang zh-CN` is rejected.
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "status", "--lang", "zh-CN"]).is_err());
+
+        // Non-global invariant: `tigrs grep --lang=zh-CN` searches for literal `--lang=zh-CN`.
+        let grep_eq = CliArgs::try_parse_cli_from(["tigrs", "grep", "--lang=zh-CN"])
+            .expect("grep --lang=zh-CN must be literal pattern");
+        assert_eq!(grep_eq.lang, None);
+        assert_eq!(
+            grep_eq.command,
+            Some(CliCommand::Grep {
+                args: vec!["--lang=zh-CN".to_string()],
+                literal_pattern: None,
+            })
+        );
+
+        // Combined `-C <dir> --lang <VAL> -- <PATH>` preserves both options and pathspec.
+        let combo = CliArgs::try_parse_cli_from([
+            "tigrs",
+            "-C",
+            "/tmp/repo",
+            "--lang",
+            "zh-CN",
+            "--",
+            "src/lib.rs",
+        ])
+        .expect("-C dir --lang zh-CN -- path");
+        assert_eq!(combo.directory, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(combo.lang.as_deref(), Some("zh-CN"));
+        assert_eq!(
+            combo.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["src/lib.rs".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn test_round23_p0_2_leading_dash_range_tokens_splice_main() {
+        let two_dot = CliArgs::try_parse_cli_from(["tigrs", "-..HEAD"]).expect("tigrs -..HEAD");
+        assert_eq!(
+            two_dot.command,
+            Some(CliCommand::Main {
+                rev_args: vec!["-..HEAD".to_string()],
+                pathspecs: vec![],
+            })
+        );
+
+        let three_dot =
+            CliArgs::try_parse_cli_from(["tigrs", "-...feature"]).expect("tigrs -...feature");
+        assert_eq!(
+            three_dot.command,
+            Some(CliCommand::Main {
+                rev_args: vec!["-...feature".to_string()],
+                pathspecs: vec![],
+            })
+        );
+
+        // After explicit `--`, `-..HEAD` must remain a literal pathspec rather than a range.
+        let after_dd =
+            CliArgs::try_parse_cli_from(["tigrs", "--", "-..HEAD"]).expect("tigrs -- -..HEAD");
+        assert_eq!(
+            after_dd.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["-..HEAD".to_string()],
             })
         );
     }

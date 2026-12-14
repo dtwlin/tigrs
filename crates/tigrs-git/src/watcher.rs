@@ -473,6 +473,9 @@ fn poll_heartbeat_targets(
         common_dir.join("reftable"),
         common_dir.join("objects").join("pack"),
     ];
+    if git_dir != common_dir {
+        targets.push(git_dir.join("reftable"));
+    }
     if let Some(active_ref) = active_branch_loose_ref_path(git_dir, common_dir) {
         targets.push(active_ref);
     }
@@ -875,5 +878,26 @@ mod tests {
         assert!(!RepoChangeEvent::should_ignore_git_path(Path::new(
             ".git/refs/heads/logs/feature"
         )));
+    }
+
+    #[test]
+    fn test_round19_heartbeat_polls_linked_worktree_reftable() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let common_dir = dir.path().join("common_git");
+        let wt_git_dir = common_dir.join("worktrees/wt1");
+        std::fs::create_dir_all(common_dir.join("reftable")).unwrap();
+        std::fs::create_dir_all(&wt_git_dir).unwrap();
+
+        let mut state = HeartbeatState::default();
+        // Initial baseline poll
+        let _ = poll_heartbeat_targets(&wt_git_dir, &common_dir, &mut state);
+
+        // Creating per-worktree `git_dir/reftable` must be detected by heartbeat fallback.
+        std::fs::create_dir_all(wt_git_dir.join("reftable")).unwrap();
+        let events = poll_heartbeat_targets(&wt_git_dir, &common_dir, &mut state);
+        assert!(
+            events.contains(&RepoChangeEvent::Refs),
+            "heartbeat fallback must detect per-worktree git_dir/reftable changes, got: {events:?}"
+        );
     }
 }

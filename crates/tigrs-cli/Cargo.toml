@@ -34,7 +34,7 @@ clap_mangen.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 # Pseudo-terminal support for the end-to-end terminal handover tests.
-rustix = { workspace = true, features = ["pty", "termios", "process", "stdio"] }
+rustix = { workspace = true, features = ["fs", "pty", "termios", "process", "stdio"] }
 
 [features]
 default = []

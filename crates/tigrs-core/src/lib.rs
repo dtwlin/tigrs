@@ -17,6 +17,7 @@ pub mod config_enums;
 pub mod error;
 mod fs;
 pub mod history;
+pub mod i18n;
 pub mod line_buffer;
 pub mod macro_ctx;
 pub mod pool;
@@ -36,11 +37,12 @@ pub use config::{
 pub use config_enums::{
     AuthorFormat, CommitOrder, DateFormat, DiffContextLines, DiffHintsMode, DiffIndicator,
     DiffLayout, DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace,
-    LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, ParseConfigEnumError, SplitSize,
-    UiThemeId, VerticalSplitMode, WordDiffPairing,
+    Language, LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, ParseConfigEnumError,
+    SplitSize, UiThemeId, VerticalSplitMode, WordDiffPairing,
 };
 pub use error::{Result, TigError};
 pub use history::HistoryManager;
+pub use i18n::{Locale, LocaleContext, LocaleSource};
 pub use line_buffer::{LineBuffer, LineBufferIter};
 pub use macro_ctx::MacroContext;
 pub use pool::{ComputePool, global_compute_pool, send_or_yield};

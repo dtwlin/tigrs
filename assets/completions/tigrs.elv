@@ -22,6 +22,7 @@ set edit:completion:arg-completer[tigrs] = {|@words|
             cand --directory 'Run as if tigrs was started in `<directory>` instead of the current working directory'
             cand -c 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)'
             cand --config 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)'
+            cand --lang 'Override UI display language for this session (auto, en, zh-CN, zh-TW, es, ja, fr, de, pt-BR)'
             cand -v 'Print version'
             cand --version 'Print version'
             cand --read-only 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)'

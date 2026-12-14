@@ -1399,7 +1399,7 @@ pub fn compute_status_item_diff_cancellable(
                 false,
             );
             Ok(wrap_status_diff(
-                format!("Changes to be committed: {}", item.path),
+                crate::diff::SyntheticDiffKind::StagedFile(item.path.clone()),
                 files,
             ))
         }
@@ -1443,12 +1443,12 @@ pub fn compute_status_item_diff_cancellable(
                 &FileChangeStatus::Modified,
                 item.section == StatusSection::Unmerged,
             );
-            let title = if item.section == StatusSection::Unmerged {
-                format!("Unmerged path: {}", item.path)
+            let kind = if item.section == StatusSection::Unmerged {
+                crate::diff::SyntheticDiffKind::UnmergedFile(item.path.clone())
             } else {
-                format!("Changes not staged for commit: {}", item.path)
+                crate::diff::SyntheticDiffKind::UnstagedFile(item.path.clone())
             };
-            Ok(wrap_status_diff(title, files))
+            Ok(wrap_status_diff(kind, files))
         }
         StatusSection::Untracked => {
             if !work_dir.join(clean_path.as_path()).is_symlink() {
@@ -1456,7 +1456,7 @@ pub fn compute_status_item_diff_cancellable(
             }
             let file_diff = untracked_file_diff_bytes(work_dir, &clean_raw_bytes);
             Ok(wrap_status_diff(
-                format!("Untracked file: {}", item.path),
+                crate::diff::SyntheticDiffKind::UntrackedFile(item.path.clone()),
                 vec![file_diff],
             ))
         }
@@ -1536,7 +1536,17 @@ fn untracked_file_diff_bytes_bounded(
     let file_type = meta.file_type();
     let (content, mode, is_binary) = if file_type.is_symlink() {
         let target = std::fs::read_link(&full_path)
-            .map(|p| p.to_string_lossy().into_owned().into_bytes())
+            .map(|p| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStringExt as _;
+                    p.into_os_string().into_vec()
+                }
+                #[cfg(not(unix))]
+                {
+                    p.to_string_lossy().into_owned().into_bytes()
+                }
+            })
             .unwrap_or_default();
         (target, 0o120_000, false)
     } else if !file_type.is_file() || meta.len() > crate::diff::MAX_DIFF_BLOB_BYTES as u64 {
@@ -1560,7 +1570,7 @@ fn untracked_file_diff_bytes_bounded(
                 #[cfg(unix)]
                 let file_mode = {
                     use std::os::unix::fs::PermissionsExt;
-                    if fd_meta.permissions().mode() & 0o111 != 0 {
+                    if fd_meta.permissions().mode() & 0o100 != 0 {
                         0o100_755
                     } else {
                         0o100_644
@@ -1586,7 +1596,12 @@ fn untracked_file_diff_bytes_bounded(
         let trimmed = content.strip_suffix(b"\n").unwrap_or(&content);
         let lacks_nl = !content.ends_with(b"\n");
         let line_limit = MAX_STATUS_DIFF_LINES.min(*remaining_lines);
-        let raw_slices: Vec<&[u8]> = trimmed.split(|&b| b == b'\n').take(line_limit).collect();
+        let mut raw_slices: Vec<&[u8]> = trimmed
+            .split(|&b| b == b'\n')
+            .take(line_limit.saturating_add(1))
+            .collect();
+        let mut consumed_all = raw_slices.len() <= line_limit;
+        raw_slices.truncate(line_limit);
         let mut hunk = DiffHunk {
             old_start: 0,
             old_len: 0,
@@ -1596,7 +1611,6 @@ fn untracked_file_diff_bytes_bounded(
             lines: Vec::with_capacity(raw_slices.len().min(4_096)),
             raw_lines: Vec::new(),
         };
-        let mut consumed_all = true;
         for (line_idx, raw) in raw_slices.into_iter().enumerate() {
             if *remaining_lines == 0 || *remaining_bytes == 0 {
                 consumed_all = false;
@@ -1697,11 +1711,17 @@ pub fn compute_status_section_diff_cancellable(
                     &mut remaining_bytes,
                 ));
             }
-            Ok(wrap_status_diff("Untracked changes".to_string(), files))
+            Ok(wrap_status_diff(
+                crate::diff::SyntheticDiffKind::UntrackedSection,
+                files,
+            ))
         }
         StatusSection::Unmerged => {
             if items.is_empty() {
-                return Ok(wrap_status_diff("Unmerged paths".to_string(), Vec::new()));
+                return Ok(wrap_status_diff(
+                    crate::diff::SyntheticDiffKind::UnmergedSection,
+                    Vec::new(),
+                ));
             }
             let mut clean_paths = Vec::with_capacity(items.len());
             for item in items {
@@ -1746,7 +1766,10 @@ pub fn compute_status_section_diff_cancellable(
                     true,
                 )
             };
-            Ok(wrap_status_diff("Unmerged paths".to_string(), files))
+            Ok(wrap_status_diff(
+                crate::diff::SyntheticDiffKind::UnmergedSection,
+                files,
+            ))
         }
         StatusSection::Staged | StatusSection::Unstaged => {
             const MAX_SCOPED_DIFF_ARGS: usize = 4_096;
@@ -1926,25 +1949,29 @@ pub fn compute_status_section_diff_cancellable(
                 )
             };
 
-            let title = if staged {
-                "Staged changes"
+            let kind = if staged {
+                crate::diff::SyntheticDiffKind::StagedSection
             } else {
-                "Unstaged changes"
+                crate::diff::SyntheticDiffKind::UnstagedSection
             };
-            Ok(wrap_status_diff(title.to_string(), files))
+            Ok(wrap_status_diff(kind, files))
         }
     }
 }
 
 /// Packages one or more [`FileDiff`] items into a [`CommitDiff`] structure for [`DiffView`].
-fn wrap_status_diff(title: String, files: Vec<FileDiff>) -> CommitDiff {
+fn wrap_status_diff(kind: crate::diff::SyntheticDiffKind, files: Vec<FileDiff>) -> CommitDiff {
     let mut additions = 0;
     let mut deletions = 0;
+    let mut unique_paths = std::collections::HashSet::with_capacity(files.len());
     for f in &files {
         additions += f.additions;
         deletions += f.deletions;
+        unique_paths.insert(f.raw_path_bytes());
     }
+    let files_changed = unique_paths.len();
 
+    let title = kind.canonical_title();
     CommitDiff {
         commit_id: ObjectId::empty_tree(gix::hash::Kind::Sha1),
         parent_ids: Vec::new(),
@@ -1957,12 +1984,13 @@ fn wrap_status_diff(title: String, files: Vec<FileDiff>) -> CommitDiff {
         title: Arc::from(title),
         body: None,
         stats: DiffSummaryStats {
-            files_changed: files.len(),
+            files_changed,
             insertions: additions,
             deletions,
         },
         files,
         is_shallow: false,
+        synthetic_kind: Some(kind),
     }
 }
 
@@ -3946,5 +3974,125 @@ mode 100644,100644,100644..100644
             "Staged section diff must preserve symlink rename: {:?}",
             sec.files
         );
+    }
+
+    #[test]
+    fn test_round16_untracked_truncated_no_newline_and_raw_path_files_changed() {
+        // 1. P1-5: Untracked file lacking trailing `\n` exceeding `remaining_lines` must NOT mark
+        //    the mid-file truncation boundary line as `no_newline_at_eof`.
+        let dir = tempfile::TempDir::new().unwrap();
+        let file_path = dir.path().join("many_no_nl.txt");
+        std::fs::write(&file_path, "line1\nline2\nline3\nline4\nline5_no_nl").unwrap();
+        let mut remaining_lines = 3usize;
+        let mut remaining_bytes = 64 * 1024;
+        let fd = untracked_file_diff_bytes_bounded(
+            dir.path(),
+            b"many_no_nl.txt",
+            &mut remaining_lines,
+            &mut remaining_bytes,
+        );
+        assert_eq!(fd.hunks.len(), 1);
+        assert_eq!(fd.hunks[0].lines.len(), 3);
+        assert!(
+            !fd.hunks[0].lines.last().unwrap().no_newline_at_eof,
+            "mid-file truncation boundary must NOT be marked no_newline_at_eof"
+        );
+
+        // When NOT truncated, the actual EOF line without `\n` IS marked `no_newline_at_eof`.
+        let mut remaining_lines_full = 10usize;
+        let mut remaining_bytes_full = 64 * 1024;
+        let fd_full = untracked_file_diff_bytes_bounded(
+            dir.path(),
+            b"many_no_nl.txt",
+            &mut remaining_lines_full,
+            &mut remaining_bytes_full,
+        );
+        assert_eq!(fd_full.hunks[0].lines.len(), 5);
+        assert!(fd_full.hunks[0].lines.last().unwrap().no_newline_at_eof);
+
+        // 2. P1-4: `wrap_status_diff` deduplicates on `raw_path_bytes()`, not lossy UTF-8 `path`.
+        let make_fd = |raw: &[u8]| FileDiff {
+            path: "foo\u{FFFD}.txt".to_string(),
+            raw_path: Some(raw.to_vec().into_boxed_slice()),
+            raw_old_path: None,
+            status: FileChangeStatus::Added,
+            additions: 1,
+            deletions: 0,
+            is_binary: false,
+            is_generated: false,
+            old_mode: None,
+            new_mode: Some(0o100_644),
+            old_id: None,
+            new_id: None,
+            hunks: Vec::new(),
+        };
+        let wrapped = wrap_status_diff(
+            crate::diff::SyntheticDiffKind::UntrackedSection,
+            vec![make_fd(b"foo\x80.txt"), make_fd(b"foo\x81.txt")],
+        );
+        assert_eq!(
+            wrapped.stats.files_changed, 2,
+            "distinct non-UTF-8 raw paths collapsing to same lossy display name must count as 2 files"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round20_untracked_non_utf8_symlink_target_preserves_raw_bytes() {
+        use std::os::unix::ffi::OsStrExt as _;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let raw_target = std::ffi::OsStr::from_bytes(b"target_\xff_raw");
+        symlink(raw_target, dir.path().join("raw_link")).expect("create non-utf8 symlink");
+
+        let mut remaining_lines = 100usize;
+        let mut remaining_bytes = 64 * 1024;
+        let fd = untracked_file_diff_bytes_bounded(
+            dir.path(),
+            b"raw_link",
+            &mut remaining_lines,
+            &mut remaining_bytes,
+        );
+        assert_eq!(fd.new_mode, Some(0o120_000));
+        assert!(!fd.is_binary);
+        assert_eq!(fd.hunks.len(), 1);
+        assert_eq!(
+            fd.hunks[0].raw_lines[0].1.as_ref(),
+            &b"target_\xff_raw"[..],
+            "untracked symlink diff must preserve raw non-UTF-8 target bytes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round21_untracked_owner_exec_bit() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+
+        // Owner execute bit (`0o100`), not group/other (`0o011`), determines 100755 vs 100644.
+        std::fs::write(path.join("grp_exec.txt"), "hi\n").unwrap();
+        std::fs::set_permissions(
+            path.join("grp_exec.txt"),
+            std::fs::Permissions::from_mode(0o655),
+        )
+        .unwrap();
+        std::fs::write(path.join("usr_exec.txt"), "hi\n").unwrap();
+        std::fs::set_permissions(
+            path.join("usr_exec.txt"),
+            std::fs::Permissions::from_mode(0o744),
+        )
+        .unwrap();
+
+        let mut rem_l = 100usize;
+        let mut rem_b = 64 * 1024;
+        let fd_grp =
+            untracked_file_diff_bytes_bounded(path, b"grp_exec.txt", &mut rem_l, &mut rem_b);
+        let fd_usr =
+            untracked_file_diff_bytes_bounded(path, b"usr_exec.txt", &mut rem_l, &mut rem_b);
+        assert_eq!(fd_grp.new_mode, Some(0o100_644));
+        assert_eq!(fd_usr.new_mode, Some(0o100_755));
     }
 }

@@ -253,7 +253,8 @@ impl DiffTheme {
                 "file-new" | "file_new" => self.file_new = style,
                 _ => {
                     let unquoted = key.trim_matches('"');
-                    match unquoted.to_ascii_lowercase().as_str() {
+                    let lower = unquoted.to_ascii_lowercase();
+                    match lower.as_str() {
                         "author: " => self.author = style,
                         "commit: " | "committer " | "tagger: " => self.committer = style,
                         "merge: " | "parent " | "tree " => self.merge = style,
@@ -261,6 +262,20 @@ impl DiffTheme {
                             self.date = style;
                         }
                         "commit " => self.commit = style,
+                        // Skip non-diff UI/chrome color keys and scoped `<view>.<area>` entries so
+                        // configuring `[colors] id/cursor/status/default` never overrides diff lines.
+                        "" | "default" | "cursor" | "cursor-blur" | "cursor_blur" | "status"
+                        | "status-warning" | "status_warning" | "title-focus" | "title_focus"
+                        | "title-blur" | "title_blur" | "header" | "footer" | "search" | "main"
+                        | "id" | "diff-index" | "diff_index" | "diff-chunk" | "diff_chunk"
+                        | "graph-commit" | "graph_commit" | "main-revgraph" | "main_revgraph"
+                        | "main-tracked" | "main_tracked" | "main-remote" | "main_remote"
+                        | "main-tag" | "main_tag" | "main-local-tag" | "main_local_tag"
+                        | "main-head" | "main_head" | "tree-dir" | "tree_dir" | "tree-file"
+                        | "tree_file" | "commit-title" | "commit_title" => {}
+                        _ if lower.contains('.')
+                            || lower.starts_with("palette-")
+                            || lower.starts_with("palette_") => {}
                         _ => {
                             self.custom_rules.push(LineColorRule {
                                 prefix: unquoted.to_string(),
@@ -545,12 +560,25 @@ fn attr_from_config_name(name: &str) -> Option<Attrs> {
 pub fn style_from_spec(spec: &tigrs_core::ColorSpec) -> DiffStyle {
     match spec {
         tigrs_core::ColorSpec::String(s) => {
-            let fg = Color::parse(s);
-            DiffStyle {
-                fg,
-                bg: None,
-                attrs: Attrs::default(),
+            let mut fg = None;
+            let mut bg = None;
+            let mut attrs = Attrs::empty();
+            let mut color_slot = 0u8;
+            for tok in s.split_whitespace() {
+                if let Some(attr) = attr_from_config_name(tok) {
+                    attrs |= attr;
+                } else if tok.eq_ignore_ascii_case("default") || tok.eq_ignore_ascii_case("none") {
+                    color_slot = color_slot.saturating_add(1);
+                } else if let Some(col) = Color::parse(tok) {
+                    match color_slot {
+                        0 => fg = Some(col),
+                        1 => bg = Some(col),
+                        _ => {}
+                    }
+                    color_slot = color_slot.saturating_add(1);
+                }
             }
+            DiffStyle { fg, bg, attrs }
         }
         tigrs_core::ColorSpec::Table { fg, bg, attributes } => {
             let fg_col = Color::parse(fg);
@@ -681,5 +709,44 @@ mod tests {
                 "{theme_id:?} syntax_del_bg must be light pastel, got ({dr},{dg},{db})"
             );
         }
+    }
+
+    #[test]
+    fn test_round23_ui_p0_3_custom_colors_skip_ui_chrome_and_palette_keys() {
+        let caps = TerminalCapabilities::default();
+        let mut theme = DiffTheme::for_presentation(DiffPresentation::Fancy)
+            .for_capabilities(&caps, DiffIndicator::No);
+        let mut custom = indexmap::IndexMap::new();
+        for key in [
+            "",
+            "main.cursor",
+            "palette-accent",
+            "palette_surface",
+            "id",
+            "cursor",
+            "status",
+            "title-focus",
+            "diff-index",
+            "diff-chunk",
+            "graph-commit",
+        ] {
+            custom.insert(
+                key.to_string(),
+                tigrs_core::ColorSpec::String("magenta".to_string()),
+            );
+        }
+        custom.insert(
+            "diff-add".to_string(),
+            tigrs_core::ColorSpec::String("cyan".to_string()),
+        );
+        custom.insert(
+            "\"custom-prefix \"".to_string(),
+            tigrs_core::ColorSpec::String("yellow".to_string()),
+        );
+
+        theme.apply_custom_colors(&custom);
+        assert_eq!(theme.add.fg, Some(Color::Cyan));
+        assert_eq!(theme.custom_rules.len(), 1);
+        assert_eq!(theme.custom_rules[0].prefix, "custom-prefix ");
     }
 }

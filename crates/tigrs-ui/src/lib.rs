@@ -13,6 +13,7 @@ pub mod editor;
 pub mod graph;
 pub mod headless;
 pub mod highlight;
+pub(crate) mod i18n;
 pub mod keymap;
 pub mod options;
 pub mod prompt;

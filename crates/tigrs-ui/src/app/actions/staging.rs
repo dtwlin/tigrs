@@ -10,18 +10,23 @@ use tigrs_core::cancel::CancellationToken;
 use tigrs_git::{CommitDiff, StatusItem, StatusSection};
 
 fn refresh_status_report_and_views(app: &mut AppState, visible_height: usize) {
+    app.tasks.cancels.status_cancel.cancel();
+    app.tasks.cancels.changes_warmup_cancel.cancel();
+    app.tasks.refresh_task.cancel_in_flight();
+    app.tasks.pending_diff_target = None;
+    app.tasks.pending_diff_armed_gen = None;
+    app.tasks.diff_task.cancel_in_flight();
     if let Some(ref engine) = app.engine {
         let (_src, token) = CancellationToken::new();
         if let Ok(report) = engine.load_status(&token) {
-            app.tasks.changes_report = Some(report.clone());
+            app.set_changes_report(report.clone());
             let _ = app.apply_changes_rows();
-            let is_status_active = app.active_view() == Some(ViewKind::Status);
-            if let Some(status) = app.views.status_mut() {
-                status.refresh(report);
-                if is_status_active {
-                    let cur = status.cursor_index();
-                    status.set_cursor(cur, visible_height);
-                }
+            let status_visible = app.visible_height_for(ViewKind::Status, visible_height);
+            let show_status = app.is_view_visible(ViewKind::Status);
+            app.refresh_status_view(report);
+            if show_status && let Some(status) = app.views.status_mut() {
+                let cur = status.cursor_index();
+                status.set_cursor(cur, status_visible);
             }
         }
     }
@@ -33,45 +38,70 @@ fn apply_updated_status_diff(
     status_item: StatusItem,
     visible_height: usize,
 ) {
+    app.tasks.pending_diff_target = None;
+    app.tasks.pending_diff_armed_gen = None;
+    app.tasks.diff_task.cancel_in_flight();
     let is_empty_diff = diff_data.files.is_empty()
-        || diff_data
-            .files
-            .iter()
-            .all(|f| f.hunks.is_empty() && !f.is_binary);
+        || diff_data.files.iter().all(|f| {
+            f.hunks.is_empty()
+                && !f.is_binary
+                && f.old_mode == f.new_mode
+                && f.old_id.is_none()
+                && f.new_id.is_none()
+                && matches!(f.status, tigrs_git::FileChangeStatus::Modified)
+        });
     if is_empty_diff {
-        app.pop_active_view();
+        app.close_or_empty_diff_view(visible_height);
+        if app.active_view() == Some(ViewKind::Diff)
+            && let Some(dv) = app.views.diff_mut()
+        {
+            dv.set_status_item(Some(status_item));
+        }
         refresh_status_report_and_views(app, visible_height);
         crate::app::dispatch::sync_split_status_diff_if_open(app);
         return;
     }
 
+    let target_section = status_item.section;
+    let target_os_path = status_item.os_path().to_os_string();
+    let effective_opts = app.effective_diff_options();
     if let Some(diff_view) = app.views.diff_mut() {
         let diff_arc = Arc::new(diff_data);
-        let fallback_path = match status_item.section {
-            StatusSection::Unstaged | StatusSection::Untracked | StatusSection::Unmerged => {
-                Some(status_item.path.clone())
-            }
-            StatusSection::Staged => None,
-        };
-        crate::app::with_engine_blob_provider(
-            app.engine.as_ref(),
-            fallback_path.as_deref(),
-            |provider| {
-                diff_view.replace_status_diff_preserving_state(
-                    diff_arc,
-                    status_item,
-                    &app.config.options,
-                    &app.config.caps,
-                    provider,
-                    visible_height,
-                );
-            },
+        let is_wt = matches!(
+            status_item.section,
+            StatusSection::Unstaged | StatusSection::Untracked | StatusSection::Unmerged
         );
+        let cur_gen = app.engine.as_ref().map(tigrs_git::GitEngine::generation);
+        crate::app::with_engine_diff_blob_source(app.engine.as_ref(), is_wt, |source| {
+            diff_view.replace_status_diff_preserving_state_with_source(
+                diff_arc,
+                status_item,
+                &effective_opts,
+                &app.config.caps,
+                source,
+                visible_height,
+            );
+        });
+        diff_view.set_source_generation(cur_gen);
     } else {
         let new_view = app.create_status_diff_view(diff_data, status_item);
         app.views.set_diff(new_view);
     }
     refresh_status_report_and_views(app, visible_height);
+    let status_visible = app.visible_height_for(ViewKind::Status, visible_height);
+    if let Some(status) = app.views.status_mut() {
+        let _ = status.select_item(target_section, &target_os_path, status_visible);
+    }
+}
+
+fn diff_is_atomic_typechange(diff: &crate::view::DiffView, status_item: &StatusItem) -> bool {
+    status_item.status_code == 'T'
+        || diff.diff().files.len() > 1
+        || diff
+            .diff()
+            .files
+            .iter()
+            .any(|f| f.status == tigrs_git::FileChangeStatus::TypeChanged)
 }
 
 /// Handles the `StatusUpdate` action: stages/unstages the selected file in `StatusView`
@@ -80,15 +110,31 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
     match app.active_view() {
         Some(ViewKind::Status) => {
             let item = app.views.status().and_then(|s| s.selected_item().cloned());
+            let dir_items = item
+                .as_ref()
+                .and_then(|it| crate::app::dispatch::untracked_dir_items(app, it));
             if let (Some(item), Some(engine)) = (item, &app.engine) {
                 let res = match item.section {
                     StatusSection::Staged => {
                         engine.unstage_file_os(item.os_path(), item.os_old_path())
                     }
-                    StatusSection::Unstaged | StatusSection::Untracked => {
+                    StatusSection::Untracked if dir_items.is_some() => {
+                        let mut res = Ok(());
+                        for child in dir_items.unwrap_or_default() {
+                            if let Err(err) =
+                                engine.stage_file_os(child.os_path(), child.os_old_path())
+                            {
+                                res = Err(err);
+                                break;
+                            }
+                        }
+                        res
+                    }
+                    StatusSection::Unstaged
+                    | StatusSection::Untracked
+                    | StatusSection::Unmerged => {
                         engine.stage_file_os(item.os_path(), item.os_old_path())
                     }
-                    StatusSection::Unmerged => Ok(()),
                 };
                 match res {
                     Ok(()) => {
@@ -104,14 +150,35 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
         Some(ViewKind::Diff) => {
             let action = app.views.diff().and_then(|diff| {
                 let status_item = diff.status_item()?.clone();
-                let (file, hunk) = diff.selected_hunk()?;
-                Some((status_item, file.clone(), hunk.clone()))
+                if diff.diff().files.is_empty() {
+                    return None;
+                }
+                if status_item.section == StatusSection::Unmerged
+                    || diff_is_atomic_typechange(diff, &status_item)
+                {
+                    // Unmerged combined diffs (`diff --cc`) and typechange pairs (`D` + `A` or `T`)
+                    // cannot be hunk-staged with `git apply --cached`; stage/unstage the whole path.
+                    Some((status_item, None))
+                } else if let Some((file, hunk)) = diff.selected_hunk() {
+                    Some((status_item, Some((file.clone(), hunk.clone()))))
+                } else if diff.diff().files.iter().all(|f| f.hunks.is_empty()) {
+                    // Empty new files, binary files, mode-only changes, and 100% renames have
+                    // 0 hunks; fall back to whole-file staging/unstaging.
+                    Some((status_item, None))
+                } else {
+                    None
+                }
             });
-            if let Some((mut status_item, file, hunk)) = action {
+            if let Some((mut status_item, selected_hunk)) = action {
                 let outcome = app.engine.as_ref().map(|engine| {
-                    let res = match status_item.section {
-                        StatusSection::Staged => engine.unstage_hunk(&file, &hunk),
-                        StatusSection::Untracked => {
+                    let res = match (status_item.section, selected_hunk) {
+                        (StatusSection::Staged, Some((ref file, ref hunk))) => {
+                            engine.unstage_hunk(file, hunk)
+                        }
+                        (StatusSection::Staged, None) => {
+                            engine.unstage_file_os(status_item.os_path(), status_item.os_old_path())
+                        }
+                        (StatusSection::Untracked, _) => {
                             let r = engine
                                 .stage_file_os(status_item.os_path(), status_item.os_old_path());
                             if r.is_ok() {
@@ -120,8 +187,11 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
                             }
                             r
                         }
-                        StatusSection::Unstaged | StatusSection::Unmerged => {
-                            engine.stage_hunk(&file, &hunk)
+                        (StatusSection::Unmerged, _) | (StatusSection::Unstaged, None) => {
+                            engine.stage_file_os(status_item.os_path(), status_item.os_old_path())
+                        }
+                        (StatusSection::Unstaged, Some((ref file, ref hunk))) => {
+                            engine.stage_hunk(file, hunk)
                         }
                     };
                     res.map(|()| engine.compute_status_item_diff(&status_item))
@@ -147,6 +217,23 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
 
 /// Handles the `StageUpdateLine` action: stages or unstages individual selected diff lines.
 pub fn handle_stage_update_line(app: &mut AppState, visible_height: usize) -> Flow {
+    if app.active_view() != Some(ViewKind::Diff) {
+        return Flow::Continue;
+    }
+    if let Some(diff) = app.views.diff()
+        && let Some(status_item) = diff.status_item()
+    {
+        if status_item.section == StatusSection::Unmerged {
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.stage_line_unmerged_blocked.to_string());
+            return Flow::Continue;
+        }
+        if diff_is_atomic_typechange(diff, status_item) {
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.stage_line_typechange_blocked.to_string());
+            return Flow::Continue;
+        }
+    }
     let action = app.views.diff().and_then(|diff| {
         let status_item = diff.status_item()?.clone();
         let (file, hunk, line_indices) = diff.selected_lines()?;
@@ -187,10 +274,23 @@ pub fn handle_stage_update_line(app: &mut AppState, visible_height: usize) -> Fl
 pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
     if app.active_view() == Some(ViewKind::Status) {
         let item = app.views.status().and_then(|s| s.selected_item().cloned());
+        let dir_items = item
+            .as_ref()
+            .and_then(|it| crate::app::dispatch::untracked_dir_items(app, it));
         if let (Some(item), Some(engine)) = (item, &app.engine) {
             let res = match item.section {
                 StatusSection::Unstaged => {
                     engine.discard_file_changes_os(item.os_path(), item.os_old_path())
+                }
+                StatusSection::Untracked if dir_items.is_some() => {
+                    let mut res = Ok(());
+                    for child in dir_items.unwrap_or_default() {
+                        if let Err(err) = engine.discard_untracked_file_os(child.os_path()) {
+                            res = Err(err);
+                            break;
+                        }
+                    }
+                    res
                 }
                 StatusSection::Untracked => engine.discard_untracked_file_os(item.os_path()),
                 _ => Ok(()),
@@ -210,35 +310,51 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
             let Some(diff) = app.views.diff() else {
                 return Flow::Continue;
             };
+            let cat = crate::i18n::catalog(app.config.options.locale());
             let Some(status_item) = diff.status_item().cloned() else {
-                app.ui.status_message =
-                    Some("Cannot revert in commit diff (open from Status view)".to_string());
+                let msg = if diff.diff().synthetic_kind.is_some() {
+                    cat.notices.revert_section_diff_blocked
+                } else {
+                    cat.notices.revert_commit_diff_blocked
+                };
+                app.ui.status_message = Some(msg.to_string());
                 return Flow::Continue;
             };
             let selected = diff.selected_hunk().map(|(f, h)| (f.clone(), h.clone()));
+            let is_atomic_typechange = diff_is_atomic_typechange(diff, &status_item);
+            let has_zero_hunks = !diff.diff().files.is_empty()
+                && diff.diff().files.iter().all(|f| f.hunks.is_empty());
             let Some(ref engine) = app.engine else {
                 return Flow::Continue;
             };
             let res = match status_item.section {
-                StatusSection::Unstaged | StatusSection::Unmerged => {
-                    if let Some((ref file, ref hunk)) = selected {
+                StatusSection::Unstaged => {
+                    if is_atomic_typechange || (selected.is_none() && has_zero_hunks) {
+                        engine.discard_file_changes_os(
+                            status_item.os_path(),
+                            status_item.os_old_path(),
+                        )
+                    } else if let Some((ref file, ref hunk)) = selected {
                         engine.discard_hunk(file, hunk)
                     } else {
-                        app.ui.status_message = Some("No diff hunk selected".to_string());
+                        app.ui.status_message = Some(cat.notices.no_diff_hunk_selected.to_string());
                         return Flow::Continue;
                     }
                 }
+                StatusSection::Unmerged => {
+                    app.ui.status_message = Some(cat.notices.revert_unmerged_blocked.to_string());
+                    return Flow::Continue;
+                }
                 StatusSection::Untracked => {
-                    if selected.is_some() {
+                    if selected.is_some() || has_zero_hunks {
                         engine.discard_untracked_file_os(status_item.os_path())
                     } else {
-                        app.ui.status_message = Some("No diff hunk selected".to_string());
+                        app.ui.status_message = Some(cat.notices.no_diff_hunk_selected.to_string());
                         return Flow::Continue;
                     }
                 }
                 StatusSection::Staged => {
-                    app.ui.status_message =
-                        Some("Cannot revert staged changes (press 'u' to unstage)".to_string());
+                    app.ui.status_message = Some(cat.notices.revert_staged_blocked.to_string());
                     return Flow::Continue;
                 }
             };
@@ -248,7 +364,7 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
         match action_res {
             Some(Ok(status_item)) => {
                 if status_item.section == StatusSection::Untracked {
-                    app.pop_active_view();
+                    app.close_or_empty_diff_view(visible_height);
                     refresh_status_report_and_views(app, visible_height);
                     crate::app::dispatch::sync_split_status_diff_if_open(app);
                 } else if let Some(engine) = app.engine.clone() {

@@ -11,6 +11,19 @@ use std::sync::Arc;
 use tigrs_core::error::Result;
 use tigrs_git::{BlobContent, ObjectId, format_human_size};
 
+/// Backing source used by [`BlobView`] when reloading content on `Action::Refresh` (`R`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlobSource {
+    /// Immutable file at `(commit_oid, path)`.
+    CommitPath,
+    /// Live working-tree file on disk at `path`.
+    Worktree,
+    /// Stage-0 blob currently staged in the Git index for `path`.
+    IndexStaged,
+    /// Specific object ID (e.g., deleted file snapshot or explicit diff blob OID).
+    BlobOid(ObjectId),
+}
+
 /// View displaying file contents at a given commit.
 #[derive(Debug)]
 pub struct BlobView {
@@ -26,6 +39,8 @@ pub struct BlobView {
     nav: ViewportCursor,
     /// Horizontal scroll column offset.
     col_offset: usize,
+    /// Backing source used to reload this blob view on refresh.
+    source: BlobSource,
 }
 
 impl BlobView {
@@ -59,7 +74,40 @@ impl BlobView {
             syntax_cache,
             nav: ViewportCursor::new(),
             col_offset: 0,
+            source: BlobSource::CommitPath,
         }
+    }
+
+    /// Configures the backing [`BlobSource`] used when refreshing this blob view.
+    #[must_use]
+    pub const fn with_source(mut self, source: BlobSource) -> Self {
+        self.source = source;
+        self
+    }
+
+    /// Returns the backing [`BlobSource`] for this blob view.
+    #[inline]
+    #[must_use]
+    pub const fn source(&self) -> BlobSource {
+        self.source
+    }
+
+    /// Marks whether this blob view was loaded from the live working tree.
+    #[must_use]
+    pub const fn with_worktree_backed(mut self, is_worktree: bool) -> Self {
+        self.source = if is_worktree {
+            BlobSource::Worktree
+        } else {
+            BlobSource::CommitPath
+        };
+        self
+    }
+
+    /// Returns `true` when this blob view displays live working-tree contents.
+    #[inline]
+    #[must_use]
+    pub const fn is_worktree_backed(&self) -> bool {
+        matches!(self.source, BlobSource::Worktree)
     }
 
     /// Rebuilds syntax highlighting for all visible lines when `syntax_highlighting` or `syntax_theme` changes.
@@ -262,13 +310,28 @@ impl BlobView {
         let formatted_sz = format_human_size(self.blob.size as u64);
 
         // 1. Header bar (Row 0)
+        let cat = crate::i18n::catalog(ctx.options.locale());
         let total_lines = self.blob.lines.len();
         let title_raw = if self.blob.is_binary {
-            format!("[blob] {short_oid}:{} (binary, {formatted_sz})", self.path)
+            crate::i18n::fmt::fmt3(
+                cat.views.blob_title_binary,
+                &short_oid,
+                &self.path,
+                &formatted_sz,
+            )
         } else {
-            format!(
-                "[blob] {short_oid}:{} - {total_lines} lines ({formatted_sz})",
-                self.path
+            let tmpl = crate::i18n::fmt::pick_plural(
+                ctx.options.locale(),
+                total_lines,
+                cat.views.blob_title_lines_one,
+                cat.views.blob_title_lines_many,
+            );
+            crate::i18n::fmt::fmt4(
+                tmpl,
+                &short_oid,
+                &self.path,
+                &total_lines.to_string(),
+                &formatted_sz,
             )
         };
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
@@ -283,7 +346,8 @@ impl BlobView {
             canvas.fill_row(1, base_style);
             let warn_style =
                 ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::empty(), false);
-            let msg = format!("[Binary file: {} bytes - cannot display]", self.blob.size);
+            let msg =
+                crate::i18n::fmt::fmt1(cat.views.blob_binary_notice, &self.blob.size.to_string());
             canvas.put_str(0, 1, &msg, warn_style);
             for row_idx in 1..visible_height {
                 let y = row_idx + 1;
@@ -354,11 +418,14 @@ impl BlobView {
         let pct = (current * 100).checked_div(total).unwrap_or(100);
 
         let status_left = if self.blob.is_binary {
-            format!("[blob] binary ({formatted_sz}) - {} [q: back]", self.path)
+            crate::i18n::fmt::fmt2(cat.views.blob_status_binary, &formatted_sz, &self.path)
         } else {
-            format!(
-                "[blob] line {current} of {total} ({pct}%) - {} [q: back]",
-                self.path
+            crate::i18n::fmt::fmt4(
+                cat.views.blob_status_lines,
+                &current.to_string(),
+                &total.to_string(),
+                &pct.to_string(),
+                &self.path,
             )
         };
 
@@ -391,20 +458,30 @@ impl super::View for BlobView {
         self.syntax_cache.has_pending_work()
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.raw_lines()
             .get(index)
             .is_some_and(|line| pat.is_match(line))
     }
 
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
-        Some(self.commit_oid())
+        let cid = self.commit_oid();
+        if cid.is_null() || cid == tigrs_git::ObjectId::empty_tree(cid.kind()) {
+            None
+        } else {
+            Some(cid)
+        }
     }
 
     fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
         Some(super::SelectedFileTarget::File {
             path: self.path().to_string(),
-            commit_id: Some(self.commit_oid()),
+            commit_id: self.selected_commit_id(),
             blob_oid: Some(self.blob_oid()),
             line: Some((self.cursor() + 1) as u32),
             is_submodule: false,

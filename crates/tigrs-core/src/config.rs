@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 pub use crate::config_enums::{
     AuthorFormat, CommitOrder, DateFormat, DiffContextLines, DiffHintsMode, DiffIndicator,
     DiffLayout, DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace,
-    LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, SplitSize, UiThemeId,
+    Language, LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, SplitSize, UiThemeId,
     VerticalSplitMode, WordDiffPairing,
 };
 
@@ -65,6 +65,17 @@ pub struct Config {
     /// Explicit CLI read-only override (`--read-only` = `Some(true)`, `--update-mode` = `Some(false)`).
     #[serde(skip)]
     pub cli_read_only_override: Option<bool>,
+    /// On-disk `general.read_only` value captured before applying a CLI `--read-only` /
+    /// `--update-mode` override, so saving unrelated options does not leak the CLI flag.
+    #[serde(skip)]
+    pub persisted_read_only: Option<bool>,
+    /// Non-fatal warnings recorded during lenient config parsing (e.g., unknown `general.language`).
+    #[serde(skip)]
+    pub startup_warnings: Vec<String>,
+    /// Default config file path whose startup read/parse failed, blocking accidental destructive
+    /// overwrites on save until the user fixes and `:source`s it (or saves to another path).
+    #[serde(skip)]
+    pub load_failed_path: Option<PathBuf>,
 }
 
 /// Performance tuning and memory-for-speed cache profile (`[performance]` table).
@@ -104,6 +115,8 @@ pub struct GeneralConfig {
     pub history_size: usize,
     /// Prevent any repository state mutations (`false` by default; enable with `--read-only`).
     pub read_only: bool,
+    /// UI display language (`"auto"` by default; changes take effect after restart).
+    pub language: Language,
 }
 
 impl Default for GeneralConfig {
@@ -121,6 +134,7 @@ impl Default for GeneralConfig {
             editor_line_number: true,
             history_size: crate::history::DEFAULT_HISTORY_SIZE,
             read_only: false,
+            language: Language::default(),
         }
     }
 }
@@ -198,6 +212,9 @@ pub struct ViewConfig {
     pub syntax_highlighting: bool,
     /// Syntax highlighting color theme name (e.g. "Dracula", "Nord", "Monokai Extended").
     pub syntax_theme: String,
+    /// Tracks whether `view.syntax_theme` was explicitly set in config/UI rather than implied by `Default`.
+    #[serde(skip)]
+    pub syntax_theme_explicit: bool,
     /// UI view color theme across Adaptive, Dark, Light, and High-Contrast families.
     pub ui_theme: UiThemeId,
     /// Date column format (`relative`, `short`, `iso`, `no`).
@@ -290,6 +307,7 @@ impl Default for ViewConfig {
             diff_context_full_max_lines: 50_000,
             syntax_highlighting: true,
             syntax_theme: "Dracula".to_string(),
+            syntax_theme_explicit: false,
             ui_theme: UiThemeId::default(),
             date: DateFormat::default(),
             author: AuthorFormat::default(),
@@ -320,16 +338,23 @@ impl Default for ViewConfig {
     }
 }
 
-/// Expands a leading `~` to `$HOME`.
+/// Expands a leading `~` to `$HOME` when `$HOME` is a non-empty absolute path.
 #[must_use]
 pub fn expand_tilde(path_str: &str) -> PathBuf {
     if (path_str == "~" || path_str.starts_with("~/"))
         && let Ok(home) = std::env::var("HOME")
     {
-        if path_str == "~" {
-            return PathBuf::from(home);
+        let trimmed = home.trim();
+        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
+            if path_str == "~" {
+                return PathBuf::from(trimmed);
+            }
+            let rest = path_str[2..].trim_start_matches('/');
+            if rest.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+            return PathBuf::from(trimmed).join(rest);
         }
-        return PathBuf::from(home).join(&path_str[2..]);
     }
     PathBuf::from(path_str)
 }
@@ -362,7 +387,7 @@ struct MainSectionRaw {
 #[derive(Debug, Deserialize)]
 struct ConfigRaw {
     #[serde(default)]
-    general: GeneralConfig,
+    general: toml::Table,
     #[serde(default)]
     view: ViewConfig,
     #[serde(default)]
@@ -415,21 +440,38 @@ impl Config {
     /// Loads configuration from default paths (`config.toml`), returning default settings if absent.
     #[must_use]
     pub fn load_default() -> Self {
-        if let Some(path) = Self::default_config_path() {
-            match Self::read_bounded_config_optional(&path) {
-                Ok(Some(content)) => match Self::parse_toml(&content) {
-                    Ok(mut config) => {
-                        config.loaded_path = Some(path);
-                        return config;
-                    }
-                    Err(err) => {
-                        eprintln!("tigrs warning: {err}; falling back to default configuration");
-                    }
-                },
-                Ok(None) => {}
-                Err(err) => {
-                    eprintln!("tigrs warning: {err}; falling back to default configuration");
+        match Self::default_config_path() {
+            Some(path) => Self::load_default_from_path(path),
+            None => Self::default(),
+        }
+    }
+
+    fn load_default_from_path(path: PathBuf) -> Self {
+        match Self::read_bounded_config_optional(&path) {
+            Ok(Some(content)) => match Self::parse_toml(&content) {
+                Ok(mut config) => {
+                    config.loaded_path = Some(path);
+                    return config;
                 }
+                Err(err) => {
+                    let msg = format!("{err}; falling back to default configuration");
+                    eprintln!("tigrs warning: {msg}");
+                    return Self {
+                        load_failed_path: Some(path),
+                        startup_warnings: vec![msg],
+                        ..Self::default()
+                    };
+                }
+            },
+            Ok(None) => {}
+            Err(err) => {
+                let msg = format!("{err}; falling back to default configuration");
+                eprintln!("tigrs warning: {msg}");
+                return Self {
+                    load_failed_path: Some(path),
+                    startup_warnings: vec![msg],
+                    ..Self::default()
+                };
             }
         }
         Self::default()
@@ -472,10 +514,53 @@ impl Config {
         Ok(cfg)
     }
 
+    /// Parses the `[general]` table with lenient handling for `[general].language`.
+    ///
+    /// Invalid `general.language` values record a sanitized non-fatal warning and
+    /// fall back to [`Language::Auto`] so the TUI can still start cleanly.
+    fn parse_general_section(
+        mut raw_general: toml::Table,
+        startup_warnings: &mut Vec<String>,
+    ) -> Result<GeneralConfig> {
+        let parsed_language = if let Some(lang_val) = raw_general.remove("language") {
+            if let Some(s) = lang_val.as_str() {
+                if let Ok(lang) = s.parse::<Language>() {
+                    Some(lang)
+                } else {
+                    let clean = crate::ansi::strip_control_chars(s);
+                    startup_warnings.push(format!(
+                        "unknown general.language '{clean}' (expected one of: {}); falling back to 'auto'",
+                        Language::EXPECTED.join(", ")
+                    ));
+                    Some(Language::Auto)
+                }
+            } else {
+                startup_warnings.push(
+                    "invalid general.language (expected string); falling back to 'auto'"
+                        .to_string(),
+                );
+                Some(Language::Auto)
+            }
+        } else {
+            None
+        };
+
+        let mut general: GeneralConfig = toml::Value::Table(raw_general)
+            .try_into()
+            .map_err(|e| TigError::Config(format!("Failed to deserialize configuration: {e}")))?;
+        if let Some(lang) = parsed_language {
+            general.language = lang;
+        }
+        Ok(general)
+    }
+
     /// Parses TOML string content, normalizing both flat and nested keybindings.
     pub fn parse_toml(content: &str) -> Result<Self> {
         let raw: ConfigRaw = toml::from_str(content)
             .map_err(|e| TigError::Config(format!("Failed to deserialize configuration: {e}")))?;
+
+        let mut startup_warnings = Vec::new();
+        let general = Self::parse_general_section(raw.general, &mut startup_warnings)?;
 
         let mut keybindings = IndexMap::new();
         for (k, v) in raw.keybindings {
@@ -579,9 +664,20 @@ impl Config {
             }
         }
 
+        let syntax_theme_explicit = toml::from_str::<toml::Value>(content)
+            .ok()
+            .and_then(|val| {
+                val.get("view")
+                    .and_then(toml::Value::as_table)
+                    .map(|tbl| tbl.contains_key("syntax_theme") || tbl.contains_key("syntax-theme"))
+            })
+            .unwrap_or(false);
+        let mut view = raw.view;
+        view.syntax_theme_explicit = syntax_theme_explicit;
+
         Ok(Config {
-            general: raw.general,
-            view: raw.view,
+            general,
+            view,
             performance: raw.performance,
             keybindings,
             colors,
@@ -589,6 +685,9 @@ impl Config {
             main_subject_rules,
             loaded_path: None,
             cli_read_only_override: None,
+            persisted_read_only: None,
+            startup_warnings,
+            load_failed_path: None,
         })
     }
 
@@ -645,10 +744,18 @@ impl Config {
             };
             let default_map = default_val.as_table();
 
+            if let Some(existing) = doc.get(section_name)
+                && !existing.is_table_like()
+            {
+                return Err(TigError::Config(format!(
+                    "Cannot merge into existing TOML: '{section_name}' is not a table"
+                )));
+            }
+
             if section_name == "view"
                 && let Some(tbl) = doc
                     .get_mut(section_name)
-                    .and_then(toml_edit::Item::as_table_mut)
+                    .and_then(toml_edit::Item::as_table_like_mut)
             {
                 for alias in ["number", "nu", "lineno", "wrap", "line_wrap", "moved"] {
                     tbl.remove(alias);
@@ -656,11 +763,17 @@ impl Config {
             }
 
             for (k, v) in current_map {
-                let is_default = default_map.and_then(|d| d.get(k)) == Some(v);
+                let is_default = if section_name == "view" && k == "syntax_theme" {
+                    v.as_str().is_some_and(|s| {
+                        s.eq_ignore_ascii_case(self.view.ui_theme.paired_syntax_theme())
+                    })
+                } else {
+                    default_map.and_then(|d| d.get(k)) == Some(v)
+                };
                 if minimal && is_default {
                     if let Some(tbl) = doc
                         .get_mut(section_name)
-                        .and_then(toml_edit::Item::as_table_mut)
+                        .and_then(toml_edit::Item::as_table_like_mut)
                     {
                         tbl.remove(k);
                     }
@@ -670,7 +783,6 @@ impl Config {
                 let Some(edit_val) = toml_value_to_edit_value(v) else {
                     continue;
                 };
-                persisted_count += 1;
 
                 if !doc.contains_key(section_name) {
                     doc.insert(
@@ -680,7 +792,7 @@ impl Config {
                 }
                 if let Some(tbl) = doc
                     .get_mut(section_name)
-                    .and_then(toml_edit::Item::as_table_mut)
+                    .and_then(toml_edit::Item::as_table_like_mut)
                 {
                     if let Some(existing_item) = tbl.get_mut(k)
                         && let Some(existing_val) = existing_item.as_value_mut()
@@ -691,6 +803,7 @@ impl Config {
                     } else {
                         tbl.insert(k, toml_edit::Item::Value(edit_val));
                     }
+                    persisted_count += 1;
                 }
             }
         }
@@ -720,6 +833,14 @@ impl Config {
         path: &Path,
         minimal: bool,
     ) -> Result<usize> {
+        if let Some(ref failed_path) = self.load_failed_path
+            && same_config_target(failed_path, path)
+        {
+            return Err(TigError::Config(format!(
+                "Refusing to overwrite '{}' because loading it failed at startup; fix the file and run :source first or save to a different path",
+                path.display()
+            )));
+        }
         let target_path =
             crate::fs::resolve_symlink_target(path).map_err(|e| TigError::Config(e.to_string()))?;
         let existing_content = Self::read_bounded_config_optional(&target_path)?;
@@ -736,6 +857,56 @@ impl Config {
         .map_err(|e| TigError::Config(e.to_string()))?;
 
         Ok(count)
+    }
+}
+
+/// Returns `true` when `a` and `b` refer to the same config file target (including via relative
+/// paths, `.`/`..` segments, parent directory symlinks, leaf symlinks, or Unix hardlinks).
+fn same_config_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        if ca == cb {
+            return true;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if let (Ok(ma), Ok(mb)) = (std::fs::metadata(&ca), std::fs::metadata(&cb))
+                && ma.dev() == mb.dev()
+                && ma.ino() == mb.ino()
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    match (
+        crate::fs::resolve_symlink_target(a),
+        crate::fs::resolve_symlink_target(b),
+    ) {
+        (Ok(ra), Ok(rb)) => {
+            if ra == rb {
+                return true;
+            }
+            let canon_parent = |p: &Path| -> PathBuf {
+                let abs = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    std::env::current_dir().map_or_else(|_| p.to_path_buf(), |cwd| cwd.join(p))
+                };
+                match (
+                    abs.parent().and_then(|par| std::fs::canonicalize(par).ok()),
+                    abs.file_name(),
+                ) {
+                    (Some(cpar), Some(name)) => cpar.join(name),
+                    _ => abs,
+                }
+            };
+            canon_parent(&ra) == canon_parent(&rb)
+        }
+        _ => false,
     }
 }
 
@@ -762,6 +933,8 @@ mod tests {
         assert_eq!(config.general.tab_size, 8);
         assert!(!config.general.mouse);
         assert!(config.general.wrap_search);
+        assert_eq!(config.general.language, Language::Auto);
+        assert!(config.startup_warnings.is_empty());
         assert_eq!(config.general.split_view_height, SplitSize::Percent(67));
         assert_eq!(config.view.commit_order, CommitOrder::Default);
         assert!(config.view.show_changes);
@@ -1265,5 +1438,322 @@ fg = "yellow"
         assert_eq!(cfg.main_subject_rules[1].fg, "green");
         assert!(cfg.main_subject_rules[1].dim);
         assert!(cfg.main_subject_rules[1].italic);
+    }
+
+    #[test]
+    fn test_general_language_roundtrip_and_lenient_fallback() {
+        let valid = Config::parse_toml("[general]\nlanguage = \"zh-CN\"\ntab_size = 4\n")
+            .expect("valid language");
+        assert_eq!(valid.general.language, Language::ZhCn);
+        assert_eq!(valid.general.tab_size, 4);
+        assert!(valid.startup_warnings.is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("lang.toml");
+        let saved = valid
+            .save_to_path(&Config::default(), &path, true)
+            .expect("save minimal");
+        assert_eq!(saved, 2);
+        let raw = std::fs::read_to_string(&path).expect("read saved");
+        assert!(raw.contains("language = \"zh-CN\""));
+
+        // Default `auto` emits 0 overrides in minimal mode.
+        let path_def = dir.path().join("def.toml");
+        let saved_def = Config::default()
+            .save_to_path(&Config::default(), &path_def, true)
+            .expect("save default");
+        assert_eq!(saved_def, 0);
+
+        // Unknown language falls back to Auto with sanitized warning instead of failing load.
+        let unknown = Config::parse_toml("[general]\nlanguage = \"klingon\"\ntab_size = 4\n")
+            .expect("lenient unknown language");
+        assert_eq!(unknown.general.language, Language::Auto);
+        assert_eq!(unknown.general.tab_size, 4);
+        assert_eq!(unknown.startup_warnings.len(), 1);
+        assert!(unknown.startup_warnings[0].contains("klingon"));
+
+        // Control characters / ANSI escape sequences in invalid language must be stripped.
+        let ansi = Config::parse_toml("[general]\nlanguage = \"bad\\u001b[31m\\u0007\"\n")
+            .expect("lenient ansi language");
+        assert_eq!(ansi.general.language, Language::Auto);
+        assert_eq!(ansi.startup_warnings.len(), 1);
+        assert!(
+            !ansi.startup_warnings[0].contains('\x1b')
+                && !ansi.startup_warnings[0].contains('\x07'),
+            "startup warning leaked raw control chars: {:?}",
+            ansi.startup_warnings[0]
+        );
+
+        // Empty string language also falls back leniently with warning.
+        let empty = Config::parse_toml("[general]\nlanguage = \"\"\n").expect("empty language");
+        assert_eq!(empty.general.language, Language::Auto);
+        assert_eq!(empty.startup_warnings.len(), 1);
+
+        // Non-canonical alias (`pt_PT`) normalizes to `"pt-BR"` on save, and reverting to `auto`
+        // removes the key in minimal mode while writing `"auto"` in full mode.
+        let mut alias_cfg =
+            Config::parse_toml("[general]\nlanguage = \"pt_PT\"\n").expect("alias language");
+        assert_eq!(alias_cfg.general.language, Language::PtBr);
+        let alias_path = dir.path().join("alias.toml");
+        alias_cfg
+            .save_to_path(&Config::default(), &alias_path, true)
+            .expect("save alias");
+        let alias_raw = std::fs::read_to_string(&alias_path).expect("read alias");
+        assert!(alias_raw.contains("language = \"pt-BR\""));
+
+        alias_cfg.general.language = Language::Auto;
+        alias_cfg
+            .save_to_path(&Config::default(), &alias_path, true)
+            .expect("save reverted minimal");
+        let reverted_raw = std::fs::read_to_string(&alias_path).expect("read reverted");
+        assert!(!reverted_raw.contains("language ="));
+
+        alias_cfg
+            .save_to_path(&Config::default(), &alias_path, false)
+            .expect("save full");
+        let full_raw = std::fs::read_to_string(&alias_path).expect("read full");
+        assert!(full_raw.contains("language = \"auto\""));
+
+        // Non-string language also falls back leniently.
+        let non_str = Config::parse_toml("[general]\nlanguage = 42\ntab_size = 2\n")
+            .expect("lenient non-string language");
+        assert_eq!(non_str.general.language, Language::Auto);
+        assert_eq!(non_str.general.tab_size, 2);
+        assert_eq!(non_str.startup_warnings.len(), 1);
+
+        // Inline TOML section tables (`general = { ... }`, `view = { ... }`) persist edits
+        // and minimal removals without silently dropping changes.
+        let inline_path = dir.path().join("inline.toml");
+        std::fs::write(
+            &inline_path,
+            "general = { language = \"de\" }\nview = { id = true, number = true }\n",
+        )
+        .expect("write inline");
+        let mut inline_cfg = Config::load_from_file(&inline_path).expect("load inline");
+        assert_eq!(inline_cfg.general.language, Language::De);
+        assert!(inline_cfg.view.id);
+        inline_cfg.general.language = Language::Fr;
+        let saved_n = inline_cfg
+            .save_to_path(&Config::default(), &inline_path, true)
+            .expect("save inline edit");
+        assert!(saved_n >= 2);
+        let reloaded = Config::load_from_file(&inline_path).expect("reload inline");
+        assert_eq!(reloaded.general.language, Language::Fr);
+        assert!(reloaded.view.id);
+        let inline_raw = std::fs::read_to_string(&inline_path).expect("read inline");
+        assert!(
+            inline_raw.contains("line_number = true") && !inline_raw.contains(" number ="),
+            "legacy alias `number` should be replaced by canonical `line_number` in inline table:\n{inline_raw}"
+        );
+
+        // Reverting inline `language` back to Auto removes it in minimal mode.
+        inline_cfg.general.language = Language::Auto;
+        inline_cfg
+            .save_to_path(&Config::default(), &inline_path, true)
+            .expect("save inline revert");
+        let reverted = Config::load_from_file(&inline_path).expect("reload reverted inline");
+        assert_eq!(reverted.general.language, Language::Auto);
+
+        // Non-table managed sections (`general = 123`, `[[general]]`, `view = "bad"`) must
+        // return `Err(TigError::Config(_))` rather than silently dropping edits and reporting Ok.
+        for bad_toml in [
+            "general = 123\n",
+            "[[general]]\ntab_size = 4\n",
+            "view = \"bad\"\n[general]\ntab_size = 4\n",
+        ] {
+            let bad_path = dir.path().join("bad_section.toml");
+            std::fs::write(&bad_path, bad_toml).expect("write bad section");
+            let mut cfg_edit = Config::default();
+            cfg_edit.general.language = Language::Fr;
+            cfg_edit.view.id = true;
+            let err = cfg_edit
+                .save_to_path(&Config::default(), &bad_path, true)
+                .expect_err("non-table managed section must fail save instead of dropping edits");
+            assert!(
+                err.to_string().contains("is not a table"),
+                "unexpected error for {bad_toml:?}: {err}"
+            );
+            // Existing file remains untouched on error.
+            assert_eq!(
+                std::fs::read_to_string(&bad_path).expect("read untouched bad file"),
+                bad_toml
+            );
+        }
+    }
+
+    #[test]
+    fn test_round14_load_default_invalid_field_warns_and_refuses_destructive_overwrite() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg_path = dir.path().join("config.toml");
+        let original = "\
+[general]
+tab_size = 4
+mouse = true
+
+[view]
+line_number = true
+syntax_theme = \"Nord\"
+commit_order = \"typo-order\"
+";
+        std::fs::write(&cfg_path, original).expect("write broken config");
+
+        let fallback = Config::load_default_from_path(cfg_path.clone());
+        assert_eq!(
+            fallback.load_failed_path.as_deref(),
+            Some(cfg_path.as_path())
+        );
+        assert!(
+            !fallback.startup_warnings.is_empty(),
+            "failed default config load must populate startup_warnings for the TUI status bar"
+        );
+
+        let err = fallback
+            .save_to_path(&Config::default(), &cfg_path, true)
+            .expect_err("saving back to failed default config path must be refused");
+        assert!(
+            err.to_string().contains("Refusing to overwrite"),
+            "unexpected refusal error: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read preserved config"),
+            original,
+            "user's existing settings must remain completely intact on disk"
+        );
+
+        // Saving to a different path still succeeds.
+        let other_path = dir.path().join("backup.toml");
+        fallback
+            .save_to_path(&Config::default(), &other_path, true)
+            .expect("saving to a different path must still succeed");
+        assert!(other_path.exists());
+    }
+
+    #[test]
+    fn test_round15_same_config_target_blocks_aliases_symlinks_and_hardlinks() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let real_dir = dir.path().join("real");
+        let sub_dir = real_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("create dirs");
+        let cfg_path = real_dir.join("config.toml");
+        let original = "[view]\ncommit_order = \"invalid-order\"\n";
+        std::fs::write(&cfg_path, original).expect("write broken config");
+
+        let fallback = Config::load_default_from_path(cfg_path.clone());
+        assert_eq!(
+            fallback.load_failed_path.as_deref(),
+            Some(cfg_path.as_path())
+        );
+
+        // 1. `.` / `..` path alias must still be refused.
+        let dotdot_alias = sub_dir.join("..").join("config.toml");
+        assert!(
+            fallback
+                .save_to_path(&Config::default(), &dotdot_alias, true)
+                .is_err(),
+            "sub/../config.toml must be recognized as the same target"
+        );
+        let dot_alias = real_dir.join(".").join("config.toml");
+        assert!(
+            fallback
+                .save_to_path(&Config::default(), &dot_alias, true)
+                .is_err(),
+            "./config.toml must be recognized as the same target"
+        );
+
+        // 2. Parent-directory symlink and leaf symlink + hardlink must all be refused.
+        #[cfg(unix)]
+        {
+            let link_dir = dir.path().join("link_dir");
+            std::os::unix::fs::symlink(&real_dir, &link_dir).expect("symlink dir");
+            assert!(
+                fallback
+                    .save_to_path(&Config::default(), &link_dir.join("config.toml"), true)
+                    .is_err(),
+                "symlinked parent directory must be recognized as the same target"
+            );
+
+            let leaf_symlink = dir.path().join("leaf_link.toml");
+            std::os::unix::fs::symlink(&cfg_path, &leaf_symlink).expect("symlink file");
+            assert!(
+                fallback
+                    .save_to_path(&Config::default(), &leaf_symlink, true)
+                    .is_err(),
+                "leaf symlink must be recognized as the same target"
+            );
+
+            let hardlink = dir.path().join("hardlink.toml");
+            std::fs::hard_link(&cfg_path, &hardlink).expect("hardlink file");
+            assert!(
+                fallback
+                    .save_to_path(&Config::default(), &hardlink, true)
+                    .is_err(),
+                "Unix hardlink must be recognized as the same target"
+            );
+        }
+
+        // Broken original file must remain completely untouched.
+        assert_eq!(
+            std::fs::read_to_string(&cfg_path).expect("read original"),
+            original
+        );
+
+        // Non-tilde paths remain untouched by expand_tilde.
+        assert_eq!(
+            expand_tilde("relative/path.toml"),
+            PathBuf::from("relative/path.toml")
+        );
+
+        // Round 16 P1-3: `~//foo.toml` and `~///` must stay inside `$HOME`, never resolving to `/foo.toml`.
+        if let Ok(home) = std::env::var("HOME")
+            && !home.trim().is_empty()
+            && Path::new(home.trim()).is_absolute()
+        {
+            let h = PathBuf::from(home.trim());
+            assert_eq!(expand_tilde("~//tigrs.toml"), h.join("tigrs.toml"));
+            assert_eq!(expand_tilde("~///sub/cfg.toml"), h.join("sub/cfg.toml"));
+            assert_eq!(expand_tilde("~///"), h);
+        }
+    }
+
+    #[test]
+    fn test_round23_ui_p0_4_syntax_theme_explicit_vs_auto_and_minimal_save() {
+        // 1. Omitted syntax_theme stays auto-paired (`syntax_theme_explicit == false`).
+        let cfg_default_only = Config::parse_toml("[view]\nui_theme = \"nord\"\n").unwrap();
+        assert!(!cfg_default_only.view.syntax_theme_explicit);
+
+        // 2. Explicit `syntax_theme = "auto"` records `"auto"` so UI pairs with `ui_theme`.
+        let cfg_auto =
+            Config::parse_toml("[view]\nui_theme = \"nord\"\nsyntax_theme = \"auto\"\n").unwrap();
+        assert_eq!(cfg_auto.view.syntax_theme, "auto");
+        assert!(cfg_auto.view.syntax_theme_explicit);
+
+        // 3. Explicit `syntax_theme = "Dracula"` (even matching global default) is marked explicit.
+        let cfg_explicit =
+            Config::parse_toml("[view]\nui_theme = \"nord\"\nsyntax_theme = \"Dracula\"\n")
+                .unwrap();
+        assert_eq!(cfg_explicit.view.syntax_theme, "Dracula");
+        assert!(cfg_explicit.view.syntax_theme_explicit);
+
+        // 4. Minimal TOML diff omits `syntax_theme` when it matches `ui_theme.paired_syntax_theme()`,
+        //    and emits it when overriding to another theme.
+        let mut paired_cfg = Config::default();
+        paired_cfg.view.ui_theme = UiThemeId::Nord;
+        paired_cfg.view.syntax_theme = UiThemeId::Nord.paired_syntax_theme().to_string();
+        paired_cfg.view.syntax_theme_explicit = true;
+        let (minimal_paired, _) = paired_cfg
+            .render_merged_toml(&Config::default(), None, true)
+            .unwrap();
+        assert!(
+            !minimal_paired.contains("syntax_theme"),
+            "minimal TOML must omit paired default syntax_theme: {minimal_paired}"
+        );
+
+        let (minimal_explicit, _) = cfg_explicit
+            .render_merged_toml(&Config::default(), None, true)
+            .unwrap();
+        assert!(
+            minimal_explicit.contains("syntax_theme = \"Dracula\""),
+            "minimal TOML must persist explicit non-paired syntax_theme: {minimal_explicit}"
+        );
     }
 }

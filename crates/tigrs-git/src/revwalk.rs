@@ -124,7 +124,13 @@ pub(crate) fn count_commits_with_pathspecs_in_repo_cancellable(
     let mut count_spec = spec.clone();
     count_spec.order = CommitOrder::Default;
     let mut total = 0usize;
-    for batch in stream_commit_chunks_with_spec(repo, count_spec, 4096, cancel.clone())? {
+    for batch in stream_commit_chunks_with_spec_inner(
+        repo,
+        count_spec,
+        4096,
+        cancel.clone(),
+        ParentRewrite::KeepRaw,
+    ) {
         total = total.saturating_add(batch?.len());
     }
     Ok(total)
@@ -207,6 +213,7 @@ fn pathspec_changed_merkle(
 ) -> bool {
     // Preserve leading/trailing spaces (valid literal filenames in Git); only normalize
     // path separators, `.` segments, and `..` segments cleanly before computing `is_last`.
+    let must_be_tree = pathspec.ends_with('/') || pathspec == "." || pathspec.ends_with("/.");
     let mut segs: smallvec::SmallVec<[&str; 8]> = smallvec::SmallVec::new();
     for comp in pathspec.split('/') {
         if comp.is_empty() || comp == "." {
@@ -221,7 +228,10 @@ fn pathspec_changed_merkle(
         }
     }
     if segs.is_empty() {
-        return old_tree_id != Some(new_tree_id);
+        return match old_tree_id {
+            None => !new_tree_id.is_empty_tree(),
+            Some(old_id) => old_id != new_tree_id,
+        };
     }
     if old_tree_id == Some(new_tree_id) {
         return false;
@@ -243,6 +253,11 @@ fn pathspec_changed_merkle(
         let new_entry = new_curr.and_then(|tid| find_entry_in_tree(repo, tid, comp_bytes));
 
         if is_last {
+            if must_be_tree {
+                let old_tree = old_entry.filter(|(mode, _)| mode.is_tree() || mode.is_commit());
+                let new_tree = new_entry.filter(|(mode, _)| mode.is_tree() || mode.is_commit());
+                return old_tree != new_tree;
+            }
             return old_entry != new_entry;
         }
 
@@ -256,16 +271,33 @@ fn pathspec_changed_merkle(
     false
 }
 
-fn commit_treesame_modifies_pathspecs(
+enum PathspecCommitMatch {
+    Kept,
+    Skipped(ParentIds),
+}
+
+impl PathspecCommitMatch {
+    #[inline]
+    const fn is_kept(&self) -> bool {
+        matches!(self, Self::Kept)
+    }
+}
+
+fn eval_commit_treesame_pathspecs(
     repo: &gix::Repository,
     new_tree_oid: ObjectId,
     parents: &[ObjectId],
     pathspecs: &[String],
-) -> bool {
+) -> PathspecCommitMatch {
     if parents.is_empty() {
-        return pathspecs
+        return if pathspecs
             .iter()
-            .any(|ps| pathspec_changed_merkle(repo, None, new_tree_oid, ps));
+            .any(|ps| pathspec_changed_merkle(repo, None, new_tree_oid, ps))
+        {
+            PathspecCommitMatch::Kept
+        } else {
+            PathspecCommitMatch::Skipped(ParentIds::new())
+        };
     }
 
     let mut parent_trees =
@@ -283,13 +315,32 @@ fn commit_treesame_modifies_pathspecs(
         parent_trees.push(old_tree_oid);
     }
 
-    // Git TREESAME rule: a commit is not TREESAME to any parent iff for EVERY parent,
-    // at least one pathspec differs between that parent's tree and `new_tree_oid`.
-    parent_trees.iter().all(|&old_tree_oid| {
-        pathspecs
+    // Git TREESAME rule: a commit is kept iff it differs from EVERY parent on at least one
+    // pathspec; otherwise retain the TREESAME parent(s) so skipped commits simplify cleanly.
+    let mut treesame_parents = ParentIds::new();
+    for (&parent_id, &old_tree_oid) in parents.iter().zip(parent_trees.iter()) {
+        if !pathspecs
             .iter()
             .any(|ps| pathspec_changed_merkle(repo, old_tree_oid, new_tree_oid, ps))
-    })
+        {
+            treesame_parents.push(parent_id);
+        }
+    }
+
+    if treesame_parents.is_empty() {
+        PathspecCommitMatch::Kept
+    } else {
+        PathspecCommitMatch::Skipped(treesame_parents)
+    }
+}
+
+fn commit_treesame_modifies_pathspecs(
+    repo: &gix::Repository,
+    new_tree_oid: ObjectId,
+    parents: &[ObjectId],
+    pathspecs: &[String],
+) -> bool {
+    eval_commit_treesame_pathspecs(repo, new_tree_oid, parents, pathspecs).is_kept()
 }
 
 /// Checks if an already loaded commit modified any file matching the given pathspecs.
@@ -364,21 +415,49 @@ pub fn stream_commit_chunks_with_spec(
     chunk_size: usize,
     cancel: CancellationToken,
 ) -> Result<impl Iterator<Item = Result<Vec<CommitSummary>>> + '_> {
+    Ok(stream_commit_chunks_with_spec_inner(
+        repo,
+        spec,
+        chunk_size,
+        cancel,
+        ParentRewrite::Simplify,
+    ))
+}
+
+fn stream_commit_chunks_with_spec_inner(
+    repo: &gix::Repository,
+    spec: RevwalkSpec,
+    chunk_size: usize,
+    cancel: CancellationToken,
+    rewrite_parents: ParentRewrite,
+) -> impl Iterator<Item = Result<Vec<CommitSummary>>> + '_ {
     let pathspecs = spec.pathspecs.clone();
+    let excluded = spec.excluded.clone();
+    let walk_dir = if matches!(spec.order, CommitOrder::Reverse) {
+        WalkDirection::Reverse
+    } else {
+        WalkDirection::Forward
+    };
     let sync_repo = (!pathspecs.is_empty()).then(|| repo.clone().into_sync());
     let source = CommitIdSource::Pending(Some(spec));
-    Ok(CommitChunkIterator {
+    CommitChunkIterator {
         repo,
         source,
         chunk_size,
         first_batch_yielded: false,
         cancel,
         finished: false,
+        source_exhausted: false,
+        walk_dir,
+        rewrite_parents,
+        excluded,
         authors: AuthorInterner::default(),
         pathspecs,
         sync_repo,
         worker_repos: parking_lot::Mutex::new(Vec::new()),
-    })
+        pending_kept: std::collections::VecDeque::new(),
+        filter_state: HashMap::new(),
+    }
 }
 
 type WalkInfoIter<'a> =
@@ -406,9 +485,10 @@ impl<'a> CommitIdSource<'a> {
     ) -> Result<Self> {
         cancel.check_cancelled()?;
         let sorting = match spec.order {
-            CommitOrder::Default | CommitOrder::AuthorDate => {
-                gix::revision::walk::Sorting::BreadthFirst
-            }
+            CommitOrder::Default => gix::revision::walk::Sorting::ByCommitTime(
+                gix::revision::walk::CommitTimeOrder::NewestFirst,
+            ),
+            CommitOrder::AuthorDate => gix::revision::walk::Sorting::BreadthFirst,
             CommitOrder::Topo => gix::revision::walk::Sorting::TopoOrder,
             CommitOrder::Date | CommitOrder::Reverse => gix::revision::walk::Sorting::DateOrder,
         };
@@ -694,6 +774,23 @@ impl Drop for BorrowedWorkerRepo<'_> {
     }
 }
 
+enum FilterState {
+    Kept,
+    Skipped { parents: ParentIds, resolved: bool },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkDirection {
+    Forward,
+    Reverse,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentRewrite {
+    KeepRaw,
+    Simplify,
+}
+
 struct CommitChunkIterator<'a> {
     repo: &'a gix::Repository,
     source: CommitIdSource<'a>,
@@ -701,12 +798,18 @@ struct CommitChunkIterator<'a> {
     first_batch_yielded: bool,
     cancel: CancellationToken,
     finished: bool,
+    source_exhausted: bool,
+    walk_dir: WalkDirection,
+    rewrite_parents: ParentRewrite,
+    excluded: Vec<ObjectId>,
     authors: AuthorInterner,
     pathspecs: Vec<String>,
     /// Shared thread-safe repository handle used to materialize pathspec worker repos once.
     sync_repo: Option<gix::ThreadSafeRepository>,
     /// Pool of warmed Rayon worker repositories reused across pathspec batches.
     worker_repos: parking_lot::Mutex<Vec<gix::Repository>>,
+    pending_kept: std::collections::VecDeque<ParsedCommitRaw>,
+    filter_state: HashMap<ObjectId, FilterState>,
 }
 
 /// Parses an ASCII integer timestamp from raw commit header bytes.
@@ -743,7 +846,11 @@ fn extract_commit_metadata_fast(raw: &[u8], time_hint: Option<i64>) -> (&[u8], i
         (raw, &[][..])
     };
 
-    let body_trimmed = body.strip_prefix(b"\n").unwrap_or(body);
+    let trim_start = body
+        .iter()
+        .position(|&b| b != b'\r' && b != b'\n')
+        .unwrap_or(body.len());
+    let body_trimmed = &body[trim_start..];
     let line_end = memchr::memchr(b'\n', body_trimmed).unwrap_or(body_trimmed.len());
     let mut summary_bytes = &body_trimmed[..line_end];
     if let Some(stripped) = summary_bytes.strip_suffix(b"\r") {
@@ -799,13 +906,18 @@ type ParsedCommitRaw = (
     Box<str>,
 );
 
+enum ParsedCommitEval {
+    Kept(ParsedCommitRaw),
+    Skipped(ObjectId, ParentIds),
+}
+
 /// Inflates and parses a single commit object using a thread-local repository handle.
 fn parse_commit_raw(
     repo: &gix::Repository,
     commit_id: ObjectId,
     parents: ParentIds,
     pathspecs: &[String],
-) -> std::result::Result<Option<ParsedCommitRaw>, String> {
+) -> std::result::Result<ParsedCommitEval, String> {
     crate::path_security::verify_loose_object_in_repo_nonblocking(repo, commit_id)?;
     let obj = repo
         .find_object(commit_id)
@@ -814,13 +926,15 @@ fn parse_commit_raw(
     if !pathspecs.is_empty() {
         let commit = gix::objs::CommitRef::from_bytes(&obj.data, commit_id.kind())
             .map_err(|err| format!("Corrupt commit {commit_id}: {err}"))?;
-        if !commit_treesame_modifies_pathspecs(repo, commit.tree(), &parents, pathspecs) {
-            return Ok(None);
+        if let PathspecCommitMatch::Skipped(treesame_parents) =
+            eval_commit_treesame_pathspecs(repo, commit.tree(), &parents, pathspecs)
+        {
+            return Ok(ParsedCommitEval::Skipped(commit_id, treesame_parents));
         }
     }
 
     let (raw_author, author_time_secs, summary) = extract_commit_metadata_fast(&obj.data, None);
-    Ok(Some((
+    Ok(ParsedCommitEval::Kept((
         commit_id,
         parents,
         smallvec::SmallVec::from_slice(raw_author),
@@ -829,12 +943,241 @@ fn parse_commit_raw(
     )))
 }
 
+impl CommitChunkIterator<'_> {
+    fn pull_pathspec_batch(&mut self) -> Result<bool> {
+        use rayon::prelude::*;
+        const BATCH_TARGET: usize = 512;
+
+        if self.source_exhausted {
+            return Ok(false);
+        }
+
+        let mut candidates: Vec<(ObjectId, ParentIds)> = Vec::with_capacity(BATCH_TARGET);
+        for _ in 0..BATCH_TARGET {
+            match self.source.next_commit(self.repo, &self.cancel) {
+                Some(Ok(entry)) => candidates.push(entry),
+                Some(Err(err)) => return Err(err),
+                None => {
+                    self.source_exhausted = true;
+                    break;
+                }
+            }
+        }
+
+        if candidates.is_empty() {
+            return Ok(false);
+        }
+
+        let results: Vec<std::result::Result<ParsedCommitEval, String>> = if candidates.len() >= 16
+        {
+            let sync_repo = self
+                .sync_repo
+                .get_or_insert_with(|| self.repo.clone().into_sync());
+            let sync_repo_ref: &gix::ThreadSafeRepository = sync_repo;
+            let worker_pool = &self.worker_repos;
+            let pathspecs = &self.pathspecs;
+            let cancel = &self.cancel;
+
+            let out = tigrs_core::pool::global_compute_pool().install(|| {
+                candidates
+                    .into_par_iter()
+                    .map_init(
+                        || {
+                            let repo = worker_pool.lock().pop().unwrap_or_else(|| {
+                                let mut tl_repo = sync_repo_ref.to_thread_local();
+                                tl_repo.object_cache_size_if_unset(16 * 1024 * 1024);
+                                tl_repo.objects.set_pack_cache(|| {
+                                    Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
+                                        16 * 1024 * 1024,
+                                    ))
+                                });
+                                tl_repo
+                            });
+                            BorrowedWorkerRepo {
+                                pool: worker_pool,
+                                repo: Some(repo),
+                            }
+                        },
+                        |borrowed, (cid, parents)| {
+                            if cancel.is_cancelled() {
+                                return Err("__cancelled__".to_string());
+                            }
+                            let tl_repo = borrowed
+                                .repo
+                                .as_ref()
+                                .expect("worker repository present during map");
+                            parse_commit_raw(tl_repo, cid, parents, pathspecs)
+                        },
+                    )
+                    .collect()
+            });
+
+            if self.cancel.is_cancelled() {
+                return Err(TigError::Cancelled);
+            }
+            out
+        } else {
+            candidates
+                .into_iter()
+                .map(|(cid, parents)| parse_commit_raw(self.repo, cid, parents, &self.pathspecs))
+                .collect()
+        };
+
+        for res in results {
+            match res {
+                Ok(ParsedCommitEval::Kept(raw)) => {
+                    if self.rewrite_parents == ParentRewrite::Simplify {
+                        self.filter_state.insert(raw.0, FilterState::Kept);
+                    }
+                    self.pending_kept.push_back(raw);
+                }
+                Ok(ParsedCommitEval::Skipped(cid, treesame_parents)) => {
+                    if self.rewrite_parents == ParentRewrite::Simplify {
+                        self.filter_state.insert(
+                            cid,
+                            FilterState::Skipped {
+                                parents: treesame_parents,
+                                resolved: false,
+                            },
+                        );
+                    }
+                }
+                Err(err_msg) if err_msg == "__cancelled__" => return Err(TigError::Cancelled),
+                Err(err_msg) => return Err(TigError::Git(err_msg)),
+            }
+        }
+
+        Ok(true)
+    }
+
+    fn resolve_single_ancestor(&mut self, root_target: ObjectId) -> Result<ParentIds> {
+        if self.excluded.contains(&root_target) {
+            return Ok(ParentIds::new());
+        }
+        match self.filter_state.get(&root_target) {
+            Some(FilterState::Kept) => {
+                let mut one = ParentIds::new();
+                one.push(root_target);
+                return Ok(one);
+            }
+            Some(FilterState::Skipped {
+                parents,
+                resolved: true,
+            }) => return Ok(parents.clone()),
+            None if self.walk_dir == WalkDirection::Reverse || self.source_exhausted => {
+                return Ok(ParentIds::new());
+            }
+            _ => {}
+        }
+
+        let mut stack: Vec<(ObjectId, bool)> = vec![(root_target, false)];
+        let mut visiting: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
+
+        while let Some((oid, post)) = stack.pop() {
+            if self.cancel.is_cancelled() {
+                return Err(TigError::Cancelled);
+            }
+            if self.excluded.contains(&oid) {
+                continue;
+            }
+            while !self.filter_state.contains_key(&oid)
+                && self.walk_dir != WalkDirection::Reverse
+                && !self.source_exhausted
+            {
+                if self.cancel.is_cancelled() {
+                    return Err(TigError::Cancelled);
+                }
+                if !self.pull_pathspec_batch()? {
+                    break;
+                }
+            }
+
+            if post {
+                visiting.remove(&oid);
+                let raw_parents = match self.filter_state.get(&oid) {
+                    Some(FilterState::Skipped {
+                        parents,
+                        resolved: false,
+                    }) => parents.clone(),
+                    _ => continue,
+                };
+                let mut merged = ParentIds::new();
+                for p in raw_parents {
+                    match self.filter_state.get(&p) {
+                        Some(FilterState::Kept) => {
+                            if !merged.contains(&p) {
+                                merged.push(p);
+                            }
+                        }
+                        Some(FilterState::Skipped {
+                            parents: gp,
+                            resolved: true,
+                        }) => {
+                            for &anc in gp {
+                                if !merged.contains(&anc) {
+                                    merged.push(anc);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(FilterState::Skipped {
+                    parents: slot,
+                    resolved,
+                }) = self.filter_state.get_mut(&oid)
+                {
+                    *slot = merged;
+                    *resolved = true;
+                }
+            } else {
+                let children = match self.filter_state.get(&oid) {
+                    Some(FilterState::Skipped {
+                        parents,
+                        resolved: false,
+                    }) => parents.clone(),
+                    _ => continue,
+                };
+                if !visiting.insert(oid) {
+                    continue;
+                }
+                stack.push((oid, true));
+                for &p in children.iter().rev() {
+                    if !visiting.contains(&p) {
+                        stack.push((p, false));
+                    }
+                }
+            }
+        }
+
+        Ok(match self.filter_state.get(&root_target) {
+            Some(FilterState::Kept) => {
+                let mut one = ParentIds::new();
+                one.push(root_target);
+                one
+            }
+            Some(FilterState::Skipped { parents, .. }) => parents.clone(),
+            None => ParentIds::new(),
+        })
+    }
+
+    fn resolve_parents(&mut self, raw_parents: &[ObjectId]) -> Result<ParentIds> {
+        let mut rewritten = ParentIds::new();
+        for &p in raw_parents {
+            for resolved in self.resolve_single_ancestor(p)? {
+                if !rewritten.contains(&resolved) {
+                    rewritten.push(resolved);
+                }
+            }
+        }
+        Ok(rewritten)
+    }
+}
+
 impl Iterator for CommitChunkIterator<'_> {
     type Item = Result<Vec<CommitSummary>>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        use rayon::prelude::*;
-
         if self.finished {
             return None;
         }
@@ -906,8 +1249,7 @@ impl Iterator for CommitChunkIterator<'_> {
             };
         }
 
-        // Parallel Rayon pathspec-filtered revwalk (`Phase C`)
-        let batch_target = 512;
+        // Parallel Rayon pathspec-filtered revwalk (`Phase C`) with streaming parent rewriting
         while chunk.len() < target_chunk_size {
             if self.cancel.is_cancelled() {
                 if !chunk.is_empty() {
@@ -919,119 +1261,70 @@ impl Iterator for CommitChunkIterator<'_> {
                 return Some(Err(TigError::Cancelled));
             }
 
-            let mut candidates: Vec<(ObjectId, ParentIds)> = Vec::with_capacity(batch_target);
-            for _ in 0..batch_target {
-                match self.source.next_commit(self.repo, &self.cancel) {
-                    Some(Ok(entry)) => candidates.push(entry),
-                    Some(Err(err)) => {
-                        self.finished = true;
-                        return Some(Err(err));
-                    }
-                    None => {
-                        self.finished = true;
-                        break;
-                    }
-                }
-            }
-
-            if candidates.is_empty() {
-                break;
-            }
-
-            if candidates.len() >= 16 {
-                let sync_repo = self
-                    .sync_repo
-                    .get_or_insert_with(|| self.repo.clone().into_sync());
-                let sync_repo_ref: &gix::ThreadSafeRepository = sync_repo;
-                let worker_pool = &self.worker_repos;
-                let pathspecs = &self.pathspecs;
-                let cancel = &self.cancel;
-
-                let results: Vec<std::result::Result<Option<ParsedCommitRaw>, String>> =
-                    tigrs_core::pool::global_compute_pool().install(|| {
-                        candidates
-                            .into_par_iter()
-                            .map_init(
-                                || {
-                                    let repo = worker_pool.lock().pop().unwrap_or_else(|| {
-                                        let mut tl_repo = sync_repo_ref.to_thread_local();
-                                        tl_repo.object_cache_size_if_unset(16 * 1024 * 1024);
-                                        tl_repo.objects.set_pack_cache(|| {
-                                            Box::new(
-                                                gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
-                                                    16 * 1024 * 1024,
-                                                ),
-                                            )
-                                        });
-                                        tl_repo
-                                    });
-                                    BorrowedWorkerRepo {
-                                        pool: worker_pool,
-                                        repo: Some(repo),
-                                    }
-                                },
-                                |borrowed, (cid, parents)| {
-                                    if cancel.is_cancelled() {
-                                        return Ok(None);
-                                    }
-                                    let tl_repo = borrowed
-                                        .repo
-                                        .as_ref()
-                                        .expect("worker repository present during map");
-                                    parse_commit_raw(tl_repo, cid, parents, pathspecs)
-                                },
-                            )
-                            .collect()
-                    });
-
+            while self.pending_kept.is_empty() && !self.source_exhausted {
                 if self.cancel.is_cancelled() {
+                    if !chunk.is_empty() {
+                        return Some(Ok(chunk));
+                    }
                     self.finished = true;
                     return Some(Err(TigError::Cancelled));
                 }
-
-                for res in results {
-                    match res {
-                        Ok(Some((commit_id, parents, raw_author, author_time_secs, summary))) => {
-                            let author_name = self.authors.intern(&raw_author);
-                            chunk.push(CommitSummary {
-                                id: commit_id,
-                                parents,
-                                author_name,
-                                author_time_secs,
-                                summary,
-                            });
-                        }
-                        Ok(None) => {}
-                        Err(err_msg) => {
-                            self.finished = true;
-                            return Some(Err(TigError::Git(err_msg)));
-                        }
-                    }
-                }
-            } else {
-                for (cid, parents) in candidates {
-                    match parse_commit_raw(self.repo, cid, parents, &self.pathspecs) {
-                        Ok(Some((commit_id, parents, raw_author, author_time_secs, summary))) => {
-                            let author_name = self.authors.intern(&raw_author);
-                            chunk.push(CommitSummary {
-                                id: commit_id,
-                                parents,
-                                author_name,
-                                author_time_secs,
-                                summary,
-                            });
-                        }
-                        Ok(None) => {}
-                        Err(err_msg) => {
-                            self.finished = true;
-                            return Some(Err(TigError::Git(err_msg)));
-                        }
+                match self.pull_pathspec_batch() {
+                    Ok(true) => {}
+                    Ok(false) => break,
+                    Err(err) => {
+                        self.finished = true;
+                        return Some(Err(err));
                     }
                 }
             }
 
-            if !chunk.is_empty() {
-                return Some(Ok(chunk));
+            let Some((commit_id, raw_parents, raw_author, author_time_secs, summary)) =
+                self.pending_kept.pop_front()
+            else {
+                self.finished = true;
+                break;
+            };
+
+            let parents = if self.rewrite_parents == ParentRewrite::Simplify {
+                match self.resolve_parents(&raw_parents) {
+                    Ok(rewritten) => rewritten,
+                    Err(err) => {
+                        if matches!(err, TigError::Cancelled) && !chunk.is_empty() {
+                            self.pending_kept.push_front((
+                                commit_id,
+                                raw_parents,
+                                raw_author,
+                                author_time_secs,
+                                summary,
+                            ));
+                            return Some(Ok(chunk));
+                        }
+                        self.finished = true;
+                        return Some(Err(err));
+                    }
+                }
+            } else {
+                raw_parents
+            };
+
+            let author_name = self.authors.intern(&raw_author);
+            chunk.push(CommitSummary {
+                id: commit_id,
+                parents,
+                author_name,
+                author_time_secs,
+                summary,
+            });
+
+            if self.pending_kept.is_empty() {
+                if self.source_exhausted {
+                    self.finished = true;
+                    break;
+                }
+                if !chunk.is_empty() {
+                    return Some(Ok(chunk));
+                }
             }
         }
 
@@ -1795,5 +2088,312 @@ mod tests {
             root_count >= 5,
             "././. must match all commits, got {root_count}"
         );
+    }
+
+    #[test]
+    fn test_round17_default_order_uses_commit_time_not_bfs_on_unbalanced_merge() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rp = dir.path();
+        let run_at = |args: &[&str], ts: Option<&str>| {
+            let mut cmd = std::process::Command::new("git");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(rp);
+            if let Some(t) = ts {
+                cmd.env("GIT_AUTHOR_DATE", t).env("GIT_COMMITTER_DATE", t);
+            }
+            let out = cmd.output().expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run_at(&["init", "-b", "main"], None);
+        run_at(&["config", "user.name", "Tigrs Tester"], None);
+        run_at(&["config", "user.email", "tester@example.com"], None);
+
+        std::fs::write(rp.join("base.txt"), "B\n").unwrap();
+        run_at(&["add", "."], None);
+        run_at(&["commit", "-m", "B"], Some("1700000100 +0000"));
+
+        run_at(&["checkout", "-b", "fix"], None);
+        std::fs::write(rp.join("fix.txt"), "F1\n").unwrap();
+        run_at(&["add", "."], None);
+        run_at(&["commit", "-m", "F1"], Some("1700000150 +0000"));
+
+        run_at(&["checkout", "main"], None);
+        for (msg, ts) in [
+            ("M1", "1700000200 +0000"),
+            ("M2", "1700000300 +0000"),
+            ("M3", "1700000400 +0000"),
+        ] {
+            std::fs::write(rp.join("main.txt"), format!("{msg}\n")).unwrap();
+            run_at(&["add", "."], None);
+            run_at(&["commit", "-m", msg], Some(ts));
+        }
+
+        run_at(
+            &["merge", "--no-ff", "fix", "-m", "M"],
+            Some("1700000500 +0000"),
+        );
+
+        let repo = gix::open(rp).expect("open repo");
+        let head = repo.head_id().unwrap().detach();
+        let spec = RevwalkSpec {
+            included: vec![head],
+            order: CommitOrder::Default,
+            ..Default::default()
+        };
+        let summaries: Vec<String> =
+            stream_commit_chunks_with_spec(&repo, spec, 16, CancellationToken::none())
+                .unwrap()
+                .flat_map(|b| b.unwrap())
+                .map(|c| c.summary.into_string())
+                .collect();
+        assert_eq!(
+            summaries,
+            vec!["M", "M3", "M2", "M1", "F1", "B"],
+            "CommitOrder::Default must emit reverse-chronological commit-time order (never BFS emitting B before M1)"
+        );
+    }
+
+    #[test]
+    fn test_round22_pathspec_trailing_slash_and_empty_root_commit() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let rp = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(rp)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tigrs Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        run(&["commit", "--allow-empty", "-m", "empty root"]);
+        std::fs::write(rp.join("README.md"), "hello\n").unwrap();
+        std::fs::create_dir_all(rp.join("sub")).unwrap();
+        std::fs::write(rp.join("sub/a.txt"), "sub\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "add readme and sub"]);
+
+        let repo = gix::open(rp).expect("open");
+        let head = repo.head_id().unwrap().detach();
+
+        // Trailing slash on a regular file `README.md/` must match ZERO commits.
+        let file_slash: Vec<String> = stream_commit_chunks_with_spec(
+            &repo,
+            RevwalkSpec {
+                included: vec![head],
+                pathspecs: vec!["README.md/".to_string()],
+                ..Default::default()
+            },
+            16,
+            CancellationToken::none(),
+        )
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .map(|c| c.summary.into_string())
+        .collect();
+        assert!(
+            file_slash.is_empty(),
+            "trailing-slash pathspec README.md/ must not match regular file README.md, got {file_slash:?}"
+        );
+
+        // Trailing slash on a real directory `sub/` must match the commit modifying `sub/`.
+        let dir_slash: Vec<String> = stream_commit_chunks_with_spec(
+            &repo,
+            RevwalkSpec {
+                included: vec![head],
+                pathspecs: vec!["sub/".to_string()],
+                ..Default::default()
+            },
+            16,
+            CancellationToken::none(),
+        )
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .map(|c| c.summary.into_string())
+        .collect();
+        assert_eq!(dir_slash, vec!["add readme and sub"]);
+
+        // Root pathspec `.` must omit the empty root commit (matching `git log -- .`).
+        let dot_commits: Vec<String> = stream_commit_chunks_with_spec(
+            &repo,
+            RevwalkSpec {
+                included: vec![head],
+                pathspecs: vec![".".to_string()],
+                ..Default::default()
+            },
+            16,
+            CancellationToken::none(),
+        )
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .map(|c| c.summary.into_string())
+        .collect();
+        assert_eq!(
+            dot_commits,
+            vec!["add readme and sub"],
+            "pathspec `.` must omit empty root commit"
+        );
+    }
+
+    #[test]
+    fn test_round23_p0_4_gitlink_trailing_slash_and_p0_5_parent_rewriting() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rp = dir.path();
+        let run = |args: &[&str], ts: &str| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_DATE", ts)
+                .env("GIT_COMMITTER_DATE", ts)
+                .current_dir(rp)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"], "1700000000 +0000");
+        run(&["config", "user.name", "Tigrs Tester"], "1700000000 +0000");
+        run(
+            &["config", "user.email", "tester@example.com"],
+            "1700000000 +0000",
+        );
+
+        // C0: initial target.txt + unrelated.txt + gitlink sub1
+        std::fs::write(rp.join("target.txt"), "v0\n").unwrap();
+        std::fs::write(rp.join("unrelated.txt"), "u0\n").unwrap();
+        run(&["add", "."], "1700000100 +0000");
+        let sub_oid_1 = "1111111111111111111111111111111111111111";
+        run(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid_1},sub"),
+            ],
+            "1700000100 +0000",
+        );
+        run(&["commit", "-m", "C0"], "1700000100 +0000");
+
+        // C1: unrelated change only
+        std::fs::write(rp.join("unrelated.txt"), "u1\n").unwrap();
+        run(&["add", "unrelated.txt"], "1700000200 +0000");
+        run(&["commit", "-m", "C1_unrelated"], "1700000200 +0000");
+
+        // C2: update gitlink `sub` + target.txt
+        let sub_oid_2 = "2222222222222222222222222222222222222222";
+        run(
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid_2},sub"),
+            ],
+            "1700000300 +0000",
+        );
+        std::fs::write(rp.join("target.txt"), "v1\n").unwrap();
+        run(&["add", "target.txt"], "1700000300 +0000");
+        run(&["commit", "-m", "C2_target_and_sub"], "1700000300 +0000");
+
+        // C3: another unrelated commit on main, then branch off C3? Branch off C0 for a clean merge!
+        std::fs::write(rp.join("unrelated.txt"), "u3\n").unwrap();
+        run(&["add", "unrelated.txt"], "1700000400 +0000");
+        run(&["commit", "-m", "C3_unrelated"], "1700000400 +0000");
+
+        let repo = gix::open(rp).unwrap();
+        let head = repo.head_id().unwrap().detach();
+
+        // 1. P0-4: Trailing slash `sub/` must match gitlink mode 160000 commits C2 and C0.
+        let sub_commits: Vec<String> = stream_commit_chunks_with_spec(
+            &repo,
+            RevwalkSpec {
+                included: vec![head],
+                pathspecs: vec!["sub/".to_string()],
+                ..Default::default()
+            },
+            16,
+            CancellationToken::none(),
+        )
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .map(|c| c.summary.into_string())
+        .collect();
+        assert_eq!(sub_commits, vec!["C2_target_and_sub", "C0"]);
+
+        // 2. P0-5: Filtered commits rewrite parents cleanly to nearest kept ancestor (`C2 -> C0`),
+        //    even across unkept intermediate `C1_unrelated` and trailing `C3_unrelated`, AND
+        //    `Reverse` order keeps valid rewritten parent links while matching `count`.
+        let forward_spec = RevwalkSpec {
+            included: vec![head],
+            pathspecs: vec!["target.txt".to_string()],
+            ..Default::default()
+        };
+        let kept_fwd: Vec<CommitSummary> = stream_commit_chunks_with_spec(
+            &repo,
+            forward_spec.clone(),
+            16,
+            CancellationToken::none(),
+        )
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .collect();
+        assert_eq!(kept_fwd.len(), 2);
+        assert_eq!(kept_fwd[0].summary.as_ref(), "C2_target_and_sub");
+        assert_eq!(kept_fwd[1].summary.as_ref(), "C0");
+        assert_eq!(
+            kept_fwd[0].parents.as_slice(),
+            &[kept_fwd[1].id],
+            "P0-5: kept commit must rewrite parent past unkept C1 directly to C0"
+        );
+        assert!(kept_fwd[1].parents.is_empty());
+
+        let counted = count_commits_with_pathspecs_in_repo_cancellable(
+            &repo,
+            &forward_spec,
+            &CancellationToken::none(),
+        )
+        .unwrap();
+        assert_eq!(counted, 2);
+
+        let rev_spec = RevwalkSpec {
+            included: vec![head],
+            pathspecs: vec!["target.txt".to_string()],
+            order: CommitOrder::Reverse,
+            ..Default::default()
+        };
+        let kept_rev: Vec<CommitSummary> =
+            stream_commit_chunks_with_spec(&repo, rev_spec, 16, CancellationToken::none())
+                .unwrap()
+                .flat_map(|b| b.unwrap())
+                .collect();
+        assert_eq!(kept_rev.len(), 2);
+        assert_eq!(kept_rev[0].summary.as_ref(), "C0");
+        assert_eq!(kept_rev[1].summary.as_ref(), "C2_target_and_sub");
+        assert_eq!(kept_rev[1].parents.as_slice(), &[kept_rev[0].id]);
     }
 }

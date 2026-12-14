@@ -1057,8 +1057,10 @@ pub(crate) fn resolve_head_commit_oid_nonblocking(
     ))
 }
 
-/// Returns `true` if `name` is a non-empty ASCII uppercase Git root pseudoref name
-/// (e.g. `HEAD`, `ORIG_HEAD`, `FETCH_HEAD`, `MERGE_HEAD`, `CHERRY_PICK_HEAD`, `AUTO_MERGE`).
+/// Returns `true` if `name` is an actual Git root ref or pseudoref name that Git can dereference
+/// as a loose ref or symbolic ref (`HEAD`, `*_HEAD`, `AUTO_MERGE`, `BISECT_EXPECTED_REV`,
+/// `NOTES_MERGE_REF`, `NOTES_MERGE_PARTIAL`, `MERGE_AUTOSTASH`), excluding free-form message and
+/// state files like `COMMIT_EDITMSG`, `MERGE_MSG`, `SQUASH_MSG`, `BISECT_LOG`, or `MERGE_MODE`.
 pub(super) fn is_git_root_ref_name(name: &std::ffi::OsStr) -> bool {
     let bytes = {
         #[cfg(unix)]
@@ -1074,7 +1076,41 @@ pub(super) fn is_git_root_ref_name(name: &std::ffi::OsStr) -> bool {
     !bytes.is_empty()
         && bytes
             .iter()
-            .all(|b| b.is_ascii_uppercase() || *b == b'_' || *b == b'-')
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+        && (bytes == b"HEAD"
+            || bytes.ends_with(b"_HEAD")
+            || matches!(
+                bytes,
+                b"AUTO_MERGE"
+                    | b"BISECT_EXPECTED_REV"
+                    | b"NOTES_MERGE_REF"
+                    | b"NOTES_MERGE_PARTIAL"
+                    | b"MERGE_AUTOSTASH"
+            ))
+}
+
+/// Returns `true` if any object directory in `obj_dirs` contains a `.promisor` pack marker file,
+/// indicating a partial clone where missing local blobs/trees are expected under `GIT_NO_LAZY_FETCH`.
+pub(super) fn obj_dirs_have_promisor_pack(obj_dirs: &[PathBuf]) -> bool {
+    for dir in obj_dirs {
+        let pack_dir = dir.join("pack");
+        let Ok(entries) = std::fs::read_dir(&pack_dir) else {
+            continue;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            if entry
+                .path()
+                .extension()
+                .is_some_and(|ext| os_eq_ignore_ascii_case(ext, "promisor"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Reads up to 4 bytes non-blockingly from a regular loose ref file to check if it is a
@@ -1092,12 +1128,6 @@ pub(super) fn read_symref_target_if_symref(
     if !fd_meta.is_file() {
         return Ok(None);
     }
-    if fd_meta.len() > MAX_CONFIG_FILE_BYTES {
-        return Err(format!(
-            "Repository reference file '{}' exceeds maximum safe size ({MAX_CONFIG_FILE_BYTES} bytes)",
-            path.display()
-        ));
-    }
     let mut prefix = [0u8; 4];
     let mut read_so_far = 0usize;
     while read_so_far < prefix.len() {
@@ -1110,6 +1140,12 @@ pub(super) fn read_symref_target_if_symref(
     }
     if &prefix != b"ref:" {
         return Ok(None);
+    }
+    if fd_meta.len() > MAX_CONFIG_FILE_BYTES {
+        return Err(format!(
+            "Repository reference file '{}' exceeds maximum safe size ({MAX_CONFIG_FILE_BYTES} bytes)",
+            path.display()
+        ));
     }
     let mut rest = Vec::with_capacity(128);
     if file
@@ -1554,55 +1590,130 @@ pub(super) fn verify_config_refspec_bytes_nonblocking(
         let before_star = side.split(|&b| b == b'*').next().unwrap_or(side);
         if has_wildcard {
             if !before_star.starts_with(b"refs/") {
-                // Reject root-level wildcards outside `refs/` (e.g. `*` or `h*`), which could
-                // match arbitrary paths under `.git/`. For non-`refs/` subdirectory wildcards
-                // (e.g. `hooks/*` or `hooks/x*`), walk the entire enclosing directory AND its
-                // corresponding `logs/` directory.
-                let Some(last_slash) = before_star.iter().rposition(|&b| b == b'/') else {
-                    return Err(format!(
-                        "Untrusted repository refspec '{val_disp}' uses forbidden non-refs/ root wildcard"
-                    ));
-                };
-                let dir_prefix = &before_star[..last_slash];
-                if dir_prefix.is_empty()
-                    || dir_prefix.iter().any(|&b| b < 0x20 || b == 0x7f)
-                    || dir_prefix.starts_with(b"/")
-                    || dir_prefix.contains(&b'\\')
-                    || dir_prefix
-                        .split(|&b| b == b'/')
-                        .any(|seg| seg == b"." || seg == b"..")
-                {
-                    return Err(format!(
-                        "Untrusted repository refspec '{val_disp}' contains forbidden wildcard path prefix"
-                    ));
-                }
-                let rel = raw_bytes_to_path_buf(dir_prefix);
-                for base in [common_dir, git_dir] {
-                    for target_dir in [base.join(&rel), base.join("logs").join(&rel)] {
-                        if is_forbidden_magic_include_path("", &target_dir) {
-                            return Err(format!(
-                                "Untrusted repository refspec target '{}' resolves through forbidden procfs/fd path",
-                                target_dir.display()
-                            ));
+                // For non-`refs/` root wildcards (e.g. `*` or `h*`), validate matching direct entries
+                // and subdirectories under `common_dir`/`git_dir` (and `logs/`) so planted FIFOs
+                // in e.g. `.git/hooks/` fail closed while valid wildcards like `*:*` work cleanly.
+                if let Some(last_slash) = before_star.iter().rposition(|&b| b == b'/') {
+                    let dir_prefix = &before_star[..last_slash];
+                    if dir_prefix.is_empty()
+                        || dir_prefix.iter().any(|&b| b < 0x20 || b == 0x7f)
+                        || dir_prefix.starts_with(b"/")
+                        || dir_prefix.contains(&b'\\')
+                        || dir_prefix
+                            .split(|&b| b == b'/')
+                            .any(|seg| seg == b"." || seg == b"..")
+                    {
+                        return Err(format!(
+                            "Untrusted repository refspec '{val_disp}' contains forbidden wildcard path prefix"
+                        ));
+                    }
+                    let rel = raw_bytes_to_path_buf(dir_prefix);
+                    for base in [common_dir, git_dir] {
+                        for target_dir in [base.join(&rel), base.join("logs").join(&rel)] {
+                            if is_forbidden_magic_include_path("", &target_dir) {
+                                return Err(format!(
+                                    "Untrusted repository refspec target '{}' resolves through forbidden procfs/fd path",
+                                    target_dir.display()
+                                ));
+                            }
+                            if let Ok(canon) = target_dir.canonicalize()
+                                && ((canon.starts_with("/dev") && !canon.starts_with("/dev/shm"))
+                                    || canon.starts_with("/proc")
+                                    || canon.starts_with("/sys"))
+                            {
+                                return Err(format!(
+                                    "Untrusted repository refspec target '{}' resolves into forbidden device/procfs root '{}'",
+                                    target_dir.display(),
+                                    canon.display()
+                                ));
+                            }
+                            verify_git_tree_files_nonblocking(
+                                &target_dir,
+                                "refspec",
+                                MAX_CONFIG_FILE_BYTES,
+                                Some((base, common_dir)),
+                                None,
+                            )?;
                         }
-                        if let Ok(canon) = target_dir.canonicalize()
-                            && ((canon.starts_with("/dev") && !canon.starts_with("/dev/shm"))
-                                || canon.starts_with("/proc")
-                                || canon.starts_with("/sys"))
-                        {
-                            return Err(format!(
-                                "Untrusted repository refspec target '{}' resolves into forbidden device/procfs root '{}'",
-                                target_dir.display(),
-                                canon.display()
-                            ));
+                    }
+                } else {
+                    if before_star.iter().any(|&b| b < 0x20 || b == 0x7f)
+                        || before_star.contains(&b'\\')
+                        || before_star == b"."
+                        || before_star == b".."
+                    {
+                        return Err(format!(
+                            "Untrusted repository refspec '{val_disp}' contains forbidden wildcard path prefix"
+                        ));
+                    }
+                    for base in [common_dir, git_dir] {
+                        for search_dir in [base.to_path_buf(), base.join("logs")] {
+                            let Ok(rd) = std::fs::read_dir(&search_dir) else {
+                                continue;
+                            };
+                            for entry_res in rd {
+                                let entry = entry_res.map_err(|e| {
+                                    format!(
+                                        "Failed to inspect refspec directory '{}': {e}",
+                                        search_dir.display()
+                                    )
+                                })?;
+                                let fname = entry.file_name();
+                                #[cfg(unix)]
+                                let name_bytes = {
+                                    use std::os::unix::ffi::OsStrExt as _;
+                                    fname.as_bytes().to_vec()
+                                };
+                                #[cfg(not(unix))]
+                                let name_bytes = fname.to_string_lossy().as_bytes().to_vec();
+                                if !name_bytes.starts_with(before_star) {
+                                    continue;
+                                }
+                                let ep = entry.path();
+                                if is_forbidden_magic_include_path("", &ep) {
+                                    return Err(format!(
+                                        "Untrusted repository refspec target '{}' resolves through forbidden procfs/fd path",
+                                        ep.display()
+                                    ));
+                                }
+                                let Ok(lmeta) = std::fs::symlink_metadata(&ep) else {
+                                    continue;
+                                };
+                                if lmeta.file_type().is_symlink()
+                                    && let Ok(canon) = ep.canonicalize()
+                                    && ((canon.starts_with("/dev")
+                                        && !canon.starts_with("/dev/shm"))
+                                        || canon.starts_with("/proc")
+                                        || canon.starts_with("/sys"))
+                                {
+                                    return Err(format!(
+                                        "Untrusted repository refspec target '{}' resolves into forbidden device/procfs root '{}'",
+                                        ep.display(),
+                                        canon.display()
+                                    ));
+                                }
+                                if lmeta.is_dir()
+                                    || (lmeta.file_type().is_symlink()
+                                        && std::fs::metadata(&ep).is_ok_and(|m| m.is_dir()))
+                                {
+                                    if os_eq_ignore_ascii_case(&fname, "objects")
+                                        || os_eq_ignore_ascii_case(&fname, "modules")
+                                        || os_eq_ignore_ascii_case(&fname, "lfs")
+                                    {
+                                        continue;
+                                    }
+                                    verify_git_tree_files_nonblocking(
+                                        &ep,
+                                        "refspec",
+                                        MAX_CONFIG_FILE_BYTES,
+                                        Some((base, common_dir)),
+                                        None,
+                                    )?;
+                                } else if !is_git_fsmonitor_ipc_socket(&fname, lmeta.file_type()) {
+                                    verify_regular_git_metadata_file(&ep, None)?;
+                                }
+                            }
                         }
-                        verify_git_tree_files_nonblocking(
-                            &target_dir,
-                            "refspec",
-                            MAX_CONFIG_FILE_BYTES,
-                            Some((base, common_dir)),
-                            None,
-                        )?;
                     }
                 }
             }

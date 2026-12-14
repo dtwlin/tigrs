@@ -19,7 +19,7 @@ use super::paths::{
     RepoRelPath, WorktreeSafePath, normalize_lexical_path, verify_worktree_os_path_safety,
 };
 use super::refs_and_objects::{
-    DirVisitKey, dir_visit_key, resolve_head_commit_oid_nonblocking,
+    DirVisitKey, dir_visit_key, is_git_root_ref_name, resolve_head_commit_oid_nonblocking,
     verify_loose_object_nonblocking,
 };
 use super::tree_dag::verify_tree_dag_bounded_in_repo;
@@ -177,7 +177,8 @@ pub(super) fn verify_raw_index_entry_safety(
     raw_path: &[u8],
     is_dir_entry: bool,
 ) -> std::result::Result<(), String> {
-    if raw_path.is_empty() || raw_path.contains(&0) || raw_path.contains(&b'\\') {
+    if raw_path.is_empty() || raw_path.contains(&0) || (cfg!(windows) && raw_path.contains(&b'\\'))
+    {
         return Err(format!(
             "Untrusted repository index entry '{}' contains forbidden path characters",
             String::from_utf8_lossy(raw_path)
@@ -664,9 +665,11 @@ pub(super) fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) 
         ValidatedObjectsInfo,
         ValidatedReftable,
     }
-    const MAX_MODULES_DIRS: usize = 512;
-    const MAX_MODULES_ENTRIES: usize = 8_192;
+    const MAX_MODULES_DIRS: usize = 8_192;
+    const MAX_MODULES_ENTRIES: usize = 131_072;
     const MAX_REFS_PROBE_DIRS: usize = 4_096;
+    const MAX_LFS_PROBE_DIRS: usize = 70_000;
+    const MAX_LFS_PROBE_ENTRIES: usize = 262_144;
     const MAX_INDEX_OR_TABLE_BYTES: u64 = 256 * 1024 * 1024;
     const MAX_PACKED_REFS_BYTES: u64 = 64 * 1024 * 1024;
     let has_git_markers = |p: &Path| -> bool {
@@ -680,6 +683,21 @@ pub(super) fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) 
         ]
         .iter()
         .any(|m| p.join(m).symlink_metadata().is_ok())
+    };
+    // Non-`HEAD` markers used inside a validated module gitdir's `refs/` and `logs/`
+    // hierarchies, where `logs/HEAD` and `refs/remotes/<remote>/HEAD` are ordinary Git files
+    // rather than nested Git repositories.
+    let has_non_head_git_markers = |p: &Path| -> bool {
+        [
+            "config",
+            "config.worktree",
+            "commondir",
+            "gitdir",
+            "objects",
+        ]
+        .iter()
+        .any(|m| p.join(m).symlink_metadata().is_ok())
+            || p.join("info").join("attributes").symlink_metadata().is_ok()
     };
     let dir_has_subdir_or_symlink = |p: &Path| -> bool {
         let Ok(entries) = std::fs::read_dir(p) else {
@@ -699,6 +717,35 @@ pub(super) fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) 
         }
         false
     };
+    let dir_has_unexpected_subdir_or_symlink =
+        |p: &Path, allowed_flat_subdir: Option<&str>| -> bool {
+            let Ok(entries) = std::fs::read_dir(p) else {
+                return true;
+            };
+            for entry_res in entries {
+                let Ok(entry) = entry_res else {
+                    return true;
+                };
+                let child = entry.path();
+                let Ok(meta) = child.symlink_metadata() else {
+                    return true;
+                };
+                if meta.file_type().is_symlink() {
+                    return true;
+                }
+                if meta.file_type().is_dir() {
+                    let allowed = allowed_flat_subdir.is_some_and(|exp| {
+                        os_eq_ignore_ascii_case(&entry.file_name(), exp)
+                            && !has_git_markers(&child)
+                            && !dir_has_subdir_or_symlink(&child)
+                    });
+                    if !allowed {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
 
     let mut queue: std::collections::VecDeque<(PathBuf, usize, ModuleDirRole)> =
         std::collections::VecDeque::new();
@@ -740,13 +787,8 @@ pub(super) fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) 
                 dir.display()
             ))
         })?;
+        let mut objects_loose_fanouts = 0usize;
         for entry_res in entries {
-            outer_entries_seen += 1;
-            if outer_entries_seen > MAX_MODULES_ENTRIES {
-                return Err(TigError::Security(format!(
-                    "Untrusted repository .git/modules exceeds maximum safe entry count ({MAX_MODULES_ENTRIES})"
-                )));
-            }
             let entry = entry_res.map_err(|e| {
                 TigError::Security(format!(
                     "Failed to read modules entry under '{}': {e}",
@@ -767,7 +809,195 @@ pub(super) fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) 
                     ep.display()
                 ))
             })?;
+            // Standard flat loose-object `00..ff` fanout dirs inside a validated module's
+            // `objects/` directory are capped at 256 per `objects/` dir and do not consume
+            // `outer_entries_seen`, preventing repos with 32+ submodules from exceeding 8,192.
+            if role == ModuleDirRole::ValidatedObjects
+                && ft.is_dir()
+                && !ft.is_symlink()
+                && objects_loose_fanouts < 256
+                && name
+                    .to_str()
+                    .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                && !has_git_markers(&ep)
+                && !dir_has_subdir_or_symlink(&ep)
+            {
+                objects_loose_fanouts += 1;
+                continue;
+            }
+            outer_entries_seen += 1;
+            if outer_entries_seen > MAX_MODULES_ENTRIES {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository .git/modules exceeds maximum safe entry count ({MAX_MODULES_ENTRIES})"
+                )));
+            }
             if ft.is_dir() || (ft.is_symlink() && ep.is_dir()) {
+                // Check validated module `refs/` and `logs/` BEFORE `has_git_markers`: every real
+                // submodule has `logs/HEAD` and `refs/remotes/<remote>/HEAD`, which are ordinary
+                // files already verified by the owning module's `verify_related_git_dir_nonblocking`.
+                if role == ModuleDirRole::ValidatedGitDir
+                    && (os_eq_ignore_ascii_case(&name, "refs")
+                        || os_eq_ignore_ascii_case(&name, "logs"))
+                    && !has_non_head_git_markers(&ep)
+                {
+                    const MAX_MODULE_PROBE_ENTRIES: usize = 8_192;
+                    let mut probe_visited: std::collections::HashSet<DirVisitKey> =
+                        std::collections::HashSet::new();
+                    if let Some(k) = dir_visit_key(&ep) {
+                        probe_visited.insert(k);
+                    }
+                    let mut probe_q = std::collections::VecDeque::new();
+                    probe_q.push_back((ep, 0usize));
+                    let mut probed = 0usize;
+                    let mut probe_entries_seen = 0usize;
+                    while let Some((pdir, pdepth)) = probe_q.pop_front() {
+                        if pdepth > 16 || probed >= MAX_REFS_PROBE_DIRS {
+                            return Err(TigError::Security(
+                                "Untrusted repository .git/modules refs/logs exceeds maximum safe directory/depth limit"
+                                    .to_string(),
+                            ));
+                        }
+                        probed += 1;
+                        let pentries = std::fs::read_dir(&pdir).map_err(|e| {
+                            TigError::Security(format!(
+                                "Failed to inspect modules refs/logs directory '{}': {e}",
+                                pdir.display()
+                            ))
+                        })?;
+                        for pe_res in pentries {
+                            probe_entries_seen += 1;
+                            if probe_entries_seen > MAX_MODULE_PROBE_ENTRIES {
+                                return Err(TigError::Security(format!(
+                                    "Untrusted repository .git/modules refs/logs exceeds maximum safe entry count ({MAX_MODULE_PROBE_ENTRIES})"
+                                )));
+                            }
+                            let pe = pe_res.map_err(|e| {
+                                TigError::Security(format!(
+                                    "Failed to read modules refs/logs entry under '{}': {e}",
+                                    pdir.display()
+                                ))
+                            })?;
+                            let pp = pe.path();
+                            if is_forbidden_magic_include_path("", &pp) {
+                                return Err(TigError::Security(format!(
+                                    "Untrusted repository modules refs/logs entry '{}' resolves through forbidden procfs/fd path",
+                                    pp.display()
+                                )));
+                            }
+                            let pft = pe.file_type().map_err(|e| {
+                                TigError::Security(format!(
+                                    "Failed to inspect modules refs/logs entry type '{}': {e}",
+                                    pp.display()
+                                ))
+                            })?;
+                            if pft.is_dir() || (pft.is_symlink() && pp.is_dir()) {
+                                if has_non_head_git_markers(&pp) {
+                                    let Some(k) = dir_visit_key(&pp) else {
+                                        return Err(TigError::Security(format!(
+                                            "Failed to determine canonical identity of modules directory '{}'",
+                                            pp.display()
+                                        )));
+                                    };
+                                    if visited.insert(k) {
+                                        verify_related_git_dir_nonblocking(&pp, None)?;
+                                        queue.push_back((
+                                            pp,
+                                            depth + 1,
+                                            ModuleDirRole::ValidatedGitDir,
+                                        ));
+                                    }
+                                } else if let Some(k) = dir_visit_key(&pp)
+                                    && probe_visited.insert(k)
+                                {
+                                    probe_q.push_back((pp, pdepth + 1));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if role == ModuleDirRole::ValidatedGitDir
+                    && os_eq_ignore_ascii_case(&name, "lfs")
+                    && !has_non_head_git_markers(&ep)
+                {
+                    let mut lfs_visited: std::collections::HashSet<DirVisitKey> =
+                        std::collections::HashSet::new();
+                    if let Some(k) = dir_visit_key(&ep) {
+                        lfs_visited.insert(k);
+                    }
+                    let mut lfs_q = std::collections::VecDeque::new();
+                    lfs_q.push_back((ep, 0usize));
+                    let mut lfs_probed = 0usize;
+                    let mut lfs_entries_seen = 0usize;
+                    while let Some((ldir, ldepth)) = lfs_q.pop_front() {
+                        if ldepth > 8 || lfs_probed >= MAX_LFS_PROBE_DIRS {
+                            return Err(TigError::Security(
+                                "Untrusted repository .git/modules lfs directory exceeds maximum safe depth/count"
+                                    .to_string(),
+                            ));
+                        }
+                        lfs_probed += 1;
+                        let lentries = std::fs::read_dir(&ldir).map_err(|e| {
+                            TigError::Security(format!(
+                                "Failed to inspect modules lfs directory '{}': {e}",
+                                ldir.display()
+                            ))
+                        })?;
+                        for le_res in lentries {
+                            lfs_entries_seen += 1;
+                            if lfs_entries_seen > MAX_LFS_PROBE_ENTRIES {
+                                return Err(TigError::Security(format!(
+                                    "Untrusted repository .git/modules lfs exceeds maximum safe entry count ({MAX_LFS_PROBE_ENTRIES})"
+                                )));
+                            }
+                            let le = le_res.map_err(|e| {
+                                TigError::Security(format!(
+                                    "Failed to read modules lfs entry under '{}': {e}",
+                                    ldir.display()
+                                ))
+                            })?;
+                            let lp = le.path();
+                            if is_forbidden_magic_include_path("", &lp) {
+                                return Err(TigError::Security(format!(
+                                    "Untrusted repository modules lfs entry '{}' resolves through forbidden procfs/fd path",
+                                    lp.display()
+                                )));
+                            }
+                            let lft = le.file_type().map_err(|e| {
+                                TigError::Security(format!(
+                                    "Failed to inspect modules lfs entry type '{}': {e}",
+                                    lp.display()
+                                ))
+                            })?;
+                            if lft.is_dir() || (lft.is_symlink() && lp.is_dir()) {
+                                if has_non_head_git_markers(&lp) {
+                                    let Some(k) = dir_visit_key(&lp) else {
+                                        return Err(TigError::Security(format!(
+                                            "Failed to determine canonical identity of modules directory '{}'",
+                                            lp.display()
+                                        )));
+                                    };
+                                    if visited.insert(k) {
+                                        verify_related_git_dir_nonblocking(&lp, None)?;
+                                        queue.push_back((
+                                            lp,
+                                            depth + 1,
+                                            ModuleDirRole::ValidatedGitDir,
+                                        ));
+                                    }
+                                } else if let Some(k) = dir_visit_key(&lp)
+                                    && lfs_visited.insert(k)
+                                {
+                                    lfs_q.push_back((lp, ldepth + 1));
+                                }
+                            } else {
+                                verify_regular_git_metadata_file(&lp, None)
+                                    .map_err(TigError::Security)?;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 let is_git_dir_candidate = has_git_markers(&ep);
                 if is_git_dir_candidate {
                     let Some(k) = dir_visit_key(&ep) else {
@@ -785,103 +1015,32 @@ pub(super) fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) 
                     continue;
                 }
                 if role == ModuleDirRole::ValidatedObjects {
-                    let is_std_objects_child = os_eq_ignore_ascii_case(&name, "pack")
-                        || os_eq_ignore_ascii_case(&name, "info")
-                        || name.to_str().is_some_and(|s| {
-                            s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit())
-                        });
-                    if is_std_objects_child && !dir_has_subdir_or_symlink(&ep) {
+                    if os_eq_ignore_ascii_case(&name, "pack")
+                        && !dir_has_unexpected_subdir_or_symlink(&ep, Some("multi-pack-index.d"))
+                    {
                         continue;
                     }
-                }
-                if role == ModuleDirRole::ValidatedGitDir {
-                    if (os_eq_ignore_ascii_case(&name, "hooks")
-                        || os_eq_ignore_ascii_case(&name, "reftable")
-                        || os_eq_ignore_ascii_case(&name, "info")
-                        || os_eq_ignore_ascii_case(&name, "branches"))
+                    if os_eq_ignore_ascii_case(&name, "info")
+                        && !dir_has_unexpected_subdir_or_symlink(&ep, Some("commit-graphs"))
+                    {
+                        continue;
+                    }
+                    if name
+                        .to_str()
+                        .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()))
                         && !dir_has_subdir_or_symlink(&ep)
                     {
                         continue;
                     }
-                    if os_eq_ignore_ascii_case(&name, "refs")
-                        || os_eq_ignore_ascii_case(&name, "logs")
-                    {
-                        const MAX_MODULE_PROBE_ENTRIES: usize = 8_192;
-                        let mut probe_visited: std::collections::HashSet<DirVisitKey> =
-                            std::collections::HashSet::new();
-                        if let Some(k) = dir_visit_key(&ep) {
-                            probe_visited.insert(k);
-                        }
-                        let mut probe_q = std::collections::VecDeque::new();
-                        probe_q.push_back((ep, 0usize));
-                        let mut probed = 0usize;
-                        let mut probe_entries_seen = 0usize;
-                        while let Some((pdir, pdepth)) = probe_q.pop_front() {
-                            if pdepth > 16 || probed >= MAX_REFS_PROBE_DIRS {
-                                return Err(TigError::Security(
-                                    "Untrusted repository .git/modules refs/logs exceeds maximum safe directory/depth limit"
-                                        .to_string(),
-                                ));
-                            }
-                            probed += 1;
-                            let pentries = std::fs::read_dir(&pdir).map_err(|e| {
-                                TigError::Security(format!(
-                                    "Failed to inspect modules refs/logs directory '{}': {e}",
-                                    pdir.display()
-                                ))
-                            })?;
-                            for pe_res in pentries {
-                                probe_entries_seen += 1;
-                                if probe_entries_seen > MAX_MODULE_PROBE_ENTRIES {
-                                    return Err(TigError::Security(format!(
-                                        "Untrusted repository .git/modules refs/logs exceeds maximum safe entry count ({MAX_MODULE_PROBE_ENTRIES})"
-                                    )));
-                                }
-                                let pe = pe_res.map_err(|e| {
-                                    TigError::Security(format!(
-                                        "Failed to read modules refs/logs entry under '{}': {e}",
-                                        pdir.display()
-                                    ))
-                                })?;
-                                let pp = pe.path();
-                                if is_forbidden_magic_include_path("", &pp) {
-                                    return Err(TigError::Security(format!(
-                                        "Untrusted repository modules refs/logs entry '{}' resolves through forbidden procfs/fd path",
-                                        pp.display()
-                                    )));
-                                }
-                                let pft = pe.file_type().map_err(|e| {
-                                    TigError::Security(format!(
-                                        "Failed to inspect modules refs/logs entry type '{}': {e}",
-                                        pp.display()
-                                    ))
-                                })?;
-                                if pft.is_dir() || (pft.is_symlink() && pp.is_dir()) {
-                                    if has_git_markers(&pp) {
-                                        let Some(k) = dir_visit_key(&pp) else {
-                                            return Err(TigError::Security(format!(
-                                                "Failed to determine canonical identity of modules directory '{}'",
-                                                pp.display()
-                                            )));
-                                        };
-                                        if visited.insert(k) {
-                                            verify_related_git_dir_nonblocking(&pp, None)?;
-                                            queue.push_back((
-                                                pp,
-                                                depth + 1,
-                                                ModuleDirRole::ValidatedGitDir,
-                                            ));
-                                        }
-                                    } else if let Some(k) = dir_visit_key(&pp)
-                                        && probe_visited.insert(k)
-                                    {
-                                        probe_q.push_back((pp, pdepth + 1));
-                                    }
-                                }
-                            }
-                        }
-                        continue;
-                    }
+                }
+                if role == ModuleDirRole::ValidatedGitDir
+                    && (os_eq_ignore_ascii_case(&name, "hooks")
+                        || os_eq_ignore_ascii_case(&name, "reftable")
+                        || os_eq_ignore_ascii_case(&name, "info")
+                        || os_eq_ignore_ascii_case(&name, "branches"))
+                    && !dir_has_subdir_or_symlink(&ep)
+                {
+                    continue;
                 }
                 let child_role = match role {
                     ModuleDirRole::ValidatedGitDir if os_eq_ignore_ascii_case(&name, "objects") => {
@@ -928,10 +1087,15 @@ pub(super) fn verify_modules_dir_nonblocking(git_dir: &Path, common_dir: &Path) 
                             Some(MAX_INDEX_OR_TABLE_BYTES)
                         } else if os_eq_ignore_ascii_case(&name, "packed-refs")
                             || os_eq_ignore_ascii_case(&name, "shallow")
+                            || is_git_root_ref_name(&name)
                         {
                             Some(MAX_PACKED_REFS_BYTES)
-                        } else {
+                        } else if os_eq_ignore_ascii_case(&name, "config")
+                            || os_eq_ignore_ascii_case(&name, "config.worktree")
+                        {
                             Some(MAX_CONFIG_FILE_BYTES)
+                        } else {
+                            None
                         }
                     }
                     ModuleDirRole::ValidatedPack => {
@@ -975,12 +1139,17 @@ pub(super) fn verify_index_icase_dir_collision_safe(
     {
         return Ok(());
     }
-    let mut top_level_dirs: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut top_level_dirs: std::collections::HashMap<Vec<u8>, bool> =
+        std::collections::HashMap::new();
     for entry in index.entries() {
         if entry.mode.is_submodule() || entry.mode.is_sparse() {
             let p: &[u8] = entry.path(index).as_ref();
             if !p.contains(&b'/') {
-                top_level_dirs.insert(p.to_ascii_lowercase());
+                let is_stage0 = entry.stage() == gix::index::entry::Stage::Unconflicted;
+                top_level_dirs
+                    .entry(p.to_ascii_lowercase())
+                    .and_modify(|has_stage0| *has_stage0 |= is_stage0)
+                    .or_insert(is_stage0);
             }
         }
     }
@@ -990,9 +1159,20 @@ pub(super) fn verify_index_icase_dir_collision_safe(
     for entry in index.entries() {
         if !entry.mode.is_submodule() && !entry.mode.is_sparse() {
             let p: &[u8] = entry.path(index).as_ref();
-            if !p.contains(&b'/') && top_level_dirs.contains(&p.to_ascii_lowercase()) {
-                return Err(TigError::Security(format!(
-                    "Untrusted repository index has case-colliding top-level directory/gitlink and file entry '{}' under core.ignoreCase=true",
+            if !p.contains(&b'/')
+                && let Some(&has_stage0_dir) = top_level_dirs.get(&p.to_ascii_lowercase())
+            {
+                if has_stage0_dir && entry.stage() == gix::index::entry::Stage::Unconflicted {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository index has case-colliding top-level directory/gitlink and file entry '{}' under core.ignoreCase=true",
+                        String::from_utf8_lossy(p)
+                    )));
+                }
+                // Legitimate unmerged conflict between a top-level gitlink/sparse-dir and a file
+                // under `core.ignoreCase = true`: avoid `gix-dir`'s `.expect("dir")` panic by
+                // delegating cleanly to the Tier-2 CLI status fallback.
+                return Err(TigError::Git(format!(
+                    "Unmerged top-level directory/file conflict '{}' requires CLI status fallback under core.ignoreCase=true",
                     String::from_utf8_lossy(p)
                 )));
             }

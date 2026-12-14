@@ -252,18 +252,24 @@ impl TreeView {
         };
 
         // 1. Header bar (Row 0)
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let total_entries = self
             .rows
             .iter()
             .filter(|r| matches!(r, TreeRow::Entry(_)))
             .count();
-        let title_raw = format!(
-            "[tree] {short_oid}:{display_path} - {total_entries} {}",
-            if total_entries == 1 {
-                "entry"
-            } else {
-                "entries"
-            }
+        let title_tpl = crate::i18n::fmt::pick_plural(
+            locale,
+            total_entries,
+            cat.views.tree_title_one,
+            cat.views.tree_title_many,
+        );
+        let title_raw = crate::i18n::fmt::fmt3(
+            title_tpl,
+            &short_oid,
+            &display_path,
+            &total_entries.to_string(),
         );
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
@@ -378,17 +384,24 @@ impl TreeView {
         let pct = (current * 100).checked_div(total).unwrap_or(100);
 
         let selected_desc = match self.selected_row() {
-            Some(TreeRow::ParentDir) => "parent directory",
-            Some(TreeRow::Entry(e)) if e.is_dir() => "directory",
-            Some(TreeRow::Entry(_)) => "file",
+            Some(TreeRow::ParentDir) => cat.views.tree_kind_parent,
+            Some(TreeRow::Entry(e)) if e.is_dir() => cat.views.tree_kind_dir,
+            Some(TreeRow::Entry(_)) => cat.views.tree_kind_file,
             None => "",
         };
 
+        let cur_s = current.to_string();
+        let tot_s = total.to_string();
+        let pct_s = pct.to_string();
         let status_left = if selected_desc.is_empty() {
-            format!("[tree] line {current} of {total} ({pct}%) [Enter: open, ,/q: parent/back]")
+            crate::i18n::fmt::fmt3(cat.views.tree_status_plain, &cur_s, &tot_s, &pct_s)
         } else {
-            format!(
-                "[tree] line {current} of {total} ({pct}%) - {selected_desc} [Enter: open, ,/q: parent/back]"
+            crate::i18n::fmt::fmt4(
+                cat.views.tree_status_selected,
+                &cur_s,
+                &tot_s,
+                &pct_s,
+                selected_desc,
             )
         };
 
@@ -417,7 +430,12 @@ impl super::View for TreeView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
     }
 

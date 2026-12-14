@@ -48,7 +48,11 @@ pub(crate) fn render_title_bar(
     canvas.fill_row(0, title_style);
 
     let show_ro = ctx.options.read_only && width >= READ_ONLY_BADGE_MIN_WIDTH;
-    let badge_cols = if show_ro { READ_ONLY_BADGE.len() } else { 0 };
+    let badge_cols = if show_ro {
+        display_width_graphemes(READ_ONLY_BADGE)
+    } else {
+        0
+    };
     let avail = width.saturating_sub(badge_cols);
 
     if avail > 0 {
@@ -67,7 +71,7 @@ pub(crate) fn render_title_bar(
     }
 
     if show_ro {
-        let col = width.saturating_sub(READ_ONLY_BADGE.len());
+        let col = width.saturating_sub(badge_cols);
         canvas.put_str(col, 0, READ_ONLY_BADGE, ctx.read_only_badge_style());
     }
 }

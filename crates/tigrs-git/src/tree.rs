@@ -278,7 +278,7 @@ pub fn read_tree_at_path_cancellable(
     };
 
     Ok(TreeListing {
-        commit_oid,
+        commit_oid: commit.id,
         path: clean_path.clone(),
         parent_path,
         entries,

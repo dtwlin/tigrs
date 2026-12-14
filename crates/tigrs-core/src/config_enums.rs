@@ -16,6 +16,8 @@
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::fmt;
 
+pub use crate::i18n::Language;
+
 /// Error returned when a configuration value does not name a known variant.
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
 #[error("invalid {type_name} value '{value}' (expected one of: {})", expected.join(", "))]

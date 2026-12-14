@@ -12,10 +12,11 @@
 pub use tigrs_core::MainSubjectRuleConfig;
 pub use tigrs_core::config_enums::{
     AuthorFormat, CommitOrder, DateFormat, DiffHintsMode, DiffIndicator, DiffLayout,
-    DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace,
+    DiffPresentation, GraphDisplay, HorizontalScrollStep, IgnoreCaseMode, IgnoreSpace, Language,
     LineGraphics, MainAuthorColor, MainSpotlight, MemoryProfile, SplitSize, UiThemeId,
     VerticalSplitMode, WordDiffPairing,
 };
+pub use tigrs_core::{Locale, LocaleContext, LocaleSource};
 
 pub mod menu;
 pub mod registry;
@@ -24,6 +25,14 @@ pub use menu::*;
 pub use registry::*;
 
 use std::sync::{Arc, Mutex};
+
+/// Pre-compiled `[[main.subject-rules]]` entry cached on [`ViewOptions`].
+#[derive(Debug)]
+pub(crate) struct CompiledSubjectRule {
+    pub regex: regex::Regex,
+    pub fg: Option<crate::canvas::Color>,
+    pub attrs: crate::canvas::CellAttrs,
+}
 
 #[derive(Debug, Default)]
 struct ThemeCacheInner {
@@ -38,6 +47,8 @@ struct ThemeCacheInner {
     )>,
     diff_colors: Option<indexmap::IndexMap<String, tigrs_core::ColorSpec>>,
     diff_theme: Option<Arc<crate::diff::DiffTheme>>,
+    subject_rules_src: Option<Vec<MainSubjectRuleConfig>>,
+    subject_rules: Option<Arc<Vec<CompiledSubjectRule>>>,
 }
 
 /// Opaque memoization cache for resolved [`crate::ui_theme::UiPalette`] and
@@ -63,6 +74,37 @@ impl PartialEq for ThemeCache {
 }
 
 impl Eq for ThemeCache {}
+
+/// Transparent 1-byte wrapper for a session-frozen [`Locale`] on [`ViewOptions`].
+///
+/// Its `PartialEq` always returns `true` (mirroring [`ThemeCache`]) so runtime locale
+/// metadata never causes `ViewOptions::default()` and `apply_config(&Config::default())`
+/// to disagree across machines with different `$LANG` settings.
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrozenLocale(pub Locale);
+
+impl PartialEq for FrozenLocale {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FrozenLocale {}
+
+/// Transparent 1-byte wrapper for [`LocaleSource`] on [`ViewOptions`] whose `PartialEq`
+/// always returns `true` (mirroring [`FrozenLocale`]).
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrozenLocaleSource(pub LocaleSource);
+
+impl PartialEq for FrozenLocaleSource {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for FrozenLocaleSource {}
 
 /// Complete configuration options controlling display behavior across views.
 #[allow(clippy::struct_excessive_bools)]
@@ -153,6 +195,16 @@ pub struct ViewOptions {
     pub colors: indexmap::IndexMap<String, tigrs_core::ColorSpec>,
     /// Prevent any repository state mutations (`false` by default unless `--read-only`, `general.read_only = true`, or `:set read-only = true`).
     pub read_only: bool,
+    /// Configured UI language saved to `config.toml` (`"auto"` by default; takes effect after restart).
+    pub language: Language,
+    /// System locale detected once at startup from the environment (frozen for the session).
+    pub system_locale: FrozenLocale,
+    /// Active UI locale frozen once at startup (never mutated by in-app option edits).
+    pub active_locale: FrozenLocale,
+    /// Whether `active_locale` came from `config.toml`, CLI `--lang`, or `TIGRS_LANG`.
+    pub active_locale_source: FrozenLocaleSource,
+    /// Locale that `config.toml`'s `[general].language` resolved to at startup (used to detect pending restart changes).
+    pub startup_config_locale: FrozenLocale,
     /// Memory-for-speed caching and prefetch profile (`Greedy` by default).
     pub memory_profile: MemoryProfile,
     /// Soft-wrap long lines in diff view instead of truncating horizontally (`wrap-lines`).
@@ -239,6 +291,11 @@ impl Default for ViewOptions {
             ui_theme: UiThemeId::Default,
             colors: indexmap::IndexMap::new(),
             read_only: false,
+            language: Language::Auto,
+            system_locale: FrozenLocale(Locale::En),
+            active_locale: FrozenLocale(Locale::En),
+            active_locale_source: FrozenLocaleSource(LocaleSource::Config),
+            startup_config_locale: FrozenLocale(Locale::En),
             memory_profile: MemoryProfile::Greedy,
             wrap_lines: false,
             color_moved: true,
@@ -410,15 +467,150 @@ impl ViewOptions {
         arc
     }
 
+    /// Resolves and caches compiled `[[main.subject-rules]]` regular expressions and styles.
+    ///
+    /// Empty or invalid regex patterns are skipped gracefully without panicking, and each
+    /// regex is compiled with a 1 MiB size limit.
+    #[must_use]
+    pub(crate) fn compiled_subject_rules(&self) -> Arc<Vec<CompiledSubjectRule>> {
+        if self.custom_subject_rules.is_empty() {
+            return Arc::new(Vec::new());
+        }
+        {
+            let guard = self
+                .theme_cache
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.subject_rules_src.as_ref() == Some(&self.custom_subject_rules)
+                && let Some(ref cached) = guard.subject_rules
+            {
+                return Arc::clone(cached);
+            }
+        }
+        let compiled: Vec<CompiledSubjectRule> = self
+            .custom_subject_rules
+            .iter()
+            .filter(|rule| !rule.pattern.is_empty())
+            .filter_map(|rule| {
+                let regex = regex::RegexBuilder::new(&rule.pattern)
+                    .size_limit(1 << 20)
+                    .dfa_size_limit(1 << 20)
+                    .build()
+                    .ok()?;
+                let fg = if rule.fg.trim().is_empty() {
+                    None
+                } else {
+                    crate::diff::style_from_spec(&tigrs_core::ColorSpec::String(rule.fg.clone())).fg
+                };
+                let mut attrs = crate::canvas::CellAttrs::empty();
+                if rule.bold {
+                    attrs |= crate::canvas::CellAttrs::BOLD;
+                }
+                if rule.dim {
+                    attrs |= crate::canvas::CellAttrs::DIM;
+                }
+                if rule.italic {
+                    attrs |= crate::canvas::CellAttrs::ITALIC;
+                }
+                if rule.underline {
+                    attrs |= crate::canvas::CellAttrs::UNDERLINE;
+                }
+                Some(CompiledSubjectRule { regex, fg, attrs })
+            })
+            .collect();
+        let arc = Arc::new(compiled);
+        let mut guard = self
+            .theme_cache
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.subject_rules_src = Some(self.custom_subject_rules.clone());
+        guard.subject_rules = Some(Arc::clone(&arc));
+        arc
+    }
+
     /// Returns true if full file diff context expansion is enabled.
     #[must_use]
     pub fn is_full_context(&self) -> bool {
         self.diff_context == Self::DIFF_CONTEXT_FULL
     }
 
+    /// Returns the session-frozen active UI [`Locale`].
+    #[inline]
+    #[must_use]
+    pub const fn locale(&self) -> Locale {
+        self.active_locale.0
+    }
+
+    /// Returns the system [`Locale`] detected once at startup.
+    #[inline]
+    #[must_use]
+    pub const fn system_locale(&self) -> Locale {
+        self.system_locale.0
+    }
+
+    /// Returns the source that determined [`Self::locale`] (`Config`, `Cli`, or `Env`).
+    #[inline]
+    #[must_use]
+    pub const fn active_locale_source(&self) -> LocaleSource {
+        self.active_locale_source.0
+    }
+
+    /// Returns the [`Locale`] that `config.toml` resolved to at startup.
+    #[inline]
+    #[must_use]
+    pub const fn startup_config_locale(&self) -> Locale {
+        self.startup_config_locale.0
+    }
+
+    /// Returns the [`Locale`] that `self.language` will resolve to on the next restart.
+    #[inline]
+    #[must_use]
+    pub const fn pending_locale(&self) -> Locale {
+        self.language.resolve(self.system_locale.0)
+    }
+
+    /// Returns `true` when the configured `language` setting resolves to a different
+    /// locale than the config-derived locale at startup (meaning a restart will change it).
+    #[inline]
+    #[must_use]
+    pub const fn has_pending_language_change(&self) -> bool {
+        self.pending_locale() as u8 != self.startup_config_locale.0 as u8
+    }
+
+    /// Returns the full startup-frozen [`LocaleContext`] stored on `self`.
+    #[inline]
+    #[must_use]
+    pub const fn locale_context(&self) -> LocaleContext {
+        LocaleContext {
+            system: self.system_locale.0,
+            active: self.active_locale.0,
+            source: self.active_locale_source.0,
+            startup_config: self.startup_config_locale.0,
+        }
+    }
+
+    /// Sets the frozen session locale metadata on `self` (primarily for startup and tests).
+    #[must_use]
+    pub const fn with_active_locale(self, locale: Locale) -> Self {
+        self.with_locale_context(LocaleContext::uniform(locale))
+    }
+
+    /// Sets full startup [`LocaleContext`] metadata on `self`.
+    #[must_use]
+    pub const fn with_locale_context(mut self, ctx: LocaleContext) -> Self {
+        self.system_locale = FrozenLocale(ctx.system);
+        self.active_locale = FrozenLocale(ctx.active);
+        self.active_locale_source = FrozenLocaleSource(ctx.source);
+        self.startup_config_locale = FrozenLocale(ctx.startup_config);
+        self
+    }
+
     /// Applies settings from deserialized TOML `Config`.
     pub fn apply_config(&mut self, config: &tigrs_core::Config) {
         self.apply_declarative_config(config);
+        self.language = config.general.language;
 
         self.tab_size = if (1..=32).contains(&config.general.tab_size) {
             config.general.tab_size
@@ -442,20 +634,17 @@ impl ViewOptions {
         self.diff_formatter.clone_from(&config.view.diff_formatter);
         self.diff_context_full_max_lines = config.view.diff_context_full_max_lines;
         self.ui_theme = config.view.ui_theme;
-        if !config.view.syntax_theme.trim().is_empty() {
-            self.syntax_theme =
-                crate::highlight::canonical_theme_name(&config.view.syntax_theme).to_string();
-        }
-        if self.ui_theme != UiThemeId::Default
-            && config
-                .view
-                .syntax_theme
-                .trim()
-                .eq_ignore_ascii_case(crate::highlight::DEFAULT_SYNTAX_THEME)
-        {
+        let theme_val = config.view.syntax_theme.trim();
+        let wants_auto = theme_val.is_empty()
+            || theme_val.eq_ignore_ascii_case("auto")
+            || (!config.view.syntax_theme_explicit
+                && theme_val.eq_ignore_ascii_case(crate::highlight::DEFAULT_SYNTAX_THEME));
+        if wants_auto {
             self.syntax_theme =
                 crate::highlight::canonical_theme_name(self.ui_theme.paired_syntax_theme())
                     .to_string();
+        } else {
+            self.syntax_theme = crate::highlight::canonical_theme_name(theme_val).to_string();
         }
         self.diff_context = match config.view.diff_context {
             tigrs_core::DiffContextLines::Full => Self::DIFF_CONTEXT_FULL,
@@ -471,6 +660,7 @@ impl ViewOptions {
     /// Synchronizes all runtime `ViewOptions` values back into a serializable [`tigrs_core::Config`].
     pub fn write_into_config(&self, config: &mut tigrs_core::Config) {
         self.write_declarative_config(config);
+        config.general.language = self.language;
 
         config.general.tab_size = self.tab_size;
         config.general.editor_line_number = self.editor_line_number;
@@ -486,6 +676,7 @@ impl ViewOptions {
         config.view.diff_formatter.clone_from(&self.diff_formatter);
         config.view.diff_context_full_max_lines = self.diff_context_full_max_lines;
         config.view.syntax_theme.clone_from(&self.syntax_theme);
+        config.view.syntax_theme_explicit = true;
         config.view.ui_theme = self.ui_theme;
         config.view.diff_context = if self.diff_context == Self::DIFF_CONTEXT_FULL {
             tigrs_core::DiffContextLines::Full
@@ -604,13 +795,14 @@ impl ViewOptions {
         self.ui_theme = self.ui_theme.next();
         self.syntax_theme =
             crate::highlight::canonical_theme_name(self.ui_theme.paired_syntax_theme()).to_string();
-        format!(
-            ":set ui-theme = {} ({} {}/{}, syntax: {})",
+        let cat = crate::i18n::catalog(self.locale());
+        crate::i18n::fmt::fmt5(
+            cat.options.ui_theme_cycle_toast,
             self.ui_theme.as_str(),
-            self.ui_theme.family_label(),
-            self.ui_theme.position(),
-            UiThemeId::ALL.len(),
-            self.syntax_theme,
+            cat.options.theme_family_label(self.ui_theme),
+            &self.ui_theme.position().to_string(),
+            &UiThemeId::ALL.len().to_string(),
+            &self.syntax_theme,
         )
     }
 
@@ -620,25 +812,25 @@ impl ViewOptions {
         self.ui_theme = self.ui_theme.prev();
         self.syntax_theme =
             crate::highlight::canonical_theme_name(self.ui_theme.paired_syntax_theme()).to_string();
-        format!(
-            ":set ui-theme = {} ({} {}/{}, syntax: {})",
+        let cat = crate::i18n::catalog(self.locale());
+        crate::i18n::fmt::fmt5(
+            cat.options.ui_theme_cycle_toast,
             self.ui_theme.as_str(),
-            self.ui_theme.family_label(),
-            self.ui_theme.position(),
-            UiThemeId::ALL.len(),
-            self.syntax_theme,
+            cat.options.theme_family_label(self.ui_theme),
+            &self.ui_theme.position().to_string(),
+            &UiThemeId::ALL.len().to_string(),
+            &self.syntax_theme,
         )
     }
 
     /// Toggles read-only protection mode on/off.
     pub fn toggle_read_only(&mut self) -> String {
         self.read_only = !self.read_only;
+        let cat = crate::i18n::catalog(self.locale());
         if self.read_only {
-            ":set read-only = true (Read-Only Mode enabled: repository modifications blocked)"
-                .to_string()
+            cat.options.read_only_enabled_toggle.to_string()
         } else {
-            ":set read-only = false (Update Mode enabled: repository modifications allowed)"
-                .to_string()
+            cat.options.read_only_disabled_toggle.to_string()
         }
     }
 }
@@ -687,12 +879,12 @@ mod tests {
 
     #[test]
     fn test_all_toggle_menu_items_present() {
-        assert_eq!(TOGGLE_MENU_ITEMS.len(), 44);
+        assert_eq!(TOGGLE_MENU_ITEMS.len(), 45);
         let hotkeys: Vec<char> = TOGGLE_MENU_ITEMS.iter().map(|it| it.hotkey).collect();
         for ch in [
             '.', 'D', 'S', 'H', 'A', 'T', '~', 'b', '#', '*', 'W', 'w', 'I', 'F', 'C', 'u', 'X',
-            '%', '^', '$', 'd', '|', 'y', 's', 'c', 'm', 't', 'L', 'V', 'K', 'B', 'E', 'a', '&',
-            'U', '+', '=', '!', '_', '?', '@', ';', 'x', 'z',
+            '%', '^', '$', 'd', '|', 'y', 's', 'c', 'm', 't', 'i', 'L', 'V', 'K', 'B', 'E', 'a',
+            '&', 'U', '+', '=', '!', '_', '?', '@', ';', 'x', 'z',
         ] {
             assert!(hotkeys.contains(&ch), "missing menu hotkey {ch:?}");
         }
@@ -738,7 +930,7 @@ mod tests {
         assert_eq!(menu.selected, 0);
 
         // Hotkey lookup
-        assert_eq!(OptionMenuState::find_hotkey('W'), Some(13));
+        assert_eq!(OptionMenuState::find_hotkey('W'), Some(14));
         assert!(OptionMenuState::find_hotkey('y').is_some());
         assert!(OptionMenuState::find_hotkey('s').is_some());
         assert!(OptionMenuState::find_hotkey('c').is_some());
@@ -1333,5 +1525,66 @@ mod tests {
         let dt3 = opts.diff_theme(&caps);
         assert_eq!(dt3.add.fg, Some(crate::canvas::Color::Magenta));
         assert!(!std::sync::Arc::ptr_eq(&dt1, &dt3));
+    }
+
+    #[test]
+    fn test_round22_set_diff_layout_validation_and_tab_size_underscore_alias() {
+        let mut opts = ViewOptions::default();
+        assert_eq!(opts.diff_layout, DiffLayout::Unified);
+        assert!(
+            opts.set_by_name("side-by-side", "bogus").is_err(),
+            ":set side-by-side = bogus must return Err instead of enabling side-by-side"
+        );
+        assert_eq!(opts.diff_layout, DiffLayout::Unified);
+        assert!(
+            opts.set_by_name("unified", "bogus").is_err(),
+            ":set unified = bogus must return Err"
+        );
+        opts.set_by_name("side-by-side", "yes").unwrap();
+        assert_eq!(opts.diff_layout, DiffLayout::SideBySide);
+        opts.set_by_name("unified", "yes").unwrap();
+        assert_eq!(opts.diff_layout, DiffLayout::Unified);
+
+        let (msg, eff) = opts.set_by_name("tab_size", "4").unwrap();
+        assert_eq!(msg, ":set tab-size = 4");
+        assert_eq!(eff, OptionEffect::RefreshDiff);
+        assert_eq!(opts.tab_size, 4);
+    }
+
+    #[test]
+    fn test_round23_ui_p0_4_apply_config_respects_explicit_dracula_with_nord() {
+        let cfg_paired = tigrs_core::Config::parse_toml("[view]\nui_theme = \"nord\"\n").unwrap();
+        let mut opts_paired = ViewOptions::default();
+        opts_paired.apply_config(&cfg_paired);
+        assert_eq!(opts_paired.ui_theme, UiThemeId::Nord);
+        assert_eq!(
+            opts_paired.syntax_theme,
+            UiThemeId::Nord.paired_syntax_theme()
+        );
+
+        let cfg_auto = tigrs_core::Config::parse_toml(
+            "[view]\nui_theme = \"nord\"\nsyntax_theme = \"auto\"\n",
+        )
+        .unwrap();
+        let mut opts_auto = ViewOptions::default();
+        opts_auto.apply_config(&cfg_auto);
+        assert_eq!(
+            opts_auto.syntax_theme,
+            UiThemeId::Nord.paired_syntax_theme()
+        );
+
+        let mut cfg_explicit = tigrs_core::Config::parse_toml(
+            "[view]\nui_theme = \"nord\"\nsyntax_theme = \"Dracula\"\n",
+        )
+        .unwrap();
+        let mut opts_explicit = ViewOptions::default();
+        opts_explicit.apply_config(&cfg_explicit);
+        assert_eq!(opts_explicit.ui_theme, UiThemeId::Nord);
+        assert_eq!(opts_explicit.syntax_theme, "Dracula");
+
+        opts_explicit.syntax_theme = "Nord".to_string();
+        opts_explicit.write_into_config(&mut cfg_explicit);
+        assert!(cfg_explicit.view.syntax_theme_explicit);
+        assert_eq!(cfg_explicit.view.syntax_theme, "Nord");
     }
 }

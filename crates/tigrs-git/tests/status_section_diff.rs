@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Command;
 use tempfile::tempdir;
 use tigrs_core::cancel::CancellationToken;
-use tigrs_git::{GitEngine, StatusSection};
+use tigrs_git::{GitEngine, StatusSection, SyntheticDiffKind};
 
 fn git(path: &Path, args: &[&str]) {
     let ok = Command::new("git")
@@ -65,6 +65,10 @@ fn test_section_diffs_cover_every_file_in_the_section() {
         .compute_status_section_diff(StatusSection::Staged, &report.staged)
         .expect("staged diff");
     assert_eq!(&*staged.title, "Staged changes");
+    assert_eq!(
+        staged.synthetic_kind,
+        Some(SyntheticDiffKind::StagedSection)
+    );
     assert_eq!(staged.files.len(), 1);
     assert_eq!(staged.files[0].path, "tracked.txt");
 
@@ -72,6 +76,10 @@ fn test_section_diffs_cover_every_file_in_the_section() {
         .compute_status_section_diff(StatusSection::Unstaged, &report.unstaged)
         .expect("unstaged diff");
     assert_eq!(&*unstaged.title, "Unstaged changes");
+    assert_eq!(
+        unstaged.synthetic_kind,
+        Some(SyntheticDiffKind::UnstagedSection)
+    );
     assert_eq!(unstaged.files.len(), 1);
     assert_eq!(unstaged.files[0].path, "other.txt");
 
@@ -81,11 +89,45 @@ fn test_section_diffs_cover_every_file_in_the_section() {
         .compute_status_section_diff(StatusSection::Untracked, &report.untracked)
         .expect("untracked diff");
     assert_eq!(&*untracked.title, "Untracked changes");
+    assert_eq!(
+        untracked.synthetic_kind,
+        Some(SyntheticDiffKind::UntrackedSection)
+    );
     assert_eq!(untracked.files.len(), 2);
     let mut paths: Vec<&str> = untracked.files.iter().map(|f| f.path.as_str()).collect();
     paths.sort_unstable();
     assert_eq!(paths, vec!["new_a.txt", "new_b.txt"]);
     assert_eq!(untracked.stats.insertions, 2);
+
+    // Per-file status diffs carry their exact SyntheticDiffKind variants.
+    let staged_item = engine
+        .compute_status_item_diff(&report.staged[0])
+        .expect("staged item diff");
+    assert_eq!(
+        staged_item.synthetic_kind,
+        Some(SyntheticDiffKind::StagedFile("tracked.txt".to_string()))
+    );
+    let unstaged_item = engine
+        .compute_status_item_diff(&report.unstaged[0])
+        .expect("unstaged item diff");
+    assert_eq!(
+        unstaged_item.synthetic_kind,
+        Some(SyntheticDiffKind::UnstagedFile("other.txt".to_string()))
+    );
+    let untracked_item = engine
+        .compute_status_item_diff(&report.untracked[0])
+        .expect("untracked item diff");
+    assert_eq!(
+        untracked_item.synthetic_kind,
+        Some(SyntheticDiffKind::UntrackedFile(
+            report.untracked[0].path.clone()
+        ))
+    );
+
+    // Real commit diffs must have `synthetic_kind == None`.
+    let head = report.head_commit.expect("head commit");
+    let commit_diff = engine.compute_commit_diff(head).expect("commit diff");
+    assert_eq!(commit_diff.synthetic_kind, None);
 }
 
 #[test]
@@ -111,6 +153,69 @@ fn test_section_diff_is_empty_when_section_is_empty() {
         .compute_status_section_diff(StatusSection::Untracked, &[])
         .expect("untracked diff");
     assert!(untracked.files.is_empty());
+    assert_eq!(
+        untracked.synthetic_kind,
+        Some(SyntheticDiffKind::UntrackedSection)
+    );
+
+    let unmerged_empty = engine
+        .compute_status_section_diff(StatusSection::Unmerged, &[])
+        .expect("empty unmerged diff");
+    assert!(unmerged_empty.files.is_empty());
+    assert_eq!(
+        unmerged_empty.synthetic_kind,
+        Some(SyntheticDiffKind::UnmergedSection)
+    );
+}
+
+#[test]
+fn test_unmerged_section_and_item_diffs_carry_synthetic_kind() {
+    let dir = tempdir().expect("tempdir");
+    let path = dir.path();
+    git(path, &["init", "-b", "main"]);
+    git(path, &["config", "user.email", "section@example.com"]);
+    git(path, &["config", "user.name", "Section Tester"]);
+    fs::write(path.join("conflict.txt"), "base\n").expect("write");
+    git(path, &["add", "conflict.txt"]);
+    git(path, &["commit", "-m", "base"]);
+
+    git(path, &["checkout", "-b", "side"]);
+    fs::write(path.join("conflict.txt"), "side\n").expect("write");
+    git(path, &["commit", "-am", "side"]);
+
+    git(path, &["checkout", "main"]);
+    fs::write(path.join("conflict.txt"), "main\n").expect("write");
+    git(path, &["commit", "-am", "main"]);
+
+    let merge_status = Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(["merge", "side"])
+        .current_dir(path)
+        .status()
+        .expect("run git merge");
+    assert!(!merge_status.success(), "expected merge conflict");
+
+    let engine = GitEngine::open(Some(path)).expect("open repo");
+    let (_src, token) = CancellationToken::new();
+    let report = engine.load_status(&token).expect("status");
+    assert_eq!(report.unmerged.len(), 1);
+
+    let sec = engine
+        .compute_status_section_diff(StatusSection::Unmerged, &report.unmerged)
+        .expect("unmerged section diff");
+    assert_eq!(&*sec.title, "Unmerged paths");
+    assert_eq!(sec.synthetic_kind, Some(SyntheticDiffKind::UnmergedSection));
+
+    let item = engine
+        .compute_status_item_diff(&report.unmerged[0])
+        .expect("unmerged item diff");
+    assert_eq!(&*item.title, "Unmerged path: conflict.txt");
+    assert_eq!(
+        item.synthetic_kind,
+        Some(SyntheticDiffKind::UnmergedFile("conflict.txt".to_string()))
+    );
 }
 
 #[test]

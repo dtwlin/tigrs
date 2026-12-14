@@ -208,8 +208,38 @@ impl TtyController {
     /// suspension where the parent shell modified `termios`.
     pub fn force_resume(&mut self) -> Result<()> {
         ensure_blocking_stdio();
-        enable_raw_mode()
-            .map_err(|err| TigError::Terminal(format!("Failed to re-enable raw mode: {err}")))?;
+        // Reset crossterm's cached raw-mode state first: after an external `SIGSTOP` → `SIGCONT`,
+        // `suspend()` never ran so crossterm still thinks raw mode is active and `enable_raw_mode()`
+        // would return `Ok(())` without calling `tcsetattr`, stranding the TUI in cooked/echo mode.
+        // Retry on `EINTR` so a concurrent signal (e.g. `SIGWINCH`) cannot leave crossterm's
+        // cached prior-termios state uncleared.
+        for _ in 0..5 {
+            match disable_raw_mode() {
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(()) | Err(_) => break,
+            }
+        }
+        let mut last_err = None;
+        for _ in 0..5 {
+            match enable_raw_mode() {
+                Ok(()) => {
+                    last_err = None;
+                    break;
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
+                    last_err = Some(err);
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = last_err {
+            return Err(TigError::Terminal(format!(
+                "Failed to re-enable raw mode: {err}"
+            )));
+        }
         let _ = if self.mouse_enabled {
             execute!(
                 self.writer,
@@ -754,8 +784,14 @@ impl<'a> TtyHandoverGuard<'a> {
         // quit outright).
         flush_terminal_input();
 
-        // Resume TUI raw mode and alternate screen
-        if let Err(err) = self.controller.resume() {
+        // Resume TUI raw mode and alternate screen, and unconditionally unpark the
+        // input reader thread so a non-EIO resume failure never leaves keyboard input
+        // permanently wedged on its condvar.
+        let resume_res = self.controller.resume();
+        if let Some(r) = self.reader {
+            r.resume();
+        }
+        if let Err(err) = resume_res {
             // When running in background test runners or non-controlling process groups,
             // tcsetattr returns EIO (os error 5); tolerate EIO under test or non-foreground contexts.
             if let TigError::Terminal(ref msg) = err {
@@ -765,11 +801,6 @@ impl<'a> TtyHandoverGuard<'a> {
             } else {
                 return Err(err);
             }
-        }
-
-        // Resume input reader thread
-        if let Some(r) = self.reader {
-            r.resume();
         }
 
         Ok(())
@@ -1159,5 +1190,42 @@ mod tests {
         };
         reader.pause();
         assert!(reader.is_paused());
+    }
+
+    #[test]
+    fn test_round19_reclaim_unparks_input_reader_even_when_controller_resume_fails() {
+        let (_tx, rx) = bounded::<Event>(1);
+        let state = Arc::new((
+            Mutex::new(ReaderSyncState {
+                paused: true,
+                is_parked: true,
+                shutdown: true,
+            }),
+            Condvar::new(),
+        ));
+        let reader = InputReader {
+            rx,
+            state,
+            thread: None,
+        };
+        let mut controller = TtyController {
+            active: false,
+            is_piped: false,
+            mouse_enabled: false,
+            screen_generation: 0,
+            writer: std::io::BufWriter::with_capacity(64, std::io::stdout()),
+        };
+        let mut guard = TtyHandoverGuard {
+            controller: &mut controller,
+            reader: Some(&reader),
+            active: true,
+        };
+        // Even if `controller.resume()` fails (e.g. ENOTTY in headless CI), `reclaim()`
+        // MUST unpark `InputReader` so the event loop never deadlocks on a parked reader.
+        let _ = guard.reclaim();
+        assert!(
+            !reader.is_paused(),
+            "TtyHandoverGuard::reclaim() must unconditionally unpark InputReader"
+        );
     }
 }

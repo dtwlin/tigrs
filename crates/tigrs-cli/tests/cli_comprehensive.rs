@@ -13,16 +13,15 @@
 
 #![cfg(target_os = "linux")]
 
-use std::ffi::OsStr;
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{Read, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+use rustix::fs::{Mode, OFlags, open as open_raw};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
 use rustix::termios::{Winsize, tcsetwinsize};
 
@@ -40,6 +39,7 @@ fn isolate_tigrs_env(cmd: &mut Command, home: &Path) {
     cmd.env("HOME", home)
         .env("XDG_CONFIG_HOME", xdg_config)
         .env("XDG_DATA_HOME", xdg_data)
+        .env("TIGRS_LANG", "en")
         .env_remove("TIGRS_CONFIG")
         .env_remove("TIGRS_HISTORY")
         .env_remove("TIGRS_FRAME_STATS");
@@ -89,16 +89,32 @@ struct Pty {
     slave: File,
 }
 
+fn setsid_supports_ctty() -> bool {
+    let Ok(out) = Command::new("setsid").arg("--help").output() else {
+        return false;
+    };
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    text.contains("--ctty") && text.contains("--wait")
+}
+
 fn open_pty() -> Option<Pty> {
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY).ok()?;
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).ok()?;
     grantpt(&master).ok()?;
     unlockpt(&master).ok()?;
     let name = ptsname(&master, Vec::new()).ok()?;
-    let slave = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(OsStr::from_bytes(name.as_bytes()))
-        .ok()?;
+    // Open with O_NOCTTY | O_CLOEXEC so headless session-leader test runners never adopt
+    // this PTY as their own controlling terminal.
+    let slave_fd = open_raw(
+        name.as_c_str(),
+        OFlags::RDWR | OFlags::NOCTTY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let slave = File::from(slave_fd);
 
     let _ = tcsetwinsize(
         &slave,
@@ -250,6 +266,9 @@ fn test_cli_non_git_directory_graceful_error() {
 
 #[test]
 fn test_cli_pty_subcommands_status_refs_stash_reflog_grep() {
+    if !setsid_supports_ctty() {
+        return;
+    }
     let repo_dir = create_cli_test_repo();
     let subcommands: &[&[&str]] = &[
         &["show", "HEAD"],
@@ -271,7 +290,8 @@ fn test_cli_pty_subcommands_status_refs_stash_reflog_grep() {
         let slave_err = pty.slave;
 
         let fake_home = TempDir::new().expect("temp home");
-        let mut cmd = Command::new(TIGRS_BIN);
+        let mut cmd = Command::new("setsid");
+        cmd.arg("--wait").arg("--ctty").arg(TIGRS_BIN);
         isolate_tigrs_env(&mut cmd, fake_home.path());
         cmd.arg("-C").arg(repo_dir.path());
         cmd.args(*subcmd);
@@ -281,12 +301,13 @@ fn test_cli_pty_subcommands_status_refs_stash_reflog_grep() {
         cmd.stderr(Stdio::from(slave_err));
 
         let mut child = cmd.spawn().expect("spawn tigrs in PTY");
+        drop(cmd);
 
         let captured = Arc::new(Mutex::new(String::new()));
         let cap_clone = Arc::clone(&captured);
         let mut reader = pty.master.try_clone().unwrap();
 
-        std::thread::spawn(move || {
+        let reader_handle = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
@@ -312,7 +333,20 @@ fn test_cli_pty_subcommands_status_refs_stash_reflog_grep() {
         let _ = pty.master.write_all(b"q");
         let _ = pty.master.flush();
 
-        let status = child.wait().expect("wait child");
+        let exit_start = Instant::now();
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll child") {
+                break status;
+            }
+            if exit_start.elapsed() >= Duration::from_secs(10) {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("Subcommand {subcmd:?} did not exit within 10s after sending 'q'");
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        };
+        drop(pty.master);
+        let _ = reader_handle.join();
         assert!(
             status.success(),
             "Subcommand {subcmd:?} exited with non-zero status: {status:?}"
@@ -328,6 +362,9 @@ fn test_cli_pty_subcommands_status_refs_stash_reflog_grep() {
 
 #[test]
 fn test_cli_pty_shallow_repo_log_and_show_first_commit() {
+    if !setsid_supports_ctty() {
+        return;
+    }
     let base_dir = TempDir::new().expect("temp dir");
     let upstream = base_dir.path().join("upstream");
     let shallow = base_dir.path().join("shallow");
@@ -407,7 +444,8 @@ fn test_cli_pty_shallow_repo_log_and_show_first_commit() {
         let slave_err = pty.slave;
 
         let fake_home = TempDir::new().expect("temp home");
-        let mut cmd = Command::new(TIGRS_BIN);
+        let mut cmd = Command::new("setsid");
+        cmd.arg("--wait").arg("--ctty").arg(TIGRS_BIN);
         isolate_tigrs_env(&mut cmd, fake_home.path());
         cmd.arg("-C").arg(&shallow);
         cmd.args(subcmd);
@@ -417,12 +455,13 @@ fn test_cli_pty_shallow_repo_log_and_show_first_commit() {
         cmd.stderr(Stdio::from(slave_err));
 
         let mut child = cmd.spawn().expect("spawn tigrs in PTY");
+        drop(cmd);
 
         let captured = Arc::new(Mutex::new(String::new()));
         let cap_clone = Arc::clone(&captured);
         let mut reader = pty.master.try_clone().unwrap();
 
-        std::thread::spawn(move || {
+        let reader_handle = std::thread::spawn(move || {
             let mut buf = [0u8; 4096];
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
@@ -471,6 +510,8 @@ fn test_cli_pty_shallow_repo_log_and_show_first_commit() {
             }
             std::thread::sleep(Duration::from_millis(25));
         };
+        drop(pty.master);
+        let _ = reader_handle.join();
         assert!(
             status.success(),
             "Subcommand {subcmd:?} exited with non-zero status: {status:?}"

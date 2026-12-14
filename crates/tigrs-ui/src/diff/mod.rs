@@ -29,6 +29,7 @@ use crate::options::{
 use crate::term_cap::ColorProfile;
 use clru::CLruCache;
 use std::borrow::Borrow;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::num::NonZeroUsize;
 use std::sync::Arc;
@@ -73,6 +74,8 @@ pub struct DiffRenderKey {
     pub diff_hints: tigrs_core::DiffHintsMode,
     /// Auto-collapse generated files (`linguist-generated`).
     pub diff_collapse_generated: bool,
+    /// Active UI locale (shapes diffstat summaries, folded badges, and banner hints).
+    pub locale: tigrs_core::Locale,
 }
 
 impl DiffRenderKey {
@@ -101,6 +104,7 @@ impl DiffRenderKey {
             line_graphics: opts.line_graphics,
             diff_hints: opts.diff_hints,
             diff_collapse_generated: opts.diff_collapse_generated,
+            locale: opts.locale(),
         }
     }
 }
@@ -152,14 +156,36 @@ impl<'a> Borrow<dyn DiffDocLookupKey + 'a> for DiffDocCacheKey {
     }
 }
 
+/// Cache key distinguishing ODB blob lookups from per-file worktree lookups.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum BlobCacheKey {
+    Oid(ObjectId),
+    WorktreePath(String),
+}
+
+/// Cached blob lines keyed by ODB [`ObjectId`] or relative worktree path.
+pub(crate) type CachedBlobMap = HashMap<BlobCacheKey, Arc<[Arc<str>]>>;
+
 fn approx_doc_bytes(doc: &DiffDocument) -> usize {
     256 + doc.rows.len() * 448
+}
+
+fn approx_blob_map_bytes(blobs: &CachedBlobMap) -> usize {
+    blobs
+        .values()
+        .map(|lines| {
+            64 + lines
+                .iter()
+                .map(|line| line.len().saturating_add(24))
+                .sum::<usize>()
+        })
+        .sum()
 }
 
 /// Bounded hash-indexed LRU cache of laid-out [`DiffDocument`] instances keyed by `(ObjectId, DiffRenderKey)`.
 #[derive(Debug)]
 pub struct DiffDocumentCache {
-    lru: CLruCache<DiffDocCacheKey, (Arc<DiffDocument>, bool, usize)>,
+    lru: CLruCache<DiffDocCacheKey, (Arc<DiffDocument>, bool, Arc<CachedBlobMap>, usize)>,
     used_bytes: usize,
     max_bytes: usize,
 }
@@ -202,7 +228,7 @@ impl DiffDocumentCache {
         let cap = budget.diff_document_cache_capacity.max(1);
         self.max_bytes = budget.diff_document_cache_byte_budget;
         while !self.lru.is_empty() && (self.lru.len() > cap || self.used_bytes > self.max_bytes) {
-            if let Some((_, (_, _, evicted_bytes))) = self.lru.pop_back() {
+            if let Some((_, (_, _, _, evicted_bytes))) = self.lru.pop_back() {
                 self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
             } else {
                 break;
@@ -220,10 +246,21 @@ impl DiffDocumentCache {
         commit_id: ObjectId,
         key: &DiffRenderKey,
     ) -> Option<(Arc<DiffDocument>, bool)> {
+        self.get_with_blobs(commit_id, key)
+            .map(|(doc, ext, _)| (doc, ext))
+    }
+
+    /// Looks up a cached `(Arc<DiffDocument>, is_external_formatter, Arc<CachedBlobMap>)`
+    /// by `(commit_id, key)`, promoting the entry to most-recently-used on hit.
+    pub(crate) fn get_with_blobs(
+        &mut self,
+        commit_id: ObjectId,
+        key: &DiffRenderKey,
+    ) -> Option<(Arc<DiffDocument>, bool, Arc<CachedBlobMap>)> {
         let lookup = (&commit_id, key);
         self.lru
             .get(&lookup as &dyn DiffDocLookupKey)
-            .map(|(doc, ext, _)| (Arc::clone(doc), *ext))
+            .map(|(doc, ext, blobs, _)| (Arc::clone(doc), *ext, Arc::clone(blobs)))
     }
 
     /// Inserts a laid-out `(Arc<DiffDocument>, is_external_formatter)` into the cache,
@@ -235,9 +272,28 @@ impl DiffDocumentCache {
         doc: Arc<DiffDocument>,
         is_external_formatter: bool,
     ) {
-        let entry_bytes = approx_doc_bytes(&doc);
+        self.insert_with_blobs(
+            commit_id,
+            key,
+            doc,
+            is_external_formatter,
+            Arc::new(CachedBlobMap::new()),
+        );
+    }
+
+    /// Inserts a laid-out `(Arc<DiffDocument>, is_external_formatter, Arc<CachedBlobMap>)`
+    /// into the cache, accounting for both document rows and cached blob lines in the byte budget.
+    pub(crate) fn insert_with_blobs(
+        &mut self,
+        commit_id: ObjectId,
+        key: DiffRenderKey,
+        doc: Arc<DiffDocument>,
+        is_external_formatter: bool,
+        blobs: Arc<CachedBlobMap>,
+    ) {
+        let entry_bytes = approx_doc_bytes(&doc).saturating_add(approx_blob_map_bytes(&blobs));
         let full_key = DiffDocCacheKey(commit_id, key);
-        if let Some((_, _, old_bytes)) = self.lru.pop(&full_key) {
+        if let Some((_, _, _, old_bytes)) = self.lru.pop(&full_key) {
             self.used_bytes = self.used_bytes.saturating_sub(old_bytes);
         }
         if entry_bytes > self.max_bytes {
@@ -247,14 +303,14 @@ impl DiffDocumentCache {
             && (self.lru.len() >= self.lru.capacity()
                 || self.used_bytes + entry_bytes > self.max_bytes)
         {
-            if let Some((_, (_, _, evicted_bytes))) = self.lru.pop_back() {
+            if let Some((_, (_, _, _, evicted_bytes))) = self.lru.pop_back() {
                 self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
             } else {
                 break;
             }
         }
         self.lru
-            .put(full_key, (doc, is_external_formatter, entry_bytes));
+            .put(full_key, (doc, is_external_formatter, blobs, entry_bytes));
         self.used_bytes += entry_bytes;
     }
 

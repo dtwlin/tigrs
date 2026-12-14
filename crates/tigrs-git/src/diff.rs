@@ -228,6 +228,63 @@ pub struct DiffSummaryStats {
     pub deletions: usize,
 }
 
+/// Semantic kind of a synthetic working-tree diff created from status entries.
+///
+/// Carried alongside the canonical English [`CommitDiff::title`] so the UI can
+/// localize synthetic working-tree headings (including per-file titles) without
+/// breaking internal equality checks or string matching on `CommitDiff::title`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyntheticDiffKind {
+    /// Section diff for all staged changes (`"Staged changes"`).
+    StagedSection,
+    /// Section diff for all unstaged changes (`"Unstaged changes"`).
+    UnstagedSection,
+    /// Section diff for all untracked changes (`"Untracked changes"`).
+    UntrackedSection,
+    /// Section diff for all unmerged paths (`"Unmerged paths"`).
+    UnmergedSection,
+    /// Single-file staged diff (`"Changes to be committed: <path>"`).
+    StagedFile(String),
+    /// Single-file unstaged diff (`"Changes not staged for commit: <path>"`).
+    UnstagedFile(String),
+    /// Single-file untracked diff (`"Untracked file: <path>"`).
+    UntrackedFile(String),
+    /// Single-file unmerged diff (`"Unmerged path: <path>"`).
+    UnmergedFile(String),
+}
+
+impl SyntheticDiffKind {
+    /// Returns `true` when this synthetic diff compares against the live working tree
+    /// (`Unstaged`, `Untracked`, or `Unmerged`), rather than staged index blobs.
+    #[must_use]
+    pub const fn is_worktree_backed(&self) -> bool {
+        matches!(
+            self,
+            Self::UnstagedSection
+                | Self::UntrackedSection
+                | Self::UnmergedSection
+                | Self::UnstagedFile(_)
+                | Self::UntrackedFile(_)
+                | Self::UnmergedFile(_)
+        )
+    }
+
+    /// Returns the canonical English title corresponding to this synthetic diff kind.
+    #[must_use]
+    pub fn canonical_title(&self) -> String {
+        match self {
+            Self::StagedSection => "Staged changes".to_string(),
+            Self::UnstagedSection => "Unstaged changes".to_string(),
+            Self::UntrackedSection => "Untracked changes".to_string(),
+            Self::UnmergedSection => "Unmerged paths".to_string(),
+            Self::StagedFile(path) => format!("Changes to be committed: {path}"),
+            Self::UnstagedFile(path) => format!("Changes not staged for commit: {path}"),
+            Self::UntrackedFile(path) => format!("Untracked file: {path}"),
+            Self::UnmergedFile(path) => format!("Unmerged path: {path}"),
+        }
+    }
+}
+
 /// Full diff information for a single commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitDiff {
@@ -258,6 +315,9 @@ pub struct CommitDiff {
     /// True when this commit is a shallow boundary ("grafted") commit whose
     /// parent history is unavailable locally.
     pub is_shallow: bool,
+    /// Present for synthetic working-tree status diffs so the UI can localize
+    /// section and per-file headings without matching on `title`.
+    pub synthetic_kind: Option<SyntheticDiffKind>,
 }
 
 /// Counts lines in a blob using Git's tokenization: a trailing newline does not
@@ -802,6 +862,7 @@ pub fn compute_commit_diff_cancellable(
             files: Vec::new(),
             stats: DiffSummaryStats::default(),
             is_shallow: true,
+            synthetic_kind: None,
         })
     };
 
@@ -1467,10 +1528,15 @@ pub fn compute_commit_diff_cancellable(
     // diff-tree -M`, where a `zzz.txt -> aaa.txt` rename is printed before an
     // unrelated `mmm.txt` modification. The sort is stable, so the
     // deletion/addition pair synthesized for a type change keeps its order.
-    files.sort_by(|a, b| a.path.cmp(&b.path));
+    files.sort_by(|a, b| a.raw_path_bytes().cmp(b.raw_path_bytes()));
 
+    let files_changed = files
+        .iter()
+        .enumerate()
+        .filter(|(idx, f)| *idx == 0 || files[*idx - 1].raw_path_bytes() != f.raw_path_bytes())
+        .count();
     let stats = DiffSummaryStats {
-        files_changed: files.len(),
+        files_changed,
         insertions: total_insertions,
         deletions: total_deletions,
     };
@@ -1489,6 +1555,7 @@ pub fn compute_commit_diff_cancellable(
         files,
         stats,
         is_shallow: false,
+        synthetic_kind: None,
     })
 }
 

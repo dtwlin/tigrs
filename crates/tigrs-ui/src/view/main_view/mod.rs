@@ -59,6 +59,17 @@ impl ChangesKind {
             Self::Staged => "Staged changes",
         }
     }
+
+    /// Returns the corresponding [`tigrs_git::SyntheticDiffKind`] for this section row.
+    #[inline]
+    #[must_use]
+    pub const fn to_synthetic_diff_kind(self) -> tigrs_git::SyntheticDiffKind {
+        match self {
+            Self::Untracked => tigrs_git::SyntheticDiffKind::UntrackedSection,
+            Self::Unstaged => tigrs_git::SyntheticDiffKind::UnstagedSection,
+            Self::Staged => tigrs_git::SyntheticDiffKind::StagedSection,
+        }
+    }
 }
 
 /// A synthetic main-view row summarizing one category of uncommitted changes.
@@ -132,6 +143,7 @@ fn oid_matches_hex_prefix(oid: &ObjectId, hex_prefix: &str) -> bool {
 }
 
 /// State and layout coordinator for the main commit view.
+#[allow(clippy::struct_excessive_bools)]
 pub struct MainView {
     /// Synthetic uncommitted-changes rows rendered *before* [`Self::commits`].
     ///
@@ -160,6 +172,11 @@ pub struct MainView {
     upstream_reachable: std::collections::HashSet<ObjectId>,
     /// Whether `HEAD` reachability was explicitly configured (`set_head_and_upstream` or multi-branch refs).
     has_explicit_reachability: bool,
+    /// True when `set_head_and_upstream` explicitly pinned `head_commit_id`/`upstream_commit_id`.
+    explicit_head_and_upstream: bool,
+    /// True when `upstream_commit_id` was configured before that commit streamed in, so
+    /// earlier commits still need a BFS recompute once `upstream_commit_id` arrives or streaming finishes.
+    upstream_flags_pending: bool,
     /// Cached ancestry lineage commit indices `(cursor_commit_idx, total_commits, lineage_set)` for `P2`.
     ancestry_cache: std::cell::RefCell<Option<(usize, usize, std::collections::HashSet<usize>)>>,
     /// Index-only hash table storing 4-byte `u32` indices into `commits` (`Phase A Item A3`).
@@ -215,6 +232,8 @@ impl MainView {
             reachable_frontier: std::collections::HashSet::new(),
             upstream_reachable: std::collections::HashSet::new(),
             has_explicit_reachability: false,
+            explicit_head_and_upstream: false,
+            upstream_flags_pending: false,
             ancestry_cache: std::cell::RefCell::new(None),
             commit_index_by_id: hashbrown::HashTable::with_capacity(1024),
             prefix16_heads: vec![u32::MAX; 65_536].into_boxed_slice(),
@@ -237,6 +256,23 @@ impl MainView {
         self.initial_target_line = Some(line);
     }
 
+    /// Returns the displayed branch or revision title.
+    #[must_use]
+    pub fn branch_name(&self) -> &str {
+        &self.branch_name
+    }
+
+    /// Returns `true` while the main view is still streaming commits from a background revwalk.
+    #[must_use]
+    pub const fn is_loading(&self) -> bool {
+        self.is_loading
+    }
+
+    /// Updates the displayed branch or revision title (e.g. after `R` refresh or `git checkout`).
+    pub fn set_branch_name(&mut self, branch_name: &str) {
+        self.branch_name = tigrs_core::ansi::strip_control_chars(branch_name).into_owned();
+    }
+
     /// Clears streamed commits, DAG graph state, and lookup indices in preparation for
     /// reloading commit history (for example after changing `commit-order`), while
     /// preserving branch title, ref badges, local changes, and author/reachability metadata.
@@ -253,6 +289,7 @@ impl MainView {
         self.graph_builder = GraphRowBuilder::new();
         self.nav = ViewportCursor::new();
         self.is_loading = true;
+        self.total_commits = Arc::new(AtomicUsize::new(TOTAL_UNKNOWN));
         // Re-seed streaming reachability frontiers from retained HEAD / upstream OIDs so
         // reloaded commits compute `FLAG_REACHABLE_FROM_HEAD`, `FLAG_UNPUSHED`, and
         // `FLAG_UNMERGED` identically to the initial load.
@@ -264,6 +301,10 @@ impl MainView {
         if let Some(uid) = self.upstream_commit_id {
             self.upstream_reachable.insert(uid);
         }
+        // Defer `FLAG_UNPUSHED` / `FLAG_UNMERGED` until `upstream_commit_id` actually streams in
+        // (or streaming finishes), matching `recompute_reachability_and_push_status` so reloaded
+        // batches never flash false `↑` badges when `upstream_commit_id` is absent or late.
+        self.upstream_flags_pending = self.upstream_commit_id.is_some();
     }
 
     /// Configures the current Git user identity (`user.name` and `user.email`) for `"me"` commit highlighting (`P3`).
@@ -318,6 +359,7 @@ impl MainView {
         self.head_commit_id = head_id;
         self.upstream_commit_id = upstream_id;
         self.has_explicit_reachability = head_id.is_some();
+        self.explicit_head_and_upstream = head_id.is_some() || upstream_id.is_some();
         self.recompute_reachability_and_push_status();
     }
 
@@ -443,7 +485,14 @@ impl MainView {
             }
         }
 
-        let has_upstream = self.upstream_commit_id.is_some();
+        // Only compute `FLAG_UNPUSHED` / `FLAG_UNMERGED` when `upstream_commit_id` is actually
+        // present in `self.commit_index_by_id`; if `origin/<branch>` is ahead of or diverged
+        // from `HEAD` and not in the walked commits, marking every commit in history as unpushed
+        // would falsely flag the entire repository.
+        let has_upstream = self
+            .upstream_commit_id
+            .is_some_and(|uid| self.commit_index_for_id(&uid).is_some());
+        self.upstream_flags_pending = self.upstream_commit_id.is_some() && !has_upstream;
         for (idx, commit) in self.commits.iter().enumerate() {
             let is_head_reach = head_reached.contains(&commit.id);
             let is_up_reach = upstream_reached.contains(&commit.id);
@@ -510,7 +559,12 @@ impl MainView {
 
         let mut inferred_head = None;
         let mut inferred_upstream = None;
-        let expected_remote = format!("origin/{}", self.branch_name);
+        let base_branch = self
+            .branch_name
+            .split(" -- ")
+            .next()
+            .unwrap_or(&self.branch_name);
+        let expected_remote = format!("origin/{base_branch}");
         let mut local_branches_count = 0usize;
 
         let mut by_commit: HashMap<ObjectId, Vec<&RefEntry>> = HashMap::new();
@@ -523,7 +577,7 @@ impl MainView {
             match r.kind {
                 RefKind::LocalBranch => {
                     local_branches_count += 1;
-                    if r.name == self.branch_name {
+                    if r.name == base_branch {
                         inferred_head = Some(r.commit_id);
                     }
                 }
@@ -541,12 +595,16 @@ impl MainView {
             for r in &commit_refs {
                 if r.kind == RefKind::LocalBranch {
                     // Check if there is a co-located remote tracking branch `<remote>/<r.name>` on this exact commit (`P8`)
-                    let suffix = format!("/{}", r.name);
                     let matching_remote = commit_refs.iter().find(|cand| {
-                        cand.kind == RefKind::RemoteBranch && cand.name.ends_with(&suffix)
+                        cand.kind == RefKind::RemoteBranch
+                            && !merged_remotes.contains(cand.full_name.as_str())
+                            && cand
+                                .name
+                                .split_once('/')
+                                .is_some_and(|(_, branch)| branch == r.name)
                     });
                     if let Some(rem) = matching_remote {
-                        let remote_host = &rem.name[..rem.name.len() - suffix.len()];
+                        let (remote_host, _) = rem.name.split_once('/').unwrap_or(("", ""));
                         merged_remotes.insert(rem.full_name.as_str());
                         badges.push((format!("[{} ⇄ {remote_host}]", r.name), Color::Green));
                     } else {
@@ -571,22 +629,12 @@ impl MainView {
             self.ref_badges.insert(cid, badges);
         }
 
-        if self.head_commit_id.is_none()
-            && let Some(hid) = inferred_head
-        {
-            self.head_commit_id = Some(hid);
-            if local_branches_count > 1 {
-                self.has_explicit_reachability = true;
-            }
+        if !self.explicit_head_and_upstream {
+            self.head_commit_id = inferred_head;
+            self.upstream_commit_id = inferred_upstream;
+            self.has_explicit_reachability = inferred_head.is_some() && local_branches_count > 1;
         }
-        if self.upstream_commit_id.is_none()
-            && let Some(uid) = inferred_upstream
-        {
-            self.upstream_commit_id = Some(uid);
-        }
-        if self.head_commit_id.is_some() || self.upstream_commit_id.is_some() {
-            self.recompute_reachability_and_push_status();
-        }
+        self.recompute_reachability_and_push_status();
     }
 
     /// Returns a map of commit IDs to plain reference names extracted from loaded ref badges.
@@ -635,7 +683,7 @@ impl MainView {
         {
             self.reachable_frontier.insert(first.id);
         }
-        let has_upstream = self.upstream_commit_id.is_some();
+        let has_upstream = self.upstream_commit_id.is_some() && !self.upstream_flags_pending;
 
         for (offset, commit) in batch.iter().enumerate() {
             let commit_idx = (base_idx + offset) as u32;
@@ -703,6 +751,13 @@ impl MainView {
         }
         self.commits.extend(batch);
         *self.ancestry_cache.borrow_mut() = None;
+        if self.upstream_flags_pending
+            && self
+                .upstream_commit_id
+                .is_some_and(|uid| self.commit_index_for_id(&uid).is_some())
+        {
+            self.recompute_reachability_and_push_status();
+        }
         if let Some(target_line) = self.initial_target_line {
             let len = self.changes.len() + self.commits.len();
             if len > target_line {
@@ -769,7 +824,11 @@ impl MainView {
             || self
                 .upstream_reachable
                 .iter()
-                .any(|oid| self.commit_index_for_id(oid).is_some());
+                .any(|oid| self.commit_index_for_id(oid).is_some())
+            || self.upstream_flags_pending
+            || self
+                .upstream_commit_id
+                .is_some_and(|uid| self.commit_index_for_id(&uid).is_none());
         if needs_bfs {
             self.recompute_reachability_and_push_status();
         }
@@ -857,21 +916,28 @@ impl MainView {
     /// changes section stays selected as long as it still exists. The viewport is
     /// shifted by the same delta so the screen does not jump.
     pub fn set_changes(&mut self, changes: Vec<ChangesRow>) {
+        self.set_changes_preserving_selection(changes, true);
+    }
+
+    /// Replaces the uncommitted-changes rows, optionally disabling the `(0, 0)` top-pin
+    /// so an already-open `Main | Diff` view stays anchored on the selected commit or
+    /// changes section when new rows appear above it.
+    pub fn set_changes_preserving_selection(&mut self, changes: Vec<ChangesRow>, pin_top: bool) {
         if self.changes == changes {
             return;
         }
 
-        // A view pinned to the very top stays pinned, so rows inserted above the
-        // history become visible instead of being scrolled off. This also makes
-        // the first changes row the initial selection, matching upstream Tig.
-        if self.nav.cursor == 0 && self.nav.scroll_offset == 0 {
+        // A view pinned to the very top stays pinned when `pin_top` is true, so rows
+        // inserted above the history become visible instead of being scrolled off. This
+        // also makes the first changes row the initial selection, matching upstream Tig.
+        if pin_top && self.nav.cursor == 0 && self.nav.scroll_offset == 0 {
             self.changes = changes;
             self.clamp_viewport();
             return;
         }
 
         let anchor = self.selection_anchor();
-        let old_prefix = self.changes.len();
+        let old_cursor = self.nav.cursor;
         self.changes = changes;
         let new_prefix = self.changes.len();
 
@@ -886,12 +952,12 @@ impl MainView {
             None => 0,
         };
 
-        self.nav.scroll_offset = if new_prefix >= old_prefix {
-            self.nav.scroll_offset + (new_prefix - old_prefix)
+        self.nav.scroll_offset = if self.nav.cursor >= old_cursor {
+            self.nav.scroll_offset + (self.nav.cursor - old_cursor)
         } else {
             self.nav
                 .scroll_offset
-                .saturating_sub(old_prefix - new_prefix)
+                .saturating_sub(old_cursor - self.nav.cursor)
         };
 
         self.clamp_viewport();
@@ -907,11 +973,12 @@ impl MainView {
         }
     }
 
-    /// Clamps the cursor and scroll offset to the current row count.
+    /// Clamps the cursor and scroll offset to the current row count and ensures
+    /// the selected row is never scrolled off-screen above the viewport.
     fn clamp_viewport(&mut self) {
         let max_idx = self.row_count().saturating_sub(1);
         self.nav.cursor = self.nav.cursor.min(max_idx);
-        self.nav.scroll_offset = self.nav.scroll_offset.min(max_idx);
+        self.nav.scroll_offset = self.nav.scroll_offset.min(self.nav.cursor);
     }
 
     /// Returns the currently selected commit summary.
@@ -1112,12 +1179,22 @@ impl super::View for MainView {
         self.page_up(visible_height);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        locale: tigrs_core::Locale,
+    ) -> bool {
         match self.row(index) {
             Some(MainRow::Commit(c)) => {
                 pat.is_match(&c.summary) || pat.is_match(&c.author_name) || pat.is_match_oid(&c.id)
             }
-            Some(MainRow::Changes(ch)) => pat.is_match(ch.kind.title()),
+            Some(MainRow::Changes(ch)) => {
+                let loc = crate::i18n::catalog(locale)
+                    .views
+                    .changes_kind_title(ch.kind);
+                pat.is_match(loc) || pat.is_match(ch.kind.title())
+            }
             None => false,
         }
     }

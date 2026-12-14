@@ -129,12 +129,17 @@ impl ReflogView {
         if width == 0 || height == 0 {
             return;
         }
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let total = self.entries.len();
         let clean_ref = tigrs_core::ansi::strip_control_chars(&self.ref_name);
-        let title_raw = format!(
-            "[reflog] {clean_ref} - {total} {}",
-            if total == 1 { "entry" } else { "entries" }
+        let title_tpl = crate::i18n::fmt::pick_plural(
+            locale,
+            total,
+            cat.views.reflog_title_one,
+            cat.views.reflog_title_many,
         );
+        let title_raw = crate::i18n::fmt::fmt2(title_tpl, clean_ref.as_ref(), &total.to_string());
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         let content_height = height.saturating_sub(2);
@@ -146,7 +151,7 @@ impl ReflogView {
                 canvas,
                 ctx,
                 content_height,
-                "  No reflog entries found.",
+                cat.views.reflog_empty,
             );
         } else {
             let mut tag_buf = String::with_capacity(16);
@@ -206,8 +211,12 @@ impl ReflogView {
         }
 
         let (current, pct) = super::chrome::format_position_pct(self.cursor(), total);
-        let status_left =
-            format!("[reflog] line {current} of {total} ({pct}%) [Enter: diff, q: close]");
+        let status_left = crate::i18n::fmt::fmt3(
+            cat.views.reflog_status,
+            &current.to_string(),
+            &total.to_string(),
+            &pct.to_string(),
+        );
         super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
@@ -233,7 +242,12 @@ impl super::View for ReflogView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
     }
 

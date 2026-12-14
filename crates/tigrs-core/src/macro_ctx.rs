@@ -225,6 +225,59 @@ impl MacroContext {
         result.push_str(rest);
         Ok(result)
     }
+
+    /// Expands macro tokens in `template` without POSIX shell-quoting for non-shell internal
+    /// TUI commands (`:goto`, `:grep`, `:%(lineno)`, `:echo`, etc.).
+    ///
+    /// Never use this for commands passed to a shell; use [`Self::expand`] for shell execution.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TigError::Command`] if an unknown macro token is encountered or the user cancels
+    /// an interactive prompt.
+    pub fn expand_unquoted<F>(&self, template: &str, mut prompt_resolver: F) -> Result<String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        let mut result = String::with_capacity(template.len() + 64);
+        let mut rest = template;
+
+        while let Some(start_idx) = rest.find("%(") {
+            result.push_str(&rest[..start_idx]);
+            let after_start = &rest[start_idx + 2..];
+
+            if let Some(end_idx) = find_matching_close_paren(after_start) {
+                let key = &after_start[..end_idx];
+
+                if key == "prompt" {
+                    let prompt_val = prompt_resolver("").ok_or_else(|| {
+                        TigError::Command("Command cancelled by user".to_string())
+                    })?;
+                    result.push_str(&crate::ansi::strip_control_chars(&prompt_val));
+                } else if let Some(prompt_msg) = key.strip_prefix("prompt ") {
+                    let prompt_val = prompt_resolver(prompt_msg.trim()).ok_or_else(|| {
+                        TigError::Command("Command cancelled by user".to_string())
+                    })?;
+                    result.push_str(&crate::ansi::strip_control_chars(&prompt_val));
+                } else if let Some(val) = self.get_var_cow(key) {
+                    result.push_str(&val);
+                } else {
+                    return Err(TigError::Command(format!(
+                        "Unknown or unavailable macro '%({key})' in command: '{template}'"
+                    )));
+                }
+
+                rest = &after_start[end_idx + 1..];
+            } else {
+                result.push_str(&rest[start_idx..]);
+                rest = "";
+                break;
+            }
+        }
+
+        result.push_str(rest);
+        Ok(result)
+    }
 }
 
 #[cfg(test)]

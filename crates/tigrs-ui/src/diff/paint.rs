@@ -166,6 +166,34 @@ fn count_wrap_slices(text: &str, first_max_width: usize, cont_max_width: usize) 
 /// Computes `(first_chunk_width, continuation_chunk_width)` for a soft-wrapped
 /// unified content row so continuation rows that emit `cont_marker` (`↪` / `\`)
 /// at column 0 never clip trailing glyphs.
+/// Wrap widths `(first_line_width, continuation_line_width)` for unified diff rows.
+fn unified_wrap_widths_with(
+    cell_opt: Option<&RowCell>,
+    line_number: bool,
+    strip_signs: bool,
+    w: usize,
+    lineno_digits: usize,
+) -> (usize, usize) {
+    let mut gutter_cols = 0usize;
+    if line_number && let Some(num) = cell_opt.and_then(|c| c.lineno).map(|n| n as usize) {
+        let num_w = lineno_digits
+            .max(num.checked_ilog10().map_or(1, |d| d as usize + 1))
+            .max(4);
+        gutter_cols += num_w + 1;
+    }
+    let has_sign_col = !strip_signs && cell_opt.and_then(|c| c.marker.as_char()).is_some();
+    if has_sign_col {
+        gutter_cols += 1;
+    }
+    let first_w = w.saturating_sub(gutter_cols).max(1);
+    let cont_w = if !has_sign_col && !line_number && w >= 2 {
+        w.saturating_sub(1).max(1)
+    } else {
+        first_w
+    };
+    (first_w, cont_w)
+}
+
 fn unified_wrap_widths(
     cell_opt: Option<&RowCell>,
     theme: &DiffTheme,
@@ -173,26 +201,13 @@ fn unified_wrap_widths(
     w: usize,
     lineno_digits: usize,
 ) -> (usize, usize) {
-    let mut gutter_cols = 0usize;
-    if options.line_number
-        && let Some(num) = cell_opt.and_then(|c| c.lineno).map(|n| n as usize)
-    {
-        let num_w = lineno_digits
-            .max(num.checked_ilog10().map_or(1, |d| d as usize + 1))
-            .max(4);
-        gutter_cols += num_w + 1;
-    }
-    let has_sign_col = !theme.strip_signs && cell_opt.and_then(|c| c.marker.as_char()).is_some();
-    if has_sign_col {
-        gutter_cols += 1;
-    }
-    let first_w = w.saturating_sub(gutter_cols).max(1);
-    let cont_w = if !has_sign_col && !options.line_number && w >= 2 {
-        w.saturating_sub(1).max(1)
-    } else {
-        first_w
-    };
-    (first_w, cont_w)
+    unified_wrap_widths_with(
+        cell_opt,
+        options.line_number,
+        theme.strip_signs,
+        w,
+        lineno_digits,
+    )
 }
 
 /// Returns `true` if `options.colors` contains an explicit custom emphasis override.
@@ -209,6 +224,51 @@ fn has_custom_emphasis_color(options: &ViewOptions, is_add: bool) -> bool {
 
 /// Computed horizontal column geometry shared by side-by-side height calculation,
 /// soft-wrap slicing, and dual-pane row painting.
+/// Sign-column configuration for [`WrapLayoutKey`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WrapSignConfig {
+    pub(crate) strip_unified: bool,
+    pub(crate) show_sbs: bool,
+}
+
+/// Cached layout parameters needed by [`DiffView`](crate::view::DiffView) to compute
+/// wrapped row heights during viewport scrolling and navigation without repainting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WrapLayoutKey {
+    pub(crate) wrap_lines: bool,
+    pub(crate) is_side_by_side: bool,
+    pub(crate) width: usize,
+    pub(crate) line_number: bool,
+    pub(crate) signs: WrapSignConfig,
+}
+
+impl WrapLayoutKey {
+    #[must_use]
+    pub(crate) fn from_context(
+        is_side_by_side: bool,
+        width: usize,
+        options: &ViewOptions,
+        theme: &DiffTheme,
+    ) -> Self {
+        Self {
+            wrap_lines: options.wrap_lines,
+            is_side_by_side,
+            width,
+            line_number: options.line_number,
+            signs: WrapSignConfig {
+                strip_unified: theme.strip_signs,
+                show_sbs: sbs_show_signs(options, theme),
+            },
+        }
+    }
+}
+
+#[inline]
+fn sbs_show_signs(options: &ViewOptions, theme: &DiffTheme) -> bool {
+    theme.profile == ColorProfile::Monochrome
+        || options.diff_indicator == crate::options::DiffIndicator::Yes
+}
+
 #[derive(Debug, Clone, Copy)]
 struct SbsGeometry {
     num_w: usize,
@@ -221,20 +281,18 @@ struct SbsGeometry {
 }
 
 impl SbsGeometry {
-    fn compute(
+    fn compute_with(
         width: usize,
         lineno_digits: usize,
-        options: &ViewOptions,
-        theme: &DiffTheme,
+        line_number: bool,
+        show_signs: bool,
     ) -> Self {
         let num_w = lineno_digits.max(4);
-        let gutter_w = if options.line_number { num_w + 1 } else { 0 };
+        let gutter_w = if line_number { num_w + 1 } else { 0 };
         let sep_w = 1;
         let avail = width.saturating_sub(gutter_w * 2 + sep_w);
         let left_w = avail / 2;
         let right_w = avail.saturating_sub(left_w);
-        let show_signs = theme.profile == ColorProfile::Monochrome
-            || options.diff_indicator == crate::options::DiffIndicator::Yes;
         let sign_w = usize::from(show_signs);
         Self {
             num_w,
@@ -245,6 +303,20 @@ impl SbsGeometry {
             left_content_w: left_w.saturating_sub(sign_w).max(1),
             right_content_w: right_w.saturating_sub(sign_w).max(1),
         }
+    }
+
+    fn compute(
+        width: usize,
+        lineno_digits: usize,
+        options: &ViewOptions,
+        theme: &DiffTheme,
+    ) -> Self {
+        Self::compute_with(
+            width,
+            lineno_digits,
+            options.line_number,
+            sbs_show_signs(options, theme),
+        )
     }
 }
 
@@ -288,19 +360,27 @@ impl SbsSide {
     }
 }
 
-fn wrapped_row_height(
+/// Returns the rendered terminal row height for `row` using a cached [`WrapLayoutKey`].
+#[must_use]
+pub(crate) fn wrapped_row_height_with_key(
     row: &RowPair,
-    is_side_by_side: bool,
-    theme: &DiffTheme,
-    options: &ViewOptions,
-    w: usize,
+    key: WrapLayoutKey,
     lineno_digits: usize,
 ) -> usize {
-    if !is_content_row(row.row_type) {
+    if !key.wrap_lines {
         return 1;
     }
-    if is_side_by_side {
-        let geom = SbsGeometry::compute(w, lineno_digits, options, theme);
+    let is_dual_pane = key.is_side_by_side && is_sbs_dual_pane_row(row);
+    if !(is_dual_pane || is_content_row(row.row_type)) {
+        return 1;
+    }
+    if is_dual_pane {
+        let geom = SbsGeometry::compute_with(
+            key.width,
+            lineno_digits,
+            key.line_number,
+            key.signs.show_sbs,
+        );
         let left_len = row.left.as_ref().map_or(0, |c| {
             count_wrap_slices(&c.text, geom.left_content_w, geom.left_content_w)
         });
@@ -310,11 +390,30 @@ fn wrapped_row_height(
         left_len.max(right_len).max(1)
     } else {
         let cell_opt = row.left.as_ref().or(row.right.as_ref());
-        let (first_w, cont_w) = unified_wrap_widths(cell_opt, theme, options, w, lineno_digits);
+        let (first_w, cont_w) = unified_wrap_widths_with(
+            cell_opt,
+            key.line_number,
+            key.signs.strip_unified,
+            key.width,
+            lineno_digits,
+        );
         cell_opt
             .map_or(1, |c| count_wrap_slices(&c.text, first_w, cont_w))
             .max(1)
     }
+}
+
+fn wrapped_row_height(
+    row: &RowPair,
+    is_side_by_side: bool,
+    theme: &DiffTheme,
+    options: &ViewOptions,
+    w: usize,
+    lineno_digits: usize,
+) -> usize {
+    let mut key = WrapLayoutKey::from_context(is_side_by_side, w, options, theme);
+    key.wrap_lines = true;
+    wrapped_row_height_with_key(row, key, lineno_digits)
 }
 
 /// Paints the visible viewport of a `DiffDocument` directly onto `canvas`
@@ -325,10 +424,24 @@ pub fn paint_diff(
     ctx: &RenderContext<'_>,
     viewport: &DiffViewport,
 ) {
+    let _ = paint_diff_with_top_row(canvas, doc, ctx, viewport);
+}
+
+/// Paints the visible viewport of a `DiffDocument` directly onto `canvas` and returns
+/// `(effective_top_row, top_row_wraps_multiple_lines)`, where `effective_top_row` is the
+/// first painted document row index (which may advance past `viewport.scroll_offset` when
+/// `wrap_lines` is active to keep the cursor on-screen) and `top_row_wraps_multiple_lines`
+/// is `true` when that top row spans more than one visual screen row.
+pub(crate) fn paint_diff_with_top_row(
+    canvas: &mut Canvas<'_>,
+    doc: &DiffDocument,
+    ctx: &RenderContext<'_>,
+    viewport: &DiffViewport,
+) -> (usize, bool) {
     let w = canvas.width().min(viewport.width as usize);
     let h = canvas.height().min(viewport.height as usize);
     if w == 0 || h == 0 {
-        return;
+        return (viewport.scroll_offset, false);
     }
 
     let theme = ctx.diff_theme;
@@ -338,6 +451,7 @@ pub fn paint_diff(
     let base_empty = ctx.base_style();
 
     let is_side_by_side = !viewport.is_external_formatter
+        && doc.is_side_by_side
         && options.diff_layout == DiffLayout::SideBySide
         && w >= options.side_by_side_min_width as usize;
     let soft_wrap =
@@ -375,6 +489,10 @@ pub fn paint_diff(
             }
             line_idx = line_idx.max(min_start);
         }
+        let effective_top_row = line_idx;
+        let top_row_wraps = doc.rows.get(effective_top_row).is_some_and(|row| {
+            wrapped_row_height(row, is_side_by_side, theme, options, w, lineno_digits) > 1
+        });
 
         while screen_row < visible_height {
             if line_idx >= doc.len() {
@@ -388,7 +506,7 @@ pub fn paint_diff(
             let row = &doc.rows[line_idx];
             let is_cursor = line_idx == viewport.cursor;
 
-            if is_side_by_side && is_content_row(row.row_type) {
+            if is_side_by_side && is_sbs_dual_pane_row(row) {
                 let geom = SbsGeometry::compute(w, lineno_digits, options, theme);
 
                 let left_slices = row
@@ -472,6 +590,7 @@ pub fn paint_diff(
 
             line_idx += 1;
         }
+        (effective_top_row, top_row_wraps)
     } else {
         for row_idx in 0..visible_height {
             let y = row_idx + 1;
@@ -481,7 +600,7 @@ pub fn paint_diff(
                 let row = &doc.rows[line_idx];
                 let is_cursor = line_idx == viewport.cursor;
 
-                if is_side_by_side && is_content_row(row.row_type) {
+                if is_side_by_side && is_sbs_dual_pane_row(row) {
                     paint_side_by_side_row(
                         canvas,
                         y,
@@ -511,15 +630,35 @@ pub fn paint_diff(
                 canvas.put_char(0, y, '~', base_empty);
             }
         }
+        (viewport.scroll_offset, false)
     }
 }
 
 /// Returns true if `row_type` should be displayed as dual-pane in side-by-side mode.
+const NO_NEWLINE_TEXT: &str = "\\ No newline at end of file";
+
 fn is_content_row(row_type: DiffLineType) -> bool {
     matches!(
         row_type,
         DiffLineType::DiffContext | DiffLineType::DiffAdd | DiffLineType::DiffDel
     )
+}
+
+#[inline]
+pub(crate) fn is_no_newline_row(row: &RowPair) -> bool {
+    row.row_type == DiffLineType::Delimiter
+        && (row
+            .left
+            .as_ref()
+            .is_some_and(|c| c.marker == LineMarker::None && c.text.as_ref() == NO_NEWLINE_TEXT)
+            || row.right.as_ref().is_some_and(|c| {
+                c.marker == LineMarker::None && c.text.as_ref() == NO_NEWLINE_TEXT
+            }))
+}
+
+#[inline]
+fn is_sbs_dual_pane_row(row: &RowPair) -> bool {
+    is_content_row(row.row_type) || is_no_newline_row(row)
 }
 
 /// Resolves the effective style for a cell on row `is_cursor`.
@@ -668,7 +807,11 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
 
     let theme = params.ctx.diff_theme;
     let options = params.ctx.options;
-    let mut base_style = style_for_type(theme, params.row.row_type);
+    let mut base_style = if params.is_external_formatter {
+        DiffStyle::default()
+    } else {
+        style_for_type(theme, params.row.row_type)
+    };
     if !options.no_color && base_style.bg.is_none() {
         base_style.bg = params.ctx.palette.canvas_bg;
     }
@@ -679,7 +822,7 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
         return;
     };
 
-    if !theme.custom_rules.is_empty() {
+    if !params.is_external_formatter && !theme.custom_rules.is_empty() {
         let raw = cell.text.as_ref();
         let trimmed = raw.trim_start();
         for rule in &theme.custom_rules {
@@ -798,9 +941,8 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
         && options.diff_hints == tigrs_core::DiffHintsMode::Auto
         && params.width < 100
     {
-        cell.text
-            .strip_suffix("  za fold  e edit  i info  y copy")
-            .unwrap_or(&cell.text)
+        let hints = crate::i18n::catalog(options.locale()).diff.banner_hints;
+        cell.text.strip_suffix(hints).unwrap_or(&cell.text)
     } else {
         &cell.text
     };
@@ -954,6 +1096,13 @@ fn paint_sbs_pane(canvas: &mut Canvas<'_>, mut x: usize, y: usize, p: &SbsPanePa
             s
         }
         Some(LineMarker::Context) => theme.context,
+        Some(LineMarker::None) => {
+            let mut s = theme.delimiter;
+            if theme.profile != ColorProfile::Monochrome && !p.is_cursor && s.bg.is_none() {
+                s.bg = theme.sbs_filler_bg;
+            }
+            s
+        }
         _ => {
             let mut s = theme.context;
             if theme.profile != ColorProfile::Monochrome && !p.is_cursor {
@@ -1239,7 +1388,7 @@ fn paint_cell_content(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::canvas::{GraphemeTable, ScreenGrid, write_screen_grid_to_spool};
+    use crate::canvas::{Color, GraphemeTable, ScreenGrid, write_screen_grid_to_spool};
     use crate::options::{DiffIndicator, DiffPresentation};
     use crate::term_cap::TerminalCapabilities;
 
@@ -1628,5 +1777,159 @@ mod tests {
             reconstructed, source,
             "Unified soft-wrap with strip_signs && !line_number must preserve 100% of characters"
         );
+    }
+
+    #[test]
+    fn test_round23_ui_p0_8_external_formatter_renders_neutral_without_theme_or_custom_rule_override()
+     {
+        let doc = DiffDocument::new(
+            vec![RowPair::unified(
+                RowCell::new_sgr_sanitized(LineMarker::None, "\x1b[32m+kept\x1b[0m plain", None),
+                None,
+                DiffLineType::DiffContext,
+            )],
+            vec![],
+            vec![],
+            vec![None],
+            vec![None],
+        );
+        let options = ViewOptions {
+            line_number: false,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let mut theme = DiffTheme::from_options(&options, &caps);
+        theme.context = DiffStyle::fg(Color::Red);
+        theme.custom_rules.push(crate::diff::theme::LineColorRule {
+            prefix: "\x1b".to_string(),
+            style: DiffStyle::fg(Color::Magenta),
+        });
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let viewport = DiffViewport {
+            width: 30,
+            height: 3,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: true,
+        };
+        let mut grid = ScreenGrid::new(30, 3);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(&mut canvas, &doc, &ctx, &viewport);
+        }
+        let plus_cell = grid.cell(0, 1).unwrap();
+        assert_eq!(plus_cell.ch, '+');
+        assert_eq!(
+            plus_cell.fg,
+            Some(Color::Green),
+            "external formatter SGR fg must survive"
+        );
+        let plain_cell = grid.cell(6, 1).unwrap();
+        assert_eq!(plain_cell.ch, 'p');
+        assert_eq!(
+            plain_cell.fg, None,
+            "external formatter plain text must not be tinted by theme.context or custom_rules"
+        );
+    }
+
+    #[test]
+    fn test_round23_ui_p0_9_sbs_no_newline_renders_in_correct_panes() {
+        let doc = DiffDocument::new(
+            vec![
+                RowPair::paired(
+                    Some(RowCell::new(LineMarker::None, NO_NEWLINE_TEXT, None)),
+                    None,
+                    None,
+                    DiffLineType::Delimiter,
+                ),
+                RowPair::paired(
+                    None,
+                    Some(RowCell::new(LineMarker::None, NO_NEWLINE_TEXT, None)),
+                    None,
+                    DiffLineType::Delimiter,
+                ),
+                RowPair::paired(
+                    Some(RowCell::new(LineMarker::None, NO_NEWLINE_TEXT, None)),
+                    Some(RowCell::new(LineMarker::None, NO_NEWLINE_TEXT, None)),
+                    None,
+                    DiffLineType::Delimiter,
+                ),
+            ],
+            vec![],
+            vec![],
+            vec![None, None, None],
+            vec![None, None, None],
+        )
+        .with_side_by_side(true);
+
+        let options = ViewOptions {
+            diff_layout: DiffLayout::SideBySide,
+            line_number: false,
+            wrap_lines: true,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let viewport = DiffViewport {
+            width: 80,
+            height: 5,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        let mut grid = ScreenGrid::new(80, 5);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(&mut canvas, &doc, &ctx, &viewport);
+        }
+
+        let row_str = |y: usize, cols: std::ops::Range<usize>| -> String {
+            grid.row(y).unwrap()[cols]
+                .iter()
+                .map(|c| c.ch)
+                .collect::<String>()
+        };
+
+        // Row 0 -> screen y = 1: left-only no-newline
+        assert!(row_str(1, 0..39).contains(NO_NEWLINE_TEXT));
+        assert!(row_str(1, 40..80).trim().is_empty());
+
+        // Row 1 -> screen y = 2: right-only no-newline must paint ONLY in the right pane (>= col 40).
+        assert!(row_str(2, 0..39).trim().is_empty());
+        assert!(row_str(2, 40..80).contains(NO_NEWLINE_TEXT));
+
+        // Row 2 -> screen y = 3: both-panes no-newline must paint in BOTH panes.
+        assert!(row_str(3, 0..39).contains(NO_NEWLINE_TEXT));
+        assert!(row_str(3, 40..80).contains(NO_NEWLINE_TEXT));
+        assert_eq!(
+            grid.cell(41, 3)
+                .unwrap()
+                .fg
+                .or(grid.cell(40, 3).unwrap().fg),
+            theme.delimiter.fg
+        );
+
+        // Narrow SBS width wraps `\ No newline at end of file` across multiple visual lines.
+        let narrow_key = WrapLayoutKey::from_context(true, 30, &options, &theme);
+        assert!(wrapped_row_height_with_key(&doc.rows[1], narrow_key, 4) > 1);
     }
 }

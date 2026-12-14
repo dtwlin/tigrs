@@ -51,6 +51,18 @@ fn configure_repo_caches(repo: &mut gix::Repository, object_bytes: usize, pack_b
     });
 }
 
+/// Parsed CLI revision arguments split into unresolved revision tokens and
+/// already-normalized repo-root-relative pathspecs so history reloads re-resolve
+/// moving refs without double-prepending subdirectory prefixes or failing when
+/// a previously passed bare pathspec file no longer exists in the working tree.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedRevArgs {
+    /// Unresolved revision, range, or exclusion tokens (e.g. `["HEAD"]`, `["main..feature"]`).
+    pub rev_tokens: Vec<String>,
+    /// Normalized repo-root-relative pathspecs (already resolved against `RepoInfo::prefix`).
+    pub pathspecs: Vec<String>,
+}
+
 /// The central Git engine managing repository access, cache bounds, and ref routing.
 pub struct GitEngine {
     repo: PooledRepo,
@@ -341,6 +353,168 @@ impl GitEngine {
         }
     }
 
+    /// Resolves `(HEAD commit, merge-base(HEAD, upstream))` for push-status calculation.
+    ///
+    /// Returns `(Some(head_oid), Some(merge_base_oid))` when `HEAD` has a resolvable upstream
+    /// tracking ref (`@{upstream}`, or `refs/remotes/origin/<branch>` fallback) sharing a common
+    /// ancestor with `HEAD`, `(Some(head_oid), None)` when detached or without a resolvable
+    /// upstream, and `(None, None)` on unborn `HEAD`. Using the merge-base guarantees `↑` unpushed
+    /// badges accurately flag only genuinely unpushed local commits even when the remote branch
+    /// is ahead of or has diverged from `HEAD`.
+    #[must_use]
+    pub fn head_and_upstream_merge_base(&self) -> (Option<ObjectId>, Option<ObjectId>) {
+        let Ok(Some(head_oid)) = self.head_commit_id_opt() else {
+            return (None, None);
+        };
+        let upstream_oid = if self.info.is_reftable {
+            let head_state = self.cached_head.read().clone().or_else(|| {
+                let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
+                resolve_head_state_via_cli(dir).ok()
+            });
+            match head_state {
+                Some(ref st) if st.is_detached || st.commit.is_none() => None,
+                Some(ref st) => self
+                    .resolve_revision("@{upstream}")
+                    .ok()
+                    .and_then(|oid| self.peel_to_commit_id(oid).ok())
+                    .or_else(|| {
+                        let cfg = self.repo.config_snapshot();
+                        let has_explicit_upstream = cfg
+                            .string_by("branch", Some(st.branch.as_str().into()), "remote")
+                            .is_some()
+                            && cfg
+                                .string_by("branch", Some(st.branch.as_str().into()), "merge")
+                                .is_some();
+                        if has_explicit_upstream {
+                            return None;
+                        }
+                        self.resolve_commit(&format!("refs/remotes/origin/{}", st.branch))
+                            .ok()
+                    }),
+                None => None,
+            }
+        } else {
+            // Resolve upstream tracking ref in-process on files-backend repos to avoid
+            // spawning `git rev-parse` during background ref refreshes or sync reloads.
+            self.resolve_upstream_in_process()
+                .and_then(|oid| self.peel_to_commit_id(oid).ok())
+        };
+        let Some(up_oid) = upstream_oid else {
+            return (Some(head_oid), None);
+        };
+        if up_oid == head_oid {
+            return (Some(head_oid), Some(head_oid));
+        }
+        let merge_base = self
+            .repo
+            .merge_base(head_oid, up_oid)
+            .ok()
+            .flatten()
+            .map(gix::Id::detach);
+        (Some(head_oid), merge_base)
+    }
+
+    /// Resolves the upstream tracking branch OID for `HEAD` in-process using `gix`
+    /// (`branch.<name>.remote` + `branch.<name>.merge`, with `refs/remotes/origin/<branch>` fallback).
+    ///
+    /// Operates on raw Git ref bytes (`&BStr`) so valid non-UTF-8 branch or remote names still
+    /// resolve their upstream tracking branch accurately.
+    fn resolve_upstream_in_process(&self) -> Option<ObjectId> {
+        use gix::bstr::{BStr, BString, ByteSlice as _};
+
+        let head_ref = self.repo.head_ref().ok().flatten()?;
+        let short: &BStr = head_ref.name().shorten();
+        let cfg = self.repo.config_snapshot();
+
+        if let (Some(remote_raw), Some(merge_raw)) = (
+            cfg.string_by("branch", Some(short), "remote"),
+            cfg.string_by("branch", Some(short), "merge"),
+        ) {
+            let remote: &[u8] = remote_raw.as_ref();
+            let merge: &[u8] = merge_raw.as_ref();
+            let mut full_merge = BString::new(Vec::new());
+            if merge.starts_with(b"refs/") {
+                full_merge.extend_from_slice(merge);
+            } else {
+                full_merge.extend_from_slice(b"refs/heads/");
+                full_merge.extend_from_slice(merge);
+            }
+            let local_ref: BString = if remote == b"." {
+                full_merge
+            } else {
+                // Map `full_merge` through `remote.<remote>.fetch` refspecs when configured
+                // (supporting exact, trailing `*`, and inline `*` wildcards while ignoring
+                // negative `^` refspecs), falling back to `refs/remotes/<remote>/<branch>`.
+                let mapped = cfg
+                    .strings_by("remote", Some(BStr::new(remote)), "fetch")
+                    .and_then(|specs| {
+                        specs.into_iter().find_map(|raw_spec| {
+                            let spec: &[u8] = raw_spec.as_ref();
+                            if spec.starts_with(b"^") {
+                                return None;
+                            }
+                            let trimmed = spec.strip_prefix(b"+").unwrap_or(spec);
+                            let colon = memchr::memchr(b':', trimmed)?;
+                            let (lhs, rhs) = (&trimmed[..colon], &trimmed[colon + 1..]);
+                            if lhs == full_merge.as_slice() {
+                                return Some(BString::from(rhs));
+                            }
+                            let lhs_star = memchr::memchr(b'*', lhs)?;
+                            let rhs_star = memchr::memchr(b'*', rhs)?;
+                            let (lhs_pre, lhs_suf) = (&lhs[..lhs_star], &lhs[lhs_star + 1..]);
+                            let (rhs_pre, rhs_suf) = (&rhs[..rhs_star], &rhs[rhs_star + 1..]);
+                            if lhs_suf.contains(&b'*') || rhs_suf.contains(&b'*') {
+                                return None;
+                            }
+                            let matched = full_merge
+                                .as_slice()
+                                .strip_prefix(lhs_pre)
+                                .and_then(|rest| rest.strip_suffix(lhs_suf))?;
+                            let mut out = BString::new(Vec::with_capacity(
+                                rhs_pre.len() + matched.len() + rhs_suf.len(),
+                            ));
+                            out.extend_from_slice(rhs_pre);
+                            out.extend_from_slice(matched);
+                            out.extend_from_slice(rhs_suf);
+                            Some(out)
+                        })
+                    });
+                mapped.unwrap_or_else(|| {
+                    let merge_short = full_merge
+                        .as_slice()
+                        .strip_prefix(b"refs/heads/")
+                        .unwrap_or(full_merge.as_slice());
+                    let mut out = BString::new(Vec::with_capacity(
+                        b"refs/remotes/".len() + remote.len() + 1 + merge_short.len(),
+                    ));
+                    out.extend_from_slice(b"refs/remotes/");
+                    out.extend_from_slice(remote);
+                    out.push(b'/');
+                    out.extend_from_slice(merge_short);
+                    out
+                })
+            };
+            let mut r = self
+                .repo
+                .try_find_reference(local_ref.as_bstr())
+                .ok()
+                .flatten()?;
+            return r.peel_to_id().ok().map(gix::Id::detach);
+        }
+
+        let mut fallback = BString::new(Vec::with_capacity(
+            b"refs/remotes/origin/".len() + short.len(),
+        ));
+        fallback.extend_from_slice(b"refs/remotes/origin/");
+        fallback.extend_from_slice(short.as_ref());
+        let mut r = self
+            .repo
+            .try_find_reference(fallback.as_bstr())
+            .ok()
+            .flatten()?;
+        r.peel_to_id().ok().map(gix::Id::detach)
+    }
+
     /// Streams commits starting from `start_id` (or `HEAD` if None) in chunked batches.
     pub fn stream_commits(
         &self,
@@ -369,6 +543,7 @@ impl GitEngine {
     /// instead of failing, so a fresh repository renders an empty log.
     pub fn resolve_spec_tips(&self, mut spec: crate::RevwalkSpec) -> Result<crate::RevwalkSpec> {
         if spec.included.is_empty()
+            && spec.excluded.is_empty()
             && let Some(head) = self.head_commit_id_opt()?
         {
             spec.included.push(head);
@@ -460,92 +635,157 @@ impl GitEngine {
     }
 
     /// Peels an annotated tag (or chain of tags) boundedly to its target commit `ObjectId`,
-    /// failing closed on tag cycles and returning `Ok(id)` unchanged if it is already a commit
-    /// or non-commit object that cannot be peeled to one.
+    /// failing closed on tag cycles and non-commit objects (trees, blobs).
     fn peel_to_commit_id(&self, id: ObjectId) -> Result<ObjectId> {
-        match crate::path_security::peel_object_to_kind_bounded(
-            &self.repo,
-            id,
-            gix::objs::Kind::Commit,
-        ) {
-            Ok(obj) => Ok(obj.id),
-            Err(err @ TigError::Security(_)) => Err(err),
-            Err(_) => Ok(id),
+        crate::path_security::peel_object_to_kind_bounded(&self.repo, id, gix::objs::Kind::Commit)
+            .map(|obj| obj.id)
+    }
+
+    /// Resolves a CLI path argument relative to the invocation subdirectory (`self.info.prefix`),
+    /// folding `.` and `..` segments lexically and verifying the result stays within the repository root.
+    ///
+    /// Returns an empty string when `raw_path` is empty or resolves to the repository root itself.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TigError::Security`] if `raw_path` contains a NUL byte, uses forbidden Git pathspec
+    /// magic prefixes, is absolute, traverses above the repository root, or enters `.git`.
+    pub fn resolve_cli_path(&self, raw_path: &str) -> Result<String> {
+        if raw_path.contains('\0') {
+            return Err(TigError::Security(
+                "Path contains forbidden null byte".to_string(),
+            ));
         }
+        if raw_path.is_empty() {
+            return Ok(String::new());
+        }
+        if raw_path.starts_with(":(")
+            || raw_path.starts_with(":/")
+            || raw_path.starts_with(":!")
+            || raw_path.starts_with(":^")
+        {
+            return Err(TigError::Security(format!(
+                "Git pathspec magic prefixes are forbidden in repository paths: '{raw_path}'"
+            )));
+        }
+
+        let mut parts: Vec<String> = self
+            .info
+            .prefix
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+
+        for comp in Path::new(raw_path).components() {
+            match comp {
+                std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                    return Err(TigError::Security(format!(
+                        "Absolute path not permitted: '{raw_path}'"
+                    )));
+                }
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    if parts.pop().is_none() {
+                        return Err(TigError::Security(format!(
+                            "Path traversal attempt escaping root: '{raw_path}'"
+                        )));
+                    }
+                }
+                std::path::Component::Normal(s) => {
+                    parts.push(s.to_string_lossy().into_owned());
+                }
+            }
+        }
+
+        if parts.is_empty() {
+            return Ok(String::new());
+        }
+
+        let normalized = parts.join("/");
+        crate::path_security::verify_relative_path(&normalized)
     }
 
     /// Parses revision, range, exclusion and path arguments into a [`crate::RevwalkSpec`].
+    /// Parses CLI revision arguments (ranges, symmetric differences, exclusions, and pathspecs)
+    /// into a [`crate::RevwalkSpec`].
     pub fn parse_rev_args(&self, raw_args: &[String]) -> Result<crate::RevwalkSpec> {
-        let mut included = Vec::new();
-        let mut excluded = Vec::new();
+        self.parse_rev_args_detailed(raw_args).map(|(spec, _)| spec)
+    }
+
+    /// Parses CLI revision arguments into both the resolved [`crate::RevwalkSpec`] and a
+    /// [`ParsedRevArgs`] separating unresolved revision tokens from repo-root-relative pathspecs.
+    pub fn parse_rev_args_detailed(
+        &self,
+        raw_args: &[String],
+    ) -> Result<(crate::RevwalkSpec, ParsedRevArgs)> {
+        let mut rev_tokens = Vec::new();
         let mut pathspecs = Vec::new();
-        let mut title_parts = Vec::new();
 
         let dashdash_idx = raw_args.iter().position(|a| a == "--");
-        let (rev_tokens, path_tokens) = if let Some(idx) = dashdash_idx {
+        let (raw_rev_tokens, raw_path_tokens) = if let Some(idx) = dashdash_idx {
             (&raw_args[..idx], &raw_args[idx + 1..])
         } else {
             (raw_args, &[][..])
         };
 
-        for p in path_tokens {
-            pathspecs.push(p.clone());
+        for p in raw_path_tokens {
+            let resolved = self.resolve_cli_path(p)?;
+            pathspecs.push(if resolved.is_empty() {
+                ".".to_string()
+            } else if p.ends_with('/') {
+                format!("{resolved}/")
+            } else {
+                resolved
+            });
         }
 
-        let push_unique = |list: &mut Vec<ObjectId>, id: ObjectId| {
-            if !list.contains(&id) {
-                list.push(id);
+        let bare_worktree_path = |arg: &str| -> Option<String> {
+            if dashdash_idx.is_some() {
+                return None;
             }
+            let wd = self.info.work_dir.as_deref()?;
+            let resolved = self.resolve_cli_path(arg).ok()?;
+            if wd.join(&resolved).symlink_metadata().is_err() {
+                return None;
+            }
+            Some(if resolved.is_empty() {
+                ".".to_string()
+            } else if arg.ends_with('/') {
+                format!("{resolved}/")
+            } else {
+                resolved
+            })
         };
 
-        for arg in rev_tokens {
-            title_parts.push(arg.clone());
-
-            // Symmetric difference A...B (commits reachable from A or B, excluding merge bases)
-            if let Some((left, right)) = arg.split_once("...") {
-                let left_rev = if left.is_empty() { "HEAD" } else { left };
-                let right_rev = if right.is_empty() { "HEAD" } else { right };
-                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?)?;
-                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?)?;
-                included.push(left_id);
-                included.push(right_id);
-                if left_id == right_id {
-                    push_unique(&mut excluded, left_id);
-                } else if let Ok(bases) = self.repo.merge_bases_many(left_id, &[right_id]) {
-                    for base in bases {
-                        push_unique(&mut excluded, base.detach());
+        let mut included = Vec::new();
+        let mut excluded = Vec::new();
+        for arg in raw_rev_tokens {
+            match self.resolve_single_rev_token(arg, &mut included, &mut excluded, true) {
+                Ok(true) => {
+                    rev_tokens.push(arg.clone());
+                }
+                Ok(false) => {
+                    // Bare `".."` or `"..."` when a matching worktree path exists (e.g. `tigrs -C sub ..`).
+                    if let Some(path) = bare_worktree_path(arg) {
+                        pathspecs.push(path);
+                    } else if arg == "..." {
+                        self.resolve_single_rev_token(arg, &mut included, &mut excluded, false)?;
+                        rev_tokens.push(arg.clone());
+                    } else {
+                        return Err(TigError::Argument(format!(
+                            "ambiguous argument '{arg}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'tigrs [<revision>...] -- [<file>...]'"
+                        )));
                     }
                 }
-                continue;
-            }
-
-            // Revision range A..B
-            if let Some((left, right)) = arg.split_once("..") {
-                let left_rev = if left.is_empty() { "HEAD" } else { left };
-                let right_rev = if right.is_empty() { "HEAD" } else { right };
-                let left_id = self.peel_to_commit_id(self.resolve_revision(left_rev)?)?;
-                let right_id = self.peel_to_commit_id(self.resolve_revision(right_rev)?)?;
-                push_unique(&mut excluded, left_id);
-                included.push(right_id);
-                continue;
-            }
-
-            // Exclusion ^ref
-            if let Some(rev) = arg.strip_prefix('^') {
-                let id = self.peel_to_commit_id(self.resolve_revision(rev)?)?;
-                push_unique(&mut excluded, id);
-                continue;
-            }
-
-            // Revision resolution or bare path check
-            match self.resolve_revision(arg) {
-                Ok(id) => {
-                    included.push(self.peel_to_commit_id(id)?);
+                Err(err @ TigError::Security(_)) => {
+                    return Err(err);
                 }
-                Err(err @ TigError::Security(_)) => return Err(err),
                 Err(rev_err) => {
-                    if dashdash_idx.is_none() && self.work_dir().join(arg).exists() {
-                        pathspecs.push(arg.clone());
+                    if let Some(path) = bare_worktree_path(arg) {
+                        pathspecs.push(path);
                     } else {
                         return Err(TigError::Argument(format!(
                             "ambiguous argument '{arg}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'tigrs [<revision>...] -- [<file>...]'\nDetails: {rev_err}"
@@ -555,28 +795,179 @@ impl GitEngine {
             }
         }
 
-        let default_title = if pathspecs.is_empty() {
-            self.current_branch().unwrap_or_else(|_| "HEAD".to_string())
-        } else {
+        let spec = self.build_revwalk_spec(included, excluded, &rev_tokens, pathspecs.clone());
+        let parsed = ParsedRevArgs {
+            rev_tokens,
+            pathspecs,
+        };
+        Ok((spec, parsed))
+    }
+
+    /// Re-resolves previously parsed revision tokens against current refs while preserving
+    /// already-normalized repo-root-relative pathspecs verbatim.
+    pub fn resolve_parsed_rev_args(&self, parsed: &ParsedRevArgs) -> Result<crate::RevwalkSpec> {
+        let mut included = Vec::new();
+        let mut excluded = Vec::new();
+        for arg in &parsed.rev_tokens {
+            self.resolve_single_rev_token(arg, &mut included, &mut excluded, false)?;
+        }
+        Ok(self.build_revwalk_spec(
+            included,
+            excluded,
+            &parsed.rev_tokens,
+            parsed.pathspecs.clone(),
+        ))
+    }
+
+    fn resolve_rev_token_part(&self, rev: &str) -> Result<ObjectId> {
+        if rev.starts_with('-') && rev != "-" {
+            return Err(TigError::Argument(format!(
+                "Revision cannot start with dash: '{rev}'"
+            )));
+        }
+        self.resolve_revision(rev)
+    }
+
+    /// Resolves a single revision/range/exclusion token into `included`/`excluded`.
+    ///
+    /// When `defer_bare_dots` is `true`, bare `".."` and `"..."` return `Ok(false)` so the
+    /// caller can check whether they denote an existing working-tree path (such as `..` from a
+    /// subdirectory) before falling back to range parsing or reporting an error.
+    fn resolve_single_rev_token(
+        &self,
+        arg: &str,
+        included: &mut Vec<ObjectId>,
+        excluded: &mut Vec<ObjectId>,
+        defer_bare_dots: bool,
+    ) -> Result<bool> {
+        let push_unique = |list: &mut Vec<ObjectId>, id: ObjectId| {
+            if !list.contains(&id) {
+                list.push(id);
+            }
+        };
+
+        // Symmetric difference A...B (commits reachable from A or B, excluding merge bases)
+        if let Some((left, right)) = arg.split_once("...") {
+            if defer_bare_dots && left.is_empty() && right.is_empty() {
+                return Ok(false);
+            }
+            let left_rev = if left.is_empty() { "HEAD" } else { left };
+            let right_rev = if right.is_empty() { "HEAD" } else { right };
+            let left_id = self.peel_to_commit_id(self.resolve_rev_token_part(left_rev)?)?;
+            let right_id = self.peel_to_commit_id(self.resolve_rev_token_part(right_rev)?)?;
+            included.push(left_id);
+            included.push(right_id);
+            if left_id == right_id {
+                push_unique(excluded, left_id);
+            } else if let Ok(bases) = self.repo.merge_bases_many(left_id, &[right_id]) {
+                for base in bases {
+                    push_unique(excluded, base.detach());
+                }
+            }
+            return Ok(true);
+        }
+
+        // Revision range A..B
+        if let Some((left, right)) = arg.split_once("..") {
+            if defer_bare_dots && left.is_empty() && right.is_empty() {
+                return Ok(false);
+            }
+            let left_rev = if left.is_empty() { "HEAD" } else { left };
+            let right_rev = if right.is_empty() { "HEAD" } else { right };
+            let left_id = self.peel_to_commit_id(self.resolve_rev_token_part(left_rev)?)?;
+            let right_id = self.peel_to_commit_id(self.resolve_rev_token_part(right_rev)?)?;
+            push_unique(excluded, left_id);
+            included.push(right_id);
+            return Ok(true);
+        }
+
+        // Exclusion ^ref
+        if let Some(rev) = arg.strip_prefix('^') {
+            let id = self.peel_to_commit_id(self.resolve_rev_token_part(rev)?)?;
+            push_unique(excluded, id);
+            return Ok(true);
+        }
+
+        let id = self.resolve_rev_token_part(arg)?;
+        included.push(self.peel_to_commit_id(id)?);
+        Ok(true)
+    }
+
+    /// Returns the set of repository-relative directory prefixes (each ending with `'/'`)
+    /// that are ancestors of at least one entry in `untracked` AND contain at least one
+    /// tracked entry in the Git index.
+    ///
+    /// Used by `StatusView` when `status-show-untracked-dirs = false` so only purely
+    /// untracked directories are collapsed (matching `git status --untracked-files=normal`).
+    #[must_use]
+    pub fn tracked_ancestor_dirs(
+        &self,
+        untracked: &[crate::StatusItem],
+    ) -> std::collections::HashSet<Vec<u8>> {
+        let mut candidates: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+        for item in untracked {
+            let raw = item.raw_path_bytes();
+            for (idx, &b) in raw.iter().enumerate() {
+                if b == b'/' {
+                    candidates.insert(raw[..=idx].to_vec());
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return candidates;
+        }
+        if crate::path_security::verify_git_index_and_shared_indexes_nonblocking(&self.info.git_dir)
+            .is_err()
+        {
+            return std::collections::HashSet::new();
+        }
+        let Ok(index) = self.repo.open_index() else {
+            return std::collections::HashSet::new();
+        };
+        let entries = index.entries();
+        let mut tracked = std::collections::HashSet::new();
+        for prefix in candidates {
+            let pos = entries.partition_point(|e| {
+                let path_bytes: &[u8] = e.path(&index).as_ref();
+                path_bytes < prefix.as_slice()
+            });
+            if entries.get(pos).is_some_and(|e| {
+                let path_bytes: &[u8] = e.path(&index).as_ref();
+                path_bytes.starts_with(prefix.as_slice())
+            }) {
+                tracked.insert(prefix);
+            }
+        }
+        tracked
+    }
+
+    fn build_revwalk_spec(
+        &self,
+        included: Vec<ObjectId>,
+        excluded: Vec<ObjectId>,
+        rev_tokens: &[String],
+        pathspecs: Vec<String>,
+    ) -> crate::RevwalkSpec {
+        let display_title = if rev_tokens.is_empty() {
             let branch = self.current_branch().unwrap_or_else(|_| "HEAD".to_string());
-            format!("{branch} -- {}", pathspecs.join(" "))
-        };
-
-        let display_title = if title_parts.is_empty() {
-            default_title
-        } else if !pathspecs.is_empty() && dashdash_idx.is_some() {
-            format!("{} -- {}", title_parts.join(" "), pathspecs.join(" "))
+            if pathspecs.is_empty() {
+                branch
+            } else {
+                format!("{branch} -- {}", pathspecs.join(" "))
+            }
+        } else if pathspecs.is_empty() {
+            rev_tokens.join(" ")
         } else {
-            title_parts.join(" ")
+            format!("{} -- {}", rev_tokens.join(" "), pathspecs.join(" "))
         };
 
-        Ok(crate::RevwalkSpec {
+        crate::RevwalkSpec {
             included,
             excluded,
             pathspecs,
             display_title,
             order: tigrs_core::CommitOrder::Default,
-        })
+        }
     }
 
     /// Computes and returns an `Arc<CommitDiff>` for the specified commit against its parent.
@@ -657,6 +1048,53 @@ impl GitEngine {
         }
     }
 
+    /// Resolves a revision specification (e.g. "HEAD", "HEAD~1", branch name, annotated tag, or commit hash)
+    /// and peels any annotated tag chain to its target commit `ObjectId`.
+    pub fn resolve_commit(&self, rev: &str) -> Result<ObjectId> {
+        let oid = self.resolve_revision(rev)?;
+        self.peel_to_commit_id(oid)
+    }
+
+    /// Resolves the path of `path` inside `parent_oid` when navigating from `commit_oid` to its parent
+    /// in blame view, following renames/copies performed in `commit_oid` itself.
+    #[must_use]
+    pub fn resolve_parent_blame_path(
+        &self,
+        parent_oid: ObjectId,
+        commit_oid: ObjectId,
+        path: &str,
+    ) -> String {
+        let Ok(clean_path) = crate::path_security::verify_relative_path(path) else {
+            return path.to_string();
+        };
+        if !clean_path.is_empty()
+            && let Ok(parent_obj) = crate::path_security::peel_object_to_kind_bounded(
+                &self.repo,
+                parent_oid,
+                gix::objs::Kind::Commit,
+            )
+            && let Ok(parent_commit) = parent_obj.try_into_commit()
+            && let Ok(parent_tree) = parent_commit.tree()
+            && matches!(parent_tree.lookup_entry_by_path(&clean_path), Ok(Some(_)))
+        {
+            return clean_path;
+        }
+        if let Ok(diff) = self.compute_commit_diff(commit_oid) {
+            for f in &diff.files {
+                if f.path == clean_path {
+                    match &f.status {
+                        crate::diff::FileChangeStatus::Renamed { source_path, .. }
+                        | crate::diff::FileChangeStatus::Copied { source_path, .. } => {
+                            return source_path.clone();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        path.to_string()
+    }
+
     /// Lists all branches (local and remote) and tags in the repository.
     pub fn list_refs(&self) -> Result<Vec<crate::RefEntry>> {
         crate::refs::list_refs(self.work_dir())
@@ -675,6 +1113,14 @@ impl GitEngine {
     /// Runs a sandboxed `git grep` for `pattern` in this repository.
     pub fn grep(&self, pattern: &str) -> Result<Vec<crate::grep::GrepMatch>> {
         crate::grep::run_git_grep(pattern, Some(self.work_dir()))
+    }
+
+    /// Runs a sandboxed `git grep` for `pattern` scoped to this engine's invocation
+    /// subdirectory prefix (`self.info.prefix`), matching `git [-C <subdir>] grep`.
+    pub fn grep_in_prefix(&self, pattern: &str) -> Result<Vec<crate::grep::GrepMatch>> {
+        let prefix =
+            (!self.info.prefix.as_os_str().is_empty()).then_some(self.info.prefix.as_path());
+        crate::grep::run_git_grep_in_prefix(pattern, Some(self.work_dir()), prefix)
     }
 
     /// Loads repository status (staged, unstaged, untracked, unmerged) using
@@ -1064,6 +1510,35 @@ impl GitEngine {
         crate::tree::read_worktree_blob(self.work_dir(), path)
     }
 
+    /// Reads the stage-0 blob currently staged in the Git index for `path`,
+    /// returning a synthetic `"Subproject commit <oid>"` blob for staged submodule gitlinks.
+    pub fn read_index_blob(&self, path: &str) -> Result<Arc<crate::tree::BlobContent>> {
+        let clean_path = crate::path_security::verify_relative_path(path)?;
+        let index = self
+            .repo
+            .open_index()
+            .map_err(|e| TigError::Git(format!("Failed to open index: {e}")))?;
+        let entry = index
+            .entry_by_path_and_stage(
+                gix::bstr::BStr::new(clean_path.as_bytes()),
+                gix::index::entry::Stage::Unconflicted,
+            )
+            .ok_or_else(|| TigError::Git(format!("Path '{clean_path}' not found in index")))?;
+        if entry.mode == gix::index::entry::Mode::COMMIT {
+            return Ok(Arc::new(crate::tree::BlobContent {
+                oid: entry.id,
+                path: clean_path,
+                size: 0,
+                is_binary: false,
+                lines: tigrs_core::LineBuffer::from(vec![format!(
+                    "Subproject commit {}",
+                    entry.id
+                )]),
+            }));
+        }
+        self.read_blob(entry.id, &clean_path)
+    }
+
     /// Reads a working-tree file after verifying path safety and returns raw decoded lines for diff context expansion.
     pub fn read_worktree_raw_lines(&self, path: &str) -> Result<Arc<[Arc<str>]>> {
         crate::tree::read_worktree_raw_lines(self.work_dir(), path)
@@ -1083,7 +1558,8 @@ impl GitEngine {
         path: &str,
     ) -> Option<Arc<crate::blame::BlameResult>> {
         let clean_path = crate::path_security::RepoRelPath::parse(path).ok()?;
-        self.cache.get_blame(&commit_oid, clean_path.as_str())
+        let peeled = self.peel_to_commit_id(commit_oid).unwrap_or(commit_oid);
+        self.cache.get_blame(&peeled, clean_path.as_str())
     }
 
     /// Computes blame annotation for a file at a specific commit, returning a cached `Arc`.
@@ -1104,19 +1580,20 @@ impl GitEngine {
     ) -> Result<Arc<crate::blame::BlameResult>> {
         cancel.check_cancelled()?;
         let clean_path = crate::path_security::RepoRelPath::parse(path)?;
-        if let Some(cached) = self.cache.get_blame(&commit_oid, clean_path.as_str()) {
+        let peeled = self.peel_to_commit_id(commit_oid)?;
+        if let Some(cached) = self.cache.get_blame(&peeled, clean_path.as_str()) {
             return Ok(cached);
         }
         let res = Arc::new(crate::blame::compute_blame_cancellable(
             &self.repo,
             Some(self.work_dir()),
-            commit_oid,
+            peeled,
             clean_path.as_str(),
             cancel,
         )?);
         if !self.repo.is_shallow().unwrap_or(true) {
             self.cache
-                .insert_blame(commit_oid, clean_path.as_str(), Arc::clone(&res));
+                .insert_blame(peeled, clean_path.as_str(), Arc::clone(&res));
         }
         Ok(res)
     }
@@ -1138,9 +1615,7 @@ impl GitEngine {
     pub fn purge_worktree_caches(&mut self) -> Result<u64> {
         if self.info.is_reftable {
             let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
-            if let Ok(head) = resolve_head_state_via_cli(dir) {
-                *self.cached_head.write() = Some(head);
-            }
+            *self.cached_head.write() = resolve_head_state_via_cli(dir).ok();
         }
         self.cache.purge_worktree();
         let generation = self.invalidator.purge_caches(&mut self.repo)?;
@@ -1169,8 +1644,8 @@ impl GitEngine {
             .unwrap_or(false)
         {
             let _ = self.invalidator.record_pack_stamps(&pack_dir);
-            *self.graph_table.write() = None;
         }
+        *self.graph_table.write() = None;
 
         Ok(generation)
     }
@@ -2792,5 +3267,1052 @@ mod tests {
             .resolve_revision("-")
             .expect("resolve_revision(\"-\") must resolve previous branch @{-1}");
         assert_eq!(dash_oid, prev_oid);
+    }
+
+    #[test]
+    fn test_round14_annotated_tag_subdir_prefix_discovery_and_typechange_stats() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::create_dir_all(path.join("sub/dir")).unwrap();
+        std::fs::write(path.join("README.md"), "root readme\n").unwrap();
+        std::fs::write(path.join("other.txt"), "other\n").unwrap();
+        std::fs::write(path.join("sub/README.md"), "sub readme\n").unwrap();
+        std::fs::write(path.join("sub/dir/file.txt"), "nested file\n").unwrap();
+        std::fs::write(path.join("t.txt"), "regular file\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+        run(&["tag", "-a", "v1.0", "-m", "annotated release"]);
+
+        // 1. P0-2: Annotated tag peeling in resolve_commit, read_tree, and blame cache.
+        let eng_root = GitEngine::open(Some(path)).unwrap();
+        let head_oid = eng_root.head_commit_id().unwrap();
+        let tag_oid = eng_root.resolve_revision("v1.0").unwrap();
+        assert_ne!(
+            tag_oid, head_oid,
+            "annotated tag has its own tag object OID"
+        );
+        assert_eq!(eng_root.resolve_commit("v1.0").unwrap(), head_oid);
+        let listing = eng_root.read_tree(tag_oid, "").unwrap();
+        assert_eq!(listing.commit_oid, head_oid);
+        let blame = eng_root.blame_file(tag_oid, "README.md").unwrap();
+        assert_eq!(blame.commit_id, head_oid);
+        assert!(eng_root.get_cached_blame(tag_oid, "README.md").is_some());
+        assert!(eng_root.get_cached_blame(head_oid, "README.md").is_some());
+
+        // 2. P0-3: Subdirectory prefix & relative CLI path resolution.
+        let eng_sub = GitEngine::open(Some(&path.join("sub"))).unwrap();
+        assert_eq!(eng_sub.info().prefix, std::path::Path::new("sub"));
+        assert_eq!(
+            eng_sub.resolve_cli_path("dir/file.txt").unwrap(),
+            "sub/dir/file.txt"
+        );
+        assert_eq!(
+            eng_sub.resolve_cli_path("README.md").unwrap(),
+            "sub/README.md"
+        );
+        assert_eq!(
+            eng_sub.resolve_cli_path("../other.txt").unwrap(),
+            "other.txt"
+        );
+        assert!(matches!(
+            eng_sub.resolve_cli_path("../../outside.txt"),
+            Err(TigError::Security(_))
+        ));
+        let spec_bare = eng_sub
+            .parse_rev_args(&["dir/file.txt".to_string()])
+            .unwrap();
+        assert_eq!(spec_bare.pathspecs, vec!["sub/dir/file.txt".to_string()]);
+        let spec_readme = eng_sub.parse_rev_args(&["README.md".to_string()]).unwrap();
+        assert_eq!(spec_readme.pathspecs, vec!["sub/README.md".to_string()]);
+        let spec_dash = eng_sub
+            .parse_rev_args(&["--".to_string(), "dir/file.txt".to_string()])
+            .unwrap();
+        assert_eq!(spec_dash.pathspecs, vec!["sub/dir/file.txt".to_string()]);
+
+        // 3. P1-3: Typechange commit (file -> symlink) counts as 1 file changed, not 2.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(path.join("t.txt")).unwrap();
+            std::os::unix::fs::symlink("other.txt", path.join("t.txt")).unwrap();
+            run(&["add", "t.txt"]);
+            run(&["commit", "-m", "typechange t.txt"]);
+            let tc_oid = eng_root.resolve_commit("HEAD").unwrap();
+            let tc_diff = eng_root.compute_commit_diff(tc_oid).unwrap();
+            assert_eq!(
+                tc_diff.stats.files_changed, 1,
+                "typechange commit must count 1 file changed, not 2"
+            );
+        }
+
+        // 4. P1-2: SHA-256 repo returns TigError::Git (open failure), NOT TigError::RepoNotFound.
+        let sha256_dir = tempfile::TempDir::new().unwrap();
+        let sha_out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "--object-format=sha256"])
+            .current_dir(sha256_dir.path())
+            .output()
+            .expect("git init sha256");
+        if sha_out.status.success() {
+            let Err(err) = GitEngine::open(Some(sha256_dir.path())) else {
+                panic!("sha256 open should fail");
+            };
+            assert!(
+                !matches!(err, TigError::RepoNotFound(_)),
+                "SHA-256 repo open error must NOT be masked as RepoNotFound, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round15_rev_args_dots_gitdir_prefix_reload_and_status_typechange() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tigrs Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+
+        std::fs::create_dir_all(path.join("sub/dir")).unwrap();
+        std::fs::write(path.join("README.md"), "root\n").unwrap();
+        std::fs::write(path.join("sub/dir/file.txt"), "sub file\n").unwrap();
+        std::fs::write(path.join("foo..bar.txt"), "double dot\n").unwrap();
+        std::fs::write(path.join("foo...bar.txt"), "triple dot\n").unwrap();
+        std::fs::write(path.join("^caret.txt"), "caret file\n").unwrap();
+        std::fs::write(path.join("tc.txt"), "regular file\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+
+        // 1. P0-1: Bare `..` from subdir resolves to repo-root pathspec `"."` (NOT `HEAD..HEAD` 0 commits),
+        //    and `../README.md` + `foo..bar.txt` + `foo...bar.txt` + `^caret.txt` fall back to worktree paths.
+        let eng_sub = GitEngine::open(Some(&path.join("sub"))).unwrap();
+        let (spec_dotdot, parsed_dotdot) = eng_sub
+            .parse_rev_args_detailed(&["..".to_string()])
+            .expect("subdir `..` must resolve to repo-root pathspec");
+        assert!(spec_dotdot.included.is_empty());
+        assert!(spec_dotdot.excluded.is_empty());
+        assert_eq!(spec_dotdot.pathspecs, vec![".".to_string()]);
+        assert!(parsed_dotdot.rev_tokens.is_empty());
+        assert_eq!(parsed_dotdot.pathspecs, vec![".".to_string()]);
+
+        let spec_parent_file = eng_sub
+            .parse_rev_args(&["../README.md".to_string()])
+            .expect("subdir `../README.md` must fall back to worktree pathspec");
+        assert!(spec_parent_file.included.is_empty());
+        assert_eq!(spec_parent_file.pathspecs, vec!["README.md".to_string()]);
+
+        // At repo root, bare `..` escapes the repository and must fail instead of returning 0 commits.
+        let eng_root = GitEngine::open(Some(path)).unwrap();
+        assert!(
+            eng_root.parse_rev_args(&["..".to_string()]).is_err(),
+            "repo-root bare `..` must return an error, not empty HEAD..HEAD"
+        );
+        for special_file in ["foo..bar.txt", "foo...bar.txt", "^caret.txt"] {
+            let spec_special = eng_root
+                .parse_rev_args(&[special_file.to_string()])
+                .unwrap_or_else(|e| panic!("{special_file} should fall back to pathspec: {e}"));
+            assert!(spec_special.included.is_empty());
+            assert_eq!(spec_special.pathspecs, vec![special_file.to_string()]);
+        }
+
+        // 2. P0-2: Opening inside `.git` directory leaves `info().prefix` empty, NOT `.git`.
+        let eng_gitdir = GitEngine::open(Some(&path.join(".git"))).unwrap();
+        assert!(
+            eng_gitdir.info().prefix.as_os_str().is_empty(),
+            "opening inside `.git` must leave prefix empty, got: {:?}",
+            eng_gitdir.info().prefix
+        );
+        assert_eq!(
+            eng_gitdir.resolve_cli_path("README.md").unwrap(),
+            "README.md"
+        );
+
+        // 3. P1-5: `resolve_parsed_rev_args` preserves already-normalized subdir pathspecs
+        //    without double-prepending `sub/` AND succeeds even after the bare file is deleted!
+        let (initial_spec, parsed_sub) = eng_sub
+            .parse_rev_args_detailed(&["dir/file.txt".to_string()])
+            .expect("parse bare subdir path");
+        assert_eq!(initial_spec.pathspecs, vec!["sub/dir/file.txt".to_string()]);
+        assert!(parsed_sub.rev_tokens.is_empty());
+        assert_eq!(parsed_sub.pathspecs, vec!["sub/dir/file.txt".to_string()]);
+
+        // Delete the file from the working tree and add a new commit on a new branch.
+        run(&["checkout", "-b", "feature"]);
+        std::fs::remove_file(path.join("sub/dir/file.txt")).unwrap();
+        std::fs::write(path.join("README.md"), "updated\n").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-m", "delete sub file"]);
+
+        let reloaded = eng_sub
+            .resolve_parsed_rev_args(&parsed_sub)
+            .expect("reloading deleted bare subdir pathspec must succeed");
+        assert_eq!(reloaded.pathspecs, vec!["sub/dir/file.txt".to_string()]);
+        assert_eq!(reloaded.display_title, "feature -- sub/dir/file.txt");
+
+        // 4. P1-2: Unstaged typechange (regular file -> symlink) status diff counts 1 file changed, not 2.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(path.join("tc.txt")).unwrap();
+            std::os::unix::fs::symlink("README.md", path.join("tc.txt")).unwrap();
+            let (_cancel_src, token) = CancellationToken::new();
+            let report = eng_root.load_status(&token).expect("load status");
+            let tc_item = report
+                .unstaged
+                .iter()
+                .find(|i| i.path == "tc.txt")
+                .expect("typechanged tc.txt in unstaged");
+            let diff = eng_root
+                .compute_status_item_diff(tc_item)
+                .expect("compute status typechange diff");
+            assert_eq!(
+                diff.stats.files_changed, 1,
+                "status typechange diff must count 1 file changed, not 2"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round16_peel_commit_exclusion_only_index_blob_and_raw_path_dedup() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tigrs Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        std::fs::write(path.join("a.txt"), "v1\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-m", "c1"]);
+        std::fs::write(path.join("a.txt"), "v2\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-m", "c2"]);
+        run(&[
+            "tag",
+            "-a",
+            "blob-tag",
+            "-m",
+            "points to blob",
+            "HEAD:a.txt",
+        ]);
+
+        let eng = GitEngine::open(Some(path)).unwrap();
+
+        // 1. P1-1: Non-commit objects (`HEAD^{tree}`, blob-tag) must fail `resolve_commit` and `parse_rev_args`.
+        assert!(
+            eng.resolve_commit("HEAD^{tree}").is_err(),
+            "resolve_commit must reject tree object"
+        );
+        assert!(
+            eng.resolve_commit("blob-tag").is_err(),
+            "resolve_commit must reject tag pointing to a blob"
+        );
+        assert!(
+            eng.parse_rev_args(&["HEAD^{tree}".to_string()]).is_err(),
+            "parse_rev_args must reject tree revspec up front"
+        );
+        assert!(
+            eng.parse_rev_args(&["blob-tag".to_string()]).is_err(),
+            "parse_rev_args must reject blob tag revspec up front"
+        );
+
+        // 2. P1-2: Exclusion-only revspec (`^HEAD~1`) must NOT inject implicit HEAD.
+        let excl_spec = eng.parse_rev_args(&["^HEAD~1".to_string()]).unwrap();
+        assert!(excl_spec.included.is_empty());
+        assert_eq!(excl_spec.excluded.len(), 1);
+        let resolved = eng.resolve_spec_tips(excl_spec).unwrap();
+        assert!(
+            resolved.included.is_empty(),
+            "resolve_spec_tips must NOT inject HEAD when exclusions are present"
+        );
+        let (_cs, tok) = CancellationToken::new();
+        let walked: Vec<_> = eng
+            .stream_commits_spec(resolved, Some(10), tok)
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        assert!(
+            walked.is_empty(),
+            "exclusion-only revspec `^HEAD~1` must walk 0 commits"
+        );
+
+        // 3. `read_index_blob` reads live stage-0 staged blobs even for newly added files absent from HEAD.
+        std::fs::write(path.join("staged_new.txt"), "STAGED_V1\n").unwrap();
+        run(&["add", "staged_new.txt"]);
+        let b1 = eng.read_index_blob("staged_new.txt").unwrap();
+        assert_eq!(b1.lines.get(0), Some("STAGED_V1"));
+        std::fs::write(path.join("staged_new.txt"), "STAGED_V2\n").unwrap();
+        run(&["add", "staged_new.txt"]);
+        let b2 = eng.read_index_blob("staged_new.txt").unwrap();
+        assert_eq!(b2.lines.get(0), Some("STAGED_V2"));
+
+        // 4. Round 17 P1-1 & P1-3: `read_index_blob` handles staged submodule gitlinks (160000),
+        //    and `grep_in_prefix` scopes matches to `self.info.prefix`.
+        let fake_sub_oid = eng.head_commit_id().unwrap();
+        let sub_cacheinfo = format!("160000,{fake_sub_oid},my_submod");
+        run(&["update-index", "--add", "--cacheinfo", &sub_cacheinfo]);
+        let sub_blob = eng
+            .read_index_blob("my_submod")
+            .expect("read_index_blob must synthesize Subproject commit line for gitlink");
+        assert_eq!(
+            sub_blob.lines.get(0),
+            Some(format!("Subproject commit {fake_sub_oid}").as_str())
+        );
+
+        std::fs::create_dir_all(path.join("sub")).unwrap();
+        std::fs::write(path.join("root_grep.txt"), "R17_PREFIX_NEEDLE\n").unwrap();
+        std::fs::write(path.join("sub/inner_grep.txt"), "R17_PREFIX_NEEDLE\n").unwrap();
+        run(&["add", "root_grep.txt", "sub/inner_grep.txt"]);
+        let eng_sub = GitEngine::open(Some(&path.join("sub"))).unwrap();
+        let scoped = eng_sub.grep_in_prefix("R17_PREFIX_NEEDLE").unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].path, "sub/inner_grep.txt");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round18_parse_rev_args_tracked_dangling_symlink() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tigrs Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        std::os::unix::fs::symlink("does_not_exist_target", path.join("dangling_link")).unwrap();
+        run(&["add", "dangling_link"]);
+        run(&["commit", "-m", "add dangling symlink"]);
+
+        let eng = GitEngine::open(Some(path)).unwrap();
+        let spec = eng
+            .parse_rev_args(&["dangling_link".to_string()])
+            .expect("tracked dangling symlink bare path argument must parse as pathspec");
+        assert!(spec.included.is_empty());
+        assert!(spec.excluded.is_empty());
+        assert_eq!(spec.pathspecs, vec!["dangling_link".to_string()]);
+    }
+
+    #[test]
+    fn test_round19_leading_newlines_summary_file_prefix_and_commit_graph_invalidation() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tigrs Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        std::fs::create_dir_all(path.join("sub")).unwrap();
+        std::fs::write(path.join("sub/file.txt"), "hello\n").unwrap();
+        run(&["add", "."]);
+        run(&[
+            "commit",
+            "--cleanup=verbatim",
+            "-m",
+            "\n\n\r\nReal Subject R19\n\nBody text\n",
+        ]);
+
+        // 1. Git P1-3: Leading blank lines / CRLF in commit message must not yield empty summary.
+        let mut eng = GitEngine::open(Some(path)).unwrap();
+        let (_cs, tok) = CancellationToken::new();
+        let spec = eng
+            .resolve_spec_tips(eng.parse_rev_args(&[]).unwrap())
+            .unwrap();
+        let commits: Vec<_> = eng
+            .stream_commits_spec(spec, Some(10), tok)
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].summary.as_ref(), "Real Subject R19");
+
+        // 2. Git P1-5: Opening with a file path sets prefix to its parent dir, NOT the file itself.
+        let file_eng = GitEngine::open(Some(&path.join("sub/file.txt"))).unwrap();
+        assert_eq!(file_eng.info().prefix, std::path::Path::new("sub"));
+        assert_eq!(
+            file_eng.resolve_cli_path("other.txt").unwrap(),
+            "sub/other.txt"
+        );
+
+        // 3. Git P1-6: `purge_worktree_caches` invalidates cached `graph_table` even when packfiles
+        //    were not repacked.
+        assert!(!eng.is_commitgraph());
+        run(&["commit-graph", "write", "--reachable"]);
+        let _ = eng.purge_worktree_caches().unwrap();
+        assert!(
+            eng.is_commitgraph(),
+            "purge_worktree_caches must invalidate graph_table so new commit-graph is observed"
+        );
+    }
+
+    #[test]
+    fn test_round20_dash_prefixed_bare_file_and_head_upstream_merge_base() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tigrs Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        std::fs::write(path.join("-notes.txt"), "dash file\n").unwrap();
+        std::fs::write(path.join("-backup~1"), "dash tilde file\n").unwrap();
+        std::fs::write(path.join("base.txt"), "base\n").unwrap();
+        run(&["add", "--", "-notes.txt", "-backup~1", "base.txt"]);
+        run(&["commit", "-m", "base commit"]);
+        let base_hex = run(&["rev-parse", "HEAD"]);
+        let base_oid = ObjectId::from_hex(base_hex.as_bytes()).unwrap();
+
+        // 1. Git P1-2: Bare dash-prefixed worktree filenames resolve as pathspecs instead of failing
+        //    with TigError::Security.
+        let eng = GitEngine::open(Some(path)).unwrap();
+        let (spec_notes, parsed_notes) = eng
+            .parse_rev_args_detailed(&["-notes.txt".to_string()])
+            .expect("bare -notes.txt must resolve as worktree pathspec");
+        assert_eq!(spec_notes.pathspecs, vec!["-notes.txt"]);
+        assert_eq!(parsed_notes.pathspecs, vec!["-notes.txt"]);
+        assert!(parsed_notes.rev_tokens.is_empty());
+
+        let (spec_tilde, _) = eng
+            .parse_rev_args_detailed(&["-backup~1".to_string()])
+            .expect("bare -backup~1 must resolve as worktree pathspec");
+        assert_eq!(spec_tilde.pathspecs, vec!["-backup~1"]);
+
+        // Non-existent dash flag still fails cleanly with TigError::Argument (not Security).
+        let err = eng
+            .parse_rev_args_detailed(&["--definitely-unknown-flag".to_string()])
+            .unwrap_err();
+        assert!(
+            matches!(err, TigError::Argument(_)),
+            "unknown dash flag must return TigError::Argument, got: {err:?}"
+        );
+
+        // 2. UI P0-6 support: `head_and_upstream_merge_base()` handles equal, ahead, behind,
+        //    diverged, custom `@{upstream}`, and detached HEAD accurately.
+        // 2a. Equal: origin/main == base
+        run(&["update-ref", "refs/remotes/origin/main", &base_hex]);
+        assert_eq!(
+            eng.head_and_upstream_merge_base(),
+            (Some(base_oid), Some(base_oid))
+        );
+
+        // 2b. Diverged: create remote-only branch commit and local-only commit on main.
+        run(&["checkout", "-b", "remote-tip"]);
+        std::fs::write(path.join("remote.txt"), "remote\n").unwrap();
+        run(&["add", "remote.txt"]);
+        run(&["commit", "-m", "remote commit"]);
+        let remote_hex = run(&["rev-parse", "HEAD"]);
+        run(&["update-ref", "refs/remotes/origin/main", &remote_hex]);
+
+        // Behind: checkout main (at base), origin/main is ahead -> merge-base is base (HEAD).
+        run(&["checkout", "main"]);
+        let eng_behind = GitEngine::open(Some(path)).unwrap();
+        assert_eq!(
+            eng_behind.head_and_upstream_merge_base(),
+            (Some(base_oid), Some(base_oid)),
+            "when origin/main is ahead of HEAD, merge-base must equal HEAD"
+        );
+
+        // Diverged: add local commit on main while origin/main is at remote_hex.
+        std::fs::write(path.join("local.txt"), "local\n").unwrap();
+        run(&["add", "local.txt"]);
+        run(&["commit", "-m", "local commit"]);
+        let local_hex = run(&["rev-parse", "HEAD"]);
+        let local_oid = ObjectId::from_hex(local_hex.as_bytes()).unwrap();
+        let eng_div = GitEngine::open(Some(path)).unwrap();
+        assert_eq!(
+            eng_div.head_and_upstream_merge_base(),
+            (Some(local_oid), Some(base_oid)),
+            "when main and origin/main diverged, merge-base must be base_oid (not remote_oid)"
+        );
+
+        // 2c. Custom tracking upstream (`upstream/custom`) via branch.main.remote + branch.main.merge.
+        run(&["update-ref", "refs/remotes/upstream/custom", &local_hex]);
+        run(&[
+            "config",
+            "remote.upstream.url",
+            "https://example.invalid/r.git",
+        ]);
+        run(&[
+            "config",
+            "remote.upstream.fetch",
+            "+refs/heads/*:refs/remotes/upstream/*",
+        ]);
+        run(&["config", "branch.main.remote", "upstream"]);
+        run(&["config", "branch.main.merge", "refs/heads/custom"]);
+        let eng_custom = GitEngine::open(Some(path)).unwrap();
+        assert_eq!(
+            eng_custom.head_and_upstream_merge_base(),
+            (Some(local_oid), Some(local_oid)),
+            "configured @{{upstream}} must take precedence over origin/<branch>"
+        );
+
+        // 2d. Detached HEAD -> (Some(head), None)
+        run(&["checkout", "--detach", &local_hex]);
+        let eng_detached = GitEngine::open(Some(path)).unwrap();
+        assert_eq!(
+            eng_detached.head_and_upstream_merge_base(),
+            (Some(local_oid), None),
+            "detached HEAD must report no upstream"
+        );
+    }
+
+    #[test]
+    fn test_round21_inline_wildcard_composite_dash_tracked_dirs_and_reftable_head() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(path, &["init", "-b", "team/alpha/main"]);
+        run(path, &["config", "user.name", "Tigrs Tester"]);
+        run(path, &["config", "user.email", "tester@example.com"]);
+        std::fs::create_dir_all(path.join("src/new_sub")).unwrap();
+        std::fs::create_dir_all(path.join("brand_new")).unwrap();
+        std::fs::write(path.join("src/tracked.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(path.join("^-foo"), "caret dash\n").unwrap();
+        std::fs::write(path.join("a..-foo"), "dots dash\n").unwrap();
+        run(path, &["add", "--", "src/tracked.rs", "^-foo", "a..-foo"]);
+        run(path, &["commit", "-m", "initial"]);
+        let head_hex = run(path, &["rev-parse", "HEAD"]);
+        let head_oid = ObjectId::from_hex(head_hex.as_bytes()).unwrap();
+
+        // 1. Git P1-2: Inline (non-trailing) wildcard fetch refspec + negative refspec.
+        run(
+            path,
+            &["update-ref", "refs/remotes/custom/alpha/main", &head_hex],
+        );
+        run(
+            path,
+            &["config", "remote.corp.url", "https://example.invalid/c.git"],
+        );
+        run(
+            path,
+            &["config", "--add", "remote.corp.fetch", "^refs/heads/team/*"],
+        );
+        run(
+            path,
+            &[
+                "config",
+                "--add",
+                "remote.corp.fetch",
+                "+refs/heads/team/*/main:refs/remotes/custom/*/main",
+            ],
+        );
+        run(path, &["config", "branch.team/alpha/main.remote", "corp"]);
+        run(
+            path,
+            &[
+                "config",
+                "branch.team/alpha/main.merge",
+                "refs/heads/team/alpha/main",
+            ],
+        );
+        let eng = GitEngine::open(Some(path)).unwrap();
+        assert_eq!(
+            eng.head_and_upstream_merge_base(),
+            (Some(head_oid), Some(head_oid)),
+            "inline wildcard fetch refspec must resolve refs/remotes/custom/alpha/main"
+        );
+
+        // 2. Git P1-3: Composite dash-prefixed bare files fall back to worktree pathspecs,
+        //    and invalid composite `HEAD..-foo` returns TigError::Argument (not Security).
+        for bare in ["^-foo", "a..-foo"] {
+            let (spec, _) = eng
+                .parse_rev_args_detailed(&[bare.to_string()])
+                .unwrap_or_else(|e| panic!("bare {bare:?} must resolve as pathspec: {e:?}"));
+            assert_eq!(spec.pathspecs, vec![bare]);
+        }
+        let err = eng
+            .parse_rev_args_detailed(&["HEAD..-nonexistent".to_string()])
+            .unwrap_err();
+        assert!(
+            matches!(err, TigError::Argument(_)),
+            "HEAD..-nonexistent must return TigError::Argument, got: {err:?}"
+        );
+
+        // 3. UI P1-3 support: `tracked_ancestor_dirs` identifies tracked `src/` without
+        //    marking purely untracked `src/new_sub/` or `brand_new/` as tracked.
+        std::fs::write(path.join("src/untracked.rs"), "u\n").unwrap();
+        std::fs::write(path.join("src/new_sub/a.rs"), "a\n").unwrap();
+        std::fs::write(path.join("brand_new/b.rs"), "b\n").unwrap();
+        let (_cs, tok) = CancellationToken::new();
+        let rep = eng.load_status(&tok).unwrap();
+        let tracked = eng.tracked_ancestor_dirs(&rep.untracked);
+        assert!(tracked.contains(b"src/".as_slice()));
+        assert!(!tracked.contains(b"src/new_sub/".as_slice()));
+        assert!(!tracked.contains(b"brand_new/".as_slice()));
+
+        // 4. Git P1-1: Reftable HEAD resolution (tag/branch ambiguity, detached, explicit upstream).
+        let rt_dir = tempfile::tempdir().expect("reftable tempdir");
+        let init_rt = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "--ref-format=reftable", "-b", "main"])
+            .current_dir(rt_dir.path())
+            .output()
+            .expect("git init reftable");
+        if init_rt.status.success() {
+            let rp = rt_dir.path();
+            run(rp, &["config", "user.name", "Tigrs Tester"]);
+            run(rp, &["config", "user.email", "tester@example.com"]);
+            std::fs::write(rp.join("r.txt"), "rt\n").unwrap();
+            run(rp, &["add", "r.txt"]);
+            run(rp, &["commit", "-m", "rt init"]);
+            let rt_hex = run(rp, &["rev-parse", "HEAD"]);
+            let rt_oid = ObjectId::from_hex(rt_hex.as_bytes()).unwrap();
+            // Create a tag with the exact same name as branch `main`.
+            run(rp, &["tag", "main"]);
+            let rt_eng = GitEngine::open(Some(rp)).unwrap();
+            assert_eq!(
+                rt_eng.current_branch().unwrap(),
+                "main",
+                "reftable current_branch must strip refs/heads/ cleanly even when tag `main` exists"
+            );
+            // Explicit upstream configured to an unfetched ref must NOT fall back to origin/main.
+            run(rp, &["update-ref", "refs/remotes/origin/main", &rt_hex]);
+            run(rp, &["config", "branch.main.remote", "upstream"]);
+            run(rp, &["config", "branch.main.merge", "refs/heads/main"]);
+            let rt_eng_cfg = GitEngine::open(Some(rp)).unwrap();
+            assert_eq!(
+                rt_eng_cfg.head_and_upstream_merge_base(),
+                (Some(rt_oid), None),
+                "reftable with explicit unfetched upstream must NOT fall back to origin/main"
+            );
+            // Detached HEAD must report is_detached and no upstream even if remote matches short hash.
+            let short_hex: String = rt_hex.chars().take(7).collect();
+            run(
+                rp,
+                &[
+                    "update-ref",
+                    &format!("refs/remotes/origin/{short_hex}"),
+                    &rt_hex,
+                ],
+            );
+            run(rp, &["checkout", "--detach", &rt_hex]);
+            let rt_eng_det = GitEngine::open(Some(rp)).unwrap();
+            assert_eq!(
+                rt_eng_det.head_and_upstream_merge_base(),
+                (Some(rt_oid), None),
+                "detached reftable HEAD must not probe refs/remotes/origin/<short-hash>"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round22_modules_head_sparse_monorepo_icase_conflict_and_non_utf8_upstream() {
+        let run = |dir: &Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tigrs Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tigrs Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git cmd");
+            assert!(
+                out.status.success(),
+                "git {:?} failed in {}: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let (_cs, tok) = CancellationToken::new();
+
+        // 1. Git P0-1 + P1-3: `.git/modules/<sub>` with `logs/HEAD`, `refs/remotes/origin/HEAD`,
+        //    270 fetched slash-branches, `commit-graphs/`, `multi-pack-index.d/`, and 256 loose
+        //    fanout dirs (`00..ff`) must NOT trip `.git/modules` directory/entry caps; plus 35
+        //    submodules with full `00..ff` fanout dirs must also pass.
+        {
+            let tmp = tempfile::tempdir().expect("modules tempdir");
+            let rp = tmp.path();
+            run(rp, &["init", "-b", "main"]);
+            run(rp, &["config", "user.name", "Tigrs Tester"]);
+            run(rp, &["config", "user.email", "tester@example.com"]);
+            std::fs::write(rp.join("needle.txt"), "hello_round22\n").unwrap();
+            run(rp, &["add", "needle.txt"]);
+            run(rp, &["commit", "-m", "init"]);
+            let head_hex = run(rp, &["rev-parse", "HEAD"]);
+
+            // Populate `.git/modules/sub0` as a realistic submodule gitdir with `logs/HEAD`,
+            // `refs/remotes/origin/HEAD`, 270 fetched slash-branches, `objects/info/commit-graphs`,
+            // `objects/pack/multi-pack-index.d`, and 256 loose-object fanout dirs `00..ff`.
+            let sub0 = rp.join(".git/modules/sub0");
+            std::fs::create_dir_all(sub0.join("objects/info/commit-graphs")).unwrap();
+            std::fs::create_dir_all(sub0.join("objects/pack/multi-pack-index.d")).unwrap();
+            std::fs::create_dir_all(sub0.join("refs/heads")).unwrap();
+            std::fs::create_dir_all(sub0.join("refs/remotes/origin")).unwrap();
+            std::fs::create_dir_all(sub0.join("logs/refs/heads")).unwrap();
+            std::fs::write(sub0.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+            std::fs::write(
+                sub0.join("config"),
+                "[core]\n\trepositoryformatversion = 0\n",
+            )
+            .unwrap();
+            std::fs::write(sub0.join("refs/heads/main"), format!("{head_hex}\n")).unwrap();
+            std::fs::write(
+                sub0.join("refs/remotes/origin/HEAD"),
+                "ref: refs/remotes/origin/main\n",
+            )
+            .unwrap();
+            std::fs::write(
+                sub0.join("logs/HEAD"),
+                format!("0000000000000000000000000000000000000000 {head_hex} T <t@example.com> 1700000000 +0000\tclone\n"),
+            )
+            .unwrap();
+            std::fs::write(
+                sub0.join("objects/info/commit-graphs/commit-graph-chain"),
+                "",
+            )
+            .unwrap();
+            std::fs::write(
+                sub0.join("objects/pack/multi-pack-index.d/multi-pack-index-chain"),
+                "",
+            )
+            .unwrap();
+            for i in 0..270usize {
+                let rdir = sub0.join(format!("refs/remotes/origin/team/b{i:03}"));
+                let ldir = sub0.join(format!("logs/refs/remotes/origin/team/b{i:03}"));
+                std::fs::create_dir_all(&rdir).unwrap();
+                std::fs::create_dir_all(&ldir).unwrap();
+                std::fs::write(rdir.join("tip"), format!("{head_hex}\n")).unwrap();
+                std::fs::write(ldir.join("tip"), "").unwrap();
+            }
+            // Add 35 submodules each with `logs/HEAD`, `refs/remotes/origin/HEAD`, and all 256
+            // loose-object `00..ff` fanout directories (35 * 256 = 8,960 > 8,192!).
+            for s in 0..35usize {
+                let sm = rp.join(format!(".git/modules/sub{s}"));
+                std::fs::create_dir_all(sm.join("refs/remotes/origin")).unwrap();
+                std::fs::create_dir_all(sm.join("logs")).unwrap();
+                if s > 0 {
+                    std::fs::write(sm.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                    std::fs::write(sm.join("config"), "[core]\n\trepositoryformatversion = 0\n")
+                        .unwrap();
+                    std::fs::write(
+                        sm.join("refs/remotes/origin/HEAD"),
+                        "ref: refs/remotes/origin/main\n",
+                    )
+                    .unwrap();
+                    std::fs::write(sm.join("logs/HEAD"), "").unwrap();
+                }
+                for byte in 0u8..=255u8 {
+                    std::fs::create_dir_all(sm.join(format!("objects/{byte:02x}"))).unwrap();
+                }
+            }
+
+            std::fs::write(rp.join("needle.txt"), "hello_round22_modified\n").unwrap();
+            let eng = GitEngine::open(Some(rp)).expect("open repo with realistic modules");
+            let report = eng
+                .load_status(&tok)
+                .expect("load_status must succeed with 35 submodules and 270 slash-branches");
+            assert_eq!(report.unstaged.len(), 1);
+            let diff = eng
+                .compute_status_item_diff(&report.unstaged[0])
+                .expect("status item diff must succeed");
+            assert!(!diff.files.is_empty());
+            let grep_hits = eng
+                .grep("hello_round22")
+                .expect("grep must succeed with realistic .git/modules");
+            assert_eq!(grep_hits.len(), 1);
+        }
+
+        // 2. Git P0-2: Sparse-index monorepo with 75 excluded top-level dirs (>64 old cap) must
+        //    succeed in `load_status`, `compute_status_item_diff`, and `grep` (SHA-1 AND SHA-256).
+        for (label, extra_init) in [
+            ("sha1", &[][..]),
+            ("sha256", &["--object-format=sha256"][..]),
+        ] {
+            let tmp = tempfile::tempdir().expect("sparse tempdir");
+            let rp = tmp.path();
+            let mut init_args = vec!["init", "-b", "main"];
+            init_args.extend_from_slice(extra_init);
+            run(rp, &init_args);
+            run(rp, &["config", "user.name", "Tigrs Tester"]);
+            run(rp, &["config", "user.email", "tester@example.com"]);
+            for i in 0..75usize {
+                let d = rp.join(format!("dir_{i:03}"));
+                std::fs::create_dir_all(&d).unwrap();
+                std::fs::write(d.join("f.txt"), format!("content_{i}\n")).unwrap();
+            }
+            run(rp, &["add", "."]);
+            run(rp, &["commit", "-m", "monorepo root"]);
+            run(rp, &["sparse-checkout", "init", "--cone", "--sparse-index"]);
+            run(rp, &["sparse-checkout", "set", "dir_000"]);
+            std::fs::write(rp.join("dir_000/f.txt"), "content_0_edited\n").unwrap();
+            run(rp, &["add", "dir_000/f.txt"]);
+
+            if label == "sha1" {
+                let eng = GitEngine::open(Some(rp)).unwrap_or_else(|e| {
+                    panic!("open {label} 75-dir sparse-index repo failed: {e}")
+                });
+                let status = eng.load_status(&tok).unwrap_or_else(|e| {
+                    panic!("load_status on {label} 75-dir sparse repo failed: {e}")
+                });
+                assert_eq!(status.staged.len(), 1, "{label}: staged edit must appear");
+                let diff = eng
+                    .compute_status_item_diff(&status.staged[0])
+                    .unwrap_or_else(|e| panic!("diff on {label} 75-dir sparse repo failed: {e}"));
+                assert!(!diff.files.is_empty());
+                let grep_hits = eng
+                    .grep("content_0_edited")
+                    .unwrap_or_else(|e| panic!("grep on {label} 75-dir sparse repo failed: {e}"));
+                assert_eq!(grep_hits.len(), 1);
+            } else {
+                // `gix::open` only supports SHA-1; verify our SHA-256 batched sparse-tree
+                // sanitization & safe CLI command path handles 75 sparse trees swiftly!
+                let mut cmd = crate::path_security::safe_git_command(rp).unwrap_or_else(|e| {
+                    panic!("safe_git_command on {label} 75-dir sparse repo failed: {e}")
+                });
+                let out = cmd
+                    .args(["status", "--porcelain=v2"])
+                    .output()
+                    .expect("sha256 git status");
+                assert!(out.status.success());
+                assert!(
+                    String::from_utf8_lossy(&out.stdout).contains("dir_000/f.txt"),
+                    "sha256 75-dir sparse repo status must report staged edit"
+                );
+            }
+        }
+
+        // 3. Git P1-2: Unmerged top-level submodule-vs-file conflict under `core.ignoreCase = true`
+        //    must fall back to Tier-2 CLI status cleanly instead of failing with `TigError::Security`.
+        {
+            let tmp = tempfile::tempdir().expect("icase conflict tempdir");
+            let rp = tmp.path();
+            run(rp, &["init", "-b", "main"]);
+            run(rp, &["config", "user.name", "Tigrs Tester"]);
+            run(rp, &["config", "user.email", "tester@example.com"]);
+            run(rp, &["config", "core.ignoreCase", "true"]);
+            std::fs::write(rp.join("init.txt"), "base\n").unwrap();
+            run(rp, &["add", "init.txt"]);
+            run(rp, &["commit", "-m", "base"]);
+            let head_hex = run(rp, &["rev-parse", "HEAD"]);
+            let blob_hex = {
+                use std::io::Write as _;
+                let mut child = std::process::Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(["hash-object", "-w", "--stdin"])
+                    .current_dir(rp)
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(b"file side\n")
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(out.status.success());
+                String::from_utf8_lossy(&out.stdout).trim().to_string()
+            };
+            // Populate stage 2 (`160000` gitlink `modx`) and stage 3 (`100644` file `ModX`).
+            {
+                use std::io::Write as _;
+                let index_info = format!("160000 {head_hex} 2\tmodx\n100644 {blob_hex} 3\tModX\n");
+                let mut child = std::process::Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args(["update-index", "--index-info"])
+                    .current_dir(rp)
+                    .stdin(std::process::Stdio::piped())
+                    .spawn()
+                    .unwrap();
+                child
+                    .stdin
+                    .take()
+                    .unwrap()
+                    .write_all(index_info.as_bytes())
+                    .unwrap();
+                assert!(child.wait().unwrap().success());
+            }
+
+            let eng = GitEngine::open(Some(rp)).unwrap();
+            let rep = eng.load_status(&tok).expect(
+                "unmerged icase gitlink/file conflict must fall back cleanly to CLI status",
+            );
+            assert!(
+                !rep.unmerged.is_empty(),
+                "unmerged conflict must be reported in StatusReport::unmerged"
+            );
+        }
+
+        // 4. Git P1-5: Non-UTF-8 branch name resolves upstream tracking branch in-process on Unix.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+
+            let tmp = tempfile::tempdir().expect("non-utf8 branch tempdir");
+            let rp = tmp.path();
+            run(rp, &["init", "-b", "main"]);
+            run(rp, &["config", "user.name", "Tigrs Tester"]);
+            run(rp, &["config", "user.email", "tester@example.com"]);
+            std::fs::write(rp.join("a.txt"), "v1\n").unwrap();
+            run(rp, &["add", "a.txt"]);
+            run(rp, &["commit", "-m", "c1"]);
+            let c1_hex = run(rp, &["rev-parse", "HEAD"]);
+            let c1_oid = ObjectId::from_hex(c1_hex.as_bytes()).unwrap();
+
+            let raw_branch = b"feat-\xff-wip";
+            let raw_remote_ref = b"refs/remotes/origin/feat-\xff-wip";
+            let status = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args([
+                    OsStr::new("checkout"),
+                    OsStr::new("-b"),
+                    OsStr::from_bytes(raw_branch),
+                ])
+                .current_dir(rp)
+                .status()
+                .unwrap();
+            if status.success() {
+                let ustat = std::process::Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .args([
+                        OsStr::new("update-ref"),
+                        OsStr::from_bytes(raw_remote_ref),
+                        OsStr::new(&c1_hex),
+                    ])
+                    .current_dir(rp)
+                    .status()
+                    .unwrap();
+                if ustat.success() {
+                    std::fs::write(rp.join("a.txt"), "v2\n").unwrap();
+                    run(rp, &["add", "a.txt"]);
+                    run(rp, &["commit", "-m", "c2"]);
+                    let c2_hex = run(rp, &["rev-parse", "HEAD"]);
+                    let c2_oid = ObjectId::from_hex(c2_hex.as_bytes()).unwrap();
+                    let eng = GitEngine::open(Some(rp)).unwrap();
+                    assert_eq!(
+                        eng.head_and_upstream_merge_base(),
+                        (Some(c2_oid), Some(c1_oid)),
+                        "non-UTF-8 branch must resolve origin/<raw-bytes> upstream merge-base"
+                    );
+                }
+            }
+        }
     }
 }

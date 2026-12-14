@@ -394,6 +394,7 @@ fn test_build_unified_lines_advances_old_highlighter_across_context_lines() {
     // `fn real_code() -> i32 { 42 }` differently from side-by-side mode.
     let diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: oid2,
         parent_ids: vec![oid1],
         author_name: Arc::from("Alice Developer"),

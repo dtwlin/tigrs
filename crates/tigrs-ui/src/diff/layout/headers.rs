@@ -5,10 +5,16 @@
 
 use super::{find_first_changed_lineno, is_file_linguist_generated, push_unified_row};
 use crate::diff::document::{DiffLineType, HunkLocation, LineMarker, RowCell, RowPair};
+use crate::i18n::{
+    catalog,
+    fmt::{fmt1, fmt2, fmt3, fmt4, pick_plural},
+};
 use crate::options::{DiffPresentation, ViewOptions};
 use std::collections::BTreeMap;
-use tigrs_core::ansi::truncate_display_width_ellipsis;
+use tigrs_core::Locale;
+use tigrs_core::ansi::{pad_display_width, truncate_display_width_ellipsis};
 use tigrs_git::{CommitDiff, FileChangeStatus, FileDiff};
+use unicode_width::UnicodeWidthStr;
 
 /// Formats a rename or copy path pair using Git/Gerrit-style brace diffing
 /// (e.g. `sound/soc/amd/acp/acp-sdw-{mach → sof-mach}.c`).
@@ -72,7 +78,7 @@ pub fn format_rename_brace_diff(old_path: &str, new_path: &str, ascii: bool) -> 
 /// Middle-elides deep file paths so the leading directory and full filename remain readable.
 #[must_use]
 pub fn elide_middle_path(path: &str, max_width: usize, ascii: bool) -> String {
-    if path.chars().count() <= max_width {
+    if UnicodeWidthStr::width(path) <= max_width {
         return path.to_string();
     }
     let ellipsis = if ascii { "..." } else { "…" };
@@ -84,7 +90,7 @@ pub fn elide_middle_path(path: &str, max_width: usize, ascii: bool) -> String {
     let last = segments[segments.len() - 1];
     let second_last = segments[segments.len() - 2];
     let candidate_two_tail = format!("{first}/{ellipsis}/{second_last}/{last}");
-    if candidate_two_tail.chars().count() <= max_width {
+    if UnicodeWidthStr::width(candidate_two_tail.as_str()) <= max_width {
         return candidate_two_tail;
     }
     format!("{first}/{ellipsis}/{last}")
@@ -128,18 +134,35 @@ pub const fn format_magnitude_sparkline(
 /// Detects invisible or non-content changes (mode changes, CRLF/LF flips, whitespace-only edits).
 #[must_use]
 pub fn detect_invisible_change_badges(file: &tigrs_git::FileDiff, ascii: bool) -> Vec<String> {
+    detect_invisible_change_badges_localized(file, ascii, Locale::En)
+}
+
+/// Detects invisible or non-content changes formatted for `locale`.
+#[must_use]
+pub(crate) fn detect_invisible_change_badges_localized(
+    file: &tigrs_git::FileDiff,
+    ascii: bool,
+    locale: Locale,
+) -> Vec<String> {
+    let cat = catalog(locale);
     let mut badges = Vec::new();
     let arrow = if ascii { "->" } else { "→" };
     if let (Some(old_m), Some(new_m)) = (file.old_mode, file.new_mode)
         && old_m != new_m
     {
+        let old_s = format!("{old_m:06o}");
+        let new_s = format!("{new_m:06o}");
         if file.hunks.is_empty() && !file.is_binary {
             let dot = if ascii { "|" } else { "·" };
-            badges.push(format!(
-                "mode {old_m:06o} {arrow} {new_m:06o} {dot} no content change"
+            badges.push(fmt4(
+                cat.diff.badge_mode_no_content,
+                &old_s,
+                arrow,
+                &new_s,
+                dot,
             ));
         } else {
-            badges.push(format!("mode {old_m:06o} {arrow} {new_m:06o}"));
+            badges.push(fmt3(cat.diff.badge_mode, &old_s, arrow, &new_s));
         }
     }
 
@@ -164,9 +187,9 @@ pub fn detect_invisible_change_badges(file: &tigrs_git::FileDiff, ascii: bool) -
                 .all(|(r, a)| r.trim_end_matches('\r') == a.trim_end_matches('\r'));
             if cr_stripped_eq && rem_has_cr != add_has_cr {
                 if rem_has_cr {
-                    badges.push(format!("line endings CRLF {arrow} LF"));
+                    badges.push(fmt1(cat.diff.badge_crlf_to_lf, arrow));
                 } else {
-                    badges.push(format!("line endings LF {arrow} CRLF"));
+                    badges.push(fmt1(cat.diff.badge_lf_to_crlf, arrow));
                 }
             } else {
                 let ws_eq = removed_lines.iter().zip(added_lines.iter()).all(|(r, a)| {
@@ -175,7 +198,7 @@ pub fn detect_invisible_change_badges(file: &tigrs_git::FileDiff, ascii: bool) -
                         .eq(a.chars().filter(|c| !c.is_whitespace()))
                 });
                 if ws_eq {
-                    badges.push("whitespace only".to_string());
+                    badges.push(cat.diff.badge_whitespace_only.to_string());
                 }
             }
         }
@@ -331,12 +354,14 @@ pub fn format_real_hunk_header(hunk: &tigrs_git::DiffHunk) -> String {
 
 pub(super) fn append_commit_header_rows(
     diff: &CommitDiff,
+    locale: Locale,
     rows: &mut Vec<RowPair>,
     line_to_file: &mut Vec<Option<u32>>,
     line_to_hunk: &mut Vec<Option<HunkLocation>>,
 ) {
+    let cat = catalog(locale);
     let commit_header = if diff.is_shallow {
-        format!("commit {} (grafted)", diff.commit_id)
+        format!("commit {} ({})", diff.commit_id, cat.chrome.grafted)
     } else {
         format!("commit {}", diff.commit_id)
     };
@@ -371,10 +396,20 @@ pub(super) fn append_commit_header_rows(
         );
     }
 
+    let author_name = if diff.synthetic_kind.is_some() {
+        cat.diff.working_tree
+    } else {
+        diff.author_name.as_ref()
+    };
+    let committer_name = if diff.synthetic_kind.is_some() {
+        cat.diff.working_tree
+    } else {
+        diff.committer_name.as_ref()
+    };
     push_unified_row(
         RowCell::new(
             LineMarker::None,
-            format!("Author:     {} <{}>", diff.author_name, diff.author_email),
+            format!("Author:     {author_name} <{}>", diff.author_email),
             None,
         ),
         None,
@@ -400,10 +435,7 @@ pub(super) fn append_commit_header_rows(
     push_unified_row(
         RowCell::new(
             LineMarker::None,
-            format!(
-                "Commit:     {} <{}>",
-                diff.committer_name, diff.committer_email
-            ),
+            format!("Commit:     {committer_name} <{}>", diff.committer_email),
             None,
         ),
         None,
@@ -436,8 +468,9 @@ pub(super) fn append_commit_header_rows(
         line_to_file,
         line_to_hunk,
     );
+    let display_title = cat.diff.diff_title(diff);
     push_unified_row(
-        RowCell::new(LineMarker::None, format!("    {}", diff.title), None),
+        RowCell::new(LineMarker::None, format!("    {display_title}"), None),
         None,
         None,
         DiffLineType::MessageTitle,
@@ -514,10 +547,12 @@ pub const SHALLOW_BOUNDARY_NOTICE: &str =
 
 pub(super) fn append_diffstat_rows(
     diff: &CommitDiff,
+    locale: Locale,
     rows: &mut Vec<RowPair>,
     line_to_file: &mut Vec<Option<u32>>,
     line_to_hunk: &mut Vec<Option<HunkLocation>>,
 ) {
+    let cat = catalog(locale);
     push_unified_row(
         RowCell::new(LineMarker::None, "---".to_string(), None),
         None,
@@ -530,9 +565,9 @@ pub(super) fn append_diffstat_rows(
 
     if diff.files.is_empty() {
         let summary = if diff.is_shallow {
-            SHALLOW_BOUNDARY_NOTICE.to_string()
+            cat.diff.shallow_boundary_notice.to_string()
         } else {
-            " 0 files changed".to_string()
+            cat.diff.zero_files_changed.to_string()
         };
         push_unified_row(
             RowCell::new(LineMarker::None, summary, None),
@@ -547,7 +582,7 @@ pub(super) fn append_diffstat_rows(
         let max_path_len = diff
             .files
             .iter()
-            .map(|f| f.path.chars().count())
+            .map(|f| UnicodeWidthStr::width(f.path.as_str()))
             .max()
             .unwrap_or(0)
             .clamp(10, 48);
@@ -582,7 +617,8 @@ pub(super) fn append_diffstat_rows(
 
             let bar = format!("{}{}", "+".repeat(plus_count), "-".repeat(minus_count));
             let path_disp = truncate_display_width_ellipsis(&file.path, max_path_len);
-            let stat_line = format!(" {path_disp:<max_path_len$} | {total_changes:>4} {bar}");
+            let path_padded = pad_display_width(&path_disp, max_path_len);
+            let stat_line = format!(" {path_padded} | {total_changes:>4} {bar}");
             push_unified_row(
                 RowCell::new(LineMarker::None, stat_line, None),
                 file_idx_u32,
@@ -594,21 +630,12 @@ pub(super) fn append_diffstat_rows(
             );
         }
 
-        let file_s = if diff.stats.files_changed == 1 {
-            ""
-        } else {
-            "s"
-        };
-        let ins_s = if diff.stats.insertions == 1 { "" } else { "s" };
-        let del_s = if diff.stats.deletions == 1 { "" } else { "s" };
-        let summary_line = format!(
-            " {} file{} changed, {} insertion{}(+), {} deletion{}(-)",
+        let summary_line = crate::i18n::format_diffstat_summary(
+            locale,
             diff.stats.files_changed,
-            file_s,
             diff.stats.insertions,
-            ins_s,
             diff.stats.deletions,
-            del_s
+            true,
         );
         push_unified_row(
             RowCell::new(LineMarker::None, summary_line, None),
@@ -653,23 +680,27 @@ pub(super) fn append_file_header_rows(
         _ => (format!("a/{}", file.path), format!("b/{}", file.path)),
     };
 
+    let locale = opts.locale();
+    let cat = catalog(locale);
     let fold_badge = if is_folded {
         let arrow = if opts.line_graphics == crate::options::LineGraphics::Ascii {
             ">"
         } else {
             "▸"
         };
-        let hunk_s = if file.hunks.len() == 1 { "" } else { "s" };
-        Some((
-            arrow,
-            format!(
-                " [folded: +{} -{}, {} hunk{}]",
-                file.additions,
-                file.deletions,
-                file.hunks.len(),
-                hunk_s
-            ),
-        ))
+        let badge_tpl = pick_plural(
+            locale,
+            file.hunks.len(),
+            cat.diff.folded_badge_one,
+            cat.diff.folded_badge_many,
+        );
+        let badge = fmt3(
+            badge_tpl,
+            &file.additions.to_string(),
+            &file.deletions.to_string(),
+            &file.hunks.len().to_string(),
+        );
+        Some((arrow, format!(" {badge}")))
     } else {
         None
     };
@@ -693,33 +724,37 @@ pub(super) fn append_file_header_rows(
             _ => elide_middle_path(&file.path, 52, ascii),
         };
         let stats_part = if file.is_binary {
-            "(binary)".to_string()
+            cat.chrome.binary_paren.to_string()
         } else {
             let spark = format_magnitude_sparkline(file.additions, file.deletions, ascii);
             format!("+{} -{} {spark}", file.additions, file.deletions)
         };
-        let mut badges = detect_invisible_change_badges(file, ascii);
+        let mut badges = detect_invisible_change_badges_localized(file, ascii, locale);
         let is_generated = is_file_linguist_generated(file, diff);
         if is_generated {
-            badges.push("generated (.gitattributes)".to_string());
+            badges.push(cat.diff.badge_generated.to_string());
         }
         if is_folded {
-            let hunk_s = if file.hunks.len() == 1 { "" } else { "s" };
             let dot = if ascii { "|" } else { "·" };
+            let add_s = file.additions.to_string();
+            let del_s = file.deletions.to_string();
+            let hunk_s = file.hunks.len().to_string();
             if is_generated {
-                badges.push(format!(
-                    "[folded: +{} -{}, {} hunk{hunk_s} collapsed {dot} Enter to expand]",
-                    file.additions,
-                    file.deletions,
-                    file.hunks.len()
-                ));
+                let tpl = pick_plural(
+                    locale,
+                    file.hunks.len(),
+                    cat.diff.folded_generated_badge_one,
+                    cat.diff.folded_generated_badge_many,
+                );
+                badges.push(fmt4(tpl, &add_s, &del_s, &hunk_s, dot));
             } else {
-                badges.push(format!(
-                    "[folded: +{} -{}, {} hunk{hunk_s}]",
-                    file.additions,
-                    file.deletions,
-                    file.hunks.len()
-                ));
+                let tpl = pick_plural(
+                    locale,
+                    file.hunks.len(),
+                    cat.diff.folded_badge_one,
+                    cat.diff.folded_badge_many,
+                );
+                badges.push(fmt3(tpl, &add_s, &del_s, &hunk_s));
             }
         }
         let sep = if ascii { " | " } else { " · " };
@@ -729,9 +764,9 @@ pub(super) fn append_file_header_rows(
             format!("{sep}{}", badges.join(sep))
         };
         let hints_str = if opts.diff_hints == tigrs_core::DiffHintsMode::Never {
-            String::new()
+            ""
         } else {
-            "  za fold  e edit  i info  y copy".to_string()
+            cat.diff.banner_hints
         };
         let lead = if is_folded {
             if ascii { "> --" } else { "▸ ─" }
@@ -756,8 +791,13 @@ pub(super) fn append_file_header_rows(
             line_to_hunk,
         );
     } else if opts.diff_presentation == DiffPresentation::Fancy {
+        let divider = if ascii {
+            "-".repeat(80)
+        } else {
+            "─".repeat(80)
+        };
         push_unified_row(
-            RowCell::new(LineMarker::None, "─".repeat(80), None),
+            RowCell::new(LineMarker::None, divider.clone(), None),
             cur_f,
             None,
             DiffLineType::Delimiter,
@@ -767,19 +807,19 @@ pub(super) fn append_file_header_rows(
         );
 
         let status_text = match &file.status {
-            FileChangeStatus::Added => format!("added: {}", file.path),
-            FileChangeStatus::Deleted => format!("deleted: {}", file.path),
+            FileChangeStatus::Added => fmt1(cat.diff.fancy_added, &file.path),
+            FileChangeStatus::Deleted => fmt1(cat.diff.fancy_deleted, &file.path),
             FileChangeStatus::Renamed { source_path, .. } => {
-                format!("renamed: {source_path} to {}", file.path)
+                fmt2(cat.diff.fancy_renamed, source_path, &file.path)
             }
             FileChangeStatus::Copied { source_path, .. } => {
-                format!("copied: {source_path} to {}", file.path)
+                fmt2(cat.diff.fancy_copied, source_path, &file.path)
             }
-            FileChangeStatus::Modified => format!("modified: {}", file.path),
-            FileChangeStatus::TypeChanged => format!("type changed: {}", file.path),
+            FileChangeStatus::Modified => fmt1(cat.diff.fancy_modified, &file.path),
+            FileChangeStatus::TypeChanged => fmt1(cat.diff.fancy_type_changed, &file.path),
         };
         let status_text = if file.is_binary {
-            format!("{status_text} (binary)")
+            format!("{status_text} {}", cat.chrome.binary_paren)
         } else {
             status_text
         };
@@ -800,7 +840,7 @@ pub(super) fn append_file_header_rows(
         );
 
         push_unified_row(
-            RowCell::new(LineMarker::None, "─".repeat(80), None),
+            RowCell::new(LineMarker::None, divider, None),
             cur_f,
             None,
             DiffLineType::Delimiter,
@@ -813,9 +853,11 @@ pub(super) fn append_file_header_rows(
             && let (Some(old_m), Some(new_m)) = (file.old_mode, file.new_mode)
             && old_m != new_m
         {
-            let mode_text = format!(
-                "{} changed file mode from {old_m:06o} to {new_m:06o}",
-                file.path
+            let mode_text = fmt3(
+                cat.diff.fancy_mode_changed,
+                &file.path,
+                &format!("{old_m:06o}"),
+                &format!("{new_m:06o}"),
             );
             push_unified_row(
                 RowCell::new(LineMarker::None, mode_text, None),
@@ -1004,13 +1046,29 @@ pub(super) fn append_file_header_rows(
     }
 }
 
+/// Expansion parameters computed once per file for accurate Banner hunk header gap counts.
+#[derive(Clone, Copy)]
+pub(super) struct HunkHeaderExpandState {
+    pub(super) effective_context: usize,
+    pub(super) effective_is_full: bool,
+    pub(super) has_validated_blob: bool,
+}
+
 pub(super) fn format_hunk_header_text(
     f_idx: usize,
     hunk_idx: usize,
     file: &FileDiff,
     hunk_extra_context: &BTreeMap<(usize, usize), usize>,
+    expand: HunkHeaderExpandState,
     opts: &ViewOptions,
 ) -> String {
+    let HunkHeaderExpandState {
+        effective_context,
+        effective_is_full,
+        has_validated_blob,
+    } = expand;
+    let locale = opts.locale();
+    let cat = catalog(locale);
     let ascii = opts.line_graphics == crate::options::LineGraphics::Ascii;
     let hunk = &file.hunks[hunk_idx];
     let hunk_extra = hunk_extra_context
@@ -1018,7 +1076,7 @@ pub(super) fn format_hunk_header_text(
         .copied()
         .unwrap_or(0);
     let extra_badge = if hunk_extra > 0 {
-        format!(" [+{hunk_extra} ctx]")
+        fmt1(cat.diff.hunk_extra_ctx, &hunk_extra.to_string())
     } else {
         String::new()
     };
@@ -1027,31 +1085,130 @@ pub(super) fn format_hunk_header_text(
             1u32
         } else {
             let prev = &file.hunks[hunk_idx - 1];
-            prev.new_start + prev.new_len
+            prev.new_start.saturating_add(prev.new_len)
         };
-        let unchanged = hunk
-            .new_start
-            .saturating_sub(prev_end)
-            .saturating_sub(u32::try_from(hunk_extra).unwrap_or(u32::MAX));
-        let left_part = if unchanged == 0 {
-            let end_line = hunk.new_start + hunk.new_len.saturating_sub(1);
-            if ascii {
-                format!("-- lines {}..{} --{extra_badge}", hunk.new_start, end_line)
+        let raw_gap = hunk.new_start.saturating_sub(prev_end);
+        let curr_leading_ctx = hunk
+            .lines
+            .iter()
+            .take_while(|l| l.kind == tigrs_git::DiffLineKind::Context)
+            .count();
+        let unchanged = if effective_is_full && has_validated_blob {
+            0
+        } else if hunk_idx == 0 {
+            let curr_ctx = effective_context.saturating_add(hunk_extra);
+            let spliced = if has_validated_blob {
+                curr_ctx.saturating_sub(3)
             } else {
-                format!("── lines {}..{} ──{extra_badge}", hunk.new_start, end_line)
+                0
+            };
+            let trimmed = curr_leading_ctx.saturating_sub(curr_ctx);
+            raw_gap
+                .saturating_sub(u32::try_from(spliced).unwrap_or(u32::MAX))
+                .saturating_add(u32::try_from(trimmed).unwrap_or(u32::MAX))
+        } else {
+            let prev = &file.hunks[hunk_idx - 1];
+            let prev_trailing_ctx = prev
+                .lines
+                .iter()
+                .rev()
+                .take_while(|l| l.kind == tigrs_git::DiffLineKind::Context)
+                .count();
+            let prev_hunk_extra = hunk_extra_context
+                .get(&(f_idx, hunk_idx - 1))
+                .copied()
+                .unwrap_or(0);
+            let prev_ctx = effective_context.saturating_add(prev_hunk_extra);
+            let curr_ctx = effective_context.saturating_add(hunk_extra);
+            if raw_gap == 0 {
+                let prev_missing = prev_trailing_ctx.saturating_sub(prev_ctx);
+                let curr_missing = curr_leading_ctx.saturating_sub(curr_ctx);
+                let prev_spill = if has_validated_blob {
+                    prev_ctx.saturating_sub(prev_trailing_ctx)
+                } else {
+                    0
+                };
+                let curr_spill = if has_validated_blob {
+                    curr_ctx.saturating_sub(curr_leading_ctx)
+                } else {
+                    0
+                };
+                let rem_usize = prev_missing
+                    .saturating_sub(curr_spill)
+                    .saturating_add(curr_missing.saturating_sub(prev_spill));
+                u32::try_from(rem_usize).unwrap_or(u32::MAX)
+            } else {
+                let prev_extra = if has_validated_blob {
+                    prev_ctx.saturating_sub(prev_trailing_ctx)
+                } else {
+                    0
+                };
+                let curr_extra = if has_validated_blob {
+                    curr_ctx.saturating_sub(curr_leading_ctx)
+                } else {
+                    0
+                };
+                let spliced = prev_extra.saturating_add(curr_extra);
+                let bridged = has_validated_blob && spliced >= raw_gap as usize;
+                let trimmed = if bridged {
+                    0
+                } else {
+                    prev_trailing_ctx
+                        .saturating_sub(prev_ctx)
+                        .saturating_add(curr_leading_ctx.saturating_sub(curr_ctx))
+                };
+                raw_gap
+                    .saturating_sub(u32::try_from(spliced).unwrap_or(u32::MAX))
+                    .saturating_add(u32::try_from(trimmed).unwrap_or(u32::MAX))
             }
+        };
+        let left_part = if unchanged == 0 {
+            let (start_line, end_line) = if hunk.new_len == 0 {
+                (
+                    hunk.old_start,
+                    hunk.old_start
+                        .saturating_add(hunk.old_len.saturating_sub(1)),
+                )
+            } else {
+                (
+                    hunk.new_start,
+                    hunk.new_start
+                        .saturating_add(hunk.new_len.saturating_sub(1)),
+                )
+            };
+            let tpl = if ascii {
+                cat.diff.hunk_lines_range_ascii
+            } else {
+                cat.diff.hunk_lines_range_utf8
+            };
+            fmt3(
+                tpl,
+                &start_line.to_string(),
+                &end_line.to_string(),
+                &extra_badge,
+            )
         } else {
             let expand_hint = if hunk_idx == 0 {
-                "+ expand  ] all"
+                cat.diff.hunk_expand_all
             } else {
-                "+ expand"
+                cat.diff.hunk_expand
             };
-            let line_word = if unchanged == 1 { "line" } else { "lines" };
-            if ascii {
-                format!("... {unchanged} unchanged {line_word} ...   {expand_hint}{extra_badge}")
+            let tpl = if ascii {
+                pick_plural(
+                    locale,
+                    unchanged as usize,
+                    cat.diff.hunk_unchanged_one_ascii,
+                    cat.diff.hunk_unchanged_many_ascii,
+                )
             } else {
-                format!("⋯ {unchanged} unchanged {line_word} ⋯   {expand_hint}{extra_badge}")
-            }
+                pick_plural(
+                    locale,
+                    unchanged as usize,
+                    cat.diff.hunk_unchanged_one_utf8,
+                    cat.diff.hunk_unchanged_many_utf8,
+                )
+            };
+            fmt3(tpl, &unchanged.to_string(), expand_hint, &extra_badge)
         };
         let lang = detect_file_language_badge(&file.path);
         let sym = hunk

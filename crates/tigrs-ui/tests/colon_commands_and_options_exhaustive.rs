@@ -353,20 +353,30 @@ fn test_colon_commands_live_execution_and_grep_goto_subshell() {
     assert_eq!(app.active_view(), Some(ViewKind::Main));
 
     // 7. Forward and backward search via `:/` and `:?`
+    //    After `:+echo ...` refreshed worktree status, row 0 is `Unstaged changes`
+    //    (for the modified `alpha.rs`), so the 3 commits occupy rows 1, 2, and 3.
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":/Initial commit"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
         app.views.main().unwrap().cursor(),
-        2,
+        3,
         "Forward search should jump to commit matching 'Initial commit'"
+    );
+    assert_eq!(
+        app.views.main().unwrap().selected_commit_id(),
+        Some(commits[2].id)
     );
 
     let flow = execute_parsed_command(&mut app, ParsedCommand::parse(":?Modify alpha"), 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(
         app.views.main().unwrap().cursor(),
-        0,
+        1,
         "Backward search should jump back to commit matching 'Modify alpha'"
+    );
+    assert_eq!(
+        app.views.main().unwrap().selected_commit_id(),
+        Some(commits[0].id)
     );
 
     // 8. `:set diff-context = 7` updates ViewOptions and status message

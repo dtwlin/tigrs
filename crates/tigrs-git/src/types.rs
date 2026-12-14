@@ -90,37 +90,34 @@ impl CommitSummary {
     }
 }
 
-/// Formats `time_secs` relative to `now_secs` as a human-readable age string.
+/// Formats `time_secs` relative to `now_secs` as a human-readable English age string.
 ///
 /// Used both for commit rows and for synthetic rows (such as the uncommitted
 /// changes entries in the main view) that are not backed by a [`CommitSummary`].
 #[must_use]
 pub fn format_relative_date(time_secs: i64, now_secs: i64) -> String {
-    let diff = now_secs.saturating_sub(time_secs);
-    if diff < 0 {
-        return "in the future".to_string();
-    }
-    if diff < 60 {
-        return format!("{diff}s ago");
-    }
-    let minutes = diff / 60;
-    if minutes < 60 {
-        return format!("{minutes}m ago");
-    }
-    let hours = minutes / 60;
-    if hours < 24 {
-        return format!("{hours}h ago");
-    }
-    let days = hours / 24;
-    if days < 30 {
-        return format!("{days}d ago");
-    }
-    let months = days / 30;
-    if months < 12 {
-        return format!("{months}mo ago");
-    }
-    let years = days / 365;
-    format!("{years}y ago")
+    tigrs_core::i18n::format_relative_date_localized(time_secs, now_secs, tigrs_core::Locale::En)
+}
+
+/// Formats `time_secs` relative to `now_secs` as a localized human-readable age string.
+#[must_use]
+pub fn format_relative_date_localized(
+    time_secs: i64,
+    now_secs: i64,
+    locale: tigrs_core::Locale,
+) -> String {
+    tigrs_core::i18n::format_relative_date_localized(time_secs, now_secs, locale)
+}
+
+/// Formats `time_secs` relative to `now_secs` into a reusable buffer `buf`
+/// without allocating when `buf` already has sufficient capacity.
+pub fn format_relative_date_into(
+    buf: &mut String,
+    time_secs: i64,
+    now_secs: i64,
+    locale: tigrs_core::Locale,
+) {
+    tigrs_core::i18n::format_relative_date_into(buf, time_secs, now_secs, locale);
 }
 
 /// Formats a Unix epoch timestamp (seconds) into `YYYY-MM-DD` in a 10-byte stack buffer with zero heap allocations.
@@ -182,6 +179,10 @@ pub struct RepoInfo {
 
     /// The working tree root directory, if non-bare.
     pub work_dir: Option<PathBuf>,
+
+    /// Relative path from `work_dir` to the invocation start directory (e.g. `sub/dir`),
+    /// empty when opened at the repository root or in a bare repository.
+    pub prefix: PathBuf,
 
     /// True if the repository format is reftable (Git >= 2.45).
     pub is_reftable: bool,
@@ -278,6 +279,15 @@ mod tests {
         assert_eq!(dummy(now - 86400 * 65).format_relative_date(now), "2mo ago");
         assert_eq!(dummy(now - 86400 * 400).format_relative_date(now), "1y ago");
         assert_eq!(dummy(now + 10).format_relative_date(now), "in the future");
+
+        // Verify re-exported localized helpers delegate cleanly to tigrs-core.
+        assert_eq!(
+            crate::format_relative_date_localized(now - 86400 * 35, now, tigrs_core::Locale::ZhCn),
+            "1个月前"
+        );
+        let mut buf = String::new();
+        crate::format_relative_date_into(&mut buf, now - 86400 * 65, now, tigrs_core::Locale::Fr);
+        assert_eq!(buf, "il y a 2 mois");
     }
 
     #[test]

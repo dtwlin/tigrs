@@ -59,10 +59,23 @@ impl Key {
                 (KeyCode::Char(c.to_ascii_lowercase()), modifiers)
             }
             KeyCode::Char(c)
-                if c.is_ascii_uppercase() && !modifiers.contains(KeyModifiers::CONTROL) =>
+                if c.is_ascii_lowercase() && modifiers.contains(KeyModifiers::SHIFT) =>
             {
+                (
+                    KeyCode::Char(c.to_ascii_uppercase()),
+                    modifiers & !KeyModifiers::SHIFT,
+                )
+            }
+            KeyCode::Char(c) if !c.is_ascii_lowercase() && !c.is_ascii_whitespace() => {
+                // Strip SHIFT from uppercase letters and shifted punctuation/symbols
+                // (`:`, `?`, `!`, `@`, `+`, `_`, `{`, `}`, `<`, `>`, etc.) so Kitty /
+                // modifyOtherKeys / Windows events match canonical character bindings.
                 (KeyCode::Char(c), modifiers & !KeyModifiers::SHIFT)
             }
+            KeyCode::Tab if modifiers.contains(KeyModifiers::SHIFT) => {
+                (KeyCode::BackTab, modifiers & !KeyModifiers::SHIFT)
+            }
+            KeyCode::BackTab => (KeyCode::BackTab, modifiers & !KeyModifiers::SHIFT),
             _ => (code, modifiers),
         };
         Self { code, modifiers }
@@ -118,7 +131,9 @@ impl Key {
 
             // Peel arbitrary combinations of Ctrl-/C-, Alt-/M-, Shift-/S- (ASCII case-insensitive).
             let mut mods = KeyModifiers::NONE;
-            while let Some((prefix, tail)) = rest.split_once('-') {
+            while rest.len() > 1
+                && let Some((prefix, tail)) = rest.split_once('-')
+            {
                 let matched_mod = if prefix.eq_ignore_ascii_case("ctrl")
                     || prefix.eq_ignore_ascii_case("c")
                 {
@@ -713,17 +728,24 @@ impl Action {
                 if other.starts_with('!')
                     || other.starts_with('?')
                     || other.starts_with('@')
+                    || other.starts_with('<')
+                    || other.starts_with('+')
+                    || other.starts_with('>')
                     || other.starts_with(':')
                 {
                     let mut flags = RunFlags::empty();
                     let mut cmd = s;
+                    let mut saw_bang = false;
                     loop {
-                        // `:` (internal prompt command) and `!` (external shell
-                        // command) are terminal sigils: they select the command
-                        // kind, and everything after them is the command text.
+                        // `:` (internal prompt command) is immediately terminal.
+                        // `!` (external shell command) accepts standard Tig flag sigils
+                        // (`@`, `?`, `<`, `+`, `>`) both before and after `!` (e.g. `!?git ...`).
                         let (flag, terminal) = match cmd.chars().next() {
-                            Some(':') => (RunFlags::INTERNAL, true),
-                            Some('!') => (RunFlags::empty(), true),
+                            Some(':') if !saw_bang => (RunFlags::INTERNAL, true),
+                            Some('!') if !saw_bang => {
+                                saw_bang = true;
+                                (RunFlags::empty(), false)
+                            }
                             Some('@') => (RunFlags::SILENT, false),
                             Some('?') => (RunFlags::CONFIRM, false),
                             Some('<') => (RunFlags::EXIT, false),
@@ -2009,10 +2031,8 @@ mod tests {
             (Key::new(KeyCode::F(5), KeyModifiers::NONE), "<F5>"),
             (Key::new(KeyCode::Char('#'), KeyModifiers::NONE), "<Hash>"),
             (Key::new(KeyCode::Char('a'), KeyModifiers::ALT), "<Alt-A>"),
-            (
-                Key::new(KeyCode::Char('b'), KeyModifiers::SHIFT),
-                "<Shift-B>",
-            ),
+            (Key::new(KeyCode::Char('b'), KeyModifiers::SHIFT), "B"),
+            (Key::new(KeyCode::Up, KeyModifiers::SHIFT), "<Shift-Up>"),
             (Key::new(KeyCode::Enter, KeyModifiers::ALT), "<Alt-Enter>"),
         ];
         for (k, expected) in test_keys {
@@ -2361,5 +2381,70 @@ mod tests {
         assert_eq!(parsed.main_subject_rules[0].pattern, "^SECURITY:");
         assert_eq!(parsed.main_subject_rules[0].fg, "#f7768e");
         assert!(parsed.main_subject_rules[0].bold);
+    }
+
+    #[test]
+    fn test_round20_post_bang_flags_shift_normalization_and_ctrl_dash() {
+        // 1. UI P0-4: Standard Tig post-`!` external flags (`!?`, `!@`, `!<`, `!+`, `!>`).
+        for (raw, expected_flags, expected_cmd) in [
+            (
+                "!?git reset --hard %(commit)",
+                RunFlags::CONFIRM,
+                "git reset --hard %(commit)",
+            ),
+            ("!@echo quiet", RunFlags::SILENT, "echo quiet"),
+            ("!<git commit", RunFlags::EXIT, "git commit"),
+            (
+                "!+echo confirm_and_wait",
+                RunFlags::ECHO,
+                "echo confirm_and_wait",
+            ),
+            ("!>echo output", RunFlags::QUICK, "echo output"),
+            (
+                "!?@git push",
+                RunFlags::CONFIRM | RunFlags::SILENT,
+                "git push",
+            ),
+        ] {
+            let act = Action::parse(raw).unwrap_or_else(|e| panic!("failed to parse {raw}: {e}"));
+            match act {
+                Action::Run(rc) => {
+                    assert_eq!(rc.flags, expected_flags, "flags mismatch for {raw}");
+                    assert_eq!(rc.command, expected_cmd, "command mismatch for {raw}");
+                }
+                other => panic!("expected Action::Run for {raw}, got {other:?}"),
+            }
+        }
+
+        // 2. UI P0-5: SHIFT normalization for punctuation, uppercase, lowercase, and BackTab.
+        for ch in [':', '?', '!', '@', '+', '_', '{', '}', '<', '>', 'G', 'Q'] {
+            let shifted = Key::from(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::SHIFT));
+            assert_eq!(
+                shifted,
+                Key::from_char(ch),
+                "KeyEvent(Char({ch:?}), SHIFT) must normalize to Key::from_char({ch:?})"
+            );
+        }
+        assert_eq!(
+            Key::parse("<Shift-a>").unwrap(),
+            Key::from_char('A'),
+            "<Shift-a> must normalize to 'A'"
+        );
+        let backtab_canonical = Key::parse("<BackTab>").unwrap();
+        assert_eq!(Key::parse("<ShiftTab>").unwrap(), backtab_canonical);
+        assert_eq!(Key::parse("<Shift-Tab>").unwrap(), backtab_canonical);
+        assert_eq!(
+            Key::from(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT)),
+            backtab_canonical
+        );
+        assert_eq!(
+            Key::from(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT)),
+            backtab_canonical
+        );
+
+        // 3. UI P1-17: `<Ctrl-->` parses as Ctrl + '-' instead of returning an error.
+        let ctrl_dash = Key::parse("<Ctrl-->").expect("<Ctrl--> must parse cleanly");
+        assert_eq!(ctrl_dash.code, KeyCode::Char('-'));
+        assert_eq!(ctrl_dash.modifiers, KeyModifiers::CONTROL);
     }
 }

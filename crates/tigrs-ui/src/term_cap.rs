@@ -126,6 +126,15 @@ impl TerminalCapabilities {
     }
 }
 
+/// Returns `true` if lowercased `term` names a serial VT terminal (`vt52`, `vt100`, `vt220`,
+/// `vt-61`, `vtnt`), excluding modern VTE GUI emulators (`vte`, `vte-256color`, `vte-direct`, `vt-utf8`).
+fn is_serial_vt_term(term: &str) -> bool {
+    matches!(term, "vt-61" | "vtnt")
+        || term
+            .strip_prefix("vt")
+            .is_some_and(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+}
+
 fn detect_color_profile<F>(lookup: &F) -> ColorProfile
 where
     F: Fn(&str) -> Option<String>,
@@ -157,8 +166,8 @@ where
         return ColorProfile::TrueColor;
     }
 
-    // Standard 16-color ANSI terminals (vt100, linux console, xterm generic, bare screen)
-    if (term == "linux" || term.starts_with("vt") || term == "xterm" || term == "screen")
+    // Standard 16-color ANSI terminals (vt100/vt220, linux console, xterm generic, bare screen)
+    if (term == "linux" || is_serial_vt_term(&term) || term == "xterm" || term == "screen")
         && !term.contains("256")
     {
         return ColorProfile::Ansi16;
@@ -196,17 +205,20 @@ fn detect_unicode_support<F>(lookup: &F) -> bool
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(term) = lookup("TERM")
-        && (term == "linux" || term.starts_with("vt1"))
-    {
-        return false;
+    if let Some(term) = lookup("TERM") {
+        let lower = term.trim().to_ascii_lowercase();
+        if lower == "linux" || lower.starts_with("linux-") || is_serial_vt_term(&lower) {
+            return false;
+        }
     }
     for var in &["LC_ALL", "LC_CTYPE", "LANG"] {
-        if let Some(val) = lookup(var)
-            && !val.is_empty()
-        {
-            let lower = val.to_lowercase();
-            return lower.contains("utf-8") || lower.contains("utf8");
+        if let Some(val) = lookup(var) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                let before_mod = trimmed.split('@').next().unwrap_or(trimmed);
+                let lower = before_mod.to_ascii_lowercase();
+                return lower.contains("utf-8") || lower.contains("utf8");
+            }
         }
     }
     true
@@ -446,19 +458,65 @@ pub fn downgrade_ansi(text: &str, target_profile: ColorProfile) -> String {
     out
 }
 
-/// Parses and transforms semicolon-separated SGR parameter numbers for the target color profile.
+/// Parses and transforms semicolon- or colon-separated SGR parameter numbers for the target color profile.
 fn transform_sgr(params_str: &str, target: ColorProfile) -> String {
     if params_str.is_empty() {
         return "0".to_string();
     }
 
-    let tokens: Vec<u32> = params_str
-        .split(';')
-        .filter_map(|s| s.trim().parse::<u32>().ok())
-        .collect();
+    let mut tokens: Vec<u32> = Vec::new();
+    for part in params_str.split(';') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            tokens.push(0);
+            continue;
+        }
+        if let Some(first_colon) = trimmed.find(':') {
+            let subs: Vec<u32> = trimmed
+                .split(':')
+                .map(|s| {
+                    let st = s.trim();
+                    if st.is_empty() {
+                        0
+                    } else {
+                        st.parse::<u32>().unwrap_or(0)
+                    }
+                })
+                .collect();
+            let _ = first_colon;
+            match subs.as_slice() {
+                [code @ (38 | 48 | 58), 5, idx, ..] => {
+                    tokens.push(*code);
+                    tokens.push(5);
+                    tokens.push(*idx);
+                }
+                [code @ (38 | 48 | 58), 2, _cs, r, g, b, ..] => {
+                    tokens.push(*code);
+                    tokens.push(2);
+                    tokens.push(*r);
+                    tokens.push(*g);
+                    tokens.push(*b);
+                }
+                [code @ (38 | 48 | 58), 2, r, g, b] => {
+                    tokens.push(*code);
+                    tokens.push(2);
+                    tokens.push(*r);
+                    tokens.push(*g);
+                    tokens.push(*b);
+                }
+                [4, 0, ..] => tokens.push(24),
+                [4, _, ..] => tokens.push(4),
+                _ => {}
+            }
+            continue;
+        }
+        if let Ok(n) = trimmed.parse::<u32>() {
+            tokens.push(n);
+        }
+    }
 
     if tokens.is_empty() {
-        return "0".to_string();
+        return String::new();
     }
 
     let mut out_tokens = Vec::new();
@@ -467,55 +525,89 @@ fn transform_sgr(params_str: &str, target: ColorProfile) -> String {
     while i < tokens.len() {
         let code = tokens[i];
 
-        // 38 (fg color) or 48 (bg color)
-        if (code == 38 || code == 48) && i + 1 < tokens.len() {
-            let is_bg = code == 48;
+        // 38 (fg color), 48 (bg color), or 58 (underline color)
+        if (code == 38 || code == 48 || code == 58) && i + 1 < tokens.len() {
             let mode = tokens[i + 1];
 
             if mode == 2 && i + 4 < tokens.len() {
-                // 38;2;R;G;B
                 let r = tokens[i + 2].min(255) as u8;
                 let g = tokens[i + 3].min(255) as u8;
                 let b = tokens[i + 4].min(255) as u8;
 
-                match target {
-                    ColorProfile::TrueColor => {
-                        out_tokens.extend_from_slice(&tokens[i..=i + 4]);
+                if code == 58 {
+                    match target {
+                        ColorProfile::TrueColor => {
+                            out_tokens.extend_from_slice(&[
+                                58,
+                                2,
+                                u32::from(r),
+                                u32::from(g),
+                                u32::from(b),
+                            ]);
+                        }
+                        ColorProfile::Ansi256 => {
+                            let idx = rgb_to_ansi256(r, g, b);
+                            out_tokens.extend_from_slice(&[58, 5, u32::from(idx)]);
+                        }
+                        ColorProfile::Ansi16 | ColorProfile::Monochrome => {}
                     }
-                    ColorProfile::Ansi256 => {
-                        let idx = rgb_to_ansi256(r, g, b);
-                        out_tokens.push(if is_bg { 48 } else { 38 });
-                        out_tokens.push(5);
-                        out_tokens.push(u32::from(idx));
-                    }
-                    ColorProfile::Ansi16 => {
-                        let c16 = rgb_to_ansi16(r, g, b, is_bg);
-                        out_tokens.push(u32::from(c16));
-                    }
-                    ColorProfile::Monochrome => {
-                        // Stripped
+                } else {
+                    let is_bg = code == 48;
+                    match target {
+                        ColorProfile::TrueColor => {
+                            out_tokens.extend_from_slice(&tokens[i..=i + 4]);
+                        }
+                        ColorProfile::Ansi256 => {
+                            let idx = rgb_to_ansi256(r, g, b);
+                            out_tokens.push(code);
+                            out_tokens.push(5);
+                            out_tokens.push(u32::from(idx));
+                        }
+                        ColorProfile::Ansi16 => {
+                            let c16 = rgb_to_ansi16(r, g, b, is_bg);
+                            out_tokens.push(u32::from(c16));
+                        }
+                        ColorProfile::Monochrome => {}
                     }
                 }
                 i += 5;
                 continue;
             } else if mode == 5 && i + 2 < tokens.len() {
-                // 38;5;idx
                 let idx = tokens[i + 2].min(255) as u8;
-                match target {
-                    ColorProfile::TrueColor | ColorProfile::Ansi256 => {
-                        out_tokens.extend_from_slice(&tokens[i..=i + 2]);
+                if code == 58 {
+                    match target {
+                        ColorProfile::TrueColor | ColorProfile::Ansi256 => {
+                            out_tokens.extend_from_slice(&[58, 5, u32::from(idx)]);
+                        }
+                        ColorProfile::Ansi16 | ColorProfile::Monochrome => {}
                     }
-                    ColorProfile::Ansi16 => {
-                        let c16 = ansi256_to_ansi16(idx, is_bg);
-                        out_tokens.push(u32::from(c16));
-                    }
-                    ColorProfile::Monochrome => {
-                        // Stripped
+                } else {
+                    let is_bg = code == 48;
+                    match target {
+                        ColorProfile::TrueColor | ColorProfile::Ansi256 => {
+                            out_tokens.extend_from_slice(&tokens[i..=i + 2]);
+                        }
+                        ColorProfile::Ansi16 => {
+                            let c16 = ansi256_to_ansi16(idx, is_bg);
+                            out_tokens.push(u32::from(c16));
+                        }
+                        ColorProfile::Monochrome => {}
                     }
                 }
                 i += 3;
                 continue;
+            } else if mode == 2 || mode == 5 {
+                // Malformed/truncated extended color sequence: stop cleanly without leaking `2` or `5`.
+                break;
             }
+        }
+
+        if code == 59 {
+            if matches!(target, ColorProfile::TrueColor | ColorProfile::Ansi256) {
+                out_tokens.push(59);
+            }
+            i += 1;
+            continue;
         }
 
         // Standard 16-color codes: 30..=37, 39, 40..=47, 49, 90..=97, 100..=107
@@ -1033,5 +1125,23 @@ mod tests {
             }
         });
         assert!(caps_utf8.supports_unicode_box);
+    }
+
+    #[test]
+    fn test_round23_ui_p0_6_transform_sgr_handles_colon_sgr_58_59_and_empty_reset() {
+        assert_eq!(
+            transform_sgr("38:2::255:0:0;4:3;58:2::1:2:3", ColorProfile::TrueColor),
+            "38;2;255;0;0;4;58;2;1;2;3"
+        );
+        assert_eq!(
+            transform_sgr("4:0;58;5;42;59", ColorProfile::Ansi256),
+            "24;58;5;42;59"
+        );
+        assert_eq!(
+            transform_sgr("38:5:196;58:2::1:2:3;59", ColorProfile::Monochrome),
+            ""
+        );
+        assert_eq!(transform_sgr(";1", ColorProfile::TrueColor), "0;1");
+        assert_eq!(transform_sgr("38;2", ColorProfile::TrueColor), "");
     }
 }

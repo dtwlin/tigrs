@@ -53,6 +53,7 @@ fn sample_commits(count: usize) -> Vec<CommitSummary> {
 fn sample_commit_diff() -> CommitDiff {
     CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: make_oid(0x1a),
         parent_ids: vec![],
         author_name: Arc::from("Linus Torvalds"),
@@ -1532,11 +1533,11 @@ fn test_headless_grep_view_enter_opens_blob_view() {
     let grep_matches = vec![GrepMatch {
         path: "tracked.txt".to_string(),
         line_num: 1,
-        content: "v1".to_string(),
+        content: "v2".to_string(),
     }];
     let mut app = AppState::default();
     app.views
-        .set_grep(GrepView::new("v1".to_string(), grep_matches));
+        .set_grep(GrepView::new("v2".to_string(), grep_matches));
     app.engine = Some(engine);
     app.push_view(ViewKind::Grep);
     assert_eq!(app.active_view(), Some(ViewKind::Grep));
@@ -1545,7 +1546,7 @@ fn test_headless_grep_view_enter_opens_blob_view() {
     render_active(&app, &mut term, 80, 24).expect("render grep");
     term.assert_line_contains(1, "tracked.txt:1");
 
-    // Press Enter on grep match -> opens BlobView in split mode
+    // Press Enter on grep match -> opens live working-tree BlobView in split mode
     let flow = tigrs_ui::handle_event(&key(KeyCode::Enter), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Blob));
@@ -1553,13 +1554,14 @@ fn test_headless_grep_view_enter_opens_blob_view() {
     let blob = app.views.blob().expect("blob view open");
     // Line num 1 maps to 0-based cursor 0
     assert_eq!(blob.cursor(), 0);
+    assert!(blob.is_worktree_backed());
 
     term.clear();
     app.invalidate_screen();
     render_active(&app, &mut term, 80, 24).unwrap();
     term.assert_line_contains(1, "tracked.txt:1");
     term.assert_line_contains(8, "[blob]");
-    term.assert_line_contains(9, "v1");
+    term.assert_line_contains(9, "v2");
 
     // Press 'q' to return to GrepView
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('q')), &mut app, 24);
@@ -1942,6 +1944,7 @@ fn test_headless_help_view_navigation() {
 fn test_headless_diff_view_hunk_and_file_navigation_and_maximize() {
     let multi_diff = CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: make_oid(0x22),
         parent_ids: vec![],
         author_name: Arc::from("Author"),
@@ -2390,6 +2393,7 @@ fn test_headless_edit_refusals() {
     // 2. In Diff view on deleted file -> "File has been deleted."
     let commit_diff = tigrs_git::CommitDiff {
         is_shallow: false,
+        synthetic_kind: None,
         commit_id: newer,
         parent_ids: vec![],
         author_name: Arc::from(""),
@@ -2877,7 +2881,10 @@ fn test_headless_log_view_shows_summary_changes_and_diff_enter() {
     let flow = tigrs_ui::handle_event(&key(KeyCode::Char('l')), &mut app, 24);
     assert_eq!(flow, Flow::Continue);
     assert_eq!(app.active_view(), Some(ViewKind::Log));
-    assert!(app.views.is_maximized());
+    assert!(matches!(
+        app.view_layout(80, 24),
+        Some(tigrs_ui::app::layout::ViewLayout::Single(p)) if p.kind == ViewKind::Log
+    ));
     assert!(app.views.log().is_some());
 
     // Render the LogView
@@ -3120,7 +3127,10 @@ fn test_headless_shallow_repo_first_commit_log_and_diff_views() {
         Flow::Continue
     );
     assert_eq!(app.active_view(), Some(ViewKind::Log));
-    assert!(app.views.is_maximized());
+    assert!(matches!(
+        app.view_layout(100, 24),
+        Some(tigrs_ui::app::layout::ViewLayout::Single(p)) if p.kind == ViewKind::Log
+    ));
     let mut split_log_term = HeadlessTerminal::new(100, 24);
     render_active(&app, &mut split_log_term, 100, 24).expect("render log from split view");
     let split_log_screen: String = (0..24)

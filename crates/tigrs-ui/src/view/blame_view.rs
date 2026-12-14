@@ -172,6 +172,11 @@ impl BlameView {
         self.refresh_highlighting(options);
     }
 
+    /// Clears the loading indicator (e.g. when a blame request fails or is cancelled).
+    pub fn clear_loading(&mut self) {
+        self.is_loading = false;
+    }
+
     /// Rebuilds syntax highlighting for all visible lines when `syntax_highlighting` or `syntax_theme` changes.
     pub fn refresh_highlighting(&mut self, options: &crate::options::ViewOptions) {
         let total = self.result.lines.len();
@@ -492,14 +497,33 @@ impl BlameView {
         let short_oid = self.commit_oid.to_hex_with_len(7).to_string();
 
         // 1. Header bar (Row 0)
+        let cat = crate::i18n::catalog(ctx.options.locale());
         let total_lines = self.result.lines.len();
-        let loading_str = if self.is_loading { " (loading...)" } else { "" };
-        let title_raw = if self.result.is_binary {
-            format!("[blame] {short_oid}:{} (binary){loading_str}", self.path)
+        let loading_str = if self.is_loading {
+            cat.chrome.loading_suffix
         } else {
-            format!(
-                "[blame] {short_oid}:{} - {total_lines} lines{loading_str}",
-                self.path
+            ""
+        };
+        let title_raw = if self.result.is_binary {
+            crate::i18n::fmt::fmt3(
+                cat.views.blame_title_binary,
+                &short_oid,
+                &self.path,
+                loading_str,
+            )
+        } else {
+            let tmpl = crate::i18n::fmt::pick_plural(
+                ctx.options.locale(),
+                total_lines,
+                cat.views.blame_title_lines_one,
+                cat.views.blame_title_lines_many,
+            );
+            crate::i18n::fmt::fmt4(
+                tmpl,
+                &short_oid,
+                &self.path,
+                &total_lines.to_string(),
+                loading_str,
             )
         };
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
@@ -518,12 +542,7 @@ impl BlameView {
             canvas.fill_row(1, base_style);
             let warn_style =
                 ctx.semantic_style(ctx.palette.commit_id_fg, CellAttrs::empty(), false);
-            canvas.put_str(
-                0,
-                1,
-                "[Binary file: cannot display blame annotations]",
-                warn_style,
-            );
+            canvas.put_str(0, 1, cat.views.blame_binary_notice, warn_style);
             for row_idx in 1..visible_height {
                 let y = row_idx + 1;
                 canvas.fill_row(y, base_style);
@@ -531,9 +550,9 @@ impl BlameView {
             }
         } else if visible_height > 0 && self.result.lines.is_empty() {
             let msg = if self.is_loading {
-                "  Loading blame annotations..."
+                cat.views.blame_loading_empty
             } else {
-                "  Empty file."
+                cat.views.blame_empty_file
             };
             canvas.fill_row(1, base_style);
             canvas.put_str(0, 1, msg, base_style);
@@ -568,6 +587,11 @@ impl BlameView {
                         let is_cursor = line_idx == self.cursor();
                         num_buf.clear();
 
+                        let author_display = if self.is_loading {
+                            cat.views.blame_loading_author
+                        } else {
+                            line.author.as_ref()
+                        };
                         let col = if is_cursor {
                             let mut c = canvas.put_str_padded(
                                 0,
@@ -581,7 +605,7 @@ impl BlameView {
                                 c += canvas.put_str_padded(
                                     c,
                                     y,
-                                    &line.author,
+                                    author_display,
                                     12,
                                     cursor_prefix_style,
                                 );
@@ -603,7 +627,7 @@ impl BlameView {
                                 canvas.put_str_padded(0, y, &line.short_commit_id, 8, meta_style);
                             if w >= 65 {
                                 c += canvas.put_char(c, y, ' ', meta_style);
-                                c += canvas.put_str_padded(c, y, &line.author, 12, meta_style);
+                                c += canvas.put_str_padded(c, y, author_display, 12, meta_style);
                                 c += canvas.put_char(c, y, ' ', meta_style);
                                 c += canvas.put_str_padded(c, y, &line.author_date, 10, meta_style);
                             }
@@ -642,21 +666,31 @@ impl BlameView {
         let total = self.result.lines.len();
         let current = if total == 0 { 0 } else { self.cursor() + 1 };
         let pct = (current * 100).checked_div(total).unwrap_or(100);
+        let cur_s = current.to_string();
+        let tot_s = total.to_string();
+        let pct_s = pct.to_string();
 
         let status_left = if let Some(msg) = &self.status_message {
-            format!("[blame] {msg} [q: back]")
+            crate::i18n::fmt::fmt1(cat.views.blame_status_msg, msg)
         } else if self.result.is_binary {
-            format!("[blame] binary - {} [q: back]", self.path)
+            crate::i18n::fmt::fmt1(cat.views.blame_status_binary, &self.path)
         } else {
             let summary = self.selected_line().map_or("", |l| &l.summary);
             if !summary.is_empty() && w >= 80 {
-                format!(
-                    "[blame] {current}/{total} ({pct}%) - \"{summary}\" [Enter: diff, ,: parent, q: back]"
+                crate::i18n::fmt::fmt4(
+                    cat.views.blame_status_summary,
+                    &cur_s,
+                    &tot_s,
+                    &pct_s,
+                    summary,
                 )
             } else {
-                format!(
-                    "[blame] line {current} of {total} ({pct}%) - {} [Enter: diff, ,: parent, q: back]",
-                    self.path
+                crate::i18n::fmt::fmt4(
+                    cat.views.blame_status_line,
+                    &cur_s,
+                    &tot_s,
+                    &pct_s,
+                    &self.path,
                 )
             }
         };
@@ -690,9 +724,18 @@ impl super::View for BlameView {
         self.syntax_cache.has_pending_work()
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        locale: tigrs_core::Locale,
+    ) -> bool {
         self.lines().get(index).is_some_and(|l| {
-            pat.is_match(&l.content) || pat.is_match(&l.author) || pat.is_match_oid(&l.commit_id)
+            pat.is_match(&l.content)
+                || pat.is_match(&l.author)
+                || (self.is_loading()
+                    && pat.is_match(crate::i18n::catalog(locale).views.blame_loading_author))
+                || pat.is_match_oid(&l.commit_id)
         })
     }
 

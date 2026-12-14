@@ -2779,3 +2779,686 @@ fn test_round31_p0_int_ws_grafts_merge_head_commit_graph_shallow_head_dag_cli_re
         t_raw.elapsed()
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_round18_strip_ambient_git_repo_env_and_linked_worktree_tree_dag() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let run_git_stdin = |dir: &Path, args: &[&str], stdin_bytes: &[u8]| -> String {
+        let mut child = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(dir)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git stdin");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(stdin_bytes)
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    let main_repo = temp.path().join("main_repo");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    run_git(&main_repo, &["init", "-b", "main"]);
+    std::fs::write(main_repo.join("main.txt"), "main content\n").unwrap();
+    run_git(&main_repo, &["add", "main.txt"]);
+    run_git(&main_repo, &["commit", "-m", "main initial"]);
+
+    // 1. Git P0-1: `safe_git_command` must explicitly remove ambient Git repo override env vars.
+    let cmd = safe_git_command(&main_repo).expect("safe_git_command");
+    let env_map: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+        .collect();
+    for forbidden in [
+        "GIT_DIR",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_SHALLOW_FILE",
+        "GIT_NAMESPACE",
+        "GIT_REPLACE_REF_BASE",
+        "GIT_CEILING_DIRECTORIES",
+    ] {
+        assert_eq!(
+            env_map.get(std::ffi::OsStr::new(forbidden)),
+            Some(&None),
+            "safe_git_command must explicitly env_remove {forbidden}"
+        );
+    }
+
+    // 2. Git P1-2: Linked worktree tree-DAG verification uses per-worktree `git_dir` (for HEAD)
+    //    and shared `common_dir` (for objects/).
+    let wt_dir = temp.path().join("linked_wt");
+    run_git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt_branch",
+            wt_dir.to_str().unwrap(),
+        ],
+    );
+    std::fs::write(wt_dir.join("wt_only.txt"), "worktree file\n").unwrap();
+    run_git(&wt_dir, &["add", "wt_only.txt"]);
+    run_git(&wt_dir, &["commit", "-m", "worktree commit"]);
+    let wt_head = run_git(&wt_dir, &["rev-parse", "HEAD"]);
+    let wt_oid = gix::ObjectId::from_hex(wt_head.as_bytes()).unwrap();
+    let (_cs, cancel) = tigrs_core::cancel::CancellationToken::new();
+
+    verify_head_tree_dag_for_dir_nonblocking(&wt_dir, &cancel)
+        .expect("linked worktree with clean HEAD must pass tree-DAG check using common objects/");
+    verify_blame_cli_history_tree_dags_nonblocking(&wt_dir, None, "wt_only.txt", &cancel).expect(
+        "linked worktree blame history DAG check must resolve HEAD via per-worktree git_dir",
+    );
+    verify_blame_cli_history_tree_dags_nonblocking(&wt_dir, Some(wt_oid), "wt_only.txt", &cancel)
+        .expect(
+            "linked worktree blame history DAG check must resolve explicit OID via common objects/",
+        );
+
+    // Now build an over-deep (>256-level) tree bomb ONLY on `wt_branch`'s HEAD while `main`'s HEAD
+    // stays shallow. Because `verify_head_tree_dag_for_dir_nonblocking` reads `wt`'s per-worktree
+    // HEAD (not `common_dir/HEAD`), it must reject `wt_dir` while still accepting `main_repo`.
+    let blob_hex = run_git_stdin(&wt_dir, &["hash-object", "-w", "--stdin"], b"leaf\n");
+    let mut tree_hex = run_git_stdin(
+        &wt_dir,
+        &["mktree"],
+        format!("100644 blob {blob_hex}\tleaf.txt\n").as_bytes(),
+    );
+    for _ in 0..300 {
+        let entry = format!("040000 tree {tree_hex}\td\n");
+        tree_hex = run_git_stdin(&wt_dir, &["mktree"], entry.as_bytes());
+    }
+    let bomb_commit = run_git(&wt_dir, &["commit-tree", &tree_hex, "-m", "wt deep bomb"]);
+    run_git(
+        &wt_dir,
+        &["update-ref", "refs/heads/wt_branch", &bomb_commit],
+    );
+
+    assert!(
+        verify_head_tree_dag_for_dir_nonblocking(&main_repo, &cancel).is_ok(),
+        "main_repo HEAD is still shallow and must pass"
+    );
+    let wt_res = verify_head_tree_dag_for_dir_nonblocking(&wt_dir, &cancel);
+    assert!(
+        matches!(wt_res, Err(TigError::Security(_))),
+        "linked worktree must inspect per-worktree HEAD and reject deep tree bomb, got: {wt_res:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_round19_pathspec_env_strip_submodule_linked_worktree_and_subdir_pin() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Git P0-1: `safe_git_command` must strip incompatible ambient pathspec env vars.
+    let sub_origin = temp.path().join("sub_origin");
+    std::fs::create_dir_all(sub_origin.join("nested")).unwrap();
+    run_git(&sub_origin, &["init", "-b", "main"]);
+    std::fs::write(
+        sub_origin.join("nested/inner.txt"),
+        "SUBMOD_NEEDLE_R19 line\n",
+    )
+    .unwrap();
+    run_git(&sub_origin, &["add", "."]);
+    run_git(&sub_origin, &["commit", "-m", "sub initial"]);
+
+    let cmd = safe_git_command(&sub_origin).expect("safe_git_command");
+    let env_map: std::collections::HashMap<std::ffi::OsString, Option<std::ffi::OsString>> = cmd
+        .get_envs()
+        .map(|(k, v)| (k.to_os_string(), v.map(std::ffi::OsStr::to_os_string)))
+        .collect();
+    for var in [
+        "GIT_GLOB_PATHSPECS",
+        "GIT_NOGLOB_PATHSPECS",
+        "GIT_ICASE_PATHSPECS",
+    ] {
+        assert_eq!(
+            env_map.get(std::ffi::OsStr::new(var)),
+            Some(&None),
+            "safe_git_command must env_remove {var}"
+        );
+    }
+
+    // 2. Git P0-2: Opening a linked worktree of a submodule (whose common_dir/config sets
+    //    `core.worktree = ../../../mysub`) must succeed!
+    let super_repo = temp.path().join("super_repo");
+    std::fs::create_dir_all(&super_repo).unwrap();
+    run_git(&super_repo, &["init", "-b", "main"]);
+    run_git(
+        &super_repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_origin.to_str().unwrap(),
+            "mysub",
+        ],
+    );
+    run_git(&super_repo, &["commit", "-m", "add submodule"]);
+
+    let mysub = super_repo.join("mysub");
+    let sub_wt = temp.path().join("sub_linked_wt");
+    run_git(
+        &mysub,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            sub_wt.to_str().unwrap(),
+        ],
+    );
+
+    let wt_eng = crate::engine::GitEngine::open(Some(&sub_wt))
+        .expect("opening linked worktree of a submodule must succeed");
+    let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+    let st = wt_eng
+        .load_status(&tok)
+        .expect("status on submodule linked worktree");
+    assert_eq!(st.branch, "wt-branch");
+
+    // 3. Git P1-2: Subdirectory callers of `run_git_grep` / `compute_blame_via_cli` inside a
+    //    submodule must pin `GIT_WORK_TREE` to the submodule root, NOT the subdirectory.
+    let nested_dir = mysub.join("nested");
+    let matches = crate::grep::run_git_grep("SUBMOD_NEEDLE_R19", Some(&nested_dir))
+        .expect("run_git_grep from submodule subdir");
+    assert_eq!(
+        matches.len(),
+        1,
+        "run_git_grep from submodule subdir must find inner.txt"
+    );
+    let blame = crate::blame::compute_blame_via_cli(Some(&nested_dir), None, "inner.txt")
+        .expect("compute_blame_via_cli from submodule subdir");
+    assert_eq!(blame.lines.len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_round23_p0_7_to_p0_17_non_security_correctness_regressions() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let temp = tempfile::tempdir().unwrap();
+    let run_git = |dir: &Path, args: &[&str]| -> String {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. P0-7 + P0-8: Root ref whitelist + large FETCH_HEAD (>8 MiB without `ref:` prefix) +
+    //    wildcard refspec `*:*` skipping `lfs/`/`COMMIT_EDITMSG` while still catching `hooks/trap` FIFO.
+    let repo_dir = temp.path().join("r23_root_refs");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("a.txt"), "hello\n").unwrap();
+    run_git(&repo_dir, &["add", "a.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "init"]);
+
+    assert!(is_git_root_ref_name(std::ffi::OsStr::new("HEAD")));
+    assert!(is_git_root_ref_name(std::ffi::OsStr::new("FETCH_HEAD")));
+    assert!(is_git_root_ref_name(std::ffi::OsStr::new(
+        "BISECT_EXPECTED_REV"
+    )));
+    assert!(!is_git_root_ref_name(std::ffi::OsStr::new(
+        "COMMIT_EDITMSG"
+    )));
+    assert!(!is_git_root_ref_name(std::ffi::OsStr::new(
+        "RANDOM_ROOT_NOTE"
+    )));
+
+    // >8 MiB FETCH_HEAD (non-symref) must not trip discovery/status.
+    let mut big_fetch = std::fs::File::create(repo_dir.join(".git/FETCH_HEAD")).unwrap();
+    let line =
+        b"0123456789abcdef0123456789abcdef01234567\t\tbranch 'b' of https://example.com/r.git\n";
+    let needed = (8 * 1024 * 1024 / line.len()) + 32;
+    for _ in 0..needed {
+        big_fetch.write_all(line).unwrap();
+    }
+    drop(big_fetch);
+
+    let eng = crate::engine::GitEngine::open(Some(&repo_dir))
+        .expect("P0-7: >8 MiB non-symref FETCH_HEAD must succeed");
+    let (_cs, tok) = tigrs_core::cancel::CancellationToken::new();
+    eng.load_status(&tok)
+        .expect("P0-7: status with >8 MiB non-symref FETCH_HEAD");
+
+    // Wildcard refspec `*:*` with FIFO inside `.git/lfs/` and `.git/COMMIT_EDITMSG` passes;
+    // FIFO inside `.git/hooks/trap` still fails closed (`R24 P0-5c`).
+    std::fs::create_dir_all(repo_dir.join(".git/lfs/tmp")).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(repo_dir.join(".git/lfs/tmp/pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    let _ = std::fs::remove_file(repo_dir.join(".git/COMMIT_EDITMSG"));
+    let mut big_msg = Vec::with_capacity(9 * 1024 * 1024);
+    big_msg.extend_from_slice(b"ref: /dev/zero\n");
+    big_msg.resize(9 * 1024 * 1024, b'x');
+    std::fs::write(repo_dir.join(".git/COMMIT_EDITMSG"), &big_msg).unwrap();
+    let cfg_path = repo_dir.join(".git/config");
+    let orig_cfg = std::fs::read_to_string(&cfg_path).unwrap();
+    std::fs::write(
+        &cfg_path,
+        format!("{orig_cfg}\n[remote \"origin\"]\n\tfetch = +refs/heads/*:*\n"),
+    )
+    .unwrap();
+    assert!(
+        build_repo_config_sanitization(&repo_dir).is_ok(),
+        "P0-7/P0-8: wildcard *:* must ignore .git/lfs/ and .git/COMMIT_EDITMSG"
+    );
+    let hooks_trap = repo_dir.join(".git/hooks/trap");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&hooks_trap)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        matches!(
+            build_repo_config_sanitization(&repo_dir),
+            Err(TigError::Security(_))
+        ),
+        "R24 P0-5c regression check: hooks/trap FIFO must still fail closed"
+    );
+    let _ = std::fs::remove_file(&hooks_trap);
+    let _ = std::fs::remove_file(repo_dir.join(".git/lfs/tmp/pipe"));
+    let _ = std::fs::remove_file(repo_dir.join(".git/COMMIT_EDITMSG"));
+    let _ = std::fs::remove_file(repo_dir.join(".git/FETCH_HEAD"));
+    std::fs::write(&cfg_path, &orig_cfg).unwrap();
+
+    // 2. P0-10: Bare/non-repo CWD with adversarial `.gitmodules` symlink must not fail opening `repo_dir`.
+    let non_repo_dir = temp.path().join("non_repo_adversarial");
+    std::fs::create_dir_all(&non_repo_dir).unwrap();
+    std::os::unix::fs::symlink("/proc/self/environ", non_repo_dir.join(".gitmodules")).unwrap();
+    let bare_dir = temp.path().join("bare.git");
+    run_git(temp.path(), &["init", "--bare", "bare.git"]);
+    let bare_cmd = safe_git_command(&bare_dir).and_then(|mut cmd| {
+        cmd.args(["rev-parse", "--git-dir"])
+            .output()
+            .map_err(TigError::Io)
+    });
+    assert!(
+        bare_cmd.is_ok_and(|o| o.status.success()),
+        "P0-10: bare repo must not crawl non-repo worktree metadata"
+    );
+    assert!(
+        discover_git_metadata_dirs(&non_repo_dir).is_empty(),
+        "P0-10: non-repo dir with symlinked .gitmodules must remain empty"
+    );
+
+    // 3. P0-11 + P0-12: >256 dirs under `.git/modules/` + `.git/modules/sub/lfs/objects/` + POSIX `\` path in index.
+    for i in 0..300 {
+        std::fs::create_dir_all(repo_dir.join(format!(".git/modules/m_{i}"))).unwrap();
+    }
+    std::fs::create_dir_all(repo_dir.join(".git/modules/m_0/lfs/objects")).unwrap();
+    std::fs::write(
+        repo_dir.join(".git/modules/m_0/lfs/objects/blob"),
+        b"lfs_ok",
+    )
+    .unwrap();
+    let backslash_rel = "back\\slash.txt";
+    std::fs::write(repo_dir.join(backslash_rel), "bs\n").unwrap();
+    run_git(&repo_dir, &["add", "--", backslash_rel]);
+    run_git(&repo_dir, &["commit", "-m", "backslash path"]);
+    let eng2 = crate::engine::GitEngine::open(Some(&repo_dir)).expect(
+        "P0-11/P0-12: >256 modules + sub/lfs + POSIX backslash index entry must open cleanly",
+    );
+    assert!(eng2.load_status(&tok).is_ok());
+
+    // 4. P0-13: Partial clone with promisor pack tolerates missing `.gitmodules` / promisor objects.
+    let partial_dir = temp.path().join("r23_partial");
+    std::fs::create_dir_all(&partial_dir).unwrap();
+    run_git(&partial_dir, &["init", "-b", "main"]);
+    std::fs::write(partial_dir.join("f.txt"), "ok\n").unwrap();
+    run_git(&partial_dir, &["add", "f.txt"]);
+    run_git(&partial_dir, &["commit", "-m", "init partial"]);
+    run_git(
+        &partial_dir,
+        &["config", "extensions.partialclone", "origin"],
+    );
+    run_git(&partial_dir, &["config", "remote.origin.promisor", "true"]);
+    std::fs::create_dir_all(partial_dir.join(".git/objects/pack")).unwrap();
+    std::fs::write(
+        partial_dir
+            .join(".git/objects/pack/pack-0000000000000000000000000000000000000000.promisor"),
+        b"",
+    )
+    .unwrap();
+    assert!(
+        crate::engine::GitEngine::open(Some(&partial_dir)).is_ok(),
+        "P0-13: partial clone repo must open cleanly"
+    );
+
+    // 5. P0-14: Shared-tree diamond DAG of depth 90 completes fast via memoization.
+    let dag_dir = temp.path().join("r23_diamond_memo");
+    std::fs::create_dir_all(&dag_dir).unwrap();
+    run_git(&dag_dir, &["init", "-b", "main"]);
+    let mut cur_tree = {
+        let mut child = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&dag_dir)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"leaf\n").unwrap();
+        let out = child.wait_with_output().unwrap();
+        let blob_oid = String::from_utf8(out.stdout).unwrap().trim().to_string();
+        let mut mt = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&dag_dir)
+            .args(["mktree"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        mt.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("100644 blob {blob_oid}\tleaf.txt\n").as_bytes())
+            .unwrap();
+        String::from_utf8(mt.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    // Build a 16-level shared diamond (<2M logical entries) beneath an 80-level chain (depth 96 > old 64 cap).
+    for lvl in 0..16 {
+        let mut mt = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&dag_dir)
+            .args(["mktree"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        mt.stdin
+            .take()
+            .unwrap()
+            .write_all(
+                format!(
+                    "040000 tree {cur_tree}\tleft_{lvl}\n040000 tree {cur_tree}\tright_{lvl}\n"
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        cur_tree = String::from_utf8(mt.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+    }
+    for lvl in 0..80 {
+        let mut mt = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&dag_dir)
+            .args(["mktree"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        mt.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("040000 tree {cur_tree}\tnest_{lvl}\n").as_bytes())
+            .unwrap();
+        cur_tree = String::from_utf8(mt.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+    }
+    let gm_blob = {
+        let mut child = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&dag_dir)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"[submodule \"sub\"]\n\tpath = sub\n\turl = https://example.com/sub.git\n")
+            .unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let dag_root_with_gm = {
+        let mut mt = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&dag_dir)
+            .args(["mktree"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        mt.stdin
+            .take()
+            .unwrap()
+            .write_all(
+                format!("100644 blob {gm_blob}\t.gitmodules\n040000 tree {cur_tree}\tdiamond\n")
+                    .as_bytes(),
+            )
+            .unwrap();
+        String::from_utf8(mt.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let dag_head_oid = run_git(
+        &dag_dir,
+        &["commit-tree", &dag_root_with_gm, "-m", "dag head"],
+    );
+    run_git(&dag_dir, &["update-ref", "refs/heads/main", &dag_head_oid]);
+    let t0 = std::time::Instant::now();
+    build_repo_config_sanitization(&dag_dir)
+        .expect("P0-14: 90-level shared diamond DAG must finish fast via memoization");
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(2),
+        "90-level diamond took {:?}",
+        t0.elapsed()
+    );
+
+    // 6. P0-16: Path-scoped MERGE_HEAD tolerates unrelated wide/deep sibling tree bomb (>256 depth)
+    //    when blaming `innocent.txt` (absent from MERGE_HEAD tree).
+    let mh_dir = temp.path().join("r23_merge_head_scope");
+    std::fs::create_dir_all(&mh_dir).unwrap();
+    run_git(&mh_dir, &["init", "-b", "main"]);
+    let mh_leaf = {
+        let mut child = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&mh_dir)
+            .args(["hash-object", "-w", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"bomb\n").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let mut bomb_tree = {
+        let mut mt = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&mh_dir)
+            .args(["mktree"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        mt.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("100644 blob {mh_leaf}\tbomb.txt\n").as_bytes())
+            .unwrap();
+        String::from_utf8(mt.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    for lvl in 0..270 {
+        let mut mt = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&mh_dir)
+            .args(["mktree"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        mt.stdin
+            .take()
+            .unwrap()
+            .write_all(format!("040000 tree {bomb_tree}\tbomb_{lvl}\n").as_bytes())
+            .unwrap();
+        bomb_tree = String::from_utf8(mt.wait_with_output().unwrap().stdout)
+            .unwrap()
+            .trim()
+            .to_string();
+    }
+    let main_oid = run_git(
+        &mh_dir,
+        &["commit-tree", &bomb_tree, "-m", "dag merge head"],
+    );
+    std::fs::write(mh_dir.join("innocent.txt"), "hi\n").unwrap();
+    run_git(&mh_dir, &["add", "innocent.txt"]);
+    run_git(&mh_dir, &["commit", "-m", "head"]);
+    std::fs::write(mh_dir.join(".git/MERGE_HEAD"), format!("{main_oid}\n")).unwrap();
+    let blame_innocent = crate::blame::compute_blame_cancellable(
+        &gix::open(&mh_dir).unwrap(),
+        Some(&mh_dir),
+        gix::open(&mh_dir).unwrap().head_id().unwrap().detach(),
+        "innocent.txt",
+        &tok,
+    );
+    assert!(
+        blame_innocent.is_ok(),
+        "P0-16: path-scoped MERGE_HEAD without blamed path must allow blame on innocent.txt: {:?}",
+        blame_innocent.err()
+    );
+
+    // 7. P0-17: SHA-256 repo blame & cat-file validation succeed cleanly.
+    let s256_dir = temp.path().join("r23_sha256");
+    std::fs::create_dir_all(&s256_dir).unwrap();
+    run_git(&s256_dir, &["init", "--object-format=sha256", "-b", "main"]);
+    std::fs::write(s256_dir.join("src.rs"), "line 1\nline 2\n").unwrap();
+    run_git(&s256_dir, &["add", "src.rs"]);
+    run_git(&s256_dir, &["commit", "-m", "init 256"]);
+    verify_blame_cli_history_tree_dags_nonblocking(&s256_dir, None, "src.rs", &tok)
+        .expect("P0-17: sha256 pre-check must succeed");
+    let res256 = crate::blame::compute_blame_via_cli(Some(&s256_dir), None, "src.rs")
+        .expect("P0-17: sha256 blame must succeed");
+    assert_eq!(res256.lines.len(), 2);
+}

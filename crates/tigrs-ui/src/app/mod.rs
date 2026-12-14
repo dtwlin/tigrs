@@ -175,11 +175,13 @@ impl AppState {
         }
     }
 
-    /// Checks whether the application is in Read-Only Mode. If so, sets [`READ_ONLY_WARNING_MSG`]
-    /// on the status bar, invalidates the screen, and returns `true` (indicating the action must be blocked).
+    /// Checks whether the application is in Read-Only Mode. If so, sets the localized
+    /// read-only warning on the status bar, invalidates the screen, and returns `true`
+    /// (indicating the action must be blocked).
     pub fn check_read_only_blocked(&mut self, _action_desc: &str) -> bool {
         if self.is_read_only() {
-            self.ui.status_message = Some(READ_ONLY_WARNING_MSG.to_string());
+            let cat = crate::i18n::catalog(self.config.options.locale());
+            self.ui.status_message = Some(cat.notices.read_only_warning.to_string());
             self.invalidate_screen();
             true
         } else {
@@ -209,6 +211,7 @@ impl AppState {
     /// applies `maximized`, and invalidates the screen.
     pub fn open_diff_view(&mut self, diff_view: DiffView, maximized: bool) {
         self.tasks.pending_diff_target = None;
+        self.tasks.pending_diff_armed_gen = None;
         self.tasks.diff_task.cancel_in_flight();
         self.tasks.pending_speculative_prefetch = None;
         self.tasks.cancels.cancel_prefetch();
@@ -307,7 +310,37 @@ impl AppState {
         match effect {
             OptionEffect::None => {}
             OptionEffect::RefreshChanges => {
-                self.apply_changes_rows();
+                if !self.config.options.status_show_untracked_dirs
+                    && let (Some(eng), Some(untracked)) = (
+                        self.engine.as_ref(),
+                        self.views.status().map(|s| s.report().untracked.clone()),
+                    )
+                {
+                    let tracked_dirs = eng.tracked_ancestor_dirs(&untracked);
+                    if let Some(status) = self.views.status_mut() {
+                        status.set_tracked_dirs(tracked_dirs);
+                    }
+                }
+                let status_changed = self.views.status_mut().is_some_and(|status| {
+                    status.set_display_options(
+                        self.config.options.show_untracked,
+                        self.config.options.status_show_untracked_dirs,
+                    )
+                });
+                let maximized_focused_diff =
+                    self.views.is_maximized() && self.active_view() == Some(ViewKind::Diff);
+                if status_changed
+                    && !maximized_focused_diff
+                    && self.split_views() == Some((ViewKind::Status, ViewKind::Diff))
+                {
+                    let _ = dispatch::sync_split_status_diff_if_open_force(self, true);
+                }
+                if self.apply_changes_rows()
+                    && !maximized_focused_diff
+                    && self.split_views() == Some((ViewKind::Main, ViewKind::Diff))
+                {
+                    dispatch::refresh_diff_for_main_selection_with_force(self, true);
+                }
             }
             OptionEffect::RefreshDiff => {
                 if self.ui.defer_view_refresh {
@@ -363,21 +396,57 @@ impl AppState {
             Some((ViewKind::Main | ViewKind::Log, ViewKind::Diff))
         ) {
             self.tasks.pending_diff_target = None;
+            self.tasks.pending_diff_armed_gen = None;
             self.tasks.diff_task.cancel_in_flight();
         }
         self.tasks.pending_speculative_prefetch = None;
         self.tasks.cancels.cancel_prefetch();
     }
 
+    /// Resolves the active revwalk specification from `active_rev_args` (re-resolving symbolic
+    /// refs like `HEAD` or branch names while preserving already-normalized repo-root-relative
+    /// pathspecs) or `active_revwalk_spec`, applying the current `commit_order`.
+    pub(crate) fn resolve_active_revwalk_spec(
+        &self,
+        engine: &GitEngine,
+    ) -> tigrs_core::error::Result<tigrs_git::RevwalkSpec> {
+        let mut spec = if let Some(ref parsed_args) = self.config.active_rev_args {
+            let effective = tigrs_git::ParsedRevArgs {
+                rev_tokens: if self.config.options.rev_filter {
+                    parsed_args.rev_tokens.clone()
+                } else {
+                    Vec::new()
+                },
+                pathspecs: if self.config.options.file_filter {
+                    parsed_args.pathspecs.clone()
+                } else {
+                    Vec::new()
+                },
+            };
+            engine.resolve_parsed_rev_args(&effective)?
+        } else {
+            let mut spec = self.config.active_revwalk_spec.clone().unwrap_or_default();
+            if !self.config.options.rev_filter {
+                spec.included.clear();
+                spec.excluded.clear();
+                spec.display_title.clear();
+            }
+            if !self.config.options.file_filter {
+                spec.pathspecs.clear();
+            }
+            spec
+        };
+        spec.order = self.config.options.commit_order;
+        engine.resolve_spec_tips(spec)
+    }
+
     /// Synchronously reloads open history views (`MainView`, `LogView`) using the current
-    /// [`ViewOptions::commit_order`] and [`SessionConfig::active_revwalk_spec`].
+    /// [`ViewOptions::commit_order`] and active revwalk specification.
     pub fn reload_history_sync(&mut self) {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        let mut spec = self.config.active_revwalk_spec.clone().unwrap_or_default();
-        spec.order = self.config.options.commit_order;
-        let resolved_spec = match engine.resolve_spec_tips(spec) {
+        let resolved_spec = match self.resolve_active_revwalk_spec(&engine) {
             Ok(resolved) => resolved,
             Err(err) => {
                 self.ui.status_message = Some(format!("History reload failed: {err}"));
@@ -388,7 +457,16 @@ impl AppState {
         self.cancel_in_flight_diff_and_prefetch();
         self.tasks.log_task.cancel_in_flight();
 
+        let prev_main_selection = dispatch::main_selection(self);
         if let Some(main) = self.views.main_mut() {
+            let new_title = if resolved_spec.display_title.is_empty() {
+                engine
+                    .current_branch()
+                    .unwrap_or_else(|_| "HEAD".to_string())
+            } else {
+                resolved_spec.display_title.clone()
+            };
+            main.set_branch_name(&new_title);
             main.clear_for_reload();
             let (_src, token) = CancellationToken::new();
             if let Ok(iter) = engine.stream_commits_spec(resolved_spec.clone(), Some(100), token) {
@@ -396,7 +474,25 @@ impl AppState {
                     main.append_commits(batch);
                 }
             }
+            let (head_oid, upstream_mb) = engine.head_and_upstream_merge_base();
+            main.set_head_and_upstream(head_oid, upstream_mb);
+            if let Ok(refs) = engine.list_refs() {
+                main.set_ref_badges(&refs);
+            }
             main.set_finished();
+            match prev_main_selection {
+                (Some(kind), _) => {
+                    if let Some(idx) = main.changes().iter().position(|c| c.kind == kind) {
+                        main.set_cursor(idx, 24);
+                    }
+                }
+                (None, Some(oid)) => {
+                    if let Some(row) = main.row_for_commit_id(&oid) {
+                        main.set_cursor(row, 24);
+                    }
+                }
+                (None, None) => {}
+            }
         }
 
         if self.views.log().is_some() {
@@ -407,12 +503,18 @@ impl AppState {
             }
         }
 
-        match self.split_views() {
-            Some((ViewKind::Main, ViewKind::Diff)) => dispatch::sync_split_diff_if_open(self),
-            Some((ViewKind::Log, ViewKind::Diff)) => {
-                dispatch::sync_split_commit_diff_if_open(self, ViewKind::Log);
+        let maximized_focused_diff =
+            self.views.is_maximized() && self.active_view() == Some(ViewKind::Diff);
+        if !maximized_focused_diff {
+            match self.split_views() {
+                Some((ViewKind::Main, ViewKind::Diff)) => {
+                    dispatch::refresh_diff_for_main_selection_with_force(self, true);
+                }
+                Some((ViewKind::Log, ViewKind::Diff)) => {
+                    dispatch::sync_split_commit_diff_if_open_force(self, ViewKind::Log, true);
+                }
+                _ => {}
             }
-            _ => {}
         }
     }
 
@@ -425,29 +527,33 @@ impl AppState {
     ) {
         const MAX_LOG_VIEW_WINDOW: usize = 4096;
 
+        let prev_log_commit = self.views.log().and_then(LogView::selected_commit_id);
         self.tasks.log_task.cancel_in_flight();
 
-        let branch = self.views.log().map_or_else(
-            || {
-                engine
-                    .current_branch()
-                    .unwrap_or_else(|_| "HEAD".to_string())
-            },
-            |l| l.branch_name().to_string(),
-        );
+        let branch = if resolved_spec.display_title.is_empty() {
+            self.views.log().map_or_else(
+                || {
+                    engine
+                        .current_branch()
+                        .unwrap_or_else(|_| "HEAD".to_string())
+                },
+                |l| l.branch_name().to_string(),
+            )
+        } else {
+            resolved_spec.display_title.clone()
+        };
 
         if self.tasks.log_task.has_sender() {
-            let cached_refs = self
-                .views
-                .main()
-                .map(MainView::ref_names_by_commit)
-                .filter(|m| !m.is_empty());
-            self.views.set_log(LogView::new(branch));
+            self.tasks.pending_reload_log_commit = prev_log_commit;
+            self.views.set_log(LogView::new_with_locale(
+                branch,
+                self.config.options.locale(),
+            ));
             if let (req_id, token, Some(worker_tx)) = self.tasks.log_task.begin_request() {
                 let eng = engine.clone();
                 let spec = resolved_spec.clone();
                 tigrs_core::global_compute_pool().spawn(move || {
-                    let refs_by_commit = cached_refs.unwrap_or_else(|| {
+                    let refs_by_commit = {
                         let refs_list = eng.list_refs().ok().unwrap_or_default();
                         let mut map: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
                             std::collections::HashMap::new();
@@ -455,8 +561,19 @@ impl AppState {
                             map.entry(r.commit_id).or_default().push(r.name);
                         }
                         map
-                    });
+                    };
                     let Ok(stream) = eng.stream_commits_spec(spec, Some(16), token.clone()) else {
+                        if !token.is_cancelled() {
+                            let _ = tigrs_core::send_or_yield(
+                                &worker_tx,
+                                LogWorkerResponse {
+                                    request_id: req_id,
+                                    diffs: Vec::new(),
+                                    is_final: true,
+                                },
+                                &token,
+                            );
+                        }
                         return;
                     };
                     let mut total = 0usize;
@@ -484,6 +601,7 @@ impl AppState {
                                         LogWorkerResponse {
                                             request_id: req_id,
                                             diffs: to_send,
+                                            is_final: false,
                                         },
                                         &token,
                                     ) {
@@ -496,12 +614,13 @@ impl AppState {
                             }
                         }
                     }
-                    if !batch.is_empty() && !token.is_cancelled() {
+                    if !token.is_cancelled() {
                         let _ = tigrs_core::send_or_yield(
                             &worker_tx,
                             LogWorkerResponse {
                                 request_id: req_id,
                                 diffs: batch,
+                                is_final: true,
                             },
                             &token,
                         );
@@ -512,7 +631,8 @@ impl AppState {
         }
 
         // Synchronous path (used in headless unit tests without background worker channels).
-        let mut log = LogView::new(branch);
+        self.tasks.pending_reload_log_commit = None;
+        let mut log = LogView::new_with_locale(branch, self.config.options.locale());
         let commit_ids: Vec<tigrs_git::ObjectId> = if let Some(main) = self.views.main()
             && main.commit_count() > 0
         {
@@ -560,6 +680,12 @@ impl AppState {
                 log.append_commit_placeholder(cid, ref_names);
             }
         }
+        if let Some(cid) = prev_log_commit {
+            let log_vis = self.ui.last_terminal_size.map_or(24, |(w, h)| {
+                self.visible_height_for(ViewKind::Log, self.active_view_visible_height(w, h))
+            });
+            let _ = log.jump_to_commit(&cid, log_vis);
+        }
         self.views.set_log(log);
     }
 
@@ -586,24 +712,162 @@ impl AppState {
         }
     }
 
+    /// Returns the session-frozen UI [`tigrs_core::Locale`].
+    #[inline]
+    #[must_use]
+    pub const fn locale(&self) -> tigrs_core::Locale {
+        self.config.options.locale()
+    }
+
+    /// Returns the static UI translation catalog for [`Self::locale`].
+    #[inline]
+    #[must_use]
+    pub(crate) const fn catalog(&self) -> &'static crate::i18n::Catalog {
+        crate::i18n::catalog(self.locale())
+    }
+
+    /// Refreshes the open `StatusView` (if any) with `report` and updated index-tracked ancestor dirs.
+    pub(crate) fn refresh_status_view(&mut self, report: tigrs_git::StatusReport) {
+        if self.views.status().is_none() {
+            return;
+        }
+        let tracked_dirs = self
+            .engine
+            .as_ref()
+            .map(|e| e.tracked_ancestor_dirs(&report.untracked))
+            .unwrap_or_default();
+        if let Some(status) = self.views.status_mut() {
+            status.refresh_with_tracked(report, tracked_dirs);
+        }
+    }
+
+    /// Returns a view of `self.config.options` whose `read_only`, `line_graphics`, `file_filter`,
+    /// and `rev_filter` fields reflect the values that will be persisted to `config.toml`
+    /// (isolating ephemeral CLI flags and terminal-capability downgrades until explicitly edited).
+    #[must_use]
+    pub fn effective_disk_options(&self) -> ViewOptions {
+        let mut opts = self.config.options.clone();
+        if self.config.cli_read_only_override.is_some()
+            && !self.config.read_only_modified_in_session
+            && let Some(persisted_ro) = self.config.persisted_read_only
+        {
+            opts.read_only = persisted_ro;
+        }
+        if !self.config.caps.supports_unicode_box
+            && !self.config.line_graphics_modified_in_session
+            && let Some(persisted_lg) = self.config.persisted_line_graphics
+        {
+            opts.line_graphics = persisted_lg;
+        }
+        if self.config.cli_file_filter_override.is_some()
+            && !self.config.file_filter_modified_in_session
+            && let Some(persisted_ff) = self.config.persisted_file_filter
+        {
+            opts.file_filter = persisted_ff;
+        }
+        if self.config.cli_rev_filter_override.is_some()
+            && !self.config.rev_filter_modified_in_session
+            && let Some(persisted_rf) = self.config.persisted_rev_filter
+        {
+            opts.rev_filter = persisted_rf;
+        }
+        opts
+    }
+
+    /// Applies detected terminal capabilities to runtime options while keeping any
+    /// ephemeral `line_graphics = Ascii` downgrade isolated from `config.toml` persistence
+    /// and `OptionMenu` unsaved/custom badges.
+    pub fn apply_terminal_capabilities(&mut self, caps: crate::term_cap::TerminalCapabilities) {
+        if !self.config.line_graphics_modified_in_session
+            && self.config.persisted_line_graphics.is_none()
+        {
+            self.config.persisted_line_graphics = Some(self.config.options.line_graphics);
+        }
+        self.config.caps = caps;
+        self.config.options =
+            std::mem::take(&mut self.config.options).with_capabilities(&self.config.caps);
+    }
+
     /// Applies an option menu entry activation, setting the status message and
     /// refreshing only the affected views.
     pub fn apply_menu_action(&mut self, action: crate::options::MenuAction) {
         use crate::options::{MenuAction, OptionEffect};
 
         let prev_order = self.config.options.commit_order;
+        let prev_file_filter = self.config.options.file_filter;
+        let prev_rev_filter = self.config.options.rev_filter;
+        let prev_ro = self.config.options.read_only;
+        let prev_lg = self.config.options.line_graphics;
         let (msg, effect) = self.config.options.apply_menu_action(action);
         if matches!(action, MenuAction::ResetAll) {
             self.config.options =
                 std::mem::take(&mut self.config.options).with_capabilities(&self.config.caps);
+            // ResetAll resets persisted `[general].line_graphics` to its built-in default (`utf-8`)
+            // while preserving any live terminal-capability clamp in memory.
+            self.config.persisted_line_graphics = Some(tigrs_core::LineGraphics::Utf8);
+            self.config.line_graphics_modified_in_session = false;
             if let Some(ro_override) = self.config.cli_read_only_override {
                 self.config.options.read_only = ro_override;
+                // ResetAll intentionally resets persisted `[general].read_only` to its built-in
+                // default (`false`) while preserving the active CLI session override in memory.
+                self.config.persisted_read_only = Some(false);
+                self.config.read_only_modified_in_session = false;
+            }
+            self.config.persisted_file_filter = Some(false);
+            self.config.file_filter_modified_in_session = false;
+            self.config.persisted_rev_filter = Some(false);
+            self.config.rev_filter_modified_in_session = false;
+        } else {
+            if matches!(
+                action,
+                MenuAction::Toggle(crate::options::OptionId::ReadOnly)
+                    | MenuAction::Prev(crate::options::OptionId::ReadOnly)
+                    | MenuAction::Reset(crate::options::OptionId::ReadOnly)
+            ) || self.config.options.read_only != prev_ro
+            {
+                self.config.read_only_modified_in_session = true;
+            }
+            if matches!(
+                action,
+                MenuAction::Toggle(crate::options::OptionId::FileFilter)
+                    | MenuAction::Prev(crate::options::OptionId::FileFilter)
+                    | MenuAction::Reset(crate::options::OptionId::FileFilter)
+            ) || self.config.options.file_filter != prev_file_filter
+            {
+                self.config.file_filter_modified_in_session = true;
+            }
+            if matches!(
+                action,
+                MenuAction::Toggle(crate::options::OptionId::RevFilter)
+                    | MenuAction::Prev(crate::options::OptionId::RevFilter)
+                    | MenuAction::Reset(crate::options::OptionId::RevFilter)
+            ) || self.config.options.rev_filter != prev_rev_filter
+            {
+                self.config.rev_filter_modified_in_session = true;
+            }
+            if matches!(
+                action,
+                MenuAction::Reset(crate::options::OptionId::LineGraphics)
+            ) && !self.config.caps.supports_unicode_box
+            {
+                self.config.options =
+                    std::mem::take(&mut self.config.options).with_capabilities(&self.config.caps);
+                self.config.persisted_line_graphics = Some(tigrs_core::LineGraphics::Utf8);
+                self.config.line_graphics_modified_in_session = false;
+            } else if matches!(
+                action,
+                MenuAction::Toggle(crate::options::OptionId::LineGraphics)
+                    | MenuAction::Prev(crate::options::OptionId::LineGraphics)
+                    | MenuAction::Reset(crate::options::OptionId::LineGraphics)
+            ) || self.config.options.line_graphics != prev_lg
+            {
+                self.config.line_graphics_modified_in_session = true;
             }
         }
         self.sync_read_only_state();
         self.sync_history_size();
         if matches!(action, MenuAction::ResetAll) {
-            self.apply_changes_rows();
+            self.apply_option_effect(crate::options::OptionEffect::RefreshChanges);
         }
         if matches!(
             action,
@@ -615,7 +879,16 @@ impl AppState {
         }
         self.ui.status_message = Some(msg);
         self.apply_option_effect(effect);
-        if self.config.options.commit_order != prev_order && effect != OptionEffect::ReloadHistory {
+        if self.config.options.read_only != prev_ro
+            && !self.config.options.diff_formatter.trim().is_empty()
+            && effect != OptionEffect::RefreshDiff
+        {
+            self.refresh_diff_view();
+        }
+        let history_filter_changed = self.config.options.commit_order != prev_order
+            || self.config.options.file_filter != prev_file_filter
+            || self.config.options.rev_filter != prev_rev_filter;
+        if history_filter_changed && effect != OptionEffect::ReloadHistory {
             self.apply_option_effect(OptionEffect::ReloadHistory);
         }
     }
@@ -642,27 +915,62 @@ impl AppState {
         };
 
         if self.is_read_only() && self.is_path_inside_repo(&target_path) {
-            self.ui.status_message = Some(READ_ONLY_WARNING_MSG.to_string());
+            let cat = crate::i18n::catalog(self.config.options.locale());
+            self.ui.status_message = Some(cat.notices.read_only_warning.to_string());
             self.invalidate_screen();
             return;
         }
 
-        self.config
-            .options
-            .write_into_config(&mut self.config.loaded_config);
-        match self.config.loaded_config.save_to_path(
-            &tigrs_core::Config::default(),
-            &target_path,
-            minimal,
-        ) {
+        let disk_opts = self.effective_disk_options();
+        let mut cfg_to_save = self.config.loaded_config.clone();
+        disk_opts.write_into_config(&mut cfg_to_save);
+        match cfg_to_save.save_to_path(&tigrs_core::Config::default(), &target_path, minimal) {
             Ok(count) => {
-                self.config.saved_options_baseline = self.config.options.clone();
+                self.config.loaded_config = cfg_to_save;
+                if self.config.read_only_modified_in_session {
+                    self.config.persisted_read_only = Some(self.config.options.read_only);
+                    self.config.read_only_modified_in_session = false;
+                }
+                if self.config.line_graphics_modified_in_session {
+                    self.config.persisted_line_graphics = Some(self.config.options.line_graphics);
+                    self.config.line_graphics_modified_in_session = false;
+                }
+                if self.config.file_filter_modified_in_session {
+                    self.config.persisted_file_filter = Some(self.config.options.file_filter);
+                    self.config.file_filter_modified_in_session = false;
+                }
+                if self.config.rev_filter_modified_in_session {
+                    self.config.persisted_rev_filter = Some(self.config.options.rev_filter);
+                    self.config.rev_filter_modified_in_session = false;
+                }
+                self.config.saved_options_baseline = self.effective_disk_options();
                 self.config.config_file_path = Some(target_path.clone());
-                let mode_str = if minimal { "modified" } else { "total" };
-                self.ui.status_message = Some(format!(
-                    "Saved {count} {mode_str} option(s) to {}",
-                    target_path.display()
-                ));
+                let locale = self.locale();
+                let cat = self.catalog();
+                let tpl = if minimal {
+                    crate::i18n::fmt::pick_plural(
+                        locale,
+                        count,
+                        cat.notices.saved_config_modified_one,
+                        cat.notices.saved_config_modified_many,
+                    )
+                } else {
+                    crate::i18n::fmt::pick_plural(
+                        locale,
+                        count,
+                        cat.notices.saved_config_total_one,
+                        cat.notices.saved_config_total_many,
+                    )
+                };
+                let mut status = crate::i18n::fmt::fmt2(
+                    tpl,
+                    &count.to_string(),
+                    &target_path.display().to_string(),
+                );
+                if self.config.options.has_pending_language_change() {
+                    status.push_str(cat.notices.saved_config_restart_suffix);
+                }
+                self.ui.status_message = Some(status);
             }
             Err(err) => {
                 self.ui.status_message = Some(format!("Failed to save config: {err}"));
@@ -675,31 +983,84 @@ impl AppState {
         let target_path = tigrs_core::config::expand_tilde(path_str.trim());
         match tigrs_core::Config::load_from_file(&target_path) {
             Ok(cfg) => {
-                let mut new_opts = ViewOptions::default();
+                let mut new_opts = ViewOptions::default()
+                    .with_locale_context(self.config.options.locale_context());
                 new_opts.apply_config(&cfg);
+                let sourced_persisted_ro = cfg.general.read_only;
+                let sourced_persisted_lg = cfg.general.line_graphics;
+                let sourced_file_filter = cfg.view.file_filter;
+                let sourced_rev_filter = cfg.view.rev_filter;
+                let mut source_warnings = cfg.startup_warnings.clone();
                 new_opts = new_opts.with_capabilities(&self.config.caps);
                 if let Some(ro_override) = self.config.cli_read_only_override {
                     new_opts.read_only = ro_override;
                 }
-                let _ = self.ui.keymap.apply_config(&cfg.keybindings);
+                if let Some(ff_override) = self.config.cli_file_filter_override {
+                    new_opts.file_filter = ff_override;
+                }
+                if let Some(rf_override) = self.config.cli_rev_filter_override {
+                    new_opts.rev_filter = rf_override;
+                }
+                self.ui.keymap = crate::keymap::KeymapEngine::default();
+                source_warnings.extend(self.ui.keymap.apply_config(&cfg.keybindings));
                 if self.views.help().is_some() {
-                    self.views.set_help(HelpView::from_keymap(&self.ui.keymap));
+                    self.views.set_help(HelpView::from_keymap_with_locale(
+                        &self.ui.keymap,
+                        new_opts.locale(),
+                    ));
                 }
                 let prev_order = self.config.options.commit_order;
-                self.config.options = new_opts.clone();
-                self.config.saved_options_baseline = new_opts;
+                let prev_file_filter = self.config.options.file_filter;
+                let prev_rev_filter = self.config.options.rev_filter;
+                let mut baseline = new_opts.clone();
+                baseline.read_only = sourced_persisted_ro;
+                baseline.line_graphics = sourced_persisted_lg;
+                baseline.file_filter = sourced_file_filter;
+                baseline.rev_filter = sourced_rev_filter;
+                self.config.options = new_opts;
+                self.config.saved_options_baseline = baseline;
                 self.config.loaded_config = cfg;
+                self.config.persisted_read_only = Some(sourced_persisted_ro);
+                self.config.read_only_modified_in_session = false;
+                self.config.persisted_line_graphics = Some(sourced_persisted_lg);
+                self.config.line_graphics_modified_in_session = false;
+                self.config.persisted_file_filter = Some(sourced_file_filter);
+                self.config.file_filter_modified_in_session = false;
+                self.config.persisted_rev_filter = Some(sourced_rev_filter);
+                self.config.rev_filter_modified_in_session = false;
                 self.config.config_file_path = Some(target_path.clone());
                 self.sync_read_only_state();
                 self.sync_history_size();
                 self.invalidate_screen();
-                self.apply_changes_rows();
-                self.ui.status_message = Some(format!(
-                    "Sourced configuration from {}",
-                    target_path.display()
-                ));
+                self.apply_option_effect(crate::options::OptionEffect::RefreshChanges);
+                let cat = self.catalog();
+                let mut status = crate::i18n::fmt::fmt1(
+                    cat.notices.sourced_config,
+                    &target_path.display().to_string(),
+                );
+                if self.config.options.has_pending_language_change() {
+                    status.push_str(cat.notices.sourced_config_restart_suffix);
+                }
+                if let Some(first_warn) = source_warnings.first() {
+                    let extra = source_warnings.len() - 1;
+                    let warn_str = if extra == 0 {
+                        crate::i18n::fmt::fmt1(cat.notices.config_warning_single, first_warn)
+                    } else {
+                        crate::i18n::fmt::fmt2(
+                            cat.notices.config_warning_multi,
+                            first_warn,
+                            &extra.to_string(),
+                        )
+                    };
+                    status.push_str(" — ");
+                    status.push_str(&warn_str);
+                }
+                self.ui.status_message = Some(status);
                 self.apply_option_effect(crate::options::OptionEffect::RefreshSyntax);
-                if self.config.options.commit_order != prev_order {
+                if self.config.options.commit_order != prev_order
+                    || self.config.options.file_filter != prev_file_filter
+                    || self.config.options.rev_filter != prev_rev_filter
+                {
                     self.apply_option_effect(crate::options::OptionEffect::ReloadHistory);
                 }
             }
@@ -711,13 +1072,43 @@ impl AppState {
 
     /// Toggles an option by name and sets the status message, refreshing only affected views.
     pub fn toggle_option(&mut self, name: &str) {
+        let prev_ro = self.config.options.read_only;
+        let prev_lg = self.config.options.line_graphics;
+        let prev_file_filter = self.config.options.file_filter;
+        let prev_rev_filter = self.config.options.rev_filter;
         match self.config.options.toggle_by_name_with_effect(name) {
             Ok((msg, effect)) => {
+                if self.config.options.read_only != prev_ro
+                    || crate::options::targets_read_only(name)
+                {
+                    self.config.read_only_modified_in_session = true;
+                }
+                if self.config.options.line_graphics != prev_lg
+                    || crate::options::targets_line_graphics(name)
+                {
+                    self.config.line_graphics_modified_in_session = true;
+                }
+                if self.config.options.file_filter != prev_file_filter
+                    || crate::options::targets_file_filter(name)
+                {
+                    self.config.file_filter_modified_in_session = true;
+                }
+                if self.config.options.rev_filter != prev_rev_filter
+                    || crate::options::targets_rev_filter(name)
+                {
+                    self.config.rev_filter_modified_in_session = true;
+                }
                 self.sync_read_only_state();
                 self.sync_history_size();
                 self.invalidate_screen();
                 self.ui.status_message = Some(msg);
                 self.apply_option_effect(effect);
+                if self.config.options.read_only != prev_ro
+                    && !self.config.options.diff_formatter.trim().is_empty()
+                    && effect != crate::options::OptionEffect::RefreshDiff
+                {
+                    self.refresh_diff_view();
+                }
             }
             Err(err) => {
                 self.ui.status_message = Some(err);
@@ -725,105 +1116,336 @@ impl AppState {
         }
     }
 
-    /// Invokes `f` with a repository blob line provider closure if `self.engine` is present.
-    pub(crate) fn with_blob_provider<R>(
-        &self,
-        f: impl FnOnce(Option<&dyn Fn(tigrs_git::ObjectId) -> Option<Arc<[Arc<str>]>>>) -> R,
-    ) -> R {
-        let fallback_path = self.views.diff().and_then(DiffView::worktree_fallback_path);
-        with_engine_blob_provider(self.engine.as_ref(), fallback_path.as_deref(), f)
+    /// Returns the effective width (in columns) of the `DiffView` pane for a `(width, height)` terminal.
+    #[must_use]
+    pub(crate) fn diff_pane_width(&self, width: u16, height: u16) -> u16 {
+        match self.view_layout(width, height) {
+            Some(ViewLayout::Single(p)) => p.width,
+            Some(ViewLayout::Split {
+                primary, secondary, ..
+            }) => {
+                if primary.kind == ViewKind::Diff {
+                    primary.width
+                } else if secondary.kind == ViewKind::Diff {
+                    secondary.width
+                } else {
+                    width
+                }
+            }
+            None => width,
+        }
     }
 
-    /// Invokes `f` with a repository blob line provider closure for `status_item` if `self.engine` is present.
-    pub(crate) fn with_status_blob_provider<R>(
-        &self,
-        status_item: Option<&StatusItem>,
-        f: impl FnOnce(Option<&dyn Fn(tigrs_git::ObjectId) -> Option<Arc<[Arc<str>]>>>) -> R,
-    ) -> R {
-        let worktree_fallback_path = status_item.and_then(|item| match item.section {
-            tigrs_git::StatusSection::Unstaged
-            | tigrs_git::StatusSection::Untracked
-            | tigrs_git::StatusSection::Unmerged => Some(item.path.as_str()),
-            tigrs_git::StatusSection::Staged => None,
+    /// Returns [`ViewOptions`] with `diff_layout` downgraded to [`crate::options::DiffLayout::Unified`]
+    /// when `diff_layout == SideBySide` and the active diff pane is narrower than `side_by_side_min_width`.
+    ///
+    /// Keeping the primary [`crate::diff::DiffDocument`] aligned with the rendered layout guarantees
+    /// cursor movement, scrolling, search, yank, and line-level staging (`1`) always match what is on screen.
+    #[must_use]
+    pub(crate) fn effective_diff_options(&self) -> ViewOptions {
+        let mut opts = self.config.options.clone();
+        if opts.diff_layout == crate::options::DiffLayout::SideBySide
+            && let Some((w, h)) = self.ui.last_terminal_size
+            && self.diff_pane_width(w, h) < opts.side_by_side_min_width
+        {
+            opts.diff_layout = crate::options::DiffLayout::Unified;
+        }
+        opts
+    }
+
+    /// Synchronizes an open `DiffView`'s primary document layout (`SideBySide` vs `Unified`)
+    /// whenever the terminal viewport or split/maximize geometry crosses `side_by_side_min_width`.
+    pub(crate) fn sync_diff_layout_for_viewport(&mut self, width: u16, height: u16) {
+        self.ui.last_terminal_size = Some((width, height));
+        if self.config.options.diff_layout != crate::options::DiffLayout::SideBySide {
+            return;
+        }
+        let desired_sbs =
+            self.diff_pane_width(width, height) >= self.config.options.side_by_side_min_width;
+        let needs_rebuild = self.views.diff().is_some_and(|dv| {
+            !dv.is_external_formatter() && dv.is_side_by_side_document() != desired_sbs
         });
-        with_engine_blob_provider(self.engine.as_ref(), worktree_fallback_path, f)
+        if needs_rebuild {
+            let visible = self.visible_height_for(
+                ViewKind::Diff,
+                self.active_view_visible_height(width, height),
+            );
+            self.refresh_diff_view();
+            if let Some(dv) = self.views.diff_mut() {
+                dv.adjust_scroll(visible);
+            }
+        }
     }
 
-    /// Returns the active [`crate::diff::DiffRenderKey`] for `self.config.options` and `self.config.caps`.
+    /// Returns the active [`crate::diff::DiffRenderKey`] for effective diff options and `self.config.caps`.
     #[inline]
     #[must_use]
     pub fn current_diff_render_key(&self) -> crate::diff::DiffRenderKey {
-        crate::diff::DiffRenderKey::from_options(
-            &self.config.options,
-            self.config.caps.color_profile,
-        )
+        let effective_opts = self.effective_diff_options();
+        crate::diff::DiffRenderKey::from_options(&effective_opts, self.config.caps.color_profile)
     }
 
-    /// Creates a new `DiffView` using current options, consulting `diff_document_cache` first
+    /// Creates a new `DiffView` using current effective options, consulting `diff_document_cache` first
     /// to avoid repeating `syntect` highlighting and `word_diff` layout on visited/prefetched commits.
     pub fn create_diff_view(&self, diff: impl Into<Arc<tigrs_git::CommitDiff>>) -> DiffView {
         let diff_arc: Arc<tigrs_git::CommitDiff> = diff.into();
         let commit_id = diff_arc.commit_id;
-        let render_key = self.current_diff_render_key();
+        let effective_opts = self.effective_diff_options();
+        let render_key = crate::diff::DiffRenderKey::from_options(
+            &effective_opts,
+            self.config.caps.color_profile,
+        );
 
         let cacheable_commit = !diff_arc.is_shallow
             && !commit_id.is_null()
             && commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind());
 
+        let source_gen = self.engine.as_ref().map(GitEngine::generation);
         if cacheable_commit
-            && let Some((cached_doc, is_ext)) = self
+            && let Some((cached_doc, is_ext, cached_blobs)) = self
                 .tasks
                 .diff_document_cache
                 .borrow_mut()
-                .get(commit_id, &render_key)
+                .get_with_blobs(commit_id, &render_key)
         {
-            return DiffView::from_arc_and_document(
+            let mut view = DiffView::from_arc_and_document_with_blobs(
                 diff_arc,
                 cached_doc,
                 None,
                 is_ext,
-                &self.config.options,
+                &effective_opts,
+                Arc::new(std::sync::Mutex::new((*cached_blobs).clone())),
             );
+            view.set_source_generation(source_gen);
+            view.set_caps(self.config.caps.clone());
+            return view;
         }
 
-        let (doc, is_ext) = self.with_blob_provider(|provider| {
-            DiffView::build_documents(&diff_arc, &self.config.options, &self.config.caps, provider)
-        });
+        let is_worktree = diff_arc
+            .synthetic_kind
+            .as_ref()
+            .is_some_and(tigrs_git::SyntheticDiffKind::is_worktree_backed);
+        let (doc, is_ext, cached_blobs) =
+            with_engine_diff_blob_source(self.engine.as_ref(), is_worktree, |source| {
+                DiffView::build_documents_with_source(
+                    &diff_arc,
+                    &effective_opts,
+                    &self.config.caps,
+                    source,
+                    true,
+                )
+            });
         let doc_arc = Arc::new(doc);
 
         if cacheable_commit {
-            self.tasks.diff_document_cache.borrow_mut().insert(
-                commit_id,
-                render_key,
-                Arc::clone(&doc_arc),
-                is_ext,
+            let blob_snapshot = Arc::new(
+                cached_blobs
+                    .lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default(),
             );
+            self.tasks
+                .diff_document_cache
+                .borrow_mut()
+                .insert_with_blobs(
+                    commit_id,
+                    render_key,
+                    Arc::clone(&doc_arc),
+                    is_ext,
+                    blob_snapshot,
+                );
         }
 
-        DiffView::from_arc_and_document(diff_arc, doc_arc, None, is_ext, &self.config.options)
+        let mut view = DiffView::from_arc_and_document_with_blobs(
+            diff_arc,
+            doc_arc,
+            None,
+            is_ext,
+            &effective_opts,
+            cached_blobs,
+        );
+        view.set_source_generation(source_gen);
+        view.set_caps(self.config.caps.clone());
+        view
     }
 
-    /// Creates a new status `DiffView` using current options and repository blob provider.
+    /// Creates a new status `DiffView` using current effective options and repository blob provider.
     pub fn create_status_diff_view(
         &self,
         diff: impl Into<Arc<tigrs_git::CommitDiff>>,
         item: StatusItem,
     ) -> DiffView {
         let diff_arc: Arc<tigrs_git::CommitDiff> = diff.into();
-        let (doc, is_ext) = self.with_status_blob_provider(Some(&item), |provider| {
-            DiffView::build_documents(&diff_arc, &self.config.options, &self.config.caps, provider)
-        });
-        DiffView::from_arc_and_document(
+        let source_gen = self.engine.as_ref().map(GitEngine::generation);
+        let effective_opts = self.effective_diff_options();
+        let is_worktree = matches!(
+            item.section,
+            tigrs_git::StatusSection::Unstaged
+                | tigrs_git::StatusSection::Untracked
+                | tigrs_git::StatusSection::Unmerged
+        );
+        let (doc, is_ext, cached_blobs) =
+            with_engine_diff_blob_source(self.engine.as_ref(), is_worktree, |source| {
+                DiffView::build_documents_with_source(
+                    &diff_arc,
+                    &effective_opts,
+                    &self.config.caps,
+                    source,
+                    false,
+                )
+            });
+        let mut view = DiffView::from_arc_and_document_with_blobs(
             diff_arc,
             Arc::new(doc),
             Some(item),
             is_ext,
-            &self.config.options,
-        )
+            &effective_opts,
+            cached_blobs,
+        );
+        view.set_source_generation(source_gen);
+        view.set_caps(self.config.caps.clone());
+        view
+    }
+
+    /// Installs `new_view` as the active `DiffView`, preserving cursor, scroll, manual folds,
+    /// and per-hunk context expansions whenever the existing `DiffView` targets the same
+    /// dynamic working-tree item (`StatusItem`) or synthetic section (`SyntheticDiffKind`).
+    ///
+    /// When the underlying `CommitDiff` is unchanged and layout mode matches (e.g., a
+    /// `RepoWatcher` bounce echoing our own interactive hunk/line staging write), this
+    /// bumps `source_generation` and item metadata in place without rebuilding the document.
+    pub(crate) fn install_diff_preserving_same_target(
+        &mut self,
+        new_view: DiffView,
+        visible_height: usize,
+    ) {
+        let same_status_item = self
+            .views
+            .diff()
+            .and_then(DiffView::status_item)
+            .is_some_and(|old| {
+                new_view
+                    .status_item()
+                    .is_some_and(|new| old.section == new.section && old.os_path() == new.os_path())
+            });
+        let same_synthetic_section = !same_status_item
+            && self.views.diff().is_some_and(|old| {
+                old.status_item().is_none()
+                    && new_view.status_item().is_none()
+                    && old.diff().synthetic_kind.is_some()
+                    && old.diff().synthetic_kind == new_view.diff().synthetic_kind
+                    && old.untracked_dir_prefix() == new_view.untracked_dir_prefix()
+            });
+
+        if same_status_item || same_synthetic_section {
+            let new_excludes_unmerged = new_view.excludes_unmerged();
+            let identical_content = self.views.diff().is_some_and(|old| {
+                old.diff() == new_view.diff()
+                    && old.is_external_formatter() == new_view.is_external_formatter()
+                    && old.document_arc().is_side_by_side == new_view.document_arc().is_side_by_side
+            });
+            if identical_content {
+                if let Some(dv) = self.views.diff_mut() {
+                    dv.set_source_generation(new_view.source_generation());
+                    dv.set_excludes_unmerged(new_excludes_unmerged);
+                    if same_status_item {
+                        dv.set_status_item(new_view.status_item().cloned());
+                    }
+                }
+                return;
+            }
+
+            let new_gen = new_view.source_generation();
+            let is_worktree = new_view.is_worktree_backed();
+            let diff_arc = Arc::clone(new_view.diff_arc());
+            let new_item = new_view.status_item().cloned();
+            let effective_opts = self.effective_diff_options();
+            let caps = &self.config.caps;
+            let eng_ref = self.engine.as_ref();
+            if let Some(dv) = self.views.diff_mut() {
+                with_engine_diff_blob_source(eng_ref, is_worktree, |source| {
+                    if let Some(item) = new_item {
+                        dv.replace_status_diff_preserving_state_with_source(
+                            diff_arc,
+                            item,
+                            &effective_opts,
+                            caps,
+                            source,
+                            visible_height,
+                        );
+                    } else {
+                        dv.replace_diff_preserving_state_with_source(
+                            diff_arc,
+                            &effective_opts,
+                            caps,
+                            source,
+                            visible_height,
+                        );
+                    }
+                });
+                dv.set_source_generation(new_gen);
+                dv.set_excludes_unmerged(new_excludes_unmerged);
+            }
+            return;
+        }
+
+        self.views.set_diff(new_view);
+    }
+
+    /// Stores the latest worktree `StatusReport` and records the current engine generation
+    /// so `Changes` section diffs know whether `changes_report` matches `engine.generation()`.
+    pub(crate) fn set_changes_report(&mut self, report: tigrs_git::StatusReport) {
+        self.tasks.changes_report = Some(report);
+        self.tasks.changes_report_generation = self.engine.as_ref().map(GitEngine::generation);
+    }
+
+    /// Returns `true` when `changes_report` is not known to lag `generation` (e.g., outside a
+    /// `RepoWatcher` debounce window where `generation` was already bumped).
+    #[inline]
+    pub(crate) fn is_changes_report_fresh(&self, generation: u64) -> bool {
+        self.tasks
+            .changes_report_generation
+            .is_none_or(|g| g == generation)
+    }
+
+    /// Closes `DiffView` when another view exists on the navigation stack, or empties it in
+    /// place when `DiffView` is the sole view on the stack (preventing an empty `view_stack`).
+    pub(crate) fn close_or_empty_diff_view(&mut self, visible_height: usize) {
+        if self.views.stack_len() > 1 || self.active_view() != Some(ViewKind::Diff) {
+            if self.active_view() == Some(ViewKind::Diff) {
+                self.pop_active_view();
+            } else {
+                self.clear_view(ViewKind::Diff);
+            }
+            return;
+        }
+        self.tasks.pending_diff_target = None;
+        self.tasks.pending_diff_armed_gen = None;
+        self.tasks.diff_task.cancel_in_flight();
+        let cur_gen = self.engine.as_ref().map(GitEngine::generation);
+        let is_worktree = self.views.diff().is_some_and(DiffView::is_worktree_backed);
+        let effective_opts = self.effective_diff_options();
+        let caps = &self.config.caps;
+        let eng_ref = self.engine.as_ref();
+        if let Some(dv) = self.views.diff_mut() {
+            let mut empty_diff = dv.diff().clone();
+            empty_diff.files.clear();
+            empty_diff.stats = tigrs_git::DiffSummaryStats::default();
+            with_engine_diff_blob_source(eng_ref, is_worktree, |source| {
+                dv.replace_diff_preserving_state_with_source(
+                    empty_diff,
+                    &effective_opts,
+                    caps,
+                    source,
+                    visible_height,
+                );
+            });
+            dv.set_source_generation(cur_gen);
+        }
     }
 
     /// Rebuilds the structured diff document in the current diff view (if any)
-    /// using updated view options (e.g. diff-presentation, diff-layout, diff-context),
+    /// using updated effective view options (e.g. diff-presentation, diff-layout, diff-context),
     /// reusing `diff_document_cache` in `< 20 µs` when toggling back to a previously rendered key.
     pub fn refresh_diff_view(&mut self) {
         self.tasks.changes_diff_cache.clear();
@@ -833,69 +1455,83 @@ impl AppState {
         if let Some((_, _, ref mut req_id)) = self.tasks.pending_diff_target {
             *req_id = self.tasks.diff_task.active_request_id;
         }
-        let render_key = self.current_diff_render_key();
+        let effective_opts = self.effective_diff_options();
+        let render_key = crate::diff::DiffRenderKey::from_options(
+            &effective_opts,
+            self.config.caps.color_profile,
+        );
         if let Some(diff_view) = self.views.diff_mut() {
-            let fallback_path = diff_view.worktree_fallback_path();
-            if diff_view.last_collapse_generated() != self.config.options.diff_collapse_generated {
-                diff_view.sync_default_folds(&self.config.options);
+            diff_view.set_caps(self.config.caps.clone());
+            let is_worktree = diff_view.is_worktree_backed();
+            let diff_arc = Arc::clone(diff_view.diff_arc());
+            if diff_view.last_collapse_generated() != effective_opts.diff_collapse_generated {
+                diff_view.sync_default_folds(&effective_opts);
             }
             if diff_view.has_custom_fold_or_hunk_state() {
-                with_engine_blob_provider(
-                    self.engine.as_ref(),
-                    fallback_path.as_deref(),
-                    |provider| {
-                        diff_view.refresh_with_caps(
-                            &self.config.options,
-                            &self.config.caps,
-                            provider,
-                        );
-                    },
-                );
+                with_engine_diff_blob_source(self.engine.as_ref(), is_worktree, |source| {
+                    diff_view.refresh_with_caps_and_source(
+                        &effective_opts,
+                        &self.config.caps,
+                        source,
+                    );
+                });
                 return;
             }
 
             let commit_id = diff_view.commit_id();
             let is_commit_diff = diff_view.status_item().is_none()
-                && !diff_view.diff_arc().is_shallow
+                && !diff_arc.is_shallow
                 && !commit_id.is_null()
                 && commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind());
 
             if is_commit_diff
-                && let Some((cached_doc, is_ext)) = self
+                && let Some((cached_doc, is_ext, cached_blobs)) = self
                     .tasks
                     .diff_document_cache
                     .borrow_mut()
-                    .get(commit_id, &render_key)
+                    .get_with_blobs(commit_id, &render_key)
             {
-                diff_view.sync_default_folds(&self.config.options);
-                diff_view.refresh_with_document(cached_doc, is_ext);
+                diff_view.sync_default_folds(&effective_opts);
+                diff_view.refresh_with_document_and_blobs(
+                    cached_doc,
+                    is_ext,
+                    Arc::new(std::sync::Mutex::new((*cached_blobs).clone())),
+                );
                 return;
             }
 
-            let diff_arc = Arc::clone(diff_view.diff_arc());
-            let (new_doc, is_ext) = with_engine_blob_provider(
-                self.engine.as_ref(),
-                fallback_path.as_deref(),
-                |provider| {
-                    DiffView::build_documents(
+            let allow_external_formatter = diff_view.status_item().is_none();
+            let (new_doc, is_ext, cached_blobs) =
+                with_engine_diff_blob_source(self.engine.as_ref(), is_worktree, |source| {
+                    DiffView::build_documents_with_source(
                         &diff_arc,
-                        &self.config.options,
+                        &effective_opts,
                         &self.config.caps,
-                        provider,
+                        source,
+                        allow_external_formatter,
                     )
-                },
-            );
+                });
             let doc_arc = Arc::new(new_doc);
             if is_commit_diff {
-                self.tasks.diff_document_cache.borrow_mut().insert(
-                    commit_id,
-                    render_key,
-                    Arc::clone(&doc_arc),
-                    is_ext,
+                let blob_snapshot = Arc::new(
+                    cached_blobs
+                        .lock()
+                        .map(|guard| guard.clone())
+                        .unwrap_or_default(),
                 );
+                self.tasks
+                    .diff_document_cache
+                    .borrow_mut()
+                    .insert_with_blobs(
+                        commit_id,
+                        render_key,
+                        Arc::clone(&doc_arc),
+                        is_ext,
+                        blob_snapshot,
+                    );
             }
-            diff_view.sync_default_folds(&self.config.options);
-            diff_view.refresh_with_document(doc_arc, is_ext);
+            diff_view.sync_default_folds(&effective_opts);
+            diff_view.refresh_with_document_and_blobs(doc_arc, is_ext, cached_blobs);
         }
     }
 
@@ -912,13 +1548,14 @@ impl AppState {
                 changes_rows_from_status(report, &self.config.options)
             });
 
+        let pin_top = self.split_views() != Some((ViewKind::Main, ViewKind::Diff));
         let Some(main) = self.views.main_mut() else {
             return false;
         };
         if main.changes() == rows.as_slice() {
             return false;
         }
-        main.set_changes(rows);
+        main.set_changes_preserving_selection(rows, pin_top);
         true
     }
 
@@ -1112,23 +1749,39 @@ impl AppState {
     pub fn macro_context(&self) -> MacroContext {
         let mut ctx = MacroContext::new();
 
-        // 1. Commit & Head (prioritize active view first)
-        if let Some(id) = self
-            .active_view()
+        // 1. Commit & Head (prioritize active view first; never leak a stale buried
+        //    commit when the active view explicitly owns commit selection and its
+        //    current row has no commit, such as `MainView` on "Unstaged changes",
+        //    `StatusView`, or a `StatusItem` `DiffView`).
+        let active_kind = self.active_view();
+        let active_owns_commit_selection = matches!(
+            active_kind,
+            Some(
+                ViewKind::Main
+                    | ViewKind::Log
+                    | ViewKind::Diff
+                    | ViewKind::Status
+                    | ViewKind::Blame
+                    | ViewKind::Refs
+                    | ViewKind::Stash
+                    | ViewKind::Reflog
+                    | ViewKind::Tree
+                    | ViewKind::Blob
+            )
+        );
+        if let Some(id) = active_kind
             .and_then(|k| self.view_ref(k))
             .and_then(View::selected_commit_id)
         {
             ctx.commit = Some(id.to_string());
-        } else if let Some(diff) = self.views.diff() {
-            ctx.commit = Some(diff.commit_id().to_string());
-        } else if let Some(main) = self.views.main() {
-            if let Some(c) = main.selected_commit() {
+        } else if !active_owns_commit_selection {
+            if let Some(id) = self.views.diff().and_then(View::selected_commit_id) {
+                ctx.commit = Some(id.to_string());
+            } else if let Some(c) = self.views.main().and_then(MainView::selected_commit) {
                 ctx.commit = Some(c.id.to_string());
+            } else if let Some(id) = self.views.blame().and_then(View::selected_commit_id) {
+                ctx.commit = Some(id.to_string());
             }
-        } else if let Some(blame) = self.views.blame()
-            && let Some(l) = blame.selected_line()
-        {
-            ctx.commit = Some(l.commit_id.to_string());
         }
 
         if let Some(ref engine) = self.engine {
@@ -1151,17 +1804,22 @@ impl AppState {
             ctx.blob = Some(blob.blob_oid().to_string());
         }
 
-        // 3. File, Directory & Line (prioritize active view via polymorphic View::populate_macro_context,
-        //    falling back to open background views if the active view doesn't supply file context)
+        // 3. File, Directory, Line & Ref/Stash context (prioritize active view via
+        //    polymorphic View::populate_macro_context, falling back to open background
+        //    views only if the active view doesn't supply its own context)
         let mut populated_from_active = false;
-        if let Some(active_kind) = self.active_view()
+        if let Some(active_kind) = active_kind
             && matches!(
                 active_kind,
                 ViewKind::Status
+                    | ViewKind::Grep
                     | ViewKind::Tree
                     | ViewKind::Blame
                     | ViewKind::Blob
                     | ViewKind::Diff
+                    | ViewKind::Refs
+                    | ViewKind::Stash
+                    | ViewKind::Log
             )
             && let Some(v) = self.view_ref(active_kind)
         {
@@ -1169,13 +1827,29 @@ impl AppState {
             populated_from_active = true;
         }
 
+        // Preserve split owner's ref/stash context when DiffView is focused in a
+        // `Refs | Diff` or `Stash | Diff` split.
+        if active_kind == Some(ViewKind::Diff) {
+            if let Some((ViewKind::Refs, ViewKind::Diff)) = self.split_views()
+                && let Some(refs) = self.views.refs()
+            {
+                View::populate_macro_context(refs, &mut ctx);
+            } else if let Some((ViewKind::Stash, ViewKind::Diff)) = self.split_views()
+                && let Some(stash) = self.views.stash()
+            {
+                View::populate_macro_context(stash, &mut ctx);
+            }
+        }
+
         if !populated_from_active {
             for fallback_kind in [
                 ViewKind::Diff,
                 ViewKind::Status,
+                ViewKind::Grep,
                 ViewKind::Tree,
                 ViewKind::Blame,
                 ViewKind::Blob,
+                ViewKind::Log,
             ] {
                 if let Some(v) = self.view_ref(fallback_kind) {
                     v.populate_macro_context(&mut ctx);
@@ -1187,20 +1861,42 @@ impl AppState {
         ctx
     }
 
-    /// Constructs a new `AppState` configured with `engine` and optional `config`.
+    /// Constructs a new `AppState` configured with `engine` and optional `config`
+    /// using the deterministic English test locale.
     #[must_use]
     pub fn with_engine_and_config(
-        mut engine: Option<GitEngine>,
+        engine: Option<GitEngine>,
         config: Option<&tigrs_core::Config>,
     ) -> Self {
-        let mut options = ViewOptions::default();
+        Self::with_engine_and_config_and_locale(
+            engine,
+            config,
+            tigrs_core::LocaleContext::default(),
+            &[],
+        )
+    }
+
+    /// Constructs a new `AppState` with explicit session-frozen [`tigrs_core::LocaleContext`]
+    /// and optional non-fatal startup warnings (for example invalid `TIGRS_LANG` or `general.language`).
+    #[must_use]
+    pub fn with_engine_and_config_and_locale(
+        mut engine: Option<GitEngine>,
+        config: Option<&tigrs_core::Config>,
+        locale_ctx: tigrs_core::LocaleContext,
+        extra_warnings: &[String],
+    ) -> Self {
+        let mut options = ViewOptions::default().with_locale_context(locale_ctx);
         let mut keymap = KeymapEngine::default();
-        let mut keymap_warnings = Vec::new();
+        let mut warnings = Vec::new();
         let cli_read_only_override = config.and_then(|c| c.cli_read_only_override);
+        let persisted_read_only =
+            config.map(|c| c.persisted_read_only.unwrap_or(c.general.read_only));
         if let Some(cfg) = config {
             options.apply_config(cfg);
-            keymap_warnings = keymap.apply_config(&cfg.keybindings);
+            warnings.extend(cfg.startup_warnings.iter().cloned());
+            warnings.extend(keymap.apply_config(&cfg.keybindings));
         }
+        warnings.extend(extra_warnings.iter().cloned());
         if let Some(ro_override) = cli_read_only_override {
             options.read_only = ro_override;
         }
@@ -1212,15 +1908,24 @@ impl AppState {
         }
         // A TUI cannot print to stderr without corrupting the screen, so bad
         // config is reported through the status line instead.
-        let status_message = keymap_warnings.first().map(|first| {
-            let extra = keymap_warnings.len() - 1;
+        let cat = crate::i18n::catalog(options.locale());
+        let status_message = warnings.first().map(|first| {
+            let extra = warnings.len() - 1;
             if extra == 0 {
-                format!("Config warning: {first}")
+                crate::i18n::fmt::fmt1(cat.notices.config_warning_single, first)
             } else {
-                format!("Config warning: {first} (+{extra} more)")
+                crate::i18n::fmt::fmt2(cat.notices.config_warning_multi, first, &extra.to_string())
             }
         });
-        let saved_options_baseline = options.clone();
+        let persisted_line_graphics = Some(options.line_graphics);
+        let persisted_file_filter = Some(options.file_filter);
+        let persisted_rev_filter = Some(options.rev_filter);
+        let mut saved_options_baseline = options.clone();
+        if cli_read_only_override.is_some()
+            && let Some(persisted_ro) = persisted_read_only
+        {
+            saved_options_baseline.read_only = persisted_ro;
+        }
         let loaded_config = config.cloned().unwrap_or_default();
         let config_file_path = config
             .and_then(|c| c.loaded_path.clone())
@@ -1239,6 +1944,16 @@ impl AppState {
                 config_file_path,
                 loaded_config,
                 cli_read_only_override,
+                persisted_read_only,
+                read_only_modified_in_session: false,
+                persisted_line_graphics,
+                line_graphics_modified_in_session: false,
+                cli_file_filter_override: None,
+                persisted_file_filter,
+                file_filter_modified_in_session: false,
+                cli_rev_filter_override: None,
+                persisted_rev_filter,
+                rev_filter_modified_in_session: false,
                 ..SessionConfig::default()
             },
             tasks: TaskCoordinator {
@@ -1255,20 +1970,34 @@ impl AppState {
     }
 }
 
-/// Invokes `f` with a repository blob line provider closure when `engine` is present,
-/// allowing callers to hold `&mut app.views` across the callback via split struct borrows.
-pub(crate) fn with_engine_blob_provider<R>(
+/// Invokes `f` with a [`crate::view::diff_view::DiffBlobSource`] supplying ODB blob lookups
+/// and (when `is_worktree_backed` is `true`) per-file worktree lookups by relative path.
+pub(crate) fn with_engine_diff_blob_source<R>(
     engine: Option<&GitEngine>,
-    worktree_fallback_path: Option<&str>,
-    f: impl FnOnce(Option<&dyn Fn(tigrs_git::ObjectId) -> Option<Arc<[Arc<str>]>>>) -> R,
+    is_worktree_backed: bool,
+    f: impl FnOnce(crate::view::diff_view::DiffBlobSource<'_>) -> R,
 ) -> R {
     if let Some(engine) = engine {
-        let provider = |oid: tigrs_git::ObjectId| -> Option<Arc<[Arc<str>]>> {
-            resolve_blob_lines_with_worktree_fallback(engine, worktree_fallback_path, oid)
+        let oid_provider = |oid: tigrs_git::ObjectId| -> Option<Arc<[Arc<str>]>> {
+            engine
+                .read_blob_raw_lines(oid)
+                .ok()
+                .filter(|lines| !lines.is_empty())
         };
-        f(Some(&provider))
+        let worktree_provider = |path: &str| -> Option<Arc<[Arc<str>]>> {
+            engine
+                .read_worktree_raw_lines(path)
+                .ok()
+                .filter(|lines| !lines.is_empty())
+        };
+        let source = crate::view::diff_view::DiffBlobSource {
+            oid_provider: Some(&oid_provider),
+            worktree_provider: is_worktree_backed
+                .then_some(&worktree_provider as crate::diff::layout::WorktreeLineProvider<'_>),
+        };
+        f(source)
     } else {
-        f(None)
+        f(crate::view::diff_view::DiffBlobSource::default())
     }
 }
 
@@ -1364,12 +2093,50 @@ pub struct AppLaunchSpec<'a> {
     pub config: Option<&'a tigrs_core::Config>,
     /// Optional active revision walk spec preserved across runtime `commit-order` changes.
     pub active_spec: Option<tigrs_git::RevwalkSpec>,
+    /// Optional unresolved CLI revision tokens paired with normalized repo-root-relative
+    /// pathspecs so `Action::Refresh` (`R`) and shell handover (`:!`) re-resolve symbolic refs
+    /// like `HEAD` and branch names without double-prefixing or failing on deleted bare paths.
+    pub active_rev_args: Option<tigrs_git::ParsedRevArgs>,
+    /// Startup-frozen locale context resolved once from CLI/env/config.
+    pub locale_ctx: tigrs_core::LocaleContext,
+    /// Non-fatal startup warnings (e.g. invalid `TIGRS_LANG`) to show on the status bar.
+    pub startup_warnings: &'a [String],
 }
 
 /// Runs the interactive `tigrs` TUI event loop from a unified [`AppLaunchSpec`].
 pub fn run_app(spec: AppLaunchSpec<'_>) -> Result<()> {
-    let mut app = AppState::with_engine_and_config(spec.engine, spec.config);
+    let mut app = AppState::with_engine_and_config_and_locale(
+        spec.engine,
+        spec.config,
+        spec.locale_ctx,
+        spec.startup_warnings,
+    );
+    let has_pathspecs = spec.active_rev_args.as_ref().map_or_else(
+        || {
+            spec.active_spec
+                .as_ref()
+                .is_some_and(|s| !s.pathspecs.is_empty())
+        },
+        |a| !a.pathspecs.is_empty(),
+    );
+    let has_revs = spec.active_rev_args.as_ref().map_or_else(
+        || {
+            spec.active_spec
+                .as_ref()
+                .is_some_and(|s| !s.included.is_empty() || !s.excluded.is_empty())
+        },
+        |a| !a.rev_tokens.is_empty(),
+    );
+    if has_pathspecs {
+        app.config.cli_file_filter_override = Some(true);
+        app.config.options.file_filter = true;
+    }
+    if has_revs {
+        app.config.cli_rev_filter_override = Some(true);
+        app.config.options.rev_filter = true;
+    }
     app.config.active_revwalk_spec = spec.active_spec;
+    app.config.active_rev_args = spec.active_rev_args;
 
     let never_rx = crossbeam_channel::never::<Vec<CommitSummary>>();
     let commit_rx = match spec.initial_view {
@@ -1383,8 +2150,7 @@ pub fn run_app(spec: AppLaunchSpec<'_>) -> Result<()> {
             commit_rx
         }
         InitialView::Diff(view) => {
-            app.config.caps = crate::term_cap::TerminalCapabilities::detect();
-            app.config.options = app.config.options.with_capabilities(&app.config.caps);
+            app.apply_terminal_capabilities(crate::term_cap::TerminalCapabilities::detect());
             app.views.open_diff(view);
             app.refresh_diff_view();
             never_rx
@@ -1463,6 +2229,7 @@ fn apply_post_action_side_effects(
 
     if app.ui.pending_suspend {
         app.ui.pending_suspend = false;
+        signals.begin_handover();
         if let Err(err) = tty.suspend_for_job_control(input_reader) {
             app.ui.status_message = Some(format!("Suspend failed: {err}"));
         }
@@ -1477,9 +2244,11 @@ fn apply_post_action_side_effects(
             app.ui.status_message = Some(format!("Command blocked: {err}"));
             return Flow::Continue;
         }
+        signals.begin_handover();
         let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
             Ok(g) => g,
             Err(err) => {
+                signals.end_handover();
                 app.ui.status_message = Some(format!("Handover error: {err}"));
                 return Flow::Continue;
             }
@@ -1488,29 +2257,30 @@ fn apply_post_action_side_effects(
         if res.is_ok() && run_cmd.flags.contains(RunFlags::EXIT) {
             guard.disarm();
             drop(guard);
+            signals.end_handover();
             cancel_source.cancel();
             return Flow::Quit;
         }
-        let _ = guard.reclaim();
+        let reclaim_res = guard.reclaim();
         drop(guard);
+        if let Err(err) = reclaim_res {
+            if !tty.is_active() {
+                signals.end_handover();
+                cancel_source.cancel();
+                return Flow::Quit;
+            }
+            app.ui.status_message = Some(format!("Terminal resume failed: {err}"));
+        }
         after_handover(tty, signals, (width, height));
 
-        let is_status = app.active_view() == Some(ViewKind::Status);
-        let mut status_report = None;
         if let Some(ref mut eng) = app.engine {
-            let _ = eng.purge_worktree_caches();
-            if is_status {
-                let (_src, token) = CancellationToken::new();
-                status_report = eng.load_status(&token).ok();
-            }
+            let _ = eng.purge_caches();
         }
-        if let Some(report) = status_report {
-            let old_cursor = app.views.status().map_or(0, StatusView::cursor_index);
-            let visible = app.active_view_visible_height(*width, *height);
-            let mut new_status = StatusView::new(report);
-            new_status.set_cursor(old_cursor, visible);
-            app.views.set_status(new_status);
-        }
+        app.tasks.changes_diff_cache.clear();
+        app.tasks.status_item_diff_cache.clear();
+        app.tasks.diff_document_cache.borrow_mut().clear();
+        refresh_after_editor(app, (*width, *height));
+        refresh_history_and_secondary_views_after_handover(app, (*width, *height));
         *needs_render = true;
 
         match res {
@@ -1526,14 +2296,18 @@ fn apply_post_action_side_effects(
     }
 
     if let Some(inv) = app.ui.pending_editor.take() {
+        let exit_after_editor = std::mem::take(&mut app.ui.pending_exit_after_editor);
         if tty.is_piped() {
-            app.ui.status_message = Some("Cannot open editor in piped mode".to_string());
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.edit_piped_mode.to_string());
             return Flow::Continue;
         }
 
+        signals.begin_handover();
         let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
             Ok(g) => g,
             Err(err) => {
+                signals.end_handover();
                 app.ui.status_message = Some(format!("Handover error: {err}"));
                 return Flow::Continue;
             }
@@ -1541,8 +2315,13 @@ fn apply_post_action_side_effects(
 
         let mut cmd = commands::build_shell_command(&inv.command_line);
         if let Err(err) = commands::harden_external_command(app, &mut cmd) {
-            let _ = guard.reclaim();
+            let reclaim_res = guard.reclaim();
             drop(guard);
+            if reclaim_res.is_err() && !tty.is_active() {
+                signals.end_handover();
+                cancel_source.cancel();
+                return Flow::Quit;
+            }
             after_handover(tty, signals, (width, height));
             app.ui.status_message = Some(format!("Editor blocked: {err}"));
             *needs_render = true;
@@ -1550,8 +2329,23 @@ fn apply_post_action_side_effects(
         }
 
         let res = guard.execute_command(cmd);
-        let _ = guard.reclaim();
+        if res.is_ok() && exit_after_editor {
+            guard.disarm();
+            drop(guard);
+            signals.end_handover();
+            cancel_source.cancel();
+            return Flow::Quit;
+        }
+        let reclaim_res = guard.reclaim();
         drop(guard);
+        if let Err(err) = reclaim_res {
+            if !tty.is_active() {
+                signals.end_handover();
+                cancel_source.cancel();
+                return Flow::Quit;
+            }
+            app.ui.status_message = Some(format!("Terminal resume failed: {err}"));
+        }
         after_handover(tty, signals, (width, height));
 
         refresh_after_editor(app, (*width, *height));
@@ -1562,9 +2356,8 @@ fn apply_post_action_side_effects(
                 if !status.success() {
                     if inv.used_line_number {
                         app.config.editor_line_number_disabled = true;
-                        app.ui.status_message = Some(
-                            "Editor failed; line numbers disabled for this session (set editor-line-number = no to persist)".to_string(),
-                        );
+                        let cat = crate::i18n::catalog(app.config.options.locale());
+                        app.ui.status_message = Some(cat.notices.edit_lineno_disabled.to_string());
                     } else {
                         app.ui.status_message = Some(format!("Editor exited with {status}"));
                     }
@@ -1587,6 +2380,11 @@ fn process_ui_event(
     (width, height): (&mut u16, &mut u16),
     needs_render: &mut bool,
 ) -> Flow {
+    if let crossterm::event::Event::Resize(rw, rh) = *event {
+        *width = rw;
+        *height = rh;
+    }
+
     match handle_event_with_dimensions(event, app, *width, *height) {
         Flow::Quit => {
             cancel_source.cancel();
@@ -1612,40 +2410,205 @@ fn after_handover(
     signals: &SignalCoordinator,
     (width, height): (&mut u16, &mut u16),
 ) {
-    signals.drain();
+    signals.end_handover();
     if let Ok((w, h)) = tty.size() {
         *width = w;
         *height = h;
     }
 }
+fn refresh_history_and_secondary_views_after_handover(
+    app: &mut AppState,
+    (width, height): (u16, u16),
+) {
+    let visible = app.active_view_visible_height(width, height);
+    if app.views.main().is_some() || app.views.log().is_some() {
+        if app.views.main().is_some() {
+            app.tasks.pending_main_refs_reload = true;
+        }
+        if app.tasks.async_history_reload {
+            app.tasks.pending_history_reload = true;
+        } else {
+            app.reload_history_sync();
+        }
+    }
+    let Some(eng) = app.engine.clone() else {
+        return;
+    };
+    if app.views.refs().is_some()
+        && let Ok(refs) = eng.list_refs()
+    {
+        let old_cur = app.views.refs().map_or(0, RefsView::cursor);
+        let mut rv = RefsView::new(refs);
+        rv.set_cursor(old_cur, app.visible_height_for(ViewKind::Refs, visible));
+        app.views.set_refs(rv);
+        dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Refs, true);
+    }
+    if app.views.stash().is_some()
+        && let Ok(stashes) = eng.list_stashes()
+    {
+        let old_cur = app.views.stash().map_or(0, StashView::cursor);
+        let mut sv = StashView::new(stashes);
+        sv.set_cursor(old_cur, app.visible_height_for(ViewKind::Stash, visible));
+        app.views.set_stash(sv);
+        dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Stash, true);
+    }
+    if let Some((ref_name, old_cur)) = app
+        .views
+        .reflog()
+        .map(|r| (r.ref_name().to_string(), r.cursor()))
+        && let Ok(entries) = eng.read_reflog(&ref_name)
+    {
+        let mut rv = ReflogView::new(ref_name, entries);
+        rv.set_cursor(old_cur, app.visible_height_for(ViewKind::Reflog, visible));
+        app.views.set_reflog(rv);
+        dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Reflog, true);
+    }
+}
+
 fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
     let visible = app.active_view_visible_height(width, height);
+    let status_visible = app.visible_height_for(ViewKind::Status, visible);
+    app.tasks.cancels.status_cancel.cancel();
+    app.tasks.cancels.changes_warmup_cancel.cancel();
+    app.tasks.refresh_task.cancel_in_flight();
+    app.tasks.pending_diff_target = None;
+    app.tasks.pending_diff_armed_gen = None;
+    app.tasks.diff_task.cancel_in_flight();
     if let Some(ref mut eng) = app.engine {
         let _ = eng.purge_worktree_caches();
     }
 
+    let loaded_report = if let Some(ref eng) = app.engine
+        && !eng.info().is_bare
+    {
+        let (_src, token) = CancellationToken::new();
+        eng.load_status(&token).ok()
+    } else {
+        None
+    };
+    if let Some(ref report) = loaded_report {
+        app.set_changes_report(report.clone());
+        let _ = app.apply_changes_rows();
+        // Always refresh `StatusView` BEFORE handling `DiffView` so popping a cleaned
+        // `DiffView` reveals a freshly updated `StatusView` (never stale pre-edit rows).
+        app.refresh_status_view(report.clone());
+        if let Some(status) = app.views.status_mut() {
+            let cur = status.cursor_index();
+            status.set_cursor(cur, status_visible);
+        }
+    }
+
     match app.active_view() {
         Some(ViewKind::Status) => {
-            if let Some(ref eng) = app.engine {
-                let (_src, token) = CancellationToken::new();
-                if let Ok(report) = eng.load_status(&token) {
-                    let old_cursor = app.views.status().map_or(0, StatusView::cursor_index);
-                    let mut new_status = StatusView::new(report);
-                    new_status.set_cursor(old_cursor, visible);
-                    app.views.set_status(new_status);
-                }
+            if loaded_report.is_some() {
+                let _ = dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    loaded_report.as_ref(),
+                    visible,
+                );
             }
         }
         Some(ViewKind::Diff) => {
             if let Some(eng) = app.engine.clone() {
-                let status_item = app.views.diff().and_then(|d| d.status_item().cloned());
-                if let Some(item) = status_item
-                    && let Ok(diff_data) = eng.compute_status_item_diff(&item)
-                {
-                    let old_cursor = app.views.diff().map_or(0, DiffView::cursor_index);
-                    let mut new_diff = app.create_status_diff_view(diff_data, item);
-                    new_diff.set_cursor(old_cursor, visible);
-                    app.views.set_diff(new_diff);
+                let diff_info = app.views.diff().map(|d| {
+                    (
+                        d.status_item().cloned(),
+                        d.diff().synthetic_kind.clone(),
+                        d.is_worktree_backed(),
+                    )
+                });
+                if let Some((Some(item), _, is_worktree)) = diff_info {
+                    let updated_item = loaded_report.as_ref().and_then(|report| {
+                        let section_items = match item.section {
+                            tigrs_git::StatusSection::Staged => report.staged.as_slice(),
+                            tigrs_git::StatusSection::Unstaged => report.unstaged.as_slice(),
+                            tigrs_git::StatusSection::Untracked => report.untracked.as_slice(),
+                            tigrs_git::StatusSection::Unmerged => report.unmerged.as_slice(),
+                        };
+                        section_items
+                            .iter()
+                            .find(|cand| cand.os_path() == item.os_path())
+                            .cloned()
+                    });
+                    if let Some(updated_item) = updated_item {
+                        if let Ok(diff_data) = eng.compute_status_item_diff(&updated_item) {
+                            let cur_gen = eng.generation();
+                            let effective_opts = app.effective_diff_options();
+                            let caps = &app.config.caps;
+                            let eng_ref = app.engine.as_ref();
+                            if let Some(dv) = app.views.diff_mut() {
+                                with_engine_diff_blob_source(eng_ref, is_worktree, |source| {
+                                    dv.replace_status_diff_preserving_state_with_source(
+                                        diff_data,
+                                        updated_item,
+                                        &effective_opts,
+                                        caps,
+                                        source,
+                                        visible,
+                                    );
+                                });
+                                dv.set_source_generation(Some(cur_gen));
+                            }
+                        }
+                    } else if loaded_report.is_some() {
+                        app.close_or_empty_diff_view(visible);
+                    }
+                } else if let Some((None, Some(kind), is_worktree)) = diff_info {
+                    let section_opt = match kind {
+                        tigrs_git::SyntheticDiffKind::StagedSection => {
+                            Some(tigrs_git::StatusSection::Staged)
+                        }
+                        tigrs_git::SyntheticDiffKind::UnstagedSection => {
+                            Some(tigrs_git::StatusSection::Unstaged)
+                        }
+                        tigrs_git::SyntheticDiffKind::UntrackedSection => {
+                            Some(tigrs_git::StatusSection::Untracked)
+                        }
+                        tigrs_git::SyntheticDiffKind::UnmergedSection => {
+                            Some(tigrs_git::StatusSection::Unmerged)
+                        }
+                        _ => None,
+                    };
+                    if let (Some(section), Some(report)) = (section_opt, loaded_report.as_ref()) {
+                        let include_unmerged =
+                            !app.views.diff().is_some_and(DiffView::excludes_unmerged);
+                        let dir_prefix = app
+                            .views
+                            .diff()
+                            .and_then(|d| d.untracked_dir_prefix().map(ToOwned::to_owned));
+                        let (_src, token) = CancellationToken::new();
+                        match dispatch::recompute_synthetic_section_diff(
+                            &eng,
+                            report,
+                            section,
+                            include_unmerged,
+                            dir_prefix.as_deref(),
+                            &token,
+                        ) {
+                            Ok(Some(new_diff)) => {
+                                let cur_gen = eng.generation();
+                                let effective_opts = app.effective_diff_options();
+                                let caps = &app.config.caps;
+                                let eng_ref = app.engine.as_ref();
+                                if let Some(dv) = app.views.diff_mut() {
+                                    with_engine_diff_blob_source(eng_ref, is_worktree, |source| {
+                                        dv.replace_diff_preserving_state_with_source(
+                                            new_diff,
+                                            &effective_opts,
+                                            caps,
+                                            source,
+                                            visible,
+                                        );
+                                    });
+                                    dv.set_source_generation(Some(cur_gen));
+                                }
+                            }
+                            Ok(None) => {
+                                app.close_or_empty_diff_view(visible);
+                            }
+                            Err(_) => {}
+                        }
+                    }
                 }
             }
         }
@@ -1653,24 +2616,24 @@ fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
             let blame_info = app
                 .views
                 .blame()
-                .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor()));
-            if let (Some((commit_id, path, cursor)), Some(eng)) = (blame_info, &app.engine)
+                .map(|b| (b.commit_oid(), b.path().to_string()));
+            if let (Some((commit_id, path)), Some(eng)) = (blame_info, &app.engine)
                 && let Ok(res) = eng.blame_file(commit_id, &path)
+                && let Some(blame) = app.views.blame_mut()
             {
-                let mut bv = BlameView::from_result_with_options(res, &app.config.options);
-                bv.set_cursor(cursor, visible);
-                app.views.set_blame(bv);
+                blame.apply_blame_result_with_options(res, &app.config.options);
             }
         }
         Some(ViewKind::Blob) => {
             let blob_info = app
                 .views
                 .blob()
-                .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor()));
-            if let (Some((commit_oid, path, cursor)), Some(eng)) = (blob_info, &app.engine)
-                && let Ok(blob) = eng.read_blob_at_commit_path(commit_oid, &path)
+                .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor(), b.source()));
+            if let (Some((commit_oid, path, cursor, source)), Some(eng)) = (blob_info, &app.engine)
+                && let Ok(blob) = read_blob_for_source(eng, commit_oid, &path, source)
             {
-                let mut bv = BlobView::new_with_options(commit_oid, blob, &app.config.options);
+                let mut bv = BlobView::new_with_options(commit_oid, blob, &app.config.options)
+                    .with_source(source);
                 bv.set_cursor(cursor, visible);
                 app.views.set_blob(bv);
             }
@@ -1678,14 +2641,69 @@ fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
         _ => {}
     }
 
-    if app.active_view() != Some(ViewKind::Status)
-        && let Some(status) = app.views.status_mut()
-        && let Some(ref eng) = app.engine
+    if !matches!(app.active_view(), Some(ViewKind::Status | ViewKind::Diff))
+        && loaded_report.is_some()
+        && app.views.diff().is_some()
     {
-        let (_src, token) = CancellationToken::new();
-        if let Ok(report) = eng.load_status(&token) {
-            status.refresh(report);
+        let diff_vis = app.visible_height_for(ViewKind::Diff, visible);
+        let _ = dispatch::reconcile_open_diff_after_status_refresh(
+            app,
+            loaded_report.as_ref(),
+            diff_vis,
+        );
+    }
+
+    // Refresh any open `GrepView` (and its split `BlobView`) after editor or shell handover
+    // so edited/removed lines and shifted line numbers stay up to date.
+    if let Some(eng) = app.engine.clone()
+        && let Some((pattern, old_cur, scope_to_prefix)) = app
+            .views
+            .grep()
+            .map(|g| (g.pattern().to_string(), g.cursor(), g.is_scoped_to_prefix()))
+    {
+        let grep_res = if scope_to_prefix {
+            eng.grep_in_prefix(&pattern)
+        } else {
+            eng.grep(&pattern)
+        };
+        if let Ok(matches) = grep_res {
+            let mut gv = GrepView::new(pattern, matches).with_scope_to_prefix(scope_to_prefix);
+            gv.set_cursor(old_cur, app.visible_height_for(ViewKind::Grep, visible));
+            app.views.set_grep(gv);
+            dispatch::sync_split_grep_blob_if_open_force(app, true);
         }
+    }
+
+    // Reload any visible-in-split or buried worktree-backed `BlobView` as well
+    // (when `BlobView` is active, it was already reloaded above).
+    if app.active_view() != Some(ViewKind::Blob)
+        && let Some(eng) = app.engine.clone()
+        && let Some((commit_oid, path, cursor)) = app
+            .views
+            .blob()
+            .filter(|b| b.is_worktree_backed())
+            .map(|b| (b.commit_oid(), b.path().to_string(), b.cursor()))
+        && let Ok(blob) = eng.read_worktree_blob(&path).map(Arc::new)
+    {
+        let mut bv = BlobView::new_with_options(commit_oid, blob, &app.config.options)
+            .with_worktree_backed(true);
+        bv.set_cursor(cursor, app.visible_height_for(ViewKind::Blob, visible));
+        app.views.set_blob(bv);
+    }
+}
+
+/// Reloads a [`BlobView`]'s payload from its recorded [`crate::view::BlobSource`].
+pub(crate) fn read_blob_for_source(
+    eng: &GitEngine,
+    commit_oid: tigrs_git::ObjectId,
+    path: &str,
+    source: crate::view::BlobSource,
+) -> Result<Arc<tigrs_git::BlobContent>> {
+    match source {
+        crate::view::BlobSource::Worktree => eng.read_worktree_blob(path).map(Arc::new),
+        crate::view::BlobSource::IndexStaged => eng.read_index_blob(path),
+        crate::view::BlobSource::BlobOid(oid) => eng.read_blob(oid, path),
+        crate::view::BlobSource::CommitPath => eng.read_blob_at_commit_path(commit_oid, path),
     }
 }
 
@@ -1723,6 +2741,31 @@ fn changes_rows_from_status(
     rows
 }
 
+/// Monotonic latest-generation-wins slot shared between background status scan workers
+/// and the event loop: a preempted older worker (`scan_gen < existing_gen`) can NEVER
+/// overwrite or destroy a newer worker's completed scan.
+type LatestChangesSlot = Arc<std::sync::Mutex<Option<(u64, tigrs_git::StatusReport)>>>;
+
+/// Publishes `(scan_gen, report)` into `latest_slot` if no strictly newer generation is
+/// already buffered, waking the event loop via `wake_tx`.
+fn publish_latest_changes_scan(
+    latest_slot: &LatestChangesSlot,
+    wake_tx: &Sender<()>,
+    scan_gen: u64,
+    report: tigrs_git::StatusReport,
+) -> bool {
+    if let Ok(mut guard) = latest_slot.lock()
+        && guard
+            .as_ref()
+            .is_none_or(|(existing_gen, _)| scan_gen >= *existing_gen)
+    {
+        *guard = Some((scan_gen, report));
+        let _ = wake_tx.try_send(());
+        return true;
+    }
+    false
+}
+
 /// Spawns a background worktree status scan feeding the main view's changes rows.
 ///
 /// The scan never runs on the startup path: it stats the whole worktree and
@@ -1730,22 +2773,23 @@ fn changes_rows_from_status(
 /// paint and on subsequent filesystem events.
 fn spawn_changes_scan(
     engine: &GitEngine,
-    tx: &Sender<tigrs_git::StatusReport>,
+    latest_slot: &LatestChangesSlot,
+    wake_tx: &Sender<()>,
     token: CancellationToken,
 ) {
     let eng = engine.clone();
-    let tx = tx.clone();
+    let latest_slot = Arc::clone(latest_slot);
+    let wake_tx = wake_tx.clone();
+    let scan_gen = eng.generation();
     tigrs_core::global_compute_pool().spawn(move || {
-        if token.is_cancelled() {
+        if token.is_cancelled() || eng.generation() != scan_gen {
             return;
         }
         if let Ok(report) = eng.load_status(&token) {
-            if token.is_cancelled() {
+            if token.is_cancelled() || eng.generation() != scan_gen {
                 return;
             }
-            // A full channel means a newer scan is already queued; dropping
-            // this result is correct, not an error.
-            let _ = tx.try_send(report);
+            let _ = publish_latest_changes_scan(&latest_slot, &wake_tx, scan_gen, report);
         }
     });
 }
@@ -1762,8 +2806,7 @@ pub fn run_app_with_state(
     let input_rx = input_reader.receiver();
     let (mut width, mut height) = tty.size()?;
 
-    app.config.caps = crate::term_cap::TerminalCapabilities::detect();
-    app.config.options = app.config.options.with_capabilities(&app.config.caps);
+    app.apply_terminal_capabilities(crate::term_cap::TerminalCapabilities::detect());
     app.init_persistent_history();
     app.tasks.async_history_reload = true;
 
@@ -1806,15 +2849,16 @@ pub fn run_app_with_state(
     let (refresh_tx, refresh_rx) = bounded::<RefreshWorkerResponse>(4);
     app.tasks.refresh_task.tx = Some(refresh_tx);
 
-    // Capacity of one: filesystem event bursts collapse into a single pending
-    // scan result instead of queueing up stale ones.
-    let (changes_tx, changes_rx) = bounded::<tigrs_git::StatusReport>(1);
+    // Monotonic latest-gen-wins slot + 1-slot wakeup channel: older preempted workers
+    // can never overwrite or drain a fresher worker's result.
+    let latest_changes: LatestChangesSlot = Arc::new(std::sync::Mutex::new(None));
+    let (changes_tx, changes_rx) = bounded::<()>(1);
     let mut post_paint_init_done = false;
     let mut watcher_debounce = Debounce::new(WATCHER_DEBOUNCE_INTERVAL);
     let mut last_input_at: Option<Instant> = None;
     let never_commit_rx = crossbeam_channel::never::<Vec<CommitSummary>>();
     let never_refs_rx = crossbeam_channel::never::<RefsWorkerResponse>();
-    let never_changes_rx = crossbeam_channel::never::<tigrs_git::StatusReport>();
+    let never_changes_rx = crossbeam_channel::never::<()>();
 
     let mut watcher: Option<tigrs_git::RepoWatcher> = None;
     let (never_watcher_tx, never_watcher_rx) = bounded::<tigrs_git::RepoChangeEvent>(0);
@@ -1847,6 +2891,56 @@ pub fn run_app_with_state(
                     },
                     &token,
                 );
+            });
+        }
+    }
+
+    if let Some(log) = app.views.log()
+        && let Some(engine) = &app.engine
+    {
+        let pending_ids = log.placeholder_commit_ids();
+        if !pending_ids.is_empty()
+            && let (req_id, token, Some(worker_tx)) = app.tasks.log_task.begin_request()
+        {
+            let eng = engine.clone();
+            tigrs_core::global_compute_pool().spawn(move || {
+                let refs_by_commit = {
+                    let refs_list = eng.list_refs().ok().unwrap_or_default();
+                    let mut map: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
+                        std::collections::HashMap::new();
+                    for r in refs_list {
+                        map.entry(r.commit_id).or_default().push(r.name);
+                    }
+                    map
+                };
+                for chunk in pending_ids.chunks(16) {
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    let mut batch = Vec::with_capacity(chunk.len());
+                    for &id in chunk {
+                        if token.is_cancelled() {
+                            return;
+                        }
+                        let ref_names = refs_by_commit.get(&id).cloned();
+                        if let Ok(diff) = eng.compute_commit_diff_cancellable(id, &token) {
+                            batch.push((diff, ref_names));
+                        }
+                    }
+                    if !batch.is_empty()
+                        && !tigrs_core::send_or_yield(
+                            &worker_tx,
+                            LogWorkerResponse {
+                                request_id: req_id,
+                                diffs: batch,
+                                is_final: false,
+                            },
+                            &token,
+                        )
+                    {
+                        return;
+                    }
+                }
             });
         }
     }
@@ -1919,9 +3013,7 @@ pub fn run_app_with_state(
         if std::mem::take(&mut app.tasks.pending_history_reload)
             && let Some(engine) = app.engine.clone()
         {
-            let mut spec = app.config.active_revwalk_spec.clone().unwrap_or_default();
-            spec.order = app.config.options.commit_order;
-            match engine.resolve_spec_tips(spec) {
+            match app.resolve_active_revwalk_spec(&engine) {
                 Ok(resolved_spec) => {
                     if let Some(ref prev_cancel) = app.tasks.history_reload_cancel {
                         prev_cancel.cancel();
@@ -1929,8 +3021,21 @@ pub fn run_app_with_state(
                     app.cancel_in_flight_diff_and_prefetch();
                     app.tasks.log_task.cancel_in_flight();
 
+                    let prev_main_sel = dispatch::main_selection(&app);
                     if let Some(main) = app.views.main_mut() {
+                        let new_title = if resolved_spec.display_title.is_empty() {
+                            engine
+                                .current_branch()
+                                .unwrap_or_else(|_| "HEAD".to_string())
+                        } else {
+                            resolved_spec.display_title.clone()
+                        };
+                        main.set_branch_name(&new_title);
                         main.clear_for_reload();
+                        app.tasks.pending_reload_main_selection = match prev_main_sel {
+                            (None, None) => None,
+                            sel => Some(sel),
+                        };
                         pending_split_sync_after_reload = true;
                         let (reload_cancel_src, reload_token) = CancellationToken::new();
                         app.tasks.history_reload_cancel = Some(reload_cancel_src);
@@ -1978,6 +3083,7 @@ pub fn run_app_with_state(
         }
 
         // ---- Render phase -------------------------------------------------
+        app.sync_diff_layout_for_viewport(width, height);
         if tty.screen_generation() != painted_generation {
             painted_generation = tty.screen_generation();
             app.invalidate_screen();
@@ -2059,11 +3165,18 @@ pub fn run_app_with_state(
                     if let Ok(refs) = eng_refs.list_refs()
                         && !token.is_cancelled()
                     {
+                        let (head_commit, upstream_merge_base) =
+                            eng_refs.head_and_upstream_merge_base();
+                        if token.is_cancelled() {
+                            return;
+                        }
                         let _ = tigrs_core::send_or_yield(
                             &tx,
                             RefsWorkerResponse {
                                 request_id: req_id,
                                 refs,
+                                head_commit,
+                                upstream_merge_base,
                             },
                             &token,
                         );
@@ -2072,7 +3185,7 @@ pub fn run_app_with_state(
             }
             if app.tasks.changes_report.is_none() {
                 let token = app.tasks.cancels.reset_status();
-                spawn_changes_scan(eng, &changes_tx, token);
+                spawn_changes_scan(eng, &latest_changes, &changes_tx, token);
             }
         }
         let watcher_rx = watcher
@@ -2134,104 +3247,134 @@ pub fn run_app_with_state(
             let now = Instant::now();
             if now >= deadline {
                 app.tasks.pending_diff_target = None;
+                let armed_gen = app.tasks.pending_diff_armed_gen.take();
                 if let (Some(engine), Some(tx)) = (&app.engine, &app.tasks.diff_task.tx) {
-                    let eng = engine.clone();
-                    let worker_tx = tx.clone();
-                    let opts = app.config.options.clone();
-                    let caps = app.config.caps.clone();
-                    let render_key = app.current_diff_render_key();
                     let generation = engine.generation();
-                    let changes_items = match &target {
-                        DiffRequestTarget::Changes(kind) => {
-                            app.tasks.changes_report.as_ref().map(|r| {
-                                let (sec, slice) = match kind {
-                                    ChangesKind::Untracked => {
-                                        (tigrs_git::StatusSection::Untracked, r.untracked.clone())
-                                    }
-                                    ChangesKind::Unstaged => {
-                                        (tigrs_git::StatusSection::Unstaged, r.unstaged.clone())
-                                    }
-                                    ChangesKind::Staged => {
-                                        (tigrs_git::StatusSection::Staged, r.staged.clone())
-                                    }
-                                };
-                                (*kind, sec, slice)
-                            })
-                        }
-                        DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => None,
-                    };
-                    let token = app.tasks.diff_task.reset_cancel();
-                    tigrs_core::global_compute_pool().spawn(move || {
-                        if token.is_cancelled() {
-                            return;
-                        }
-                        let res = match &target {
-                            DiffRequestTarget::Commit(oid) => {
-                                eng.compute_commit_diff_cancellable(*oid, &token)
+                    let stale_worktree_arm = !matches!(target, DiffRequestTarget::Commit(_))
+                        && armed_gen.is_some_and(|ag| ag != generation);
+                    if !stale_worktree_arm && app.tasks.diff_task.is_current(req_id) {
+                        let eng = engine.clone();
+                        let worker_tx = tx.clone();
+                        let opts = app.effective_diff_options();
+                        let caps = app.config.caps.clone();
+                        let render_key = app.current_diff_render_key();
+                        let report_generation = match &target {
+                            DiffRequestTarget::Changes(_) => app.tasks.changes_report_generation,
+                            DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => None,
+                        };
+                        let changes_report_snapshot = match &target {
+                            DiffRequestTarget::Changes(kind) => {
+                                app.tasks.changes_report.clone().map(|r| (*kind, r))
                             }
-                            DiffRequestTarget::Changes(_kind) => {
-                                let Some((_, sec, items)) = changes_items else {
-                                    return;
-                                };
-                                eng.compute_status_section_diff_cancellable(sec, &items, &token)
+                            DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => None,
+                        };
+                        let untracked_dir_snapshot = match &target {
+                            DiffRequestTarget::StatusItem(item) => {
+                                dispatch::untracked_dir_items(&app, item)
+                            }
+                            DiffRequestTarget::Commit(_) | DiffRequestTarget::Changes(_) => None,
+                        };
+                        let token = app.tasks.diff_task.reset_cancel();
+                        tigrs_core::global_compute_pool().spawn(move || {
+                            if token.is_cancelled() {
+                                return;
+                            }
+                            let res = match &target {
+                                DiffRequestTarget::Commit(oid) => {
+                                    eng.compute_commit_diff_cancellable(*oid, &token)
+                                }
+                                DiffRequestTarget::Changes(_kind) => {
+                                    let Some((kind, ref report)) = changes_report_snapshot else {
+                                        return;
+                                    };
+                                    dispatch::compute_changes_diff_for_report(
+                                        &eng, report, kind, &token,
+                                    )
                                     .map(Arc::new)
-                            }
-                            DiffRequestTarget::StatusItem(item) => eng
-                                .compute_status_item_diff_cancellable(item, &token)
-                                .map(Arc::new),
-                        };
-                        if token.is_cancelled() {
-                            return;
-                        }
-                        let status_item_opt = match &target {
-                            DiffRequestTarget::StatusItem(item) => Some(item.clone()),
-                            _ => None,
-                        };
-                        let worktree_fallback_path = match &target {
-                            DiffRequestTarget::StatusItem(item) => match item.section {
-                                tigrs_git::StatusSection::Unstaged
-                                | tigrs_git::StatusSection::Untracked
-                                | tigrs_git::StatusSection::Unmerged => Some(item.path.as_str()),
-                                tigrs_git::StatusSection::Staged => None,
-                            },
-                            _ => None,
-                        };
-                        let precomputed_view = if let Ok(ref diff_data) = res {
-                            let blob_provider = |oid: tigrs_git::ObjectId| {
-                                resolve_blob_lines_with_worktree_fallback(
-                                    &eng,
-                                    worktree_fallback_path,
-                                    oid,
-                                )
+                                }
+                                DiffRequestTarget::StatusItem(item) => {
+                                    if let Some(ref dir_items) = untracked_dir_snapshot {
+                                        eng.compute_status_section_diff_cancellable(
+                                            tigrs_git::StatusSection::Untracked,
+                                            dir_items,
+                                            &token,
+                                        )
+                                        .map(Arc::new)
+                                    } else {
+                                        eng.compute_status_item_diff_cancellable(item, &token)
+                                            .map(Arc::new)
+                                    }
+                                }
                             };
-                            DiffView::new_cancellable_with_caps(
-                                Arc::clone(diff_data),
-                                status_item_opt,
-                                &opts,
-                                Some(&caps),
-                                Some(&blob_provider),
+                            if token.is_cancelled() {
+                                return;
+                            }
+                            let status_item_opt = match &target {
+                                DiffRequestTarget::StatusItem(item)
+                                    if untracked_dir_snapshot.is_none() =>
+                                {
+                                    Some(item.clone())
+                                }
+                                _ => None,
+                            };
+                            let is_worktree = match &target {
+                                DiffRequestTarget::StatusItem(item) => matches!(
+                                    item.section,
+                                    tigrs_git::StatusSection::Unstaged
+                                        | tigrs_git::StatusSection::Untracked
+                                        | tigrs_git::StatusSection::Unmerged
+                                ),
+                                DiffRequestTarget::Changes(kind) => {
+                                    kind.to_synthetic_diff_kind().is_worktree_backed()
+                                }
+                                DiffRequestTarget::Commit(_) => false,
+                            };
+                            let precomputed_view = if let Ok(ref diff_data) = res {
+                                let mut built = with_engine_diff_blob_source(
+                                    Some(&eng),
+                                    is_worktree,
+                                    |source| {
+                                        DiffView::new_cancellable_with_caps_and_source(
+                                            Arc::clone(diff_data),
+                                            status_item_opt,
+                                            &opts,
+                                            Some(&caps),
+                                            source,
+                                            &token,
+                                        )
+                                    },
+                                );
+                                if let (Some(v), DiffRequestTarget::StatusItem(item)) =
+                                    (&mut built, &target)
+                                    && untracked_dir_snapshot.is_some()
+                                {
+                                    v.set_untracked_dir_prefix(Some(
+                                        item.raw_path_bytes().to_vec(),
+                                    ));
+                                }
+                                built
+                            } else {
+                                None
+                            };
+                            if token.is_cancelled() {
+                                return;
+                            }
+                            let _ = tigrs_core::send_or_yield(
+                                &worker_tx,
+                                DiffWorkerResponse {
+                                    target,
+                                    render_key: Some(render_key),
+                                    is_prefetch: false,
+                                    generation,
+                                    report_generation,
+                                    request_id: req_id,
+                                    result: res,
+                                    precomputed_view,
+                                },
                                 &token,
-                            )
-                        } else {
-                            None
-                        };
-                        if token.is_cancelled() {
-                            return;
-                        }
-                        let _ = tigrs_core::send_or_yield(
-                            &worker_tx,
-                            DiffWorkerResponse {
-                                target,
-                                render_key: Some(render_key),
-                                is_prefetch: false,
-                                generation,
-                                request_id: req_id,
-                                result: res,
-                                precomputed_view,
-                            },
-                            &token,
-                        );
-                    });
+                            );
+                        });
+                    }
                 }
             } else {
                 let remaining = deadline.saturating_duration_since(now);
@@ -2244,7 +3387,7 @@ pub fn run_app_with_state(
         if watcher_debounce.poll(now).is_some() {
             if let Some(ref eng) = app.engine {
                 let token = app.tasks.cancels.reset_status();
-                spawn_changes_scan(eng, &changes_tx, token);
+                spawn_changes_scan(eng, &latest_changes, &changes_tx, token);
             }
         } else if let Some(remaining) = watcher_debounce.time_until_fire(now) {
             wait = wait.min(remaining);
@@ -2294,7 +3437,7 @@ pub fn run_app_with_state(
                 {
                     let eng = engine.clone();
                     let worker_tx = app.tasks.prefetch_tx.clone();
-                    let opts = app.config.options.clone();
+                    let opts = app.effective_diff_options();
                     let caps = app.config.caps.clone();
                     let generation = engine.generation();
                     let token = app.tasks.cancels.reset_prefetch();
@@ -2326,6 +3469,7 @@ pub fn run_app_with_state(
                                             render_key: Some(render_key.clone()),
                                             is_prefetch: true,
                                             generation,
+                                            report_generation: None,
                                             request_id: 0,
                                             result: res,
                                             precomputed_view,
@@ -2352,13 +3496,21 @@ pub fn run_app_with_state(
 
             recv(diff_rx) -> msg => {
                 if let Ok(resp) = msg {
-                    needs_render |= on_diff_result(&mut app, resp);
+                    let vis = app.visible_height_for(
+                        ViewKind::Diff,
+                        app.active_view_visible_height(width, height),
+                    );
+                    needs_render |= on_diff_result_with_height(&mut app, resp, vis);
                 }
             },
 
             recv(prefetch_rx) -> msg => {
                 if let Ok(resp) = msg {
-                    needs_render |= on_diff_result(&mut app, resp);
+                    let vis = app.visible_height_for(
+                        ViewKind::Diff,
+                        app.active_view_visible_height(width, height),
+                    );
+                    needs_render |= on_diff_result_with_height(&mut app, resp, vis);
                 }
             },
 
@@ -2381,8 +3533,12 @@ pub fn run_app_with_state(
             },
 
             recv(eff_changes_rx) -> msg => {
-                if let Ok(report) = msg {
-                    needs_render |= on_changes_result(&mut app, report, width, height);
+                if msg.is_ok()
+                    && let Some((scan_gen, report)) =
+                        latest_changes.lock().ok().and_then(|mut g| g.take())
+                {
+                    needs_render |=
+                        on_changes_result_with_gen(&mut app, report, Some(scan_gen), width, height);
                 }
             },
 
@@ -2409,13 +3565,53 @@ pub fn run_app_with_state(
                             Err(_) => break,
                         }
                     }
-                    if app.is_view_visible(ViewKind::Main) {
-                        needs_render = true;
+                }
+                if let Some(sel) = app.tasks.pending_reload_main_selection {
+                    let main_vis = app.visible_height_for(
+                        ViewKind::Main,
+                        app.active_view_visible_height(width, height),
+                    );
+                    if let Some(main) = app.views.main_mut() {
+                        let restored = match sel {
+                            (Some(kind), _) => {
+                                if let Some(idx) =
+                                    main.changes().iter().position(|c| c.kind == kind)
+                                {
+                                    main.set_cursor(idx, main_vis);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            (None, Some(oid)) => {
+                                if let Some(row) = main.row_for_commit_id(&oid) {
+                                    main.set_cursor(row, main_vis);
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                            (None, None) => true,
+                        };
+                        if restored {
+                            app.tasks.pending_reload_main_selection = None;
+                        }
+                    } else {
+                        app.tasks.pending_reload_main_selection = None;
                     }
                 }
-                if pending_split_sync_after_reload {
+                if app.is_view_visible(ViewKind::Main) {
+                    needs_render = true;
+                }
+                if pending_split_sync_after_reload
+                    && app.tasks.pending_reload_main_selection.is_none()
+                {
                     pending_split_sync_after_reload = false;
-                    if app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
+                    let maximized_focused_diff =
+                        app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
+                    if !maximized_focused_diff
+                        && app.split_views() == Some((ViewKind::Main, ViewKind::Diff))
+                    {
                         dispatch::sync_split_diff_if_open(&mut app);
                     }
                 }
@@ -2426,10 +3622,15 @@ pub fn run_app_with_state(
                     if let Some(main) = app.views.main_mut() {
                         main.set_finished();
                     }
+                    app.tasks.pending_reload_main_selection = None;
                     if pending_split_sync_after_reload {
                         pending_split_sync_after_reload = false;
-                        if app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
-                            dispatch::sync_split_diff_if_open(&mut app);
+                        let maximized_focused_diff =
+                            app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
+                        if !maximized_focused_diff
+                            && app.split_views() == Some((ViewKind::Main, ViewKind::Diff))
+                        {
+                            dispatch::refresh_diff_for_main_selection_with_force(&mut app, true);
                         }
                     }
                     if app.is_view_visible(ViewKind::Main) {
@@ -2566,57 +3767,76 @@ impl<T> Debounce<T> {
     }
 }
 
-/// Resolves blob lines by OID, falling back to the worktree file when `oid` is
-/// all-zeros (representing an unstaged, untracked, or unmerged working-tree file).
-fn resolve_blob_lines_with_worktree_fallback(
-    engine: &GitEngine,
-    worktree_fallback_path: Option<&str>,
-    oid: tigrs_git::ObjectId,
-) -> Option<Arc<[Arc<str>]>> {
-    if oid.is_null() {
-        return worktree_fallback_path
-            .and_then(|path| engine.read_worktree_raw_lines(path).ok())
-            .filter(|lines| !lines.is_empty());
-    }
-    engine
-        .read_blob_raw_lines(oid)
-        .ok()
-        .filter(|lines| !lines.is_empty())
+#[cfg(test)]
+fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
+    on_diff_result_with_height(app, resp, 24)
 }
 
-fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
-    let is_worktree_target = matches!(
-        resp.target,
-        DiffRequestTarget::Changes(_) | DiffRequestTarget::StatusItem(_)
-    );
-    if is_worktree_target
-        && app
-            .engine
-            .as_ref()
-            .is_some_and(|eng| eng.generation() != resp.generation)
-    {
+fn on_diff_result_with_height(
+    app: &mut AppState,
+    mut resp: DiffWorkerResponse,
+    visible_height: usize,
+) -> bool {
+    let cur_engine_gen = app.engine.as_ref().map(GitEngine::generation);
+    let is_current_foreground = resp.is_prefetch || app.tasks.diff_task.is_current(resp.request_id);
+    let gen_mismatch = cur_engine_gen.is_some_and(|g| g != resp.generation);
+    // Reject mismatched generations for all worktree targets (`Changes`, `StatusItem`) and for
+    // prefetch/non-current `Commit` responses (preventing pre-refresh cache poisoning). Active
+    // foreground `Commit` responses (`!is_prefetch && is_current(request_id)`) survive worktree
+    // watcher bumps (`purge_worktree_caches`), while explicit `Action::Refresh` already
+    // invalidates them via `diff_task.cancel_in_flight()`.
+    let accept_commit_across_worktree_bump = matches!(resp.target, DiffRequestTarget::Commit(_))
+        && !resp.is_prefetch
+        && is_current_foreground;
+    if gen_mismatch && !accept_commit_across_worktree_bump {
         return false;
+    }
+    let changes_report_fresh = match &resp.target {
+        DiffRequestTarget::Changes(_) => {
+            resp.report_generation
+                .is_none_or(|rg| rg == resp.generation)
+                && app.is_changes_report_fresh(resp.generation)
+        }
+        _ => true,
+    };
+    let effective_source_gen = if accept_commit_across_worktree_bump {
+        cur_engine_gen.or(Some(resp.generation))
+    } else if changes_report_fresh {
+        Some(resp.generation)
+    } else {
+        resp.report_generation
+            .or(app.tasks.changes_report_generation)
+    };
+    if let Some(ref mut view) = resp.precomputed_view {
+        view.set_source_generation(effective_source_gen);
     }
 
     let current_key = app.current_diff_render_key();
     match &resp.target {
         DiffRequestTarget::Commit(commit_id) => {
-            if let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view)
+            if is_current_foreground
+                && let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view)
                 && view.status_item().is_none()
                 && !view.diff_arc().is_shallow
                 && !commit_id.is_null()
                 && *commit_id != tigrs_git::ObjectId::empty_tree(commit_id.kind())
             {
-                app.tasks.diff_document_cache.borrow_mut().insert(
-                    *commit_id,
-                    render_key.clone(),
-                    Arc::clone(view.document_arc()),
-                    view.is_external_formatter(),
-                );
+                app.tasks
+                    .diff_document_cache
+                    .borrow_mut()
+                    .insert_with_blobs(
+                        *commit_id,
+                        render_key.clone(),
+                        Arc::clone(view.document_arc()),
+                        view.is_external_formatter(),
+                        view.snapshot_cached_blobs(),
+                    );
             }
         }
         DiffRequestTarget::Changes(kind) => {
-            if let (Ok(diff_data), Some(view)) = (&resp.result, &resp.precomputed_view)
+            if is_current_foreground
+                && changes_report_fresh
+                && let (Ok(diff_data), Some(view)) = (&resp.result, &resp.precomputed_view)
                 && resp.render_key.as_ref() == Some(&current_key)
             {
                 app.tasks.changes_diff_cache.put(
@@ -2626,7 +3846,9 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
             }
         }
         DiffRequestTarget::StatusItem(item) => {
-            if let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view) {
+            if is_current_foreground
+                && let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view)
+            {
                 app.tasks.status_item_diff_cache.put(
                     (item.clone(), resp.generation, render_key.clone()),
                     view.clone(),
@@ -2645,7 +3867,7 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
     if let Some(view) = resp.precomputed_view
         && resp.render_key.as_ref() == Some(&current_key)
     {
-        app.views.set_diff(view);
+        app.install_diff_preserving_same_target(view, visible_height);
         if app.active_keymap_scope() != prev_scope {
             app.ui.clear_pending_keymap();
         }
@@ -2655,7 +3877,13 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
         Ok(diff_data) => {
             let view = match resp.target {
                 DiffRequestTarget::StatusItem(item) => {
-                    let v = app.create_status_diff_view(Arc::clone(&diff_data), item.clone());
+                    let v = if crate::view::StatusView::is_collapsed_untracked_dir(&item) {
+                        let mut view = app.create_diff_view(Arc::clone(&diff_data));
+                        view.set_untracked_dir_prefix(Some(item.raw_path_bytes().to_vec()));
+                        view
+                    } else {
+                        app.create_status_diff_view(Arc::clone(&diff_data), item.clone())
+                    };
                     app.tasks.status_item_diff_cache.put(
                         (item, resp.generation, app.current_diff_render_key()),
                         v.clone(),
@@ -2663,15 +3891,19 @@ fn on_diff_result(app: &mut AppState, resp: DiffWorkerResponse) -> bool {
                     v
                 }
                 DiffRequestTarget::Changes(kind) => {
-                    let v = app.create_diff_view(Arc::clone(&diff_data));
-                    app.tasks
-                        .changes_diff_cache
-                        .put((kind, resp.generation), (diff_data, v.clone()));
+                    let mut v = app.create_diff_view(Arc::clone(&diff_data));
+                    if changes_report_fresh {
+                        app.tasks
+                            .changes_diff_cache
+                            .put((kind, resp.generation), (diff_data, v.clone()));
+                    } else {
+                        v.set_source_generation(effective_source_gen);
+                    }
                     v
                 }
                 DiffRequestTarget::Commit(_) => app.create_diff_view(Arc::clone(&diff_data)),
             };
-            app.views.set_diff(view);
+            app.install_diff_preserving_same_target(view, visible_height);
             true
         }
         Err(tigrs_core::TigError::Cancelled) => false,
@@ -2691,6 +3923,7 @@ fn on_refs_result(app: &mut AppState, resp: &RefsWorkerResponse) -> bool {
         return false;
     }
     if let Some(main) = app.views.main_mut() {
+        main.set_head_and_upstream(resp.head_commit, resp.upstream_merge_base);
         main.set_ref_badges(&resp.refs);
         return true;
     }
@@ -2698,17 +3931,38 @@ fn on_refs_result(app: &mut AppState, resp: &RefsWorkerResponse) -> bool {
 }
 
 fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
-    if app.tasks.log_task.is_current(resp.request_id)
-        && let Some(log) = app.views.log_mut()
-    {
-        let was_empty = log.is_empty();
-        for (diff, refs) in resp.diffs {
-            log.fill_commit_diff(&diff, refs.as_deref());
-        }
-        let now_non_empty = !log.is_empty();
-        if was_empty && now_non_empty && app.split_views() == Some((ViewKind::Log, ViewKind::Diff))
+    if app.tasks.log_task.is_current(resp.request_id) && app.views.log().is_some() {
+        let log_vis = app.ui.last_terminal_size.map_or(24, |(w, h)| {
+            app.visible_height_for(ViewKind::Log, app.active_view_visible_height(w, h))
+        });
+        let (was_empty, now_non_empty, restored_target) = {
+            let log = app.views.log_mut().expect("checked is_some");
+            let was_empty = log.is_empty();
+            for (diff, refs) in resp.diffs {
+                log.fill_commit_diff(&diff, refs.as_deref());
+            }
+            let restored = app
+                .tasks
+                .pending_reload_log_commit
+                .is_some_and(|cid| log.jump_to_commit(&cid, log_vis));
+            (was_empty, !log.is_empty(), restored)
+        };
+        let mut should_sync_split = false;
+        if restored_target || (resp.is_final && app.tasks.pending_reload_log_commit.is_some()) {
+            app.tasks.pending_reload_log_commit = None;
+            should_sync_split = true;
+        } else if app.tasks.pending_reload_log_commit.is_none()
+            && ((was_empty && now_non_empty) || (resp.is_final && !now_non_empty))
         {
-            dispatch::sync_split_commit_diff_if_open(app, ViewKind::Log);
+            should_sync_split = true;
+        }
+        let maximized_focused_diff =
+            app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
+        if should_sync_split
+            && !maximized_focused_diff
+            && app.split_views() == Some((ViewKind::Log, ViewKind::Diff))
+        {
+            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Log, true);
         }
         if app.is_view_visible(ViewKind::Log) {
             return true;
@@ -2727,9 +3981,19 @@ fn on_grep_result(app: &mut AppState, resp: GrepWorkerResponse) -> bool {
             let count = matches.len();
             let gv = GrepView::new(resp.pattern, matches);
             app.views.open_grep(gv);
+            dispatch::sync_split_grep_blob_if_open_force(app, true);
             app.ui.clear_pending_keymap();
             app.invalidate_screen();
-            app.ui.status_message = Some(format!("Found {count} grep matches for '{clean_pat}'"));
+            let locale = app.config.options.locale();
+            let cat = crate::i18n::catalog(locale);
+            let tpl = crate::i18n::fmt::pick_plural(
+                locale,
+                count,
+                cat.notices.grep_found_one,
+                cat.notices.grep_found_many,
+            );
+            app.ui.status_message =
+                Some(crate::i18n::fmt::fmt2(tpl, &count.to_string(), &clean_pat));
         }
         Err(tigrs_core::TigError::Cancelled) => return false,
         Err(err) => {
@@ -2740,59 +4004,332 @@ fn on_grep_result(app: &mut AppState, resp: GrepWorkerResponse) -> bool {
 }
 
 fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
-    if !app.tasks.refresh_task.is_current(resp.request_id) {
+    if !app.tasks.refresh_task.is_current(resp.request_id)
+        || app
+            .engine
+            .as_ref()
+            .is_some_and(|eng| eng.generation() != resp.generation)
+    {
         return false;
     }
     let prev_scope = app.active_keymap_scope();
     match resp.payload {
         RefreshWorkerPayload::Status {
             report: Ok(report),
-            old_cursor,
+            old_cursor: _,
             visible_height,
         } => {
-            app.tasks.changes_report = Some(report.clone());
+            app.set_changes_report(report.clone());
             let _ = app.apply_changes_rows();
-            if app.views.status().is_some() {
-                let mut new_status = StatusView::new(report);
-                new_status.set_cursor(old_cursor, visible_height);
-                app.views.set_status(new_status);
+            app.refresh_status_view(report.clone());
+            if let Some(status) = app.views.status_mut() {
+                let cur = status.cursor_index();
+                status.set_cursor(cur, visible_height);
             }
-            dispatch::sync_split_status_diff_if_open_force(app, true);
-            app.ui.status_message = Some("Refreshed".to_string());
-        }
-        RefreshWorkerPayload::Refs(Ok(refs)) => {
-            if app.views.refs().is_some() {
-                app.views.set_refs(RefsView::new(refs));
+            if let Some(err_msg) = dispatch::reconcile_open_diff_after_status_refresh(
+                app,
+                Some(&report),
+                visible_height,
+            ) {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
             }
-            app.ui.status_message = Some("Refreshed".to_string());
         }
-        RefreshWorkerPayload::Stash(Ok(stashes)) => {
-            if app.views.stash().is_some() {
-                app.views.set_stash(StashView::new(stashes));
+        RefreshWorkerPayload::Refs {
+            refs: Ok(refs),
+            status_report,
+            visible_height,
+        } => {
+            if let Some(old_cur) = app.views.refs().map(RefsView::cursor) {
+                let mut rv = RefsView::new(refs);
+                rv.set_cursor(old_cur, visible_height);
+                app.views.set_refs(rv);
             }
-            app.ui.status_message = Some("Refreshed".to_string());
+            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Refs, true);
+            if let Some(ref report) = status_report {
+                app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
+                app.refresh_status_view(report.clone());
+            }
+            let reconcile_err = if app.split_views() != Some((ViewKind::Refs, ViewKind::Diff))
+                && status_report.is_some()
+            {
+                dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    status_report.as_ref(),
+                    visible_height,
+                )
+            } else {
+                None
+            };
+            if let Some(err_msg) = reconcile_err {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
+            }
         }
-        RefreshWorkerPayload::General(Ok(report)) => {
-            app.tasks.changes_report = Some(report);
-            let _ = app.apply_changes_rows();
-            app.refresh_diff_view();
-            app.ui.status_message = Some("Refreshed".to_string());
+        RefreshWorkerPayload::Stash {
+            stashes: Ok(stashes),
+            status_report,
+            visible_height,
+        } => {
+            if let Some(old_cur) = app.views.stash().map(StashView::cursor) {
+                let mut sv = StashView::new(stashes);
+                sv.set_cursor(old_cur, visible_height);
+                app.views.set_stash(sv);
+            }
+            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Stash, true);
+            if let Some(ref report) = status_report {
+                app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
+                app.refresh_status_view(report.clone());
+            }
+            let reconcile_err = if app.split_views() != Some((ViewKind::Stash, ViewKind::Diff))
+                && status_report.is_some()
+            {
+                dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    status_report.as_ref(),
+                    visible_height,
+                )
+            } else {
+                None
+            };
+            if let Some(err_msg) = reconcile_err {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
+            }
+        }
+        RefreshWorkerPayload::Reflog {
+            ref_name,
+            entries: Ok(entries),
+            status_report,
+            visible_height,
+        } => {
+            if let Some(old_cur) = app.views.reflog().map(ReflogView::cursor) {
+                let mut rv = ReflogView::new(ref_name, entries);
+                rv.set_cursor(old_cur, visible_height);
+                app.views.set_reflog(rv);
+            }
+            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Reflog, true);
+            if let Some(ref report) = status_report {
+                app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
+                app.refresh_status_view(report.clone());
+            }
+            let reconcile_err = if app.split_views() != Some((ViewKind::Reflog, ViewKind::Diff))
+                && status_report.is_some()
+            {
+                dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    status_report.as_ref(),
+                    visible_height,
+                )
+            } else {
+                None
+            };
+            if let Some(err_msg) = reconcile_err {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
+            }
+        }
+        RefreshWorkerPayload::Blob {
+            commit_oid,
+            path,
+            source,
+            blob: Ok(blob),
+            status_report,
+            visible_height,
+        } => {
+            if let Some(old_cur) = app
+                .views
+                .blob()
+                .filter(|b| {
+                    b.commit_oid() == commit_oid && b.path() == path && b.source() == source
+                })
+                .map(BlobView::cursor)
+            {
+                let mut bv = BlobView::new_with_options(commit_oid, blob, &app.config.options)
+                    .with_source(source);
+                bv.set_cursor(old_cur, visible_height);
+                app.views.set_blob(bv);
+            }
+            if let Some(ref report) = status_report {
+                app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
+                app.refresh_status_view(report.clone());
+            }
+            let reconcile_err = if status_report.is_some() {
+                dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    status_report.as_ref(),
+                    visible_height,
+                )
+            } else {
+                None
+            };
+            if let Some(err_msg) = reconcile_err {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
+            }
+        }
+        RefreshWorkerPayload::Grep {
+            pattern,
+            scope_to_prefix,
+            matches: Ok(matches),
+            status_report,
+            visible_height,
+        } => {
+            if let Some(old_cur) = app
+                .views
+                .grep()
+                .filter(|g| g.pattern() == pattern)
+                .map(GrepView::cursor)
+            {
+                let mut gv = GrepView::new(pattern, matches).with_scope_to_prefix(scope_to_prefix);
+                gv.set_cursor(old_cur, visible_height);
+                app.views.set_grep(gv);
+                dispatch::sync_split_grep_blob_if_open_force(app, true);
+            }
+            if let Some(ref report) = status_report {
+                app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
+                app.refresh_status_view(report.clone());
+            }
+            let reconcile_err = if status_report.is_some() {
+                dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    status_report.as_ref(),
+                    visible_height,
+                )
+            } else {
+                None
+            };
+            if let Some(err_msg) = reconcile_err {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
+            }
+        }
+        RefreshWorkerPayload::Blame {
+            commit_oid,
+            path,
+            result: Ok(res),
+            status_report,
+            visible_height,
+        } => {
+            let clean_path = tigrs_core::ansi::strip_control_chars(&path);
+            if let Some(blame) = app.views.blame_mut()
+                && blame.commit_oid() == commit_oid
+                && blame.path() == clean_path.as_ref()
+            {
+                blame.apply_blame_result_with_options(res, &app.config.options);
+            }
+            if let Some(ref report) = status_report {
+                app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
+                app.refresh_status_view(report.clone());
+            }
+            let reconcile_err = if status_report.is_some() {
+                dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    status_report.as_ref(),
+                    visible_height,
+                )
+            } else {
+                None
+            };
+            if let Some(err_msg) = reconcile_err {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
+            }
+        }
+        RefreshWorkerPayload::General {
+            report: Ok(report_opt),
+            visible_height,
+        } => {
+            if let Some(ref report) = report_opt {
+                app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
+                app.refresh_status_view(report.clone());
+            }
+            if let Some(err_msg) = dispatch::reconcile_open_diff_after_status_refresh(
+                app,
+                report_opt.as_ref(),
+                visible_height,
+            ) {
+                app.ui.status_message = Some(err_msg);
+            } else {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.refreshed.to_string());
+            }
         }
         RefreshWorkerPayload::Status {
             report: Err(tigrs_core::TigError::Cancelled),
             ..
         }
-        | RefreshWorkerPayload::Refs(Err(tigrs_core::TigError::Cancelled))
-        | RefreshWorkerPayload::Stash(Err(tigrs_core::TigError::Cancelled))
-        | RefreshWorkerPayload::General(Err(tigrs_core::TigError::Cancelled)) => {
+        | RefreshWorkerPayload::Refs {
+            refs: Err(tigrs_core::TigError::Cancelled),
+            ..
+        }
+        | RefreshWorkerPayload::Stash {
+            stashes: Err(tigrs_core::TigError::Cancelled),
+            ..
+        }
+        | RefreshWorkerPayload::Reflog {
+            entries: Err(tigrs_core::TigError::Cancelled),
+            ..
+        }
+        | RefreshWorkerPayload::Blob {
+            blob: Err(tigrs_core::TigError::Cancelled),
+            ..
+        }
+        | RefreshWorkerPayload::Grep {
+            matches: Err(tigrs_core::TigError::Cancelled),
+            ..
+        }
+        | RefreshWorkerPayload::Blame {
+            result: Err(tigrs_core::TigError::Cancelled),
+            ..
+        }
+        | RefreshWorkerPayload::General {
+            report: Err(tigrs_core::TigError::Cancelled),
+            ..
+        } => {
             return false;
         }
         RefreshWorkerPayload::Status {
             report: Err(err), ..
         }
-        | RefreshWorkerPayload::Refs(Err(err))
-        | RefreshWorkerPayload::Stash(Err(err))
-        | RefreshWorkerPayload::General(Err(err)) => {
+        | RefreshWorkerPayload::Refs { refs: Err(err), .. }
+        | RefreshWorkerPayload::Stash {
+            stashes: Err(err), ..
+        }
+        | RefreshWorkerPayload::Reflog {
+            entries: Err(err), ..
+        }
+        | RefreshWorkerPayload::Blob { blob: Err(err), .. }
+        | RefreshWorkerPayload::Grep {
+            matches: Err(err), ..
+        }
+        | RefreshWorkerPayload::Blame {
+            result: Err(err), ..
+        }
+        | RefreshWorkerPayload::General {
+            report: Err(err), ..
+        } => {
             app.ui.status_message = Some(format!("Refresh failed: {err}"));
         }
     }
@@ -2803,22 +4340,44 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
     true
 }
 
+#[cfg(test)]
 fn on_changes_result(
     app: &mut AppState,
     report: tigrs_git::StatusReport,
     width: u16,
     height: u16,
 ) -> bool {
+    on_changes_result_with_gen(app, report, None, width, height)
+}
+
+fn on_changes_result_with_gen(
+    app: &mut AppState,
+    report: tigrs_git::StatusReport,
+    scan_gen: Option<u64>,
+    width: u16,
+    height: u16,
+) -> bool {
+    if let Some(sg) = scan_gen
+        && app
+            .engine
+            .as_ref()
+            .is_some_and(|eng| eng.generation() != sg)
+    {
+        return false;
+    }
     let prev_scope = app.active_keymap_scope();
     let mut needs_render = false;
     if let Some(ref eng) = app.engine {
         let generation = eng.generation();
+        if !app.is_changes_report_fresh(generation) {
+            app.tasks.changes_diff_cache.clear();
+        }
         app.tasks.retain_generation(generation);
     } else {
         app.tasks.changes_diff_cache.clear();
         app.tasks.status_item_diff_cache.clear();
     }
-    let mut sections_to_warm = Vec::with_capacity(3);
+    let mut sections_to_warm: Vec<ChangesKind> = Vec::with_capacity(3);
     if app.config.options.memory_profile != tigrs_core::MemoryProfile::Lean
         && app.config.options.show_changes
     {
@@ -2830,23 +4389,15 @@ fn on_changes_result(
                 .changes_diff_cache
                 .contains(&(ChangesKind::Untracked, generation))
         {
-            sections_to_warm.push((
-                ChangesKind::Untracked,
-                tigrs_git::StatusSection::Untracked,
-                report.untracked.clone(),
-            ));
+            sections_to_warm.push(ChangesKind::Untracked);
         }
-        if !report.unstaged.is_empty()
+        if (!report.unstaged.is_empty() || !report.unmerged.is_empty())
             && !app
                 .tasks
                 .changes_diff_cache
                 .contains(&(ChangesKind::Unstaged, generation))
         {
-            sections_to_warm.push((
-                ChangesKind::Unstaged,
-                tigrs_git::StatusSection::Unstaged,
-                report.unstaged.clone(),
-            ));
+            sections_to_warm.push(ChangesKind::Unstaged);
         }
         if !report.staged.is_empty()
             && !app
@@ -2854,66 +4405,178 @@ fn on_changes_result(
                 .changes_diff_cache
                 .contains(&(ChangesKind::Staged, generation))
         {
-            sections_to_warm.push((
-                ChangesKind::Staged,
-                tigrs_git::StatusSection::Staged,
-                report.staged.clone(),
-            ));
+            sections_to_warm.push(ChangesKind::Staged);
         }
     }
+    let report_for_warmup = (!sections_to_warm.is_empty()).then(|| report.clone());
     let visible = app.active_view_visible_height(width, height);
-    let is_status_active = app.active_view() == Some(ViewKind::Status);
+    let diff_visible = app.visible_height_for(ViewKind::Diff, visible);
+    let status_visible = app.visible_height_for(ViewKind::Status, visible);
+    let is_status_visible = app.is_view_visible(ViewKind::Status);
     let has_status_in_stack = app.views.stack_contains(ViewKind::Status);
-    if let Some(status) = app.views.status_mut() {
-        status.refresh(report.clone());
-        if is_status_active {
-            let cur = status.cursor_index();
-            status.set_cursor(cur, visible);
+    app.refresh_status_view(report.clone());
+    if let Some(status) = app.views.status_mut()
+        && is_status_visible
+    {
+        let cur = status.cursor_index();
+        status.set_cursor(cur, status_visible);
+        needs_render = true;
+    }
+
+    // Reconcile any visible OR buried dynamic `DiffView` while preserving interactive staging state.
+    let focused_stage_item = (app.active_view() == Some(ViewKind::Diff))
+        .then(|| app.views.diff().and_then(DiffView::status_item).cloned())
+        .flatten();
+    let updated_focused_item = focused_stage_item.as_ref().and_then(|open_item| {
+        let section_items = match open_item.section {
+            tigrs_git::StatusSection::Staged => report.staged.as_slice(),
+            tigrs_git::StatusSection::Unstaged => report.unstaged.as_slice(),
+            tigrs_git::StatusSection::Untracked => report.untracked.as_slice(),
+            tigrs_git::StatusSection::Unmerged => report.unmerged.as_slice(),
+        };
+        section_items
+            .iter()
+            .find(|cand| cand.os_path() == open_item.os_path())
+            .cloned()
+    });
+    let maximized_section_emptied = app.views.is_maximized()
+        && app.views.diff().is_some_and(|dv| {
+            dv.status_item().is_none()
+                && match dv.diff().synthetic_kind {
+                    Some(tigrs_git::SyntheticDiffKind::StagedSection) => {
+                        !dispatch::section_has_items(
+                            &report,
+                            tigrs_git::StatusSection::Staged,
+                            !dv.excludes_unmerged(),
+                        )
+                    }
+                    Some(tigrs_git::SyntheticDiffKind::UnstagedSection) => {
+                        !dispatch::section_has_items(
+                            &report,
+                            tigrs_git::StatusSection::Unstaged,
+                            !dv.excludes_unmerged(),
+                        )
+                    }
+                    Some(tigrs_git::SyntheticDiffKind::UntrackedSection) => {
+                        if let Some(prefix) = dv.untracked_dir_prefix() {
+                            !report
+                                .untracked
+                                .iter()
+                                .any(|it| it.raw_path_bytes().starts_with(prefix))
+                        } else {
+                            !dispatch::section_has_items(
+                                &report,
+                                tigrs_git::StatusSection::Untracked,
+                                !dv.excludes_unmerged(),
+                            )
+                        }
+                    }
+                    Some(tigrs_git::SyntheticDiffKind::UnmergedSection) => {
+                        !dispatch::section_has_items(
+                            &report,
+                            tigrs_git::StatusSection::Unmerged,
+                            !dv.excludes_unmerged(),
+                        )
+                    }
+                    _ => false,
+                }
+        });
+    let report_is_empty = report.is_empty();
+    let report_for_other_dynamic = (focused_stage_item.is_none()
+        && !maximized_section_emptied
+        && app.split_views() != Some((ViewKind::Status, ViewKind::Diff))
+        && app.split_views() != Some((ViewKind::Main, ViewKind::Diff))
+        && app
+            .views
+            .diff()
+            .is_some_and(|d| d.status_item().is_some() || d.diff().synthetic_kind.is_some()))
+    .then(|| report.clone());
+    app.set_changes_report(report);
+    if app.apply_changes_rows() && app.is_view_visible(ViewKind::Main) {
+        needs_render = true;
+    }
+
+    if focused_stage_item.is_some() {
+        if let Some(updated_item) = updated_focused_item {
+            dispatch::sync_active_status_diff_item(app, updated_item, diff_visible);
+            needs_render = true;
+        } else if app.split_views() == Some((ViewKind::Status, ViewKind::Diff))
+            && !app.views.is_maximized()
+            && !report_is_empty
+        {
+            dispatch::sync_split_status_diff_if_open(app);
+            needs_render = true;
+        } else {
+            app.close_or_empty_diff_view(diff_visible);
+            needs_render = true;
         }
-        if has_status_in_stack {
+    } else if maximized_section_emptied {
+        app.close_or_empty_diff_view(diff_visible);
+        needs_render = true;
+    } else if has_status_in_stack && app.split_views() == Some((ViewKind::Status, ViewKind::Diff)) {
+        dispatch::sync_split_status_diff_if_open(app);
+    } else if app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
+        let (changes_kind, commit_id) = dispatch::main_selection(app);
+        let diff_is_synthetic = app
+            .views
+            .diff()
+            .is_some_and(|d| d.diff().synthetic_kind.is_some());
+        let maximized_commit_diff = app.views.is_maximized()
+            && app.active_view() == Some(ViewKind::Diff)
+            && !diff_is_synthetic;
+        if !maximized_commit_diff && (changes_kind.is_some() || diff_is_synthetic) {
+            dispatch::refresh_diff_for_main_selection_with_force(
+                app,
+                changes_kind.is_none() && commit_id.is_none(),
+            );
+            needs_render = true;
+        }
+    } else if let Some(ref rep) = report_for_other_dynamic {
+        let _ = dispatch::reconcile_open_diff_after_status_refresh(app, Some(rep), diff_visible);
+        if app.is_view_visible(ViewKind::Diff) {
             needs_render = true;
         }
     }
-    if has_status_in_stack {
-        dispatch::sync_split_status_diff_if_open(app);
-    }
+
     if app.active_keymap_scope() != prev_scope {
         if !app.ui.pending_keys.is_empty() || app.ui.pending_ambiguous.is_some() {
             needs_render = true;
         }
         app.ui.clear_pending_keymap();
     }
-    app.tasks.changes_report = Some(report);
-    if app.apply_changes_rows() && app.active_view() == Some(ViewKind::Main) {
-        needs_render = true;
-    }
-    if !sections_to_warm.is_empty()
+    if let Some(warmup_report) = report_for_warmup
         && let (Some(engine), Some(worker_tx)) = (app.engine.clone(), app.tasks.prefetch_tx.clone())
     {
         let generation = engine.generation();
         let eng = engine;
-        let opts = app.config.options.clone();
+        let opts = app.effective_diff_options();
         let caps = app.config.caps.clone();
         let render_key = app.current_diff_render_key();
         let token = app.tasks.cancels.reset_changes_warmup();
         tigrs_core::global_compute_pool().spawn(move || {
-            let blob_provider = |oid: tigrs_git::ObjectId| eng.read_blob_raw_lines(oid).ok();
-            for (kind, section, items) in sections_to_warm {
+            for kind in sections_to_warm {
                 if token.is_cancelled() {
                     break;
                 }
-                let res = eng
-                    .compute_status_section_diff(section, &items)
-                    .map(Arc::new);
+                let res =
+                    dispatch::compute_changes_diff_for_report(&eng, &warmup_report, kind, &token)
+                        .map(Arc::new);
                 if let Ok(ref diff_data) = res {
-                    let precomputed_view = DiffView::new_cancellable_with_caps(
-                        Arc::clone(diff_data),
-                        None,
-                        &opts,
-                        Some(&caps),
-                        Some(&blob_provider),
-                        &token,
-                    );
+                    let is_worktree = diff_data
+                        .synthetic_kind
+                        .as_ref()
+                        .is_some_and(tigrs_git::SyntheticDiffKind::is_worktree_backed);
+                    let precomputed_view =
+                        with_engine_diff_blob_source(Some(&eng), is_worktree, |source| {
+                            DiffView::new_cancellable_with_caps_and_source(
+                                Arc::clone(diff_data),
+                                None,
+                                &opts,
+                                Some(&caps),
+                                source,
+                                &token,
+                            )
+                        });
                     let _ = tigrs_core::send_or_yield(
                         &worker_tx,
                         DiffWorkerResponse {
@@ -2921,6 +4584,7 @@ fn on_changes_result(
                             render_key: Some(render_key.clone()),
                             is_prefetch: true,
                             generation,
+                            report_generation: Some(generation),
                             request_id: 0,
                             result: res,
                             precomputed_view,
@@ -2968,11 +4632,13 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
                         );
                     }
                 }
+                dispatch::sync_split_commit_diff_if_open(app, ViewKind::Blame);
                 return true;
             }
         }
         Err(err) => {
             if let Some(blame) = app.views.blame_mut() {
+                blame.clear_loading();
                 blame.set_status_message(format!("Blame error: {err}"));
                 return true;
             }
@@ -2989,9 +4655,21 @@ fn on_watcher_event(
     if let Some(w) = watcher {
         let _ = w.drain_events();
     }
+    let prev_gen = app.engine.as_ref().map(GitEngine::generation);
     if let Some(ref mut eng) = app.engine {
         let _ = eng.purge_worktree_caches();
     }
+    if app.tasks.changes_report_generation.is_none() {
+        app.tasks.changes_report_generation = prev_gen;
+    }
+    app.tasks.cancels.status_cancel.cancel();
+    app.tasks.cancels.changes_warmup_cancel.cancel();
+    app.tasks.refresh_task.cancel_in_flight();
+    let cat = crate::i18n::catalog(app.config.options.locale());
+    if app.ui.status_message.as_deref() == Some(cat.notices.refreshing) {
+        app.ui.status_message = None;
+    }
+    app.tasks.changes_diff_cache.clear();
     watcher_debounce.arm(());
 
     let should_shed = match app.config.options.memory_profile {
@@ -3267,6 +4945,7 @@ fn handle_modal_key_event(
                         template,
                         answers,
                         run_command,
+                        context,
                         ..
                     } => handle_interactive_macro_submit(
                         app,
@@ -3274,6 +4953,7 @@ fn handle_modal_key_event(
                         answers,
                         &text,
                         run_command.as_deref(),
+                        context,
                     ),
                 },
             }
@@ -3298,9 +4978,15 @@ pub fn handle_event_with_dimensions(
     width: u16,
     height: u16,
 ) -> Flow {
-    app.ui.last_terminal_size = Some((width, height));
-    let visible = app.active_view_visible_height(width, height);
-    handle_event_impl(event, app, visible, Some((width, height)))
+    let (eff_w, eff_h) = match event {
+        Event::Resize(rw, rh) => (*rw, *rh),
+        _ => (width, height),
+    };
+    app.sync_diff_layout_for_viewport(eff_w, eff_h);
+    let visible = app.active_view_visible_height(eff_w, eff_h);
+    let flow = handle_event_impl(event, app, visible, Some((eff_w, eff_h)));
+    app.sync_diff_layout_for_viewport(eff_w, eff_h);
+    flow
 }
 
 /// Shared event handling. `dimensions` carries the terminal size when known,

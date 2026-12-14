@@ -19,17 +19,18 @@ use super::io_helpers::{
     verify_regular_git_metadata_file,
 };
 use super::refs_and_objects::{
-    resolve_head_commit_oid_nonblocking, verify_head_symref_chain_nonblocking,
-    verify_loose_object_hex_nonblocking, verify_loose_object_in_repo_nonblocking,
-    verify_loose_object_nonblocking, verify_objects_and_alternates_nonblocking,
-    verify_refs_and_reftable_files_nonblocking,
+    obj_dirs_have_promisor_pack, resolve_head_commit_oid_nonblocking,
+    verify_head_symref_chain_nonblocking, verify_loose_object_hex_nonblocking,
+    verify_loose_object_in_repo_nonblocking, verify_loose_object_nonblocking,
+    verify_objects_and_alternates_nonblocking, verify_refs_and_reftable_files_nonblocking,
 };
 use std::path::{Path, PathBuf};
 use tigrs_core::error::{Result, TigError};
 
 pub(super) struct Sha256TreeFrame {
     pub(super) oid: String,
-    pub(super) children: Vec<(String, u64)>,
+    pub(super) children: Vec<(String, Vec<u8>)>,
+    pub(super) gitlinks: Vec<Vec<u8>>,
     pub(super) child_idx: usize,
     pub(super) total_nodes: u64,
     pub(super) total_path_bytes: u64,
@@ -46,6 +47,71 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
     obj_dirs: &[PathBuf],
     root_hexes: &[&str],
     require_roots_present: bool,
+) -> Result<()> {
+    verify_sha256_trees_dag_bounded_inner(
+        git_dir,
+        common_dir,
+        obj_dirs,
+        root_hexes,
+        require_roots_present,
+        None,
+        &tigrs_core::cancel::CancellationToken::none(),
+    )
+}
+
+pub(super) fn verify_sha256_trees_dag_bounded_nonblocking_with_cancel(
+    git_dir: &Path,
+    common_dir: &Path,
+    obj_dirs: &[PathBuf],
+    root_hexes: &[&str],
+    require_roots_present: bool,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<()> {
+    verify_sha256_trees_dag_bounded_inner(
+        git_dir,
+        common_dir,
+        obj_dirs,
+        root_hexes,
+        require_roots_present,
+        None,
+        cancel,
+    )
+}
+
+pub(super) type Sha256GitlinkMap = std::collections::HashMap<String, Vec<Vec<u8>>>;
+
+/// Validates a batch of SHA-256 tree roots in a single persistent `cat-file --batch-check` +
+/// `cat-file --batch` pass AND records relative paths of all `160000` gitlink entries beneath
+/// each root OID (keyed by lowercase hex OID) up to `max_gitlinks`.
+pub(super) fn verify_sha256_trees_dag_and_collect_gitlinks_nonblocking(
+    git_dir: &Path,
+    common_dir: &Path,
+    obj_dirs: &[PathBuf],
+    root_hexes: &[&str],
+    require_roots_present: bool,
+    max_gitlinks: usize,
+) -> Result<Sha256GitlinkMap> {
+    let mut gitlinks_by_tree = Sha256GitlinkMap::new();
+    verify_sha256_trees_dag_bounded_inner(
+        git_dir,
+        common_dir,
+        obj_dirs,
+        root_hexes,
+        require_roots_present,
+        Some((&mut gitlinks_by_tree, max_gitlinks)),
+        &tigrs_core::cancel::CancellationToken::none(),
+    )?;
+    Ok(gitlinks_by_tree)
+}
+
+fn verify_sha256_trees_dag_bounded_inner(
+    git_dir: &Path,
+    common_dir: &Path,
+    obj_dirs: &[PathBuf],
+    root_hexes: &[&str],
+    require_roots_present: bool,
+    mut out_gitlinks: Option<(&mut Sha256GitlinkMap, usize)>,
+    cancel: &tigrs_core::cancel::CancellationToken,
 ) -> Result<()> {
     use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     use std::process::{Command, Stdio};
@@ -76,6 +142,7 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
         ("maintenance.auto", "false"),
     ];
 
+    const PER_IPC_TIMEOUT_MS: u64 = 10_000;
     if root_hexes.is_empty() {
         return Ok(());
     }
@@ -118,11 +185,16 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
     let git_bin = resolve_safe_git_binary()?;
     ensure_git_config_count_supported(&git_bin)?;
 
+    let mut global_scanner = super::config_scanner::ConfigSanitizationScanner::default();
+    global_scanner.scan_global_and_system_drivers(git_dir);
+    let safe_directories = global_scanner.user_safe_directories;
+
     let spawn_cat_file = |flag: &str| -> Result<std::process::Child> {
         let mut cmd = Command::new(&git_bin);
         clear_inherited_git_config_env(&mut cmd);
         sanitize_path_env(&mut cmd);
         cmd.env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_COMMON_DIR")
             .env_remove("GIT_OBJECT_DIRECTORY")
             .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
             .env_remove("GIT_NAMESPACE")
@@ -145,15 +217,19 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
             .env("GIT_TERMINAL_PROMPT", "0")
             .env("GIT_PAGER", "cat")
             .env("GIT_PROXY_COMMAND", "/bin/false")
-            .env("GIT_EDITOR", "/bin/false")
-            .env(
-                "GIT_CONFIG_COUNT",
-                HARDENED_CAT_FILE_CONFIG.len().to_string(),
-            );
-        for (idx, (k, v)) in HARDENED_CAT_FILE_CONFIG.iter().enumerate() {
-            cmd.env(format!("GIT_CONFIG_KEY_{idx}"), k)
-                .env(format!("GIT_CONFIG_VALUE_{idx}"), v);
+            .env("GIT_EDITOR", "/bin/false");
+        let mut cfg_idx = 0usize;
+        for (k, v) in HARDENED_CAT_FILE_CONFIG {
+            cmd.env(format!("GIT_CONFIG_KEY_{cfg_idx}"), k)
+                .env(format!("GIT_CONFIG_VALUE_{cfg_idx}"), v);
+            cfg_idx += 1;
         }
+        for sd in &safe_directories {
+            cmd.env(format!("GIT_CONFIG_KEY_{cfg_idx}"), "safe.directory")
+                .env(format!("GIT_CONFIG_VALUE_{cfg_idx}"), sd);
+            cfg_idx += 1;
+        }
+        cmd.env("GIT_CONFIG_COUNT", cfg_idx.to_string());
         if common_dir != git_dir {
             cmd.env("GIT_COMMON_DIR", common_dir);
         }
@@ -177,29 +253,39 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
     let mut batch_child = ProbeChildGuard(spawn_cat_file("--batch")?);
     let check_pid = check_child.0.id();
     let batch_pid = batch_child.0.id();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let epoch = std::time::Instant::now();
+    let last_activity_ms = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
     let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let watchdog_state =
         std::sync::Arc::new((parking_lot::Mutex::new(false), parking_lot::Condvar::new()));
-    // Hard wall-clock deadline watchdog: kills both child process groups if ANY blocking pipe
-    // read/write stalls (e.g. unexpected kernel FIFO block), waking blocked syscalls immediately.
-    // Declared after `check_child`/`batch_child` so Drop joins the watchdog BEFORE reaping PIDs
-    // (eliminating any PID-reuse race).
+    // Per-IPC inactivity & cancellation watchdog: kills both child process groups if a
+    // single `cat-file` query stalls (e.g. kernel FIFO block) or cancellation fires, while
+    // permitting arbitrarily large multi-commit SHA-256 walks as long as IPC makes progress.
     let _watchdog = {
         let wd_state = std::sync::Arc::clone(&watchdog_state);
         let wd_timed_out = std::sync::Arc::clone(&timed_out);
+        let wd_last_activity = std::sync::Arc::clone(&last_activity_ms);
+        let wd_cancel = cancel.clone();
         let handle = std::thread::spawn(move || {
             let (lock, cvar) = &*wd_state;
             let mut finished = lock.lock();
             while !*finished {
-                let now = std::time::Instant::now();
-                if now >= deadline {
+                if wd_cancel.is_cancelled() {
+                    kill_pid_and_pgrp(check_pid);
+                    kill_pid_and_pgrp(batch_pid);
+                    break;
+                }
+                let elapsed_ms = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let last_ms = wd_last_activity.load(std::sync::atomic::Ordering::Acquire);
+                let idle_ms = elapsed_ms.saturating_sub(last_ms);
+                if idle_ms >= PER_IPC_TIMEOUT_MS {
                     wd_timed_out.store(true, std::sync::atomic::Ordering::Release);
                     kill_pid_and_pgrp(check_pid);
                     kill_pid_and_pgrp(batch_pid);
                     break;
                 }
-                let wait = deadline.saturating_duration_since(now);
+                let wait =
+                    std::time::Duration::from_millis((PER_IPC_TIMEOUT_MS - idle_ms).min(100));
                 let _ = cvar.wait_for(&mut finished, wait);
             }
         });
@@ -207,6 +293,10 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
             state: watchdog_state,
             handle: Some(handle),
         }
+    };
+    let touch_activity = || {
+        let ms = u64::try_from(epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
+        last_activity_ms.store(ms, std::sync::atomic::Ordering::Release);
     };
     let mut check_in = check_child.0.stdin.take().ok_or_else(|| {
         TigError::Security("Missing stdin pipe for SHA-256 cat-file --batch-check".to_string())
@@ -221,6 +311,8 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
         TigError::Security("Missing stdout pipe for SHA-256 cat-file --batch".to_string())
     })?);
 
+    let collect_gitlinks = out_gitlinks.is_some();
+    let max_gitlinks_cap = out_gitlinks.as_ref().map_or(0, |(_, cap)| *cap);
     let mut memo: std::collections::HashMap<String, TreeDagStats> =
         std::collections::HashMap::new();
     let mut cum_obj_bytes = 0u64;
@@ -233,15 +325,13 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
                           cum_bytes: &mut u64,
                           visited_count: &mut usize|
      -> Result<Option<Sha256TreeFrame>> {
-        if std::time::Instant::now() > deadline {
-            return Err(TigError::Security(
-                "SHA-256 tree DAG validation timed out".to_string(),
-            ));
-        }
+        cancel.check_cancelled()?;
+        touch_activity();
         if hex.eq_ignore_ascii_case(SHA256_EMPTY_TREE_HEX) {
             return Ok(Some(Sha256TreeFrame {
                 oid: hex.to_ascii_lowercase(),
                 children: Vec::new(),
+                gitlinks: Vec::new(),
                 child_idx: 0,
                 total_nodes: 0,
                 total_path_bytes: 0,
@@ -357,7 +447,8 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
         let mut base_nodes = 0u64;
         let mut base_path_bytes = 0u64;
         let mut base_max_depth = 0usize;
-        let mut children: Vec<(String, u64)> = Vec::new();
+        let mut children: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut frame_gitlinks: Vec<Vec<u8>> = Vec::new();
         let mut prev: Option<(&[u8], bool)> = None;
         let mut seen_names: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
 
@@ -425,11 +516,19 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
                     base_path_bytes = base_path_bytes.saturating_add(name_len);
                     base_max_depth = base_max_depth.max(1);
                 } else {
-                    children.push((child_hex, name_len));
+                    children.push((child_hex, name.to_vec()));
                 }
             } else {
                 base_nodes = base_nodes.saturating_add(1);
                 base_path_bytes = base_path_bytes.saturating_add(name_len);
+                if collect_gitlinks && mode_val == 0o160_000 {
+                    frame_gitlinks.push(name.to_vec());
+                    if frame_gitlinks.len() > max_gitlinks_cap {
+                        return Err(TigError::Security(format!(
+                            "Untrusted repository exceeds maximum safe gitlink count ({max_gitlinks_cap})"
+                        )));
+                    }
+                }
             }
             if base_nodes.saturating_add(children.len() as u64) > MAX_TREE_DAG_EXPANDED_NODES {
                 return Err(TigError::Security(format!(
@@ -448,6 +547,7 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
         Ok(Some(Sha256TreeFrame {
             oid: hex.to_ascii_lowercase(),
             children,
+            gitlinks: frame_gitlinks,
             child_idx: 0,
             total_nodes: base_nodes,
             total_path_bytes: base_path_bytes,
@@ -461,6 +561,7 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
             if memo.contains_key(&root_norm) {
                 continue;
             }
+            cum_obj_bytes = 0;
             let Some(root_frame) =
                 load_frame(&root_norm, true, &mut cum_obj_bytes, &mut unique_visited)?
             else {
@@ -480,11 +581,28 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
                     (frame.child_idx < frame.children.len())
                         .then(|| frame.children[frame.child_idx].clone())
                 };
-                if let Some((child_hex, name_len)) = next_child {
+                if let Some((child_hex, child_name)) = next_child {
+                    let name_len = child_name.len() as u64;
                     let current_depth = stack_len.saturating_sub(1);
                     if let Some(&child_stats) = memo.get(&child_hex) {
                         let frame = &mut stack[stack_len - 1];
                         frame.child_idx += 1;
+                        if let Some((ref gl_map, max_gl)) = out_gitlinks
+                            && let Some(child_gl) = gl_map.get(&child_hex)
+                        {
+                            for rel in child_gl {
+                                let mut full = Vec::with_capacity(child_name.len() + 1 + rel.len());
+                                full.extend_from_slice(&child_name);
+                                full.push(b'/');
+                                full.extend_from_slice(rel);
+                                frame.gitlinks.push(full);
+                                if frame.gitlinks.len() > max_gl {
+                                    return Err(TigError::Security(format!(
+                                        "Untrusted repository exceeds maximum safe gitlink count ({max_gl})"
+                                    )));
+                                }
+                            }
+                        }
                         let edge_nodes = 1u64.saturating_add(child_stats.total_nodes);
                         let edge_path_bytes = name_len
                             .saturating_add(1)
@@ -532,6 +650,11 @@ pub(super) fn verify_sha256_trees_dag_bounded_nonblocking(
                     }
                 } else if let Some(finished) = stack.pop() {
                     in_progress.remove(&finished.oid);
+                    if let Some((ref mut gl_map, _)) = out_gitlinks
+                        && !finished.gitlinks.is_empty()
+                    {
+                        gl_map.insert(finished.oid.clone(), finished.gitlinks);
+                    }
                     memo.insert(
                         finished.oid,
                         TreeDagStats {
@@ -1558,7 +1681,7 @@ pub(crate) fn verify_head_tree_dag_for_dir_nonblocking(
     if let Some(msg) = sec_err {
         return Err(TigError::Security(msg));
     }
-    let Some(git_dir) = meta.primary_repo_dir.clone() else {
+    let Some(git_dir) = meta.dirs.last().cloned().or(meta.primary_repo_dir.clone()) else {
         return Ok(());
     };
     let common_dir =
@@ -1613,7 +1736,15 @@ pub(crate) fn verify_head_tree_dag_for_dir_nonblocking(
         return Ok(());
     };
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-        verify_sha256_trees_dag_bounded_nonblocking(&git_dir, &common_dir, &obj_dirs, &[hex], true)
+        let require_present = !obj_dirs_have_promisor_pack(&obj_dirs);
+        verify_sha256_trees_dag_bounded_nonblocking_with_cancel(
+            &git_dir,
+            &common_dir,
+            &obj_dirs,
+            &[hex],
+            require_present,
+            cancel,
+        )
     } else if let Ok(tid) = gix::ObjectId::from_hex(hex.as_bytes()) {
         let odb = open_hardened_fallback_odb(&common_dir.join("objects"), gix::hash::Kind::Sha1)?;
         let mut memo = TreeDagMemo::new();
@@ -1701,14 +1832,12 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
     if let Some(msg) = sec_err {
         return Err(TigError::Security(msg));
     }
-    let Some(git_dir) = meta.primary_repo_dir.clone() else {
+    let Some(git_dir) = meta.dirs.last().cloned().or(meta.primary_repo_dir.clone()) else {
         return Ok(());
     };
     let common_dir = meta
-        .dirs
-        .iter()
-        .find(|d| *d != &git_dir)
-        .cloned()
+        .primary_repo_dir
+        .clone()
         .unwrap_or_else(|| git_dir.clone());
     let obj_dirs = verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
         .map_err(TigError::Security)?;
@@ -1765,7 +1894,7 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                     // `.git/MERGE_HEAD` parents appended by C Git worktree blame) with no
                     // pathspecs (zero tree expansion) and memoize-validate every reachable tree
                     // DAG via isolated `git cat-file` before `git blame` runs.
-                    const MAX_SHA256_BLAME_COMMITS: usize = 100_000;
+                    const MAX_SHA256_BLAME_COMMITS: usize = 500_000;
                     let merge_heads = read_merge_head_hexes_nonblocking(&git_dir)?;
                     for mh in &merge_heads {
                         if mh.len() != 64 {
@@ -1812,12 +1941,14 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                         }
                     }
                     let tree_refs: Vec<&str> = tree_hexes.iter().map(String::as_str).collect();
-                    verify_sha256_trees_dag_bounded_nonblocking(
+                    let require_present = !obj_dirs_have_promisor_pack(&obj_dirs);
+                    verify_sha256_trees_dag_bounded_nonblocking_with_cancel(
                         &git_dir,
                         &common_dir,
                         &obj_dirs,
                         &tree_refs,
-                        true,
+                        require_present,
+                        cancel,
                     )?;
                     return Ok(());
                 }
@@ -2017,7 +2148,18 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                 if commit_cache.len() < 65_536 {
                     commit_cache.insert(mh_cid, (mh_tree, mh_parents));
                 }
-                let mh_state = (mh_cid, None);
+                let mh_entry = lookup_path_in_tree_nonblocking(
+                    odb,
+                    &obj_dirs,
+                    &has_loose_bucket,
+                    mh_tree,
+                    &effective_rel_bytes,
+                )?;
+                let mh_state = if compatible_blame_entry(None, mh_entry).is_some() {
+                    (mh_cid, Some(effective_rel_bytes.clone()))
+                } else {
+                    (mh_cid, None)
+                };
                 if visited.insert(mh_state.clone()) {
                     queue.push_back(mh_state);
                 }

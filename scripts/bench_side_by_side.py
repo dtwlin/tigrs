@@ -99,6 +99,8 @@ def build_env(fake_home: str, frame_stats: bool = False) -> dict[str, str]:
             "  method: never\n"
         )
     env = os.environ.copy()
+    for locale_key in ("LC_ALL", "LC_CTYPE", "LC_MESSAGES", "LANGUAGE"):
+        env.pop(locale_key, None)
     env.update(
         {
             "HOME": fake_home,
@@ -108,6 +110,7 @@ def build_env(fake_home: str, frame_stats: bool = False) -> dict[str, str]:
             "XDG_STATE_HOME": f"{fake_home}/.local/state",
             "TERM": "xterm-256color",
             "LANG": "en_US.UTF-8",
+            "TIGRS_LANG": os.environ.get("TIGRS_LANG") or "en",
             "TIGRC_USER": "/dev/null",
             "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_CONFIG_NOSYSTEM": "1",

@@ -456,8 +456,14 @@ impl<'repo> DriverResolver<'repo> {
                 .filter(|value| value.len() <= MAX_PATTERN_BYTES);
             if let Some(pattern) = configured {
                 self.custom_drivers_compiled += 1;
-                let alternatives: Vec<&str> = pattern.split('\n').collect();
-                if alternatives.len() <= MAX_ALTERNATIVES
+                let trimmed = pattern.trim_end_matches(['\r', '\n']);
+                let alternatives: Vec<&str> = trimmed
+                    .split('\n')
+                    .map(|line| line.strip_suffix('\r').unwrap_or(line))
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                if !alternatives.is_empty()
+                    && alternatives.len() <= MAX_ALTERNATIVES
                     && let Some(matcher) = FuncMatcher::from_patterns(&alternatives, false)
                 {
                     return Some(matcher);
@@ -611,6 +617,36 @@ mod tests {
             matcher.find(b"int main(void)").as_deref(),
             Some("int main(void)"),
             "an oversized xfuncname must fall back to the default matcher"
+        );
+    }
+
+    #[test]
+    fn xfuncname_with_trailing_newline_does_not_suppress_hunk_headers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        gix::init(root).expect("init repo");
+        std::fs::write(root.join(".gitattributes"), "*.custom diff=custom\n")
+            .expect("write attributes");
+        let config_path = root.join(".git").join("config");
+        let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+        std::fs::write(
+            &config_path,
+            format!("{existing}\n[diff \"custom\"]\n\txfuncname = \"^fn [a-z_]+\\n\"\n"),
+        )
+        .expect("write config");
+
+        let repo = gix::open(root).expect("open repo");
+        let mut resolver = DriverResolver::new(&repo);
+        let matcher = resolver.matcher_for("demo.custom");
+        assert_eq!(
+            matcher.find(b"fn my_handler(x) {").as_deref(),
+            Some("fn my_handler"),
+            "trailing newline in xfuncname must not generate a blank-line alternative"
+        );
+        assert_eq!(
+            matcher.find(b"    let x = 1;"),
+            None,
+            "non-matching body lines must not match an empty trailing alternative"
         );
     }
 }

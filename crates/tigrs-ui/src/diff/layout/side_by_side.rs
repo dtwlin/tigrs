@@ -182,6 +182,18 @@ pub(super) fn build_side_by_side_lines(
                     ));
                     line_to_file.push(cur_f);
                     line_to_hunk.push(anchor.or(enclosing_hunk));
+                    if old_line.no_newline_at_eof || new_line.no_newline_at_eof {
+                        let eof_cell =
+                            RowCell::new(LineMarker::None, "\\ No newline at end of file", None);
+                        rows.push(RowPair::paired(
+                            old_line.no_newline_at_eof.then(|| eof_cell.clone()),
+                            new_line.no_newline_at_eof.then_some(eof_cell),
+                            None,
+                            DiffLineType::Delimiter,
+                        ));
+                        line_to_file.push(cur_f);
+                        line_to_hunk.push(enclosing_hunk);
+                    }
                 }
                 (Some(oi), None) => {
                     let old_line = &lines[del_start + oi];
@@ -199,6 +211,18 @@ pub(super) fn build_side_by_side_lines(
                     ));
                     line_to_file.push(cur_f);
                     line_to_hunk.push(old_line.anchor.or(enclosing_hunk));
+                    if old_line.no_newline_at_eof {
+                        let eof_cell =
+                            RowCell::new(LineMarker::None, "\\ No newline at end of file", None);
+                        rows.push(RowPair::paired(
+                            Some(eof_cell),
+                            None,
+                            None,
+                            DiffLineType::Delimiter,
+                        ));
+                        line_to_file.push(cur_f);
+                        line_to_hunk.push(enclosing_hunk);
+                    }
                 }
                 (None, Some(ni)) => {
                     let new_line = &lines[add_start + ni];
@@ -216,6 +240,18 @@ pub(super) fn build_side_by_side_lines(
                     ));
                     line_to_file.push(cur_f);
                     line_to_hunk.push(new_line.anchor.or(enclosing_hunk));
+                    if new_line.no_newline_at_eof {
+                        let eof_cell =
+                            RowCell::new(LineMarker::None, "\\ No newline at end of file", None);
+                        rows.push(RowPair::paired(
+                            None,
+                            Some(eof_cell),
+                            None,
+                            DiffLineType::Delimiter,
+                        ));
+                        line_to_file.push(cur_f);
+                        line_to_hunk.push(enclosing_hunk);
+                    }
                 }
                 (None, None) => {}
             }

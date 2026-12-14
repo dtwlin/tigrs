@@ -122,11 +122,16 @@ impl StashView {
         if width == 0 || height == 0 {
             return;
         }
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let total = self.stashes.len();
-        let title_raw = format!(
-            "[stash] {total} {}",
-            if total == 1 { "stash" } else { "stashes" }
+        let title_tpl = crate::i18n::fmt::pick_plural(
+            locale,
+            total,
+            cat.views.stash_title_one,
+            cat.views.stash_title_many,
         );
+        let title_raw = crate::i18n::fmt::fmt1(title_tpl, &total.to_string());
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         let content_height = height.saturating_sub(2);
@@ -138,7 +143,7 @@ impl StashView {
                 canvas,
                 ctx,
                 content_height,
-                "  No stashes found.",
+                cat.views.stash_empty,
             );
         } else {
             let mut tag_buf = String::with_capacity(16);
@@ -179,8 +184,12 @@ impl StashView {
         }
 
         let (current, pct) = super::chrome::format_position_pct(self.cursor(), total);
-        let status_left =
-            format!("[stash] line {current} of {total} ({pct}%) [Enter: diff, q: close]");
+        let status_left = crate::i18n::fmt::fmt3(
+            cat.views.stash_status,
+            &current.to_string(),
+            &total.to_string(),
+            &pct.to_string(),
+        );
         super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
@@ -206,12 +215,23 @@ impl super::View for StashView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
     }
 
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
         self.selected_stash().map(|entry| entry.commit_id)
+    }
+
+    fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        if let Some(entry) = self.selected_stash() {
+            ctx.stash = Some(format!("stash@{{{}}}", entry.index));
+        }
     }
 }
 

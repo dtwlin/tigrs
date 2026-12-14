@@ -40,12 +40,24 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
 ) -> Result<(RepoSanitizationPlan, Vec<(PathBuf, u64)>)> {
     let mut scanner = ConfigSanitizationScanner::default();
     let meta = discover_git_metadata_dirs_with_watched(work_dir, &mut scanner.security_error);
+    let effective_wt_root = meta.repo_worktree_root.clone().or_else(|| {
+        if meta.work_dir_is_valid_bare {
+            return None;
+        }
+        let wt_git = meta.dirs.last()?;
+        let parent = wt_git.parent()?;
+        if wt_git.file_name() == Some(std::ffi::OsStr::new(".git"))
+            && wt_git != work_dir
+            && work_dir.starts_with(parent)
+        {
+            Some(parent.to_path_buf())
+        } else {
+            None
+        }
+    });
     scanner.watched_files.extend(meta.watched);
     scanner.pre_read_fingerprints.extend(meta.pre_reads);
-    scanner.repo_worktree_root = meta
-        .repo_worktree_root
-        .clone()
-        .or_else(|| Some(work_dir.to_path_buf()));
+    scanner.repo_worktree_root.clone_from(&effective_wt_root);
     // Harvest user-global and system `filter.*`/`diff.*`/`merge.*`/`hook.*` driver names and
     // `safe.directory` entries first so locked plumbing probes honor the user's explicit
     // `safe.directory` trust and neutralize global drivers.
@@ -53,31 +65,44 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
         scanner.scan_global_and_system_drivers(work_dir);
     }
     let primary_dir = meta.primary_repo_dir.or_else(|| meta.dirs.first().cloned());
+    let primary_canon = primary_dir.as_ref().map(|p| {
+        p.canonicalize()
+            .unwrap_or_else(|_| super::paths::normalize_lexical_path(p))
+    });
     let worktree_base = meta.dirs.last().cloned();
-    for git_dir in expand_with_precomposed_paths(&meta.dirs) {
+    let mut scan_dirs = expand_with_precomposed_paths(&meta.dirs);
+    scan_dirs.sort_by_key(|dir| {
+        let dir_canon = dir
+            .canonicalize()
+            .unwrap_or_else(|_| super::paths::normalize_lexical_path(dir));
+        usize::from(primary_canon.as_ref() != Some(&dir_canon))
+    });
+    for git_dir in scan_dirs {
         if scanner.override_budget_exceeded || scanner.security_error.is_some() {
             break;
         }
         let wt_base = worktree_base.as_deref().unwrap_or(git_dir.as_path());
-        let allow_repo_format = primary_dir.as_deref() == Some(git_dir.as_path());
+        let dir_canon = git_dir
+            .canonicalize()
+            .unwrap_or_else(|_| super::paths::normalize_lexical_path(&git_dir));
+        let allow_repo_format = primary_canon.as_ref() == Some(&dir_canon);
         scanner.scan_git_dir(&git_dir, wt_base, allow_repo_format, false);
         if scope == GitCommandScope::Full {
             scanner.scan_modules_dir(&git_dir.join("modules"), 0);
         }
     }
-    if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
+    if !scanner.override_budget_exceeded
+        && scanner.security_error.is_none()
+        && let Some(ref wt_root) = effective_wt_root
+    {
         if scope == GitCommandScope::Full {
             scanner.scan_gitmodules_file(&work_dir.join(".gitmodules"));
-            if let Some(ref wt_root) = meta.repo_worktree_root
-                && wt_root != work_dir
-            {
+            if wt_root != work_dir {
                 scanner.scan_gitmodules_file(&wt_root.join(".gitmodules"));
             }
         }
         let mut mm_roots = vec![work_dir.to_path_buf()];
-        if let Some(ref wt_root) = meta.repo_worktree_root
-            && wt_root != work_dir
-        {
+        if wt_root != work_dir {
             mm_roots.push(wt_root.clone());
         }
         for root in expand_with_precomposed_paths(&mm_roots) {
@@ -91,11 +116,6 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
             }
         }
     }
-    let active_wt_root = meta
-        .repo_worktree_root
-        .as_deref()
-        .unwrap_or(work_dir)
-        .to_path_buf();
     if !scanner.override_budget_exceeded
         && scanner.security_error.is_none()
         && let Some(ref active_git_dir) = worktree_base
@@ -112,10 +132,14 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
         if scanner.security_error.is_none() {
             match scope {
                 GitCommandScope::Full => {
-                    let wt_roots = if active_wt_root == work_dir {
-                        vec![active_wt_root.clone()]
+                    let wt_roots = if let Some(ref active_wt_root) = effective_wt_root {
+                        if active_wt_root == work_dir {
+                            vec![active_wt_root.clone()]
+                        } else {
+                            vec![active_wt_root.clone(), work_dir.to_path_buf()]
+                        }
                     } else {
-                        vec![active_wt_root.clone(), work_dir.to_path_buf()]
+                        Vec::new()
                     };
                     scanner.scan_index_and_head_submodules(
                         active_git_dir,
@@ -133,11 +157,12 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
     if scope == GitCommandScope::Full
         && !scanner.override_budget_exceeded
         && scanner.security_error.is_none()
+        && let Some(ref active_wt_root) = effective_wt_root
     {
         let mut attr_files = Vec::new();
         let mut gitignore_files = Vec::new();
         let mut nested_gits = Vec::new();
-        for scan_root in expand_with_precomposed_paths(std::slice::from_ref(&active_wt_root)) {
+        for scan_root in expand_with_precomposed_paths(std::slice::from_ref(active_wt_root)) {
             if let Err(msg) = collect_worktree_gitattributes_and_nested_gits(
                 &scan_root,
                 &mut attr_files,
@@ -224,8 +249,9 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
             }
         }
     }
+    let pin_root = meta.repo_worktree_root.as_deref().unwrap_or(work_dir);
     scanner.into_plan(
-        work_dir,
+        pin_root,
         meta.work_dir_has_valid_dot_git,
         meta.work_dir_is_valid_bare,
     )
@@ -247,13 +273,24 @@ pub(crate) fn collect_core_worktree_targets(
     git_dir: &Path,
     common_dir: &Path,
 ) -> Result<Vec<PathBuf>> {
-    let mut scanner = ConfigSanitizationScanner::default();
     if common_dir != git_dir {
-        scanner.scan_git_dir(common_dir, git_dir, true, false);
+        // For linked worktrees, Git ignores `core.worktree` in `common_dir/config` and never
+        // reads `common_dir/config.worktree`; only `<git_dir>/config` / `<git_dir>/config.worktree`
+        // can specify an active `core.worktree` for this linked worktree. Still scan `common_dir`
+        // so unscannable includes, special devices, procfs paths, or budget overflows fail closed.
+        let mut common_scanner = ConfigSanitizationScanner::default();
+        common_scanner.scan_git_dir(common_dir, common_dir, true, false);
+        if let Some(msg) = common_scanner.security_error {
+            return Err(TigError::Security(msg));
+        }
+        if common_scanner.override_budget_exceeded {
+            return Err(TigError::Security(format!(
+                "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
+            )));
+        }
     }
-    if !scanner.override_budget_exceeded && scanner.security_error.is_none() {
-        scanner.scan_git_dir(git_dir, git_dir, common_dir == git_dir, false);
-    }
+    let mut scanner = ConfigSanitizationScanner::default();
+    scanner.scan_git_dir(git_dir, git_dir, common_dir == git_dir, false);
     if let Some(msg) = scanner.security_error {
         return Err(TigError::Security(msg));
     }
@@ -282,8 +319,6 @@ pub(super) fn get_or_build_repo_sanitization_plan_scoped(
     struct CacheKey {
         canonical_dir: PathBuf,
         scope: GitCommandScope,
-        git_dir: Option<std::ffi::OsString>,
-        git_common_dir: Option<std::ffi::OsString>,
         git_config_global: Option<std::ffi::OsString>,
         git_config_system: Option<std::ffi::OsString>,
         git_config_nosystem: Option<std::ffi::OsString>,
@@ -299,8 +334,6 @@ pub(super) fn get_or_build_repo_sanitization_plan_scoped(
     let canonical_key = CacheKey {
         canonical_dir: canonical_dir.clone(),
         scope,
-        git_dir: std::env::var_os("GIT_DIR"),
-        git_common_dir: std::env::var_os("GIT_COMMON_DIR"),
         git_config_global: std::env::var_os("GIT_CONFIG_GLOBAL"),
         git_config_system: std::env::var_os("GIT_CONFIG_SYSTEM"),
         git_config_nosystem: std::env::var_os("GIT_CONFIG_NOSYSTEM"),
@@ -535,6 +568,27 @@ pub(super) fn apply_env_config_overrides(
 /// directory or if the installed `git` binary does not support `GIT_CONFIG_COUNT` (Git >= 2.32
 /// required), or [`TigError::Security`] if the repository exceeds [`MAX_GIT_CONFIG_OVERRIDES`]
 /// or contains an unscannable config include / special device file.
+/// Strips ambient repository-location environment variables so Tier-2 `git` subprocesses
+/// always target the exact repository discovered from `work_dir` by Tier-1 `gix` (preventing
+/// split-brain reads and cross-repository index corruption when invoked from Git hooks,
+/// `git rebase -x`, `git submodule foreach`, or shells exporting `GIT_DIR` / `GIT_INDEX_FILE`).
+fn strip_ambient_git_repo_env(cmd: &mut std::process::Command) {
+    cmd.env_remove("GIT_DIR")
+        .env_remove("GIT_COMMON_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_OBJECT_DIRECTORY")
+        .env_remove("GIT_ALTERNATE_OBJECT_DIRECTORIES")
+        .env_remove("GIT_SHALLOW_FILE")
+        .env_remove("GIT_NAMESPACE")
+        .env_remove("GIT_REPLACE_REF_BASE")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .env_remove("GIT_GLOB_PATHSPECS")
+        .env_remove("GIT_NOGLOB_PATHSPECS")
+        .env_remove("GIT_ICASE_PATHSPECS");
+}
+
+/// Applies untrusted-repository Git environment sanitization to an arbitrary user-supplied
+/// interactive command (`:!`, `:+`, `@`, or `$EDITOR`) running in `work_dir`.
 pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path) -> Result<()> {
     let git_bin = resolve_safe_git_binary()?;
     ensure_git_config_count_supported(&git_bin)?;
@@ -545,6 +599,7 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
         .unwrap_or_else(|_| "vi".to_string());
 
     sanitize_path_env(cmd);
+    strip_ambient_git_repo_env(cmd);
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_LITERAL_PATHSPECS", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -574,7 +629,7 @@ pub fn apply_untrusted_repo_env(cmd: &mut std::process::Command, work_dir: &Path
         cmd.env("GIT_WORK_TREE", wt);
     } else {
         cmd.env_remove("GIT_WORK_TREE");
-        if std::env::var_os("GIT_DIR").is_none_or(|v| v.is_empty()) && plan.work_dir_is_valid_bare {
+        if plan.work_dir_is_valid_bare {
             cmd.env("GIT_DIR", work_dir);
         }
     }
@@ -645,6 +700,7 @@ fn build_hardened_git_command(
     let plan = get_or_build_repo_sanitization_plan_scoped(work_dir, scope)?;
     let mut cmd = std::process::Command::new(git_bin);
     sanitize_path_env(&mut cmd);
+    strip_ambient_git_repo_env(&mut cmd);
     cmd.current_dir(work_dir)
         .stdin(std::process::Stdio::null())
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -669,7 +725,7 @@ fn build_hardened_git_command(
         cmd.env("GIT_WORK_TREE", wt);
     } else {
         cmd.env_remove("GIT_WORK_TREE");
-        if std::env::var_os("GIT_DIR").is_none_or(|v| v.is_empty()) && plan.work_dir_is_valid_bare {
+        if plan.work_dir_is_valid_bare {
             cmd.env("GIT_DIR", work_dir);
         }
     }

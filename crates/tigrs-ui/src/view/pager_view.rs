@@ -163,12 +163,16 @@ impl PagerView {
         if width == 0 || height == 0 {
             return;
         }
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let total = self.lines.len();
-        let title_raw = format!(
-            "[pager] {} - {total} {}",
-            self.title,
-            if total == 1 { "line" } else { "lines" }
+        let title_tpl = crate::i18n::fmt::pick_plural(
+            locale,
+            total,
+            cat.views.pager_title_one,
+            cat.views.pager_title_many,
         );
+        let title_raw = crate::i18n::fmt::fmt2(title_tpl, &self.title, &total.to_string());
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         let content_height = height.saturating_sub(2);
@@ -208,8 +212,12 @@ impl PagerView {
         }
 
         let (current, pct) = super::chrome::format_position_pct(self.cursor(), total);
-        let status_left =
-            format!("[pager] line {current} of {total} ({pct}%) [j/k: move, /: search, q: close]");
+        let status_left = crate::i18n::fmt::fmt3(
+            cat.views.pager_status,
+            &current.to_string(),
+            &total.to_string(),
+            &pct.to_string(),
+        );
         super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
@@ -235,7 +243,12 @@ impl super::View for PagerView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.lines.get(index).is_some_and(|text| {
             let clean = tigrs_core::ansi::strip_control_chars(text);
             pat.is_match(&clean)
@@ -394,11 +407,11 @@ mod tests {
 
         // Search across SGR boundary ("foobar") must match after stripping ANSI
         let pat_foobar = crate::search::SearchPattern::new("foobar", Some(false));
-        assert!(view.matches_search(0, &pat_foobar));
+        assert!(view.matches_search(0, &pat_foobar, tigrs_core::Locale::En));
 
         // Search for raw SGR sequence digits ("38;2") must NOT match
         let pat_sgr = crate::search::SearchPattern::new("38;2", Some(false));
-        assert!(!view.matches_search(0, &pat_sgr));
+        assert!(!view.matches_search(0, &pat_sgr, tigrs_core::Locale::En));
 
         // Render into a 20x5 HeadlessTerminal and verify full visible text and cursor reverse video
         let mut term = crate::headless::HeadlessTerminal::new(20, 5);

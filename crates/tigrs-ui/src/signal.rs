@@ -9,9 +9,10 @@
 use crossbeam_channel::{Receiver, Sender, bounded};
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGTSTP, SIGWINCH};
 use signal_hook::iterator::{Handle, Signals};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 use tigrs_core::error::{Result, TigError};
 
 const FLAG_RESIZE: u8 = 1 << 0;
@@ -59,6 +60,13 @@ pub struct SignalCoordinator {
     terminated_signo: Arc<AtomicI32>,
     /// Most recent termination signal number (`SIGINT`, `SIGTERM`, or `SIGHUP`).
     last_quit_signo: Arc<AtomicI32>,
+    /// `true` while an interactive child process owns the terminal in our foreground
+    /// process group; causes `tigrs-sig` to discard interactive handover signals
+    /// (`SIGINT`, `SIGTSTP`, `SIGCONT`, `SIGWINCH`) before they reach `pending_flags`.
+    handover_active: Arc<AtomicBool>,
+    /// Barrier counter incremented by `tigrs-sig` on every observed `SIGWINCH`, allowing
+    /// [`Self::end_handover`] to synchronize deterministically with the signal-hook self-pipe.
+    winch_barrier: Arc<(Mutex<u64>, Condvar)>,
 }
 
 impl SignalCoordinator {
@@ -78,21 +86,52 @@ impl SignalCoordinator {
         let last_quit_signo = Arc::new(AtomicI32::new(0));
         let term_clone = Arc::clone(&terminated_signo);
         let quit_clone = Arc::clone(&last_quit_signo);
+        let handover_active = Arc::new(AtomicBool::new(false));
+        let handover_clone = Arc::clone(&handover_active);
+        let winch_barrier = Arc::new((Mutex::new(0u64), Condvar::new()));
+        let winch_clone = Arc::clone(&winch_barrier);
 
         let thread = std::thread::Builder::new()
             .name("tigrs-sig".to_string())
             .spawn(move || {
                 for signal in &mut signals {
+                    if signal == SIGWINCH {
+                        let (lock, cvar) = &*winch_clone;
+                        let mut seq = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *seq = seq.wrapping_add(1);
+                        cvar.notify_all();
+                    }
+                    let in_handover = handover_clone.load(Ordering::SeqCst);
                     let bit = match signal {
-                        SIGWINCH => FLAG_RESIZE,
-                        SIGTSTP => FLAG_SUSPEND,
-                        SIGCONT => FLAG_RESUME,
+                        SIGWINCH => {
+                            if in_handover {
+                                continue;
+                            }
+                            FLAG_RESIZE
+                        }
+                        SIGTSTP => {
+                            if in_handover {
+                                continue;
+                            }
+                            FLAG_SUSPEND
+                        }
+                        SIGCONT => {
+                            if in_handover {
+                                continue;
+                            }
+                            FLAG_RESUME
+                        }
                         SIGHUP | SIGTERM => {
                             term_clone.store(signal, Ordering::SeqCst);
                             quit_clone.store(signal, Ordering::SeqCst);
                             FLAG_QUIT
                         }
                         SIGINT => {
+                            if in_handover {
+                                continue;
+                            }
                             let _ = quit_clone.compare_exchange(
                                 0,
                                 signal,
@@ -125,6 +164,8 @@ impl SignalCoordinator {
             thread: Some(thread),
             terminated_signo,
             last_quit_signo,
+            handover_active,
+            winch_barrier,
         })
     }
 
@@ -161,6 +202,51 @@ impl SignalCoordinator {
     pub fn exit_signal(&self) -> Option<i32> {
         let sig = self.last_quit_signo.load(Ordering::SeqCst);
         (sig != 0).then_some(sig)
+    }
+
+    /// Marks the start of an interactive child-process handover so `SIGINT`, `SIGTSTP`,
+    /// `SIGCONT`, and `SIGWINCH` aimed at the child are discarded by `tigrs-sig` while
+    /// preserving `SIGTERM` / `SIGHUP`.
+    pub fn begin_handover(&self) {
+        self.handover_active.store(true, Ordering::SeqCst);
+    }
+
+    /// Synchronizes with `tigrs-sig` so any `SIGINT`/`SIGTSTP` still sitting in `signal-hook`'s
+    /// self-pipe from the just-exited child handover is consumed while suppression is active,
+    /// then re-enables normal signal delivery and drains any residual flags.
+    pub fn end_handover(&self) {
+        if self.handover_active.load(Ordering::SeqCst) {
+            let (lock, cvar) = &*self.winch_barrier;
+            let before = *lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // `SIGWINCH` (28) has a higher signal number than `SIGINT` (2) / `SIGCONT` (18) /
+            // `SIGTSTP` (20) and is appended after already-queued self-pipe entries; waiting for
+            // `tigrs-sig` to process it guarantees prior handover signals were already discarded.
+            let _ = rustix::process::kill_process(
+                rustix::process::getpid(),
+                rustix::process::Signal::WINCH,
+            );
+            let deadline = Instant::now() + Duration::from_millis(50);
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while *guard == before {
+                let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                    break;
+                };
+                let (next, res) = cvar
+                    .wait_timeout(guard, rem)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard = next;
+                if res.timed_out() {
+                    break;
+                }
+            }
+            drop(guard);
+            self.handover_active.store(false, Ordering::SeqCst);
+        }
+        self.drain();
     }
 
     /// Discards interactive signal events (`SIGINT`, `SIGTSTP`, `SIGWINCH`) queued during handover,
@@ -341,6 +427,39 @@ mod tests {
         let _ = coordinator.wakeup_tx.try_send(());
 
         coordinator.drain();
+        assert_eq!(coordinator.exit_signal(), Some(SIGTERM));
+        assert!(coordinator.receiver().try_recv().is_ok());
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Quit]);
+    }
+
+    #[test]
+    fn test_round20_handover_barrier_discards_sigint_and_preserves_sigterm() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coordinator = SignalCoordinator::new().expect("create signal coordinator");
+        let pid = rustix::process::getpid();
+
+        // 1. SIGINT raised during handover is deterministically swallowed by the
+        //    `begin_handover` -> `end_handover` barrier and never leaks as `UiSignal::Quit`.
+        coordinator.begin_handover();
+        rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("raise SIGINT");
+        coordinator.end_handover();
+        // Give the signal thread a brief window to ensure no delayed delivery leaks after barrier.
+        assert!(
+            coordinator
+                .receiver()
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "SIGINT raised during handover must never leak into wakeup_rx after end_handover()"
+        );
+        assert!(coordinator.take_pending().is_empty());
+        assert_eq!(coordinator.exit_signal(), None);
+
+        // 2. SIGTERM raised during handover IS preserved and re-queued after `end_handover()`.
+        coordinator.begin_handover();
+        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("raise SIGTERM");
+        coordinator.end_handover();
         assert_eq!(coordinator.exit_signal(), Some(SIGTERM));
         assert!(coordinator.receiver().try_recv().is_ok());
         assert_eq!(coordinator.take_pending(), vec![UiSignal::Quit]);

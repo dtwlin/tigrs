@@ -20,6 +20,7 @@ enum ParserState {
     Escape,
     Csi,
     Osc,
+    OscEsc,
 }
 
 /// An in-memory headless terminal with a fixed 2D grid.
@@ -637,6 +638,7 @@ impl HeadlessTerminal {
                             }
                             let n = self.csi_params.first().copied().unwrap_or(1).max(1) as usize;
                             self.cursor_y = self.cursor_y.saturating_sub(n);
+                            self.last_cell = None;
                             self.state = ParserState::Ground;
                             i += 1;
                         }
@@ -649,6 +651,7 @@ impl HeadlessTerminal {
                             if self.height > 0 {
                                 self.cursor_y = (self.cursor_y + n).min(self.height - 1);
                             }
+                            self.last_cell = None;
                             self.state = ParserState::Ground;
                             i += 1;
                         }
@@ -661,6 +664,7 @@ impl HeadlessTerminal {
                             if self.width > 0 {
                                 self.cursor_x = (self.cursor_x + n).min(self.width - 1);
                             }
+                            self.last_cell = None;
                             self.state = ParserState::Ground;
                             i += 1;
                         }
@@ -671,6 +675,7 @@ impl HeadlessTerminal {
                             }
                             let n = self.csi_params.first().copied().unwrap_or(1).max(1) as usize;
                             self.cursor_x = self.cursor_x.saturating_sub(n);
+                            self.last_cell = None;
                             self.state = ParserState::Ground;
                             i += 1;
                         }
@@ -738,8 +743,19 @@ impl HeadlessTerminal {
                 }
                 ParserState::Osc => {
                     let b = data[i];
-                    if b == 0x07 || (b == b'\\' && i > 0 && data[i - 1] == 0x1b) {
+                    if b == 0x07 {
                         self.state = ParserState::Ground;
+                    } else if b == 0x1b {
+                        self.state = ParserState::OscEsc;
+                    }
+                    i += 1;
+                }
+                ParserState::OscEsc => {
+                    let b = data[i];
+                    if b == b'\\' || b == 0x07 {
+                        self.state = ParserState::Ground;
+                    } else if b != 0x1b {
+                        self.state = ParserState::Osc;
                     }
                     i += 1;
                 }

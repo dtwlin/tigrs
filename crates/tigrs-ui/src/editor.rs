@@ -36,14 +36,21 @@ pub enum EditRefusal {
 }
 
 impl EditRefusal {
-    /// User-visible status message matching upstream Tig's messages.
+    /// User-visible status message matching upstream Tig's messages (English).
     #[must_use]
     pub fn message(&self) -> String {
+        self.message_localized(tigrs_core::Locale::En)
+    }
+
+    /// User-visible status message localized for `locale`.
+    #[must_use]
+    pub fn message_localized(&self, locale: tigrs_core::Locale) -> String {
+        let cat = crate::i18n::catalog(locale);
         match self {
-            Self::NothingToEdit => "Nothing to edit".to_string(),
-            Self::Deleted => "File has been deleted.".to_string(),
-            Self::NotAFile => "Edit only supported for files".to_string(),
-            Self::Unreadable(path) => format!("Failed to open file: {path}"),
+            Self::NothingToEdit => cat.notices.edit_nothing_to_edit.to_string(),
+            Self::Deleted => cat.notices.edit_deleted.to_string(),
+            Self::NotAFile => cat.notices.edit_not_a_file.to_string(),
+            Self::Unreadable(path) => crate::i18n::fmt::fmt1(cat.notices.edit_unreadable, path),
         }
     }
 }
@@ -156,7 +163,10 @@ pub fn resolve_edit_target(app: &AppState) -> Result<EditTarget, EditRefusal> {
         .ok_or(EditRefusal::NothingToEdit)?;
 
     match target {
-        SelectedFileTarget::NotAFile => Err(EditRefusal::NotAFile),
+        SelectedFileTarget::NotAFile
+        | SelectedFileTarget::File {
+            is_submodule: true, ..
+        } => Err(EditRefusal::NotAFile),
         SelectedFileTarget::File {
             is_deleted: true, ..
         } => Err(EditRefusal::Deleted),
@@ -389,6 +399,7 @@ mod tests {
         let mut app = AppState::default();
         let commit_diff = tigrs_git::CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: ObjectId::null(gix::hash::Kind::Sha1),
             parent_ids: vec![],
             author_name: Arc::from(""),

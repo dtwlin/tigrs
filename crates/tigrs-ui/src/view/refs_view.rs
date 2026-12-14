@@ -128,8 +128,16 @@ impl RefsView {
         if width == 0 || height == 0 {
             return;
         }
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let total = self.refs.len();
-        let title_raw = format!("[refs] {total} {}", if total == 1 { "ref" } else { "refs" });
+        let title_tpl = crate::i18n::fmt::pick_plural(
+            locale,
+            total,
+            cat.views.refs_title_one,
+            cat.views.refs_title_many,
+        );
+        let title_raw = crate::i18n::fmt::fmt1(title_tpl, &total.to_string());
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         let content_height = height.saturating_sub(2);
@@ -141,7 +149,7 @@ impl RefsView {
                 canvas,
                 ctx,
                 content_height,
-                "  No references found.",
+                cat.views.refs_empty,
             );
         } else {
             let mut badge_buf = String::with_capacity(32);
@@ -218,8 +226,12 @@ impl RefsView {
         }
 
         let (current, pct) = super::chrome::format_position_pct(self.cursor(), total);
-        let status_left =
-            format!("[refs] line {current} of {total} ({pct}%) [Enter: diff, q: close]");
+        let status_left = crate::i18n::fmt::fmt3(
+            cat.views.refs_status,
+            &current.to_string(),
+            &total.to_string(),
+            &pct.to_string(),
+        );
         super::chrome::render_status_bar(canvas, ctx, &status_left, None);
     }
 }
@@ -245,7 +257,12 @@ impl super::View for RefsView {
         self.render_to_canvas(canvas, ctx);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
     }
 
@@ -259,6 +276,42 @@ impl super::View for RefsView {
 
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
         self.selected_ref().map(|entry| entry.commit_id)
+    }
+
+    fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        // Clear HEAD-derived defaults so RefsView bindings target the highlighted ref,
+        // never silently operating on the currently checked-out HEAD branch.
+        ctx.branch = None;
+        ctx.tag = None;
+        ctx.remote = None;
+        ctx.refname = None;
+        ctx.stash = None;
+        if let Some(entry) = self.selected_ref() {
+            ctx.refname = Some(entry.full_name.clone());
+            match entry.kind {
+                tigrs_git::RefKind::LocalBranch => {
+                    ctx.branch = Some(entry.name.clone());
+                }
+                tigrs_git::RefKind::RemoteBranch => {
+                    ctx.branch = Some(entry.name.clone());
+                    if let Some((remote, _)) = entry.name.split_once('/') {
+                        ctx.remote = Some(remote.to_string());
+                    }
+                }
+                tigrs_git::RefKind::Tag => {
+                    ctx.tag = Some(entry.name.clone());
+                }
+                tigrs_git::RefKind::Stash => {
+                    let stash_ref = if entry.name == "stash" {
+                        "stash@{0}".to_string()
+                    } else {
+                        entry.name.clone()
+                    };
+                    ctx.stash = Some(stash_ref);
+                }
+                tigrs_git::RefKind::Other => {}
+            }
+        }
     }
 }
 
@@ -475,6 +528,46 @@ mod tests {
             term.line_text(2).trim(),
             "",
             "Row 1 must not wrap into row 2 on narrow terminals"
+        );
+    }
+
+    #[test]
+    fn test_round23_ui_p0_2_refs_view_populates_stash_zero_and_clears_stale_stash() {
+        let oid = ObjectId::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap();
+        let view = RefsView::new(vec![
+            RefEntry {
+                name: "stash".to_string(),
+                full_name: "refs/stash".to_string(),
+                kind: RefKind::Stash,
+                commit_id: oid,
+                summary: "WIP on main".to_string(),
+                author_name: "Alice".to_string(),
+                author_time_secs: 1_700_000_000,
+            },
+            RefEntry {
+                name: "main".to_string(),
+                full_name: "refs/heads/main".to_string(),
+                kind: RefKind::LocalBranch,
+                commit_id: oid,
+                summary: "Initial".to_string(),
+                author_name: "Alice".to_string(),
+                author_time_secs: 1_700_000_000,
+            },
+        ]);
+
+        let mut ctx = tigrs_core::macro_ctx::MacroContext {
+            stash: Some("stale".to_string()),
+            ..Default::default()
+        };
+        crate::view::View::populate_macro_context(&view, &mut ctx);
+        assert_eq!(ctx.stash.as_deref(), Some("stash@{0}"));
+
+        let mut branch_view = view;
+        branch_view.move_down(1, 10);
+        crate::view::View::populate_macro_context(&branch_view, &mut ctx);
+        assert_eq!(
+            ctx.stash, None,
+            "non-stash selection in RefsView must clear stale ctx.stash"
         );
     }
 }

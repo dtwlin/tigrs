@@ -78,6 +78,7 @@ struct MainWalkHandle {
 struct PreparedLaunch {
     initial_view: InitialView,
     active_spec: Option<RevwalkSpec>,
+    active_rev_args: Option<tigrs_git::ParsedRevArgs>,
     walk_handle: Option<MainWalkHandle>,
 }
 
@@ -135,14 +136,100 @@ fn main() -> ! {
     std::process::exit(code);
 }
 
-/// Loads the user [`tigrs_core::Config`] from `-c` / `--config` (or default paths)
-/// and applies `--read-only` / `--update-mode` CLI overrides.
-fn load_cli_config(args: &CliArgs) -> tigrs_core::error::Result<tigrs_core::Config> {
+/// Loaded CLI configuration together with session-frozen locale metadata and startup warnings.
+struct LoadedCliConfig {
+    config: tigrs_core::Config,
+    locale_ctx: tigrs_core::LocaleContext,
+    startup_warnings: Vec<String>,
+}
+
+/// Strictly validates the optional CLI `--lang` override, returning a user-facing
+/// `TigError::Argument` listing supported codes on invalid values.
+fn parse_cli_lang_override(
+    args: &CliArgs,
+) -> tigrs_core::error::Result<Option<tigrs_core::Language>> {
+    let Some(ref raw) = args.lang else {
+        return Ok(None);
+    };
+    let parsed = raw.parse::<tigrs_core::Language>().map_err(|_| {
+        TigError::Argument(format!(
+            "invalid --lang value '{}' (expected one of: {})",
+            tigrs_core::ansi::strip_control_chars(raw),
+            tigrs_core::Language::EXPECTED.join(", ")
+        ))
+    })?;
+    Ok(Some(parsed))
+}
+
+/// Resolves the session-frozen [`tigrs_core::LocaleContext`] via
+/// `--lang` → `TIGRS_LANG` → `config.toml` → charset-gated POSIX/GNU environment → `en`.
+///
+/// When an explicit `--lang` CLI override is present, `TIGRS_LANG` is skipped so an
+/// unused typo in the environment does not produce a misleading fallback warning.
+fn resolve_session_locale_context<F>(
+    cli_lang: Option<tigrs_core::Language>,
+    config_lang: tigrs_core::Language,
+    env: &F,
+    startup_warnings: &mut Vec<String>,
+) -> tigrs_core::LocaleContext
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let system = tigrs_core::Locale::detect_from_env_with(env);
+    let startup_config = config_lang.resolve(system);
+
+    if let Some(lang) = cli_lang {
+        return tigrs_core::LocaleContext {
+            system,
+            active: lang.resolve(system),
+            source: tigrs_core::LocaleSource::Cli,
+            startup_config,
+        };
+    }
+
+    if let Some(raw) = env("TIGRS_LANG") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            if let Ok(lang) = trimmed.parse::<tigrs_core::Language>() {
+                return tigrs_core::LocaleContext {
+                    system,
+                    active: lang.resolve(system),
+                    source: tigrs_core::LocaleSource::Env,
+                    startup_config,
+                };
+            }
+            startup_warnings.push(format!(
+                "invalid TIGRS_LANG '{}' (expected one of: {}); falling back",
+                tigrs_core::ansi::strip_control_chars(trimmed),
+                tigrs_core::Language::EXPECTED.join(", ")
+            ));
+        }
+    }
+
+    tigrs_core::LocaleContext {
+        system,
+        active: startup_config,
+        source: tigrs_core::LocaleSource::Config,
+        startup_config,
+    }
+}
+
+/// Loads the user [`tigrs_core::Config`] from `-c` / `--config` (or default paths),
+/// applies `--read-only` / `--update-mode` overrides (preserving the on-disk value),
+/// and resolves the session-frozen UI locale via `--lang` → `TIGRS_LANG` → `config.toml`
+/// → charset-gated POSIX/GNU environment → `en`.
+fn load_cli_config_with_env<F>(args: &CliArgs, env: F) -> tigrs_core::error::Result<LoadedCliConfig>
+where
+    F: Fn(&str) -> Option<String>,
+{
     if args.read_only && args.update_mode {
         return Err(TigError::Argument(
             "cannot pass '--read-only' and '--update-mode' together".to_string(),
         ));
     }
+
+    // Validate explicit `--lang` strictly before opening config or repository (exit 1 on invalid code).
+    let cli_lang = parse_cli_lang_override(args)?;
 
     let mut config = if let Some(ref path) = args.config {
         tigrs_core::Config::load_from_file(path)?
@@ -150,6 +237,8 @@ fn load_cli_config(args: &CliArgs) -> tigrs_core::error::Result<tigrs_core::Conf
         tigrs_core::Config::load_default()
     };
 
+    // Capture on-disk `general.read_only` before CLI overrides so Save does not leak `--read-only`.
+    config.persisted_read_only = Some(config.general.read_only);
     if args.read_only {
         config.general.read_only = true;
         config.cli_read_only_override = Some(true);
@@ -157,7 +246,29 @@ fn load_cli_config(args: &CliArgs) -> tigrs_core::error::Result<tigrs_core::Conf
         config.general.read_only = false;
         config.cli_read_only_override = Some(false);
     }
-    Ok(config)
+
+    let mut startup_warnings = Vec::new();
+    let locale_ctx = resolve_session_locale_context(
+        cli_lang,
+        config.general.language,
+        &env,
+        &mut startup_warnings,
+    );
+
+    Ok(LoadedCliConfig {
+        config,
+        locale_ctx,
+        startup_warnings,
+    })
+}
+
+fn load_cli_config_full(args: &CliArgs) -> tigrs_core::error::Result<LoadedCliConfig> {
+    load_cli_config_with_env(args, |k| std::env::var(k).ok())
+}
+
+#[cfg(test)]
+fn load_cli_config(args: &CliArgs) -> tigrs_core::error::Result<tigrs_core::Config> {
+    load_cli_config_full(args).map(|loaded| loaded.config)
 }
 
 /// Parses a single `+N` (1-based initial line jump) token.
@@ -285,10 +396,31 @@ fn split_rev_colon_path(spec: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Parsed argument form eligible for piped stdin pager mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PipedModeArgs {
+    /// Plain `tigrs` with no initial line jump.
+    NoJump,
+    /// `tigrs +N` with a 1-based initial line jump.
+    JumpTo(usize),
+}
+
+/// Returns `Some(PipedModeArgs)` when `args` is eligible for piped stdin pager mode
+/// (either no subcommand/arguments or a single `+N` line-jump token).
+fn piped_mode_args(args: &CliArgs) -> Option<PipedModeArgs> {
+    match &args.command {
+        None => Some(PipedModeArgs::NoJump),
+        Some(CliCommand::BareRevArgs(tokens)) if tokens.len() == 1 => {
+            parse_plus_line_token(&tokens[0]).map(PipedModeArgs::JumpTo)
+        }
+        _ => None,
+    }
+}
+
 /// Returns `true` when `tigrs` should read piped stdin in pager mode rather
 /// than opening a Git repository view.
 fn should_use_piped_mode(stdin_is_tty: bool, args: &CliArgs) -> bool {
-    !stdin_is_tty && args.command.is_none() && args.directory.is_none()
+    !stdin_is_tty && args.directory.is_none() && piped_mode_args(args).is_some()
 }
 
 /// Prints version information to stdout, exiting cleanly on `BrokenPipe`.
@@ -316,6 +448,24 @@ fn open_configured_engine(
     Ok(engine)
 }
 
+/// Resolves `<rev>:<path>` path semantics matching Git: `./` and `../` (or `.` / `..`)
+/// resolve relative to the invocation subdirectory (`engine.info().prefix`), while plain
+/// paths stay repository-root-relative.
+fn resolve_colon_spec_path(
+    engine: &GitEngine,
+    raw_path: &str,
+) -> tigrs_core::error::Result<String> {
+    if raw_path == "."
+        || raw_path == ".."
+        || raw_path.starts_with("./")
+        || raw_path.starts_with("../")
+    {
+        engine.resolve_cli_path(raw_path)
+    } else {
+        Ok(raw_path.to_string())
+    }
+}
+
 /// Resolves `[rev] <path>`, `<rev>:<path>`, or `[rev] -- <path>` arguments for `blob` and `blame`.
 fn extract_rev_and_required_path(
     engine: &GitEngine,
@@ -325,9 +475,10 @@ fn extract_rev_and_required_path(
 ) -> tigrs_core::error::Result<(String, String, Option<usize>)> {
     let (non_line, initial_line) = extract_strict_plus_line_and_args(args, view_name)?;
     if let Some(path) = literal_path {
+        let resolved_path = engine.resolve_cli_path(path)?;
         return match non_line.as_slice() {
-            [] => Ok(("HEAD".to_string(), path.to_string(), initial_line)),
-            [rev] => Ok((rev.clone(), path.to_string(), initial_line)),
+            [] => Ok(("HEAD".to_string(), resolved_path, initial_line)),
+            [rev] => Ok((rev.clone(), resolved_path, initial_line)),
             [_, extra, ..] => Err(TigError::Argument(format!(
                 "unexpected extra argument '{extra}' for {view_name} view"
             ))),
@@ -343,11 +494,16 @@ fn extract_rev_and_required_path(
                 && !path.is_empty()
                 && engine.resolve_revision(rev).is_ok()
             {
-                return Ok((rev.to_string(), path.to_string(), initial_line));
+                let resolved_path = resolve_colon_spec_path(engine, path)?;
+                return Ok((rev.to_string(), resolved_path, initial_line));
             }
-            Ok(("HEAD".to_string(), single.clone(), initial_line))
+            let resolved_path = engine.resolve_cli_path(single)?;
+            Ok(("HEAD".to_string(), resolved_path, initial_line))
         }
-        [rev, path] => Ok((rev.clone(), path.clone(), initial_line)),
+        [rev, path] => {
+            let resolved_path = engine.resolve_cli_path(path)?;
+            Ok((rev.clone(), resolved_path, initial_line))
+        }
         [_, _, extra, ..] => Err(TigError::Argument(format!(
             "unexpected extra argument '{extra}' for {view_name} view"
         ))),
@@ -362,9 +518,10 @@ fn extract_rev_and_optional_path(
 ) -> tigrs_core::error::Result<(String, String, Option<usize>)> {
     let (non_line, initial_line) = extract_strict_plus_line_and_args(args, "tree")?;
     if let Some(path) = literal_path {
+        let resolved_path = engine.resolve_cli_path(path)?;
         return match non_line.as_slice() {
-            [] => Ok(("HEAD".to_string(), path.to_string(), initial_line)),
-            [rev] => Ok((rev.clone(), path.to_string(), initial_line)),
+            [] => Ok(("HEAD".to_string(), resolved_path, initial_line)),
+            [rev] => Ok((rev.clone(), resolved_path, initial_line)),
             [_, extra, ..] => Err(TigError::Argument(format!(
                 "unexpected extra argument '{extra}' for tree view"
             ))),
@@ -377,15 +534,24 @@ fn extract_rev_and_optional_path(
             if let Some((rev, path)) = split_rev_colon_path(single)
                 && engine.resolve_revision(rev).is_ok()
             {
-                return Ok((rev.to_string(), path.to_string(), initial_line));
+                let resolved_path = if path.is_empty() {
+                    String::new()
+                } else {
+                    resolve_colon_spec_path(engine, path)?
+                };
+                return Ok((rev.to_string(), resolved_path, initial_line));
             }
             if engine.resolve_revision(single).is_ok() {
                 Ok((single.clone(), String::new(), initial_line))
             } else {
-                Ok(("HEAD".to_string(), single.clone(), initial_line))
+                let resolved_path = engine.resolve_cli_path(single)?;
+                Ok(("HEAD".to_string(), resolved_path, initial_line))
             }
         }
-        [rev, path] => Ok((rev.clone(), path.clone(), initial_line)),
+        [rev, path] => {
+            let resolved_path = engine.resolve_cli_path(path)?;
+            Ok((rev.clone(), resolved_path, initial_line))
+        }
         [_, _, extra, ..] => Err(TigError::Argument(format!(
             "unexpected extra argument '{extra}' for tree view"
         ))),
@@ -402,7 +568,7 @@ fn prepare_main_launch(
 ) -> tigrs_core::error::Result<PreparedLaunch> {
     let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs, "main")?;
 
-    let mut spec = engine.parse_rev_args(&raw_args)?;
+    let (mut spec, parsed_rev_args) = engine.parse_rev_args_detailed(&raw_args)?;
     spec.order = config.view.commit_order;
 
     // Resolve the implicit HEAD tip before the TUI takes over the terminal, so a
@@ -509,6 +675,7 @@ fn prepare_main_launch(
             walk_cancel: Some(walk_cancel_src.clone()),
         },
         active_spec: Some(spec_for_ui),
+        active_rev_args: Some(parsed_rev_args),
         walk_handle: Some(MainWalkHandle {
             walk_cancel_src,
             worker,
@@ -518,23 +685,29 @@ fn prepare_main_launch(
     })
 }
 
-/// Prepares the initial [`LogView`] seeded with the first page of commits and diffstats.
+/// Prepares the initial [`LogView`] seeded with the first page of diffstats and placeholders
+/// up to the log window limit so `run_app` streams the remaining diffstats asynchronously.
 fn prepare_log_launch(
     raw_args: &[String],
     pathspecs: &[String],
     config: &tigrs_core::Config,
     engine: &GitEngine,
+    active_locale: tigrs_core::Locale,
 ) -> tigrs_core::error::Result<PreparedLaunch> {
+    const MAX_LOG_VIEW_WINDOW: usize = 4096;
+    const INITIAL_SYNC_COMMITS: usize = 5;
+    const MAX_INITIAL_LINE_SYNC_COMMITS: usize = 200;
+
     let (raw_args, initial_line) = combine_rev_args_and_pathspecs(raw_args, pathspecs, "log")?;
 
-    let mut spec = engine.parse_rev_args(&raw_args)?;
+    let (mut spec, parsed_rev_args) = engine.parse_rev_args_detailed(&raw_args)?;
     spec.order = config.view.commit_order;
     let spec = engine.resolve_spec_tips(spec)?;
 
     let branch_name = spec.display_title.clone();
 
     let (_cancel_src, token) = CancellationToken::new();
-    let mut log_view = LogView::new(branch_name);
+    let mut log_view = LogView::new_with_locale(branch_name, active_locale);
 
     let refs_list = engine.list_refs().ok().unwrap_or_default();
     let mut refs_by_commit: std::collections::HashMap<ObjectId, Vec<String>> =
@@ -544,25 +717,37 @@ fn prepare_log_launch(
     }
 
     let spec_for_log = spec.clone();
-    let mut loaded = 0usize;
-    if let Ok(stream) = engine.stream_commits_spec(spec, Some(20), token) {
-        for batch in stream {
-            let Ok(commits) = batch else { break };
-            for c in commits {
-                if loaded >= 20 {
-                    break;
-                }
-                let ref_names = refs_by_commit.get(&c.id).map(Vec::as_slice);
-                if let Ok(diff) = engine.compute_commit_diff(c.id) {
-                    log_view.append_commit_diff(&diff, ref_names);
-                } else {
-                    log_view.append_commit_placeholder(c.id, ref_names);
-                }
-                loaded += 1;
+    let mut commit_ids = Vec::new();
+    let stream = engine.stream_commits_spec(spec, Some(100), token)?;
+    'walk: for batch in stream {
+        let commits = match batch {
+            Ok(commits) => commits,
+            Err(TigError::Cancelled) => break 'walk,
+            Err(err) => return Err(err),
+        };
+        for c in commits {
+            commit_ids.push(c.id);
+            if commit_ids.len() >= MAX_LOG_VIEW_WINDOW {
+                break 'walk;
             }
-            if loaded >= 20 {
-                break;
+        }
+    }
+
+    let target_line = initial_line.unwrap_or(0);
+    for (idx, &cid) in commit_ids.iter().enumerate() {
+        let ref_names = refs_by_commit.get(&cid).map(Vec::as_slice);
+        let need_sync = idx < INITIAL_SYNC_COMMITS
+            || (target_line > 0
+                && log_view.line_count() < target_line
+                && idx < MAX_INITIAL_LINE_SYNC_COMMITS);
+        if need_sync {
+            if let Ok(diff) = engine.compute_commit_diff(cid) {
+                log_view.append_commit_diff(&diff, ref_names);
+            } else {
+                log_view.append_commit_placeholder(cid, ref_names);
             }
+        } else {
+            log_view.append_commit_placeholder(cid, ref_names);
         }
     }
     if let Some(line_no) = initial_line {
@@ -572,15 +757,27 @@ fn prepare_log_launch(
     Ok(PreparedLaunch {
         initial_view: InitialView::Log(log_view),
         active_spec: Some(spec_for_log),
+        active_rev_args: Some(parsed_rev_args),
         walk_handle: None,
     })
 }
 
+/// Builds [`tigrs_ui::ViewOptions`] pre-populated with `config` and the active startup locale.
+fn build_view_options(
+    config: &tigrs_core::Config,
+    active_locale: tigrs_core::Locale,
+) -> tigrs_ui::ViewOptions {
+    let mut opts = tigrs_ui::ViewOptions::default().with_active_locale(active_locale);
+    opts.apply_config(config);
+    opts
+}
+
 /// Builds the initial view and optional background walker for any repository CLI invocation.
-fn prepare_repository_launch(
+fn prepare_repository_launch_with_locale(
     args: &CliArgs,
     config: &tigrs_core::Config,
     engine: &GitEngine,
+    active_locale: tigrs_core::Locale,
 ) -> tigrs_core::error::Result<PreparedLaunch> {
     match &args.command {
         None => prepare_main_launch(&[], &[], config, engine),
@@ -594,17 +791,24 @@ fn prepare_repository_launch(
         Some(CliCommand::Log {
             rev_args,
             pathspecs,
-        }) => prepare_log_launch(rev_args, pathspecs, config, engine),
+        }) => prepare_log_launch(rev_args, pathspecs, config, engine, active_locale),
         Some(CliCommand::Status { line: initial_line }) => {
             let (_cancel_src, token) = CancellationToken::new();
             let report = engine.load_status(&token)?;
-            let mut view = StatusView::new(report);
+            let tracked_dirs = engine.tracked_ancestor_dirs(&report.untracked);
+            let mut view = StatusView::new_with_options_and_tracked(
+                report,
+                config.view.show_untracked,
+                config.view.status_show_untracked_dirs,
+                tracked_dirs,
+            );
             if let Some(line_no) = *initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Status(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -615,7 +819,7 @@ fn prepare_repository_launch(
             let (rev_opt, initial_line) =
                 extract_single_optional_arg(sub_args, literal_rev.as_deref(), "show")?;
             let rev_target = rev_opt.as_deref().unwrap_or("HEAD");
-            let commit_id = engine.resolve_revision(rev_target)?;
+            let commit_id = engine.resolve_commit(rev_target)?;
             let diff = engine.compute_commit_diff(commit_id)?;
             let mut view = DiffView::new_deferred(diff);
             if let Some(line_no) = initial_line {
@@ -624,6 +828,7 @@ fn prepare_repository_launch(
             Ok(PreparedLaunch {
                 initial_view: InitialView::Diff(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -633,7 +838,7 @@ fn prepare_repository_launch(
         }) => {
             let (rev_target, path_target, initial_line) =
                 extract_rev_and_optional_path(engine, sub_args, literal_path.as_deref())?;
-            let commit_id = engine.resolve_revision(&rev_target)?;
+            let commit_id = engine.resolve_commit(&rev_target)?;
             let listing = engine.read_tree(commit_id, &path_target)?;
             let mut view = TreeView::new(listing);
             if let Some(line_no) = initial_line {
@@ -642,6 +847,7 @@ fn prepare_repository_launch(
             Ok(PreparedLaunch {
                 initial_view: InitialView::Tree(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -651,10 +857,9 @@ fn prepare_repository_launch(
         }) => {
             let (rev_target, path_target, initial_line) =
                 extract_rev_and_required_path(engine, sub_args, literal_path.as_deref(), "blob")?;
-            let commit_id = engine.resolve_revision(&rev_target)?;
+            let commit_id = engine.resolve_commit(&rev_target)?;
             let blob = engine.read_blob_at_commit_path(commit_id, &path_target)?;
-            let mut opts = tigrs_ui::ViewOptions::default();
-            opts.apply_config(config);
+            let opts = build_view_options(config, active_locale);
             let mut view = BlobView::new_with_options(commit_id, blob, &opts);
             if let Some(line_no) = initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
@@ -662,6 +867,7 @@ fn prepare_repository_launch(
             Ok(PreparedLaunch {
                 initial_view: InitialView::Blob(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -671,10 +877,9 @@ fn prepare_repository_launch(
         }) => {
             let (rev_target, path_target, initial_line) =
                 extract_rev_and_required_path(engine, sub_args, literal_path.as_deref(), "blame")?;
-            let commit_id = engine.resolve_revision(&rev_target)?;
+            let commit_id = engine.resolve_commit(&rev_target)?;
             let blob = engine.read_blob_at_commit_path(commit_id, &path_target)?;
-            let mut opts = tigrs_ui::ViewOptions::default();
-            opts.apply_config(config);
+            let opts = build_view_options(config, active_locale);
             let mut view = BlameView::from_blob_with_options(commit_id, &blob, &opts);
             if let Some(line_no) = initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
@@ -682,6 +887,7 @@ fn prepare_repository_launch(
             Ok(PreparedLaunch {
                 initial_view: InitialView::Blame(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -694,6 +900,7 @@ fn prepare_repository_launch(
             Ok(PreparedLaunch {
                 initial_view: InitialView::Refs(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -706,6 +913,7 @@ fn prepare_repository_launch(
             Ok(PreparedLaunch {
                 initial_view: InitialView::Stash(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -724,6 +932,7 @@ fn prepare_repository_launch(
             Ok(PreparedLaunch {
                 initial_view: InitialView::Reflog(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -733,15 +942,22 @@ fn prepare_repository_launch(
         }) => {
             let (pat_opt, initial_line) =
                 extract_single_optional_arg(sub_args, literal_pattern.as_deref(), "grep")?;
-            let pattern = pat_opt.unwrap_or_default();
-            let matches = engine.grep(&pattern)?;
-            let mut view = GrepView::new(pattern, matches);
+            let Some(pattern) = pat_opt else {
+                return Err(TigError::Argument(
+                    "Missing required search pattern for 'grep' (usage: tigrs grep <pattern>)"
+                        .to_string(),
+                ));
+            };
+            let matches = engine.grep_in_prefix(&pattern)?;
+            let mut view = GrepView::new(pattern, matches)
+                .with_scope_to_prefix(!engine.info().prefix.as_os_str().is_empty());
             if let Some(line_no) = initial_line {
                 view.set_cursor(line_no.saturating_sub(1), 24);
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Grep(view),
                 active_spec: None,
+                active_rev_args: None,
                 walk_handle: None,
             })
         }
@@ -751,17 +967,27 @@ fn prepare_repository_launch(
     }
 }
 
+#[cfg(test)]
+fn prepare_repository_launch(
+    args: &CliArgs,
+    config: &tigrs_core::Config,
+    engine: &GitEngine,
+) -> tigrs_core::error::Result<PreparedLaunch> {
+    prepare_repository_launch_with_locale(args, config, engine, tigrs_core::Locale::En)
+}
+
 /// Browses a Git repository interactively via the unified [`tigrs_ui::run_app`] launch path.
 fn run_repository_mode(args: &CliArgs) -> i32 {
-    let config = match load_cli_config(args) {
-        Ok(cfg) => cfg,
+    let loaded = match load_cli_config_full(args) {
+        Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("tigrs: {err}");
             return 1;
         }
     };
+    let config = &loaded.config;
 
-    let engine = match open_configured_engine(args, &config) {
+    let engine = match open_configured_engine(args, config) {
         Ok(engine) => engine,
         Err(err) => {
             eprintln!("tigrs: {err}");
@@ -769,7 +995,12 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         }
     };
 
-    let prepared = match prepare_repository_launch(args, &config, &engine) {
+    let prepared = match prepare_repository_launch_with_locale(
+        args,
+        config,
+        &engine,
+        loaded.locale_ctx.active,
+    ) {
         Ok(prepared) => prepared,
         Err(err) => {
             eprintln!("tigrs: {err}");
@@ -782,8 +1013,11 @@ fn run_repository_mode(args: &CliArgs) -> i32 {
         initial_view: prepared.initial_view,
         cancel_source: &cancel_src,
         engine: Some(engine),
-        config: Some(&config),
+        config: Some(config),
         active_spec: prepared.active_spec,
+        active_rev_args: prepared.active_rev_args,
+        locale_ctx: loaded.locale_ctx,
+        startup_warnings: &loaded.startup_warnings,
     });
 
     cancel_src.cancel();
@@ -836,12 +1070,15 @@ fn read_piped_lines<R: BufRead>(
 ) -> Vec<String> {
     use std::io::Read as _;
 
+    const MAX_WOULD_BLOCK_RETRIES: usize = 32;
+
     let mut lines = Vec::new();
     let mut raw = Vec::new();
 
     while lines.len() < max_lines {
         raw.clear();
         let read_limit = (max_line_bytes as u64).saturating_add(1);
+        let mut would_block_retries = 0usize;
         loop {
             let remaining = read_limit.saturating_sub(raw.len() as u64);
             if remaining == 0 {
@@ -850,6 +1087,13 @@ fn read_piped_lines<R: BufRead>(
             match (&mut *reader).take(remaining).read_until(b'\n', &mut raw) {
                 Ok(_) => break,
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::WouldBlock
+                        && would_block_retries < MAX_WOULD_BLOCK_RETRIES =>
+                {
+                    would_block_retries += 1;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
                 Err(_) => return lines,
             }
         }
@@ -861,10 +1105,12 @@ fn read_piped_lines<R: BufRead>(
         if !ended_with_newline && raw.len() > max_line_bytes {
             raw.truncate(max_line_bytes);
             // Discard remaining bytes of this oversized line until the next '\n' or EOF.
+            let mut skip_would_block_retries = 0usize;
             loop {
                 match reader.fill_buf() {
                     Ok([]) => break,
                     Ok(buf) => {
+                        skip_would_block_retries = 0;
                         if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                             reader.consume(pos + 1);
                             break;
@@ -873,6 +1119,13 @@ fn read_piped_lines<R: BufRead>(
                         reader.consume(len);
                     }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::WouldBlock
+                            && skip_would_block_retries < MAX_WOULD_BLOCK_RETRIES =>
+                    {
+                        skip_would_block_retries += 1;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
                     Err(_) => break,
                 }
             }
@@ -892,29 +1145,83 @@ fn read_piped_lines<R: BufRead>(
     lines
 }
 
+/// Validates upfront that an interactive TUI can start for piped stdin before draining stdin.
+fn check_piped_tty_preconditions(
+    stdout_is_tty: bool,
+    stdin_is_tty: bool,
+    term: Option<&str>,
+    open_dev_tty: impl FnOnce() -> std::io::Result<()>,
+) -> std::result::Result<(), String> {
+    if !stdout_is_tty {
+        return Err("Terminal error: Standard output is not a terminal".to_string());
+    }
+    if term == Some("dumb") {
+        return Err("Terminal error: Interactive TUI is not supported on TERM=dumb".to_string());
+    }
+    if !stdin_is_tty && let Err(err) = open_dev_tty() {
+        return Err(format!(
+            "Terminal error: Failed to open controlling terminal (/dev/tty): {err}"
+        ));
+    }
+    Ok(())
+}
+
 /// Consumes piped input from `stdin` and displays it interactively in [`PagerView`].
 fn run_piped_mode(args: &CliArgs) -> i32 {
-    let config = match load_cli_config(args) {
-        Ok(cfg) => cfg,
+    let loaded = match load_cli_config_full(args) {
+        Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("tigrs: {err}");
             return 1;
         }
     };
 
+    let term = std::env::var("TERM").ok();
+    if let Err(msg) = check_piped_tty_preconditions(
+        std::io::IsTerminal::is_terminal(&std::io::stdout()),
+        std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        term.as_deref(),
+        || {
+            #[cfg(unix)]
+            {
+                std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open("/dev/tty")
+                    .map(|_| ())
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(())
+            }
+        },
+    ) {
+        eprintln!("tigrs: {msg}");
+        return 1;
+    }
+
+    // Clear any inherited O_NONBLOCK flag before blocking on piped stdin.
+    tigrs_ui::tty::ensure_blocking_stdio();
+
     let stdin = std::io::stdin();
     let mut reader = stdin.lock();
     let lines = read_piped_lines(&mut reader, MAX_PIPED_LINES, MAX_PIPED_LINE_BYTES);
 
-    let view = PagerView::new("stdin".to_string(), lines);
+    let mut view = PagerView::new("stdin".to_string(), lines);
+    if let Some(PipedModeArgs::JumpTo(line_no)) = piped_mode_args(args) {
+        view.set_cursor(line_no.saturating_sub(1), 24);
+    }
     let (cancel_src, _token) = CancellationToken::new();
 
     if let Err(err) = run_app(AppLaunchSpec {
         initial_view: InitialView::Pager(view),
         cancel_source: &cancel_src,
         engine: None,
-        config: Some(&config),
+        config: Some(&loaded.config),
         active_spec: None,
+        active_rev_args: None,
+        locale_ctx: loaded.locale_ctx,
+        startup_warnings: &loaded.startup_warnings,
     }) {
         eprintln!("tigrs: {err}");
         return 1;
@@ -1730,5 +2037,528 @@ only/path/and/line.rs:99
             }
             _ => panic!("expected DiffView"),
         }
+    }
+
+    #[test]
+    fn test_load_cli_config_with_env_locale_precedence_and_isolation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cfg_path = dir.path().join("cfg.toml");
+        std::fs::write(&cfg_path, "[general]\nlanguage = \"de\"\n").expect("write cfg");
+        let cfg_str = cfg_path.to_str().unwrap();
+
+        let env_of = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            }
+        };
+
+        // 1. CLI --lang beats TIGRS_LANG, config.toml, and POSIX env; config.general.language stays pristine.
+        let cli_args =
+            CliArgs::try_parse_cli_from(["tigrs", "-c", cfg_str, "--lang", "zh-CN"]).unwrap();
+        let loaded = load_cli_config_with_env(
+            &cli_args,
+            env_of(&[("TIGRS_LANG", "es"), ("LANG", "ja_JP.UTF-8")]),
+        )
+        .expect("cli precedence");
+        assert_eq!(loaded.locale_ctx.active, tigrs_core::Locale::ZhCn);
+        assert_eq!(loaded.locale_ctx.source, tigrs_core::LocaleSource::Cli);
+        assert_eq!(loaded.locale_ctx.system, tigrs_core::Locale::Ja);
+        assert_eq!(loaded.locale_ctx.startup_config, tigrs_core::Locale::De);
+        assert_eq!(loaded.config.general.language, tigrs_core::Language::De);
+
+        // 1b. Explicit CLI --lang suppresses warnings from an invalid unused TIGRS_LANG.
+        let loaded_cli_over_bad_env = load_cli_config_with_env(
+            &cli_args,
+            env_of(&[("TIGRS_LANG", "bogus_env_lang"), ("LANG", "en_US.UTF-8")]),
+        )
+        .expect("cli over bad env");
+        assert_eq!(
+            loaded_cli_over_bad_env.locale_ctx.active,
+            tigrs_core::Locale::ZhCn
+        );
+        assert!(
+            loaded_cli_over_bad_env.startup_warnings.is_empty(),
+            "explicit --lang must not emit misleading TIGRS_LANG fallback warning: {:?}",
+            loaded_cli_over_bad_env.startup_warnings
+        );
+
+        // 1c. `--lang auto` overrides non-auto config.toml (`de`) back to system locale (`ja`).
+        let cli_auto_args =
+            CliArgs::try_parse_cli_from(["tigrs", "-c", cfg_str, "--lang", "auto"]).unwrap();
+        let loaded_cli_auto =
+            load_cli_config_with_env(&cli_auto_args, env_of(&[("LANG", "ja_JP.UTF-8")]))
+                .expect("--lang auto");
+        assert_eq!(loaded_cli_auto.locale_ctx.active, tigrs_core::Locale::Ja);
+        assert_eq!(
+            loaded_cli_auto.locale_ctx.source,
+            tigrs_core::LocaleSource::Cli
+        );
+        assert_eq!(
+            loaded_cli_auto.locale_ctx.startup_config,
+            tigrs_core::Locale::De
+        );
+        assert_eq!(
+            loaded_cli_auto.config.general.language,
+            tigrs_core::Language::De
+        );
+
+        // 2. TIGRS_LANG beats config.toml and POSIX env without mutating config.general.language.
+        let env_args = CliArgs::try_parse_cli_from(["tigrs", "-c", cfg_str]).unwrap();
+        let loaded_env = load_cli_config_with_env(
+            &env_args,
+            env_of(&[("TIGRS_LANG", "es"), ("LANG", "ja_JP.UTF-8")]),
+        )
+        .expect("env precedence");
+        assert_eq!(loaded_env.locale_ctx.active, tigrs_core::Locale::Es);
+        assert_eq!(loaded_env.locale_ctx.source, tigrs_core::LocaleSource::Env);
+        assert_eq!(loaded_env.config.general.language, tigrs_core::Language::De);
+
+        // 2b. `TIGRS_LANG=auto` overrides non-auto config.toml (`de`) back to system locale (`ja`).
+        let loaded_env_auto = load_cli_config_with_env(
+            &env_args,
+            env_of(&[("TIGRS_LANG", "auto"), ("LANG", "ja_JP.UTF-8")]),
+        )
+        .expect("TIGRS_LANG=auto");
+        assert_eq!(loaded_env_auto.locale_ctx.active, tigrs_core::Locale::Ja);
+        assert_eq!(
+            loaded_env_auto.locale_ctx.source,
+            tigrs_core::LocaleSource::Env
+        );
+        assert_eq!(
+            loaded_env_auto.config.general.language,
+            tigrs_core::Language::De
+        );
+
+        // 2c. Empty / whitespace-only `TIGRS_LANG` falls through cleanly with 0 warnings.
+        for pairs in [
+            &[("TIGRS_LANG", ""), ("LANG", "ja_JP.UTF-8")][..],
+            &[("TIGRS_LANG", "   \t "), ("LANG", "ja_JP.UTF-8")][..],
+        ] {
+            let loaded_empty =
+                load_cli_config_with_env(&env_args, env_of(pairs)).expect("empty TIGRS_LANG");
+            assert_eq!(loaded_empty.locale_ctx.active, tigrs_core::Locale::De);
+            assert_eq!(
+                loaded_empty.locale_ctx.source,
+                tigrs_core::LocaleSource::Config
+            );
+            assert!(loaded_empty.startup_warnings.is_empty());
+        }
+
+        // 3. TIGRS_LANG=C maps cleanly to En.
+        let loaded_c =
+            load_cli_config_with_env(&env_args, env_of(&[("TIGRS_LANG", "C")])).expect("C env");
+        assert_eq!(loaded_c.locale_ctx.active, tigrs_core::Locale::En);
+        assert_eq!(loaded_c.locale_ctx.source, tigrs_core::LocaleSource::Env);
+        assert!(loaded_c.startup_warnings.is_empty());
+
+        // 4. Invalid TIGRS_LANG warns on status bar and falls back to config.toml (`de`).
+        let loaded_bad_env =
+            load_cli_config_with_env(&env_args, env_of(&[("TIGRS_LANG", "klingon")]))
+                .expect("invalid TIGRS_LANG must not crash startup");
+        assert_eq!(loaded_bad_env.locale_ctx.active, tigrs_core::Locale::De);
+        assert_eq!(
+            loaded_bad_env.locale_ctx.source,
+            tigrs_core::LocaleSource::Config
+        );
+        assert_eq!(loaded_bad_env.startup_warnings.len(), 1);
+        assert!(loaded_bad_env.startup_warnings[0].contains("TIGRS_LANG"));
+
+        // 5. Invalid CLI --lang (including empty `--lang=`) fails fast with Argument error.
+        let bad_cli = CliArgs::try_parse_cli_from(["tigrs", "--lang", "klingon"]).unwrap();
+        assert!(load_cli_config_with_env(&bad_cli, env_of(&[])).is_err());
+        let empty_cli = CliArgs::try_parse_cli_from(["tigrs", "--lang="]).unwrap();
+        assert!(load_cli_config_with_env(&empty_cli, env_of(&[])).is_err());
+
+        // 6. Auto config resolves from POSIX/GNU env with UTF-8 gate.
+        let auto_cfg_path = dir.path().join("auto.toml");
+        std::fs::write(&auto_cfg_path, "[general]\nlanguage = \"auto\"\n").expect("write auto");
+        let auto_args =
+            CliArgs::try_parse_cli_from(["tigrs", "-c", auto_cfg_path.to_str().unwrap()]).unwrap();
+        let loaded_auto = load_cli_config_with_env(
+            &auto_args,
+            env_of(&[("LANG", "en_US.UTF-8"), ("LANGUAGE", "zh_TW:zh_CN:en")]),
+        )
+        .expect("auto GNU LANGUAGE");
+        assert_eq!(loaded_auto.locale_ctx.active, tigrs_core::Locale::ZhTw);
+        assert_eq!(
+            loaded_auto.locale_ctx.source,
+            tigrs_core::LocaleSource::Config
+        );
+
+        let loaded_euc =
+            load_cli_config_with_env(&auto_args, env_of(&[("LANG", "ja_JP.eucJP")])).unwrap();
+        assert_eq!(loaded_euc.locale_ctx.active, tigrs_core::Locale::En);
+
+        // 7. persisted_read_only captures on-disk read_only under both --read-only and --update-mode.
+        let ro_cfg_path = dir.path().join("ro.toml");
+        std::fs::write(&ro_cfg_path, "[general]\nread_only = true\n").expect("write ro");
+        let rw_override_args = CliArgs::try_parse_cli_from([
+            "tigrs",
+            "-c",
+            ro_cfg_path.to_str().unwrap(),
+            "--update-mode",
+        ])
+        .unwrap();
+        let loaded_rw_over_ro =
+            load_cli_config_with_env(&rw_override_args, env_of(&[])).expect("--update-mode");
+        assert!(!loaded_rw_over_ro.config.general.read_only);
+        assert_eq!(loaded_rw_over_ro.config.persisted_read_only, Some(true));
+        assert_eq!(loaded_rw_over_ro.config.cli_read_only_override, Some(false));
+
+        let ro_override_args =
+            CliArgs::try_parse_cli_from(["tigrs", "-c", cfg_str, "--read-only"]).unwrap();
+        let loaded_ro_over_rw =
+            load_cli_config_with_env(&ro_override_args, env_of(&[])).expect("--read-only");
+        assert!(loaded_ro_over_rw.config.general.read_only);
+        assert_eq!(loaded_ro_over_rw.config.persisted_read_only, Some(false));
+        assert_eq!(loaded_ro_over_rw.config.cli_read_only_override, Some(true));
+    }
+
+    #[test]
+    fn test_round14_cli_annotated_tag_subdir_log_window_and_piped_jump() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let rp = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .current_dir(rp)
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        std::fs::create_dir_all(rp.join("sub/dir")).unwrap();
+        std::fs::write(rp.join("README.md"), "ROOT_README\n").unwrap();
+        std::fs::write(rp.join("other.txt"), "OTHER_FILE\n").unwrap();
+        std::fs::write(rp.join("sub/README.md"), "SUB_README\n").unwrap();
+        std::fs::write(rp.join("sub/dir/file.txt"), "SUB_DIR_FILE\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "commit 1"]);
+        run(&["tag", "-a", "v1.0", "-m", "annotated v1.0"]);
+
+        // Add 29 more commits so total is 30 (> old 20-commit cap).
+        for idx in 2..=30 {
+            std::fs::write(rp.join("other.txt"), format!("OTHER_FILE_{idx}\n")).unwrap();
+            run(&["add", "other.txt"]);
+            run(&["commit", "-m", &format!("commit {idx}")]);
+        }
+
+        let cfg = tigrs_core::Config::default();
+
+        // 1. P0-2: Annotated tag `v1.0` peels to target commit OID across show/tree/blob/blame.
+        let eng_root = GitEngine::open(Some(rp)).unwrap();
+        let v1_commit = eng_root.resolve_commit("v1.0").unwrap();
+        let v1_tag = eng_root.resolve_revision("v1.0").unwrap();
+        assert_ne!(v1_commit, v1_tag);
+
+        let blame_args =
+            CliArgs::try_parse_cli_from(["tigrs", "blame", "v1.0", "README.md"]).unwrap();
+        let prepared_blame = prepare_repository_launch(&blame_args, &cfg, &eng_root).unwrap();
+        match prepared_blame.initial_view {
+            InitialView::Blame(bv) => assert_eq!(bv.commit_oid(), v1_commit),
+            _ => panic!("expected Blame view"),
+        }
+
+        let blob_args =
+            CliArgs::try_parse_cli_from(["tigrs", "blob", "v1.0", "README.md"]).unwrap();
+        let prepared_blob = prepare_repository_launch(&blob_args, &cfg, &eng_root).unwrap();
+        match prepared_blob.initial_view {
+            InitialView::Blob(bv) => assert_eq!(bv.commit_oid(), v1_commit),
+            _ => panic!("expected Blob view"),
+        }
+
+        let tree_args = CliArgs::try_parse_cli_from(["tigrs", "tree", "v1.0"]).unwrap();
+        let prepared_tree = prepare_repository_launch(&tree_args, &cfg, &eng_root).unwrap();
+        match prepared_tree.initial_view {
+            InitialView::Tree(tv) => assert_eq!(tv.commit_oid(), v1_commit),
+            _ => panic!("expected Tree view"),
+        }
+
+        // 2. P0-3: Subdirectory invocation (`-C sub`) resolves relative paths against `sub/`.
+        let eng_sub = GitEngine::open(Some(&rp.join("sub"))).unwrap();
+        let sub_blob_args = CliArgs::try_parse_cli_from(["tigrs", "blob", "README.md"]).unwrap();
+        match prepare_repository_launch(&sub_blob_args, &cfg, &eng_sub)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Blob(bv) => {
+                assert_eq!(bv.path(), "sub/README.md");
+                assert!(
+                    bv.raw_lines()
+                        .get(0)
+                        .is_some_and(|l| l.contains("SUB_README"))
+                );
+            }
+            _ => panic!("expected Blob view"),
+        }
+
+        let sub_parent_args =
+            CliArgs::try_parse_cli_from(["tigrs", "blob", "../other.txt"]).unwrap();
+        match prepare_repository_launch(&sub_parent_args, &cfg, &eng_sub)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Blob(bv) => assert_eq!(bv.path(), "other.txt"),
+            _ => panic!("expected Blob view"),
+        }
+
+        let sub_colon_root =
+            CliArgs::try_parse_cli_from(["tigrs", "blob", "HEAD:README.md"]).unwrap();
+        match prepare_repository_launch(&sub_colon_root, &cfg, &eng_sub)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Blob(bv) => assert_eq!(bv.path(), "README.md"),
+            _ => panic!("expected Blob view"),
+        }
+
+        let sub_colon_rel =
+            CliArgs::try_parse_cli_from(["tigrs", "blob", "HEAD:./README.md"]).unwrap();
+        match prepare_repository_launch(&sub_colon_rel, &cfg, &eng_sub)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Blob(bv) => assert_eq!(bv.path(), "sub/README.md"),
+            _ => panic!("expected Blob view"),
+        }
+
+        let sub_tree_args = CliArgs::try_parse_cli_from(["tigrs", "tree", "dir"]).unwrap();
+        match prepare_repository_launch(&sub_tree_args, &cfg, &eng_sub)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Tree(tv) => assert_eq!(tv.current_path(), "sub/dir"),
+            _ => panic!("expected Tree view"),
+        }
+
+        // 3. P0-4: `tigrs log` loads all 30 commits (5 sync + 25 placeholders), NOT capped at 20.
+        let log_args = CliArgs::try_parse_cli_from(["tigrs", "log"]).unwrap();
+        let prepared_log = prepare_repository_launch(&log_args, &cfg, &eng_root).unwrap();
+        match prepared_log.initial_view {
+            InitialView::Log(lv) => {
+                assert_eq!(lv.commit_indices().len(), 30);
+                assert_eq!(lv.placeholder_commit_ids().len(), 25);
+            }
+            _ => panic!("expected Log view"),
+        }
+
+        // 4. P1-1: Piped pager mode accepts `+N` initial line jump.
+        let piped_jump_args = CliArgs::try_parse_cli_from(["tigrs", "+50"]).unwrap();
+        assert!(should_use_piped_mode(false, &piped_jump_args));
+        assert_eq!(
+            piped_mode_args(&piped_jump_args),
+            Some(PipedModeArgs::JumpTo(50))
+        );
+        let non_piped_rev = CliArgs::try_parse_cli_from(["tigrs", "HEAD"]).unwrap();
+        assert!(!should_use_piped_mode(false, &non_piped_rev));
+    }
+
+    #[test]
+    fn test_round15_cli_gitdir_blob_parsed_rev_args_and_subdir_dotdot() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rp = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(rp)
+                .output()
+                .expect("git command");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tigrs Tester"]);
+        run(&["config", "user.email", "tester@example.com"]);
+        std::fs::create_dir_all(rp.join("sub/dir")).unwrap();
+        std::fs::write(rp.join("README.md"), "ROOT_README\n").unwrap();
+        std::fs::write(rp.join("sub/dir/file.txt"), "SUB_FILE\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+
+        let cfg = tigrs_core::Config::default();
+
+        // 1. P0-2: `-C repo/.git blob README.md` works (prefix is empty, not `.git`).
+        let eng_gitdir = GitEngine::open(Some(&rp.join(".git"))).unwrap();
+        let blob_args = CliArgs::try_parse_cli_from(["tigrs", "blob", "README.md"]).unwrap();
+        match prepare_repository_launch(&blob_args, &cfg, &eng_gitdir)
+            .expect("blob inside .git must resolve README.md without `.git/` prefix")
+            .initial_view
+        {
+            InitialView::Blob(bv) => assert_eq!(bv.path(), "README.md"),
+            _ => panic!("expected Blob view"),
+        }
+
+        // 2. P0-1 & P1-5: Subdir `tigrs -C sub ..` and `tigrs -C sub log dir/file.txt` store
+        //    pre-normalized ParsedRevArgs so reloads never double-prepend `sub/`.
+        let eng_sub = GitEngine::open(Some(&rp.join("sub"))).unwrap();
+        let dotdot_args = CliArgs::try_parse_cli_from(["tigrs", ".."]).unwrap();
+        let prep_dotdot = prepare_repository_launch(&dotdot_args, &cfg, &eng_sub)
+            .expect("subdir `tigrs ..` must succeed");
+        assert_eq!(
+            prep_dotdot.active_rev_args,
+            Some(tigrs_git::ParsedRevArgs {
+                rev_tokens: Vec::new(),
+                pathspecs: vec![".".to_string()],
+            })
+        );
+        if let Some(handle) = prep_dotdot.walk_handle {
+            handle.walk_cancel_src.cancel();
+            let _ = handle.worker.join();
+        }
+
+        let log_sub_args = CliArgs::try_parse_cli_from(["tigrs", "log", "dir/file.txt"]).unwrap();
+        let prep_log = prepare_repository_launch(&log_sub_args, &cfg, &eng_sub)
+            .expect("subdir `tigrs log dir/file.txt` must succeed");
+        assert_eq!(
+            prep_log.active_rev_args,
+            Some(tigrs_git::ParsedRevArgs {
+                rev_tokens: Vec::new(),
+                pathspecs: vec!["sub/dir/file.txt".to_string()],
+            })
+        );
+
+        // 3. Round 17 P1-3: `tigrs -C sub grep <pattern>` scopes matches to `sub/`.
+        std::fs::write(rp.join("root_match.txt"), "CLI_GREP_NEEDLE\n").unwrap();
+        std::fs::write(rp.join("sub/sub_match.txt"), "CLI_GREP_NEEDLE\n").unwrap();
+        run(&["add", "root_match.txt", "sub/sub_match.txt"]);
+        run(&["commit", "-m", "grep files"]);
+        let grep_args = CliArgs::try_parse_cli_from(["tigrs", "grep", "CLI_GREP_NEEDLE"]).unwrap();
+        match prepare_repository_launch(&grep_args, &cfg, &eng_sub)
+            .expect("subdir grep launch must succeed")
+            .initial_view
+        {
+            InitialView::Grep(gv) => {
+                assert!(gv.is_scoped_to_prefix());
+                assert_eq!(gv.line_count(), 1);
+                assert_eq!(
+                    gv.selected_match().map(|m| m.path.as_str()),
+                    Some("sub/sub_match.txt")
+                );
+            }
+            _ => panic!("expected Grep view"),
+        }
+
+        // 4. Round 20 CLI P1-1: `tigrs grep` without a search pattern must return
+        //    `TigError::Argument` instead of running `git grep ""`.
+        for argv in [
+            vec!["tigrs", "grep"],
+            vec!["tigrs", "grep", "+10"],
+            vec!["tigrs", "grep", "--"],
+        ] {
+            let parsed = CliArgs::try_parse_cli_from(&argv).unwrap();
+            let err = prepare_repository_launch(&parsed, &cfg, &eng_sub)
+                .err()
+                .expect("grep without pattern must error");
+            assert!(
+                matches!(err, tigrs_core::TigError::Argument(_)),
+                "argv {argv:?} must fail with TigError::Argument, got: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round23_p0_3_piped_tty_preconditions_and_wouldblock_recovery() {
+        use std::io::{BufRead, Read};
+
+        struct FlakyReader {
+            chunks: Vec<std::io::Result<&'static [u8]>>,
+            idx: usize,
+            pos: usize,
+        }
+        impl Read for FlakyReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let data = self.fill_buf()?;
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+        impl BufRead for FlakyReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                while self.idx < self.chunks.len() {
+                    match &self.chunks[self.idx] {
+                        Ok(slice) => {
+                            if self.pos < slice.len() {
+                                return Ok(&slice[self.pos..]);
+                            }
+                            self.idx += 1;
+                            self.pos = 0;
+                        }
+                        Err(e) => {
+                            let kind = e.kind();
+                            self.idx += 1;
+                            self.pos = 0;
+                            return Err(std::io::Error::new(kind, "transient"));
+                        }
+                    }
+                }
+                Ok(&[])
+            }
+            fn consume(&mut self, amt: usize) {
+                self.pos += amt;
+            }
+        }
+
+        assert!(
+            check_piped_tty_preconditions(false, false, Some("xterm-256color"), || Ok(()))
+                .unwrap_err()
+                .contains("not a terminal")
+        );
+        assert!(
+            check_piped_tty_preconditions(true, false, Some("dumb"), || Ok(()))
+                .unwrap_err()
+                .contains("TERM=dumb")
+        );
+        assert!(
+            check_piped_tty_preconditions(true, false, Some("xterm"), || {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "no /dev/tty",
+                ))
+            })
+            .unwrap_err()
+            .contains("/dev/tty")
+        );
+        assert!(check_piped_tty_preconditions(true, false, Some("xterm"), || Ok(())).is_ok());
+
+        let mut reader = FlakyReader {
+            chunks: vec![
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                Ok(b"first "),
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                Ok(b"line\n"),
+                Ok(b"0123456789ABCDEF"),
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+                Ok(b"TAIL\n"),
+                Ok(b"third\n"),
+            ],
+            idx: 0,
+            pos: 0,
+        };
+        let lines = read_piped_lines(&mut reader, 10, 12);
+        assert_eq!(lines, vec!["first line", "0123456789AB", "third"]);
     }
 }

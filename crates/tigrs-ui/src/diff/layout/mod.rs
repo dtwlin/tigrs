@@ -20,16 +20,17 @@ pub use headers::{
 };
 
 use headers::{
-    append_commit_header_rows, append_diffstat_rows, append_file_header_rows,
-    format_hunk_header_text,
+    HunkHeaderExpandState, append_commit_header_rows, append_diffstat_rows,
+    append_file_header_rows, format_hunk_header_text,
 };
 use side_by_side::build_side_by_side_lines;
 use unified::build_unified_lines;
 
 use super::document::{DiffDocument, DiffLineType, HunkLocation, LineMarker, RowCell, RowPair};
 use super::expand::{ExpandedItem, ExpandedLine, expand_file_items_with_hunk_context};
-use crate::options::{DiffLayout, ViewOptions};
+use crate::options::{DiffLayout, IgnoreSpace, ViewOptions};
 use crate::term_cap::TerminalCapabilities;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use tigrs_git::{CommitDiff, DiffHunk, DiffLineKind, FileChangeStatus, FileDiff, ObjectId};
@@ -73,6 +74,10 @@ pub fn expand_tabs(s: &str, tab_size: usize) -> String {
 
 /// Provider function mapping an object ID to loaded line slices.
 pub type BlobLineProvider<'a> = &'a dyn Fn(ObjectId) -> Option<Arc<[Arc<str>]>>;
+
+/// Provider function mapping a repository-relative worktree path to loaded line slices
+/// for worktree-backed synthetic diffs (`Unstaged`, `Untracked`, `Unmerged`).
+pub type WorktreeLineProvider<'a> = &'a dyn Fn(&str) -> Option<Arc<[Arc<str>]>>;
 
 /// Builds a `DiffDocument` from a `CommitDiff` according to the provided `ViewOptions`.
 #[must_use]
@@ -158,16 +163,26 @@ pub fn is_file_linguist_generated(file: &FileDiff, diff: &CommitDiff) -> bool {
         return true;
     }
     for attr_file in &diff.files {
-        if attr_file.path == ".gitattributes" || attr_file.path.ends_with("/.gitattributes") {
-            for hunk in &attr_file.hunks {
-                for line in &hunk.lines {
-                    if matches!(
-                        line.kind,
-                        tigrs_git::DiffLineKind::Add | tigrs_git::DiffLineKind::Context
-                    ) && gitattributes_line_marks_generated(&line.content, &file.path)
-                    {
-                        return true;
-                    }
+        let scoped_target = if attr_file.path == ".gitattributes" {
+            Some(file.path.as_str())
+        } else if let Some(dir) = attr_file.path.strip_suffix("/.gitattributes") {
+            file.path
+                .strip_prefix(dir)
+                .and_then(|rest| rest.strip_prefix('/'))
+        } else {
+            None
+        };
+        let Some(target_path) = scoped_target else {
+            continue;
+        };
+        for hunk in &attr_file.hunks {
+            for line in &hunk.lines {
+                if matches!(
+                    line.kind,
+                    tigrs_git::DiffLineKind::Add | tigrs_git::DiffLineKind::Context
+                ) && gitattributes_line_marks_generated(&line.content, target_path)
+                {
+                    return true;
                 }
             }
         }
@@ -218,15 +233,23 @@ fn simple_gitattr_glob_matches(pattern: &str, file_path: &str) -> bool {
     {
         return true;
     }
-    if let Some(prefix) = pat.strip_suffix("/**")
-        && file_path.starts_with(prefix)
-    {
-        return true;
+    if let Some(prefix) = pat.strip_suffix("/**") {
+        let p = prefix.trim_end_matches('/');
+        if file_path == p
+            || file_path
+                .strip_prefix(p)
+                .is_some_and(|rest| rest.starts_with('/'))
+        {
+            return true;
+        }
     }
-    if let Some(prefix) = pat.strip_suffix("/*")
-        && file_path.starts_with(prefix)
-    {
-        return true;
+    if let Some(prefix) = pat.strip_suffix("/*") {
+        let p = prefix.trim_end_matches('/');
+        if let Some(rest) = file_path.strip_prefix(p).and_then(|r| r.strip_prefix('/'))
+            && !rest.contains('/')
+        {
+            return true;
+        }
     }
     false
 }
@@ -297,8 +320,34 @@ fn apply_moved_block_markers(diff: &CommitDiff, rows: &mut [RowPair]) {
 pub fn build_diff_document_cancellable_with_state(
     diff: &CommitDiff,
     opts: &ViewOptions,
+    caps: &TerminalCapabilities,
+    blob_provider: Option<BlobLineProvider>,
+    folded_files: &BTreeSet<usize>,
+    hunk_extra_context: &BTreeMap<(usize, usize), usize>,
+    cancel: Option<&tigrs_core::CancellationToken>,
+) -> Option<DiffDocument> {
+    build_diff_document_cancellable_with_state_and_worktree(
+        diff,
+        opts,
+        caps,
+        blob_provider,
+        None,
+        folded_files,
+        hunk_extra_context,
+        cancel,
+    )
+}
+
+/// Builds a `DiffDocument` from a `CommitDiff` with per-file folding, per-hunk context overrides,
+/// per-file worktree blob lookup, and cooperative cancellation support.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_diff_document_cancellable_with_state_and_worktree(
+    diff: &CommitDiff,
+    opts: &ViewOptions,
     _caps: &TerminalCapabilities,
     blob_provider: Option<BlobLineProvider>,
+    worktree_provider: Option<WorktreeLineProvider>,
     folded_files: &BTreeSet<usize>,
     hunk_extra_context: &BTreeMap<(usize, usize), usize>,
     cancel: Option<&tigrs_core::CancellationToken>,
@@ -315,8 +364,21 @@ pub fn build_diff_document_cancellable_with_state(
     let mut line_to_file = Vec::with_capacity(estimated_rows);
     let mut line_to_hunk = Vec::with_capacity(estimated_rows);
 
-    append_commit_header_rows(diff, &mut rows, &mut line_to_file, &mut line_to_hunk);
-    append_diffstat_rows(diff, &mut rows, &mut line_to_file, &mut line_to_hunk);
+    let locale = opts.locale();
+    append_commit_header_rows(
+        diff,
+        locale,
+        &mut rows,
+        &mut line_to_file,
+        &mut line_to_hunk,
+    );
+    append_diffstat_rows(
+        diff,
+        locale,
+        &mut rows,
+        &mut line_to_file,
+        &mut line_to_hunk,
+    );
 
     // --- 3. Per-File Diff Generation ---
     let is_global_expanded =
@@ -358,8 +420,12 @@ pub fn build_diff_document_cancellable_with_state(
         }
 
         if file.is_binary {
+            let binary_note = crate::i18n::catalog(opts.locale())
+                .diff
+                .binary_files_differ
+                .to_string();
             push_unified_row(
-                RowCell::new(LineMarker::None, "Binary files differ".to_string(), None),
+                RowCell::new(LineMarker::None, binary_note, None),
                 cur_f,
                 None,
                 DiffLineType::BinaryNote,
@@ -371,28 +437,34 @@ pub fn build_diff_document_cancellable_with_state(
         }
 
         let has_hunk_extra = hunk_extra_context.keys().any(|&(f, _)| f == f_idx);
-        let blob_lines = if opts.diff_context > 3 || opts.is_full_context() || has_hunk_extra {
-            blob_provider.as_ref().and_then(|provider| {
-                let primary_oid = if file.status == FileChangeStatus::Deleted {
-                    file.old_id
-                } else {
-                    file.new_id
-                };
-                primary_oid
-                    .and_then(|oid| provider(oid).filter(|lines| !lines.is_empty()))
-                    .or_else(|| {
-                        if file.status == FileChangeStatus::Deleted {
-                            None
-                        } else {
-                            provider(ObjectId::from_bytes_or_panic(&[0u8; 20]))
-                                .filter(|lines| !lines.is_empty())
-                        }
-                    })
-                    .or_else(|| {
-                        file.old_id
+        let has_new_lines =
+            file.status != FileChangeStatus::Deleted && file.hunks.iter().any(|h| h.new_len > 0);
+        let blob_lines = if has_new_lines
+            && (opts.diff_context > 3 || opts.is_full_context() || has_hunk_extra)
+        {
+            // For worktree-backed synthetic diffs (`Unstaged`, `Untracked`, `Unmerged`),
+            // resolve each file's live worktree lines by its own path so multi-file diffs
+            // never cross-contaminate via a shared null OID or fall back to `old_id`.
+            worktree_provider
+                .as_ref()
+                .and_then(|wt| wt(&file.path).filter(|lines| !lines.is_empty()))
+                .or_else(|| {
+                    blob_provider.as_ref().and_then(|provider| {
+                        file.new_id
+                            .filter(|oid| !oid.is_null())
                             .and_then(|oid| provider(oid).filter(|lines| !lines.is_empty()))
+                            .or_else(|| {
+                                // Legacy single-file null-OID fallback for direct callers
+                                // without `worktree_provider` (never used on multi-file diffs).
+                                if worktree_provider.is_none() && diff.files.len() == 1 {
+                                    provider(ObjectId::from_bytes_or_panic(&[0u8; 20]))
+                                        .filter(|lines| !lines.is_empty())
+                                } else {
+                                    None
+                                }
+                            })
                     })
-            })
+                })
         } else {
             None
         };
@@ -410,6 +482,9 @@ pub fn build_diff_document_cancellable_with_state(
             (opts.diff_context, false)
         };
 
+        let has_validated_blob = blob_lines
+            .as_deref()
+            .is_some_and(|b| super::expand::validate_blob_match(file, b));
         let items = expand_file_items_with_hunk_context(
             f_idx,
             file,
@@ -444,6 +519,9 @@ pub fn build_diff_document_cancellable_with_state(
              line_to_hunk: &mut Vec<Option<HunkLocation>>| {
                 if lines.is_empty() {
                     return;
+                }
+                if opts.ignore_space != IgnoreSpace::No {
+                    apply_ignore_space_filter(lines, opts.ignore_space);
                 }
                 if opts.diff_layout == DiffLayout::SideBySide {
                     build_side_by_side_lines(
@@ -495,8 +573,18 @@ pub fn build_diff_document_cancellable_with_state(
                     current_hunk_idx = Some(hunk_idx);
                     hunk_indices.push(rows.len());
 
-                    let hunk_text =
-                        format_hunk_header_text(f_idx, hunk_idx, file, hunk_extra_context, opts);
+                    let hunk_text = format_hunk_header_text(
+                        f_idx,
+                        hunk_idx,
+                        file,
+                        hunk_extra_context,
+                        HunkHeaderExpandState {
+                            effective_context,
+                            effective_is_full,
+                            has_validated_blob,
+                        },
+                        opts,
+                    );
                     push_unified_row(
                         RowCell::new(LineMarker::None, hunk_text, None),
                         cur_f,
@@ -533,13 +621,173 @@ pub fn build_diff_document_cancellable_with_state(
         apply_moved_block_markers(diff, &mut rows);
     }
 
-    Some(DiffDocument::new(
-        rows,
-        file_indices,
-        hunk_indices,
-        line_to_file,
-        line_to_hunk,
-    ))
+    Some(
+        DiffDocument::new(rows, file_indices, hunk_indices, line_to_file, line_to_hunk)
+            .with_side_by_side(opts.diff_layout == DiffLayout::SideBySide),
+    )
+}
+
+fn normalize_space_for_ignore(line: &str, mode: IgnoreSpace) -> Cow<'_, str> {
+    match mode {
+        IgnoreSpace::No => Cow::Borrowed(line),
+        IgnoreSpace::AtEol => Cow::Borrowed(line.trim_end_matches([' ', '\t', '\r'])),
+        IgnoreSpace::Some => {
+            let trimmed = line.trim_end_matches([' ', '\t', '\r']);
+            let mut out = String::with_capacity(trimmed.len());
+            let mut in_ws = false;
+            for ch in trimmed.chars() {
+                if ch == ' ' || ch == '\t' {
+                    if !in_ws {
+                        out.push(' ');
+                        in_ws = true;
+                    }
+                } else {
+                    in_ws = false;
+                    out.push(ch);
+                }
+            }
+            Cow::Owned(out)
+        }
+        IgnoreSpace::All => {
+            let mut out = String::with_capacity(line.len());
+            for ch in line.chars() {
+                if ch != ' ' && ch != '\t' && ch != '\r' {
+                    out.push(ch);
+                }
+            }
+            Cow::Owned(out)
+        }
+    }
+}
+
+/// Converts whitespace-only change pairs within each contiguous delete/add change block
+/// into unchanged context lines according to `mode`, leaving non-whitespace changes and
+/// their canonical staging anchors intact.
+fn apply_ignore_space_filter(lines: &mut Vec<ExpandedLine>, mode: IgnoreSpace) {
+    let input = std::mem::take(lines);
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < input.len() {
+        if !matches!(input[i].marker, LineMarker::Del | LineMarker::Add) {
+            out.push(input[i].clone());
+            i += 1;
+            continue;
+        }
+        let block_start = i;
+        while i < input.len() && matches!(input[i].marker, LineMarker::Del | LineMarker::Add) {
+            i += 1;
+        }
+        let block = &input[block_start..i];
+        let mut dels: Vec<&ExpandedLine> = Vec::new();
+        let mut adds: Vec<&ExpandedLine> = Vec::new();
+        for line in block {
+            match line.marker {
+                LineMarker::Del => dels.push(line),
+                LineMarker::Add => adds.push(line),
+                _ => {}
+            }
+        }
+        if dels.is_empty() || adds.is_empty() {
+            out.extend(block.iter().cloned());
+            continue;
+        }
+
+        let norm_dels: Vec<Cow<'_, str>> = dels
+            .iter()
+            .map(|l| normalize_space_for_ignore(&l.content, mode))
+            .collect();
+        let norm_adds: Vec<Cow<'_, str>> = adds
+            .iter()
+            .map(|l| normalize_space_for_ignore(&l.content, mode))
+            .collect();
+
+        // Greedily align equal normalized lines in order (`del_i`, `add_j`) so
+        // whitespace-only replacements become context lines while preserving real edits.
+        // Buffer unmatched deletions and additions separately and flush `Del*` followed
+        // by `Add*` before each matched context line (and at block end) so multi-line
+        // replacement hunks never interleave `- + - +` and preserve `align_runs` / word-diff.
+        let mut pending_dels: Vec<ExpandedLine> = Vec::new();
+        let mut pending_adds: Vec<ExpandedLine> = Vec::new();
+        let flush_pending = |out: &mut Vec<ExpandedLine>,
+                             p_dels: &mut Vec<ExpandedLine>,
+                             p_adds: &mut Vec<ExpandedLine>| {
+            out.append(p_dels);
+            out.append(p_adds);
+        };
+
+        let mut d_idx = 0usize;
+        let mut a_idx = 0usize;
+        while d_idx < dels.len() && a_idx < adds.len() {
+            if norm_dels[d_idx] == norm_adds[a_idx] {
+                flush_pending(&mut out, &mut pending_dels, &mut pending_adds);
+                out.push(ExpandedLine {
+                    marker: LineMarker::Context,
+                    content: Arc::clone(&adds[a_idx].content),
+                    old_lineno: dels[d_idx].old_lineno,
+                    new_lineno: adds[a_idx].new_lineno,
+                    anchor: None,
+                    no_newline_at_eof: adds[a_idx].no_newline_at_eof,
+                });
+                d_idx += 1;
+                a_idx += 1;
+                continue;
+            }
+            // Look ahead in adds or dels for the nearest matching normalized line.
+            let next_add = norm_adds[a_idx + 1..]
+                .iter()
+                .position(|na| *na == norm_dels[d_idx])
+                .map(|off| a_idx + 1 + off);
+            let next_del = norm_dels[d_idx + 1..]
+                .iter()
+                .position(|nd| *nd == norm_adds[a_idx])
+                .map(|off| d_idx + 1 + off);
+            match (next_del, next_add) {
+                (Some(nd), Some(na)) => {
+                    if (nd - d_idx) <= (na - a_idx) {
+                        for del in &dels[d_idx..nd] {
+                            pending_dels.push((*del).clone());
+                        }
+                        d_idx = nd;
+                    } else {
+                        for add in &adds[a_idx..na] {
+                            pending_adds.push((*add).clone());
+                        }
+                        a_idx = na;
+                    }
+                }
+                (Some(nd), None) => {
+                    for del in &dels[d_idx..nd] {
+                        pending_dels.push((*del).clone());
+                    }
+                    d_idx = nd;
+                }
+                (None, Some(na)) => {
+                    for add in &adds[a_idx..na] {
+                        pending_adds.push((*add).clone());
+                    }
+                    a_idx = na;
+                }
+                (None, None) => {
+                    pending_dels.push(dels[d_idx].clone());
+                    pending_adds.push(adds[a_idx].clone());
+                    d_idx += 1;
+                    a_idx += 1;
+                }
+            }
+        }
+        while d_idx < dels.len() {
+            pending_dels.push(dels[d_idx].clone());
+            d_idx += 1;
+        }
+        while a_idx < adds.len() {
+            pending_adds.push(adds[a_idx].clone());
+            a_idx += 1;
+        }
+        flush_pending(&mut out, &mut pending_dels, &mut pending_adds);
+    }
+
+    *lines = out;
 }
 
 /// Minimum contiguous lines required to classify a relocated run as a moved block.

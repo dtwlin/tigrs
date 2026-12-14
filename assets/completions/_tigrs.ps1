@@ -25,6 +25,7 @@ Register-ArgumentCompleter -Native -CommandName 'tigrs' -ScriptBlock {
             [CompletionResult]::new('--directory', '--directory', [CompletionResultType]::ParameterName, 'Run as if tigrs was started in `<directory>` instead of the current working directory')
             [CompletionResult]::new('-c', '-c', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
             [CompletionResult]::new('--config', '--config', [CompletionResultType]::ParameterName, 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)')
+            [CompletionResult]::new('--lang', '--lang', [CompletionResultType]::ParameterName, 'Override UI display language for this session (auto, en, zh-CN, zh-TW, es, ja, fr, de, pt-BR)')
             [CompletionResult]::new('-v', '-v', [CompletionResultType]::ParameterName, 'Print version')
             [CompletionResult]::new('--version', '--version', [CompletionResultType]::ParameterName, 'Print version')
             [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')

@@ -1,6 +1,6 @@
 # Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
 function __fish_tigrs_global_optspecs
-    string join \n v/version C/directory= c/config= read-only update-mode debug-frame-stats h/help
+    string join \n v/version C/directory= c/config= read-only update-mode lang= debug-frame-stats h/help
 end
 
 function __fish_tigrs_needs_command
@@ -26,6 +26,7 @@ end
 
 complete -c tigrs -n "__fish_tigrs_needs_command" -s C -l directory -d 'Run as if tigrs was started in `<directory>` instead of the current working directory' -r -F
 complete -c tigrs -n "__fish_tigrs_needs_command" -s c -l config -d 'Optional configuration file path (defaults to ~/.config/tigrs/config.toml)' -r -F
+complete -c tigrs -n "__fish_tigrs_needs_command" -l lang -d 'Override UI display language for this session (auto, en, zh-CN, zh-TW, es, ja, fr, de, pt-BR)' -r -f
 complete -c tigrs -n "__fish_tigrs_needs_command" -s v -l version -d 'Print version'
 complete -c tigrs -n "__fish_tigrs_needs_command" -l read-only -d 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)'
 complete -c tigrs -n "__fish_tigrs_needs_command" -l update-mode -d 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)'

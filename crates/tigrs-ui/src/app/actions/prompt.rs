@@ -48,15 +48,26 @@ pub fn handle_run_command_action(app: &mut AppState, cmd: &Arc<RunCommand>) -> F
             template: cmd.command.clone(),
             answers: Vec::new(),
             run_command: Some(Arc::clone(cmd)),
+            context: Some(Box::new(ctx)),
         }));
         Flow::Continue
     } else {
-        match ctx.expand(&cmd.command, |_| None) {
+        let trimmed = cmd.command.trim_start();
+        let is_internal_non_shell = cmd.flags.contains(RunFlags::INTERNAL)
+            && !trimmed.starts_with('!')
+            && !trimmed.starts_with('+');
+        let expanded_res = if is_internal_non_shell {
+            ctx.expand_unquoted(&cmd.command, |_| None)
+        } else {
+            ctx.expand(&cmd.command, |_| None)
+        };
+        match expanded_res {
             Ok(expanded) => {
                 if cmd.flags.contains(RunFlags::CONFIRM) {
                     let safe_preview = tigrs_core::strip_control_chars(&expanded);
+                    let cat = crate::i18n::catalog(app.config.options.locale());
                     app.modal = Some(ModalState::confirm(
-                        format!("Run: {safe_preview}? [y/N]"),
+                        crate::i18n::fmt::fmt1(cat.notices.confirm_run, safe_preview.as_ref()),
                         expanded,
                         Arc::clone(cmd),
                     ));
@@ -82,7 +93,8 @@ pub fn handle_find_next(app: &mut AppState, visible_height: usize) -> Flow {
         );
         execute_search_with_pattern(app, &pattern, search.direction, visible_height);
     } else {
-        app.ui.status_message = Some("No previous search query".to_string());
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        app.ui.status_message = Some(cat.notices.search_no_previous.to_string());
     }
     Flow::Continue
 }
@@ -96,7 +108,8 @@ pub fn handle_find_prev(app: &mut AppState, visible_height: usize) -> Flow {
         );
         execute_search_with_pattern(app, &pattern, search.direction.reverse(), visible_height);
     } else {
-        app.ui.status_message = Some("No previous search query".to_string());
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        app.ui.status_message = Some(cat.notices.search_no_previous.to_string());
     }
     Flow::Continue
 }
@@ -105,7 +118,8 @@ pub fn handle_find_prev(app: &mut AppState, visible_height: usize) -> Flow {
 pub fn handle_edit(app: &mut AppState) -> Flow {
     if let Some(ref engine) = app.engine {
         if engine.info().is_bare {
-            app.ui.status_message = Some("Nothing to edit".to_string());
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.edit_nothing_to_edit.to_string());
             return Flow::Continue;
         }
         if app.config.core_editor.is_none() {
@@ -130,7 +144,7 @@ pub fn handle_edit(app: &mut AppState) -> Flow {
             });
         }
         Err(refusal) => {
-            app.ui.status_message = Some(refusal.message());
+            app.ui.status_message = Some(refusal.message_localized(app.config.options.locale()));
         }
     }
     Flow::Continue

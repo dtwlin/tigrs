@@ -9,11 +9,30 @@ use tigrs_core::error::Result;
 use tigrs_git::{CommitDiff, DiffHunk, FileDiff, ObjectId, StatusItem, StatusSection};
 
 pub use crate::diff::document::{DiffDocument, DiffLineType, HunkLocation};
+use crate::diff::{BlobCacheKey, CachedBlobMap};
 use crate::options::ViewOptions;
 use crate::term_cap::TerminalCapabilities;
 use crate::view::ViewportCursor;
 
-type CachedBlobMap = std::collections::HashMap<ObjectId, std::sync::Arc<[std::sync::Arc<str>]>>;
+/// Provides blob lines by Git OID and (optionally) by per-file worktree path
+/// for worktree-backed synthetic diffs (`Unstaged`, `Untracked`, `Unmerged`).
+#[derive(Clone, Copy, Default)]
+pub(crate) struct DiffBlobSource<'a> {
+    pub(crate) oid_provider: Option<crate::diff::BlobLineProvider<'a>>,
+    pub(crate) worktree_provider: Option<crate::diff::layout::WorktreeLineProvider<'a>>,
+}
+
+impl<'a> DiffBlobSource<'a> {
+    #[inline]
+    pub(crate) const fn from_oid_provider(
+        oid_provider: Option<crate::diff::BlobLineProvider<'a>>,
+    ) -> Self {
+        Self {
+            oid_provider,
+            worktree_provider: None,
+        }
+    }
+}
 
 /// Tracks whether `DiffView::folded_files` still reflects the automatic defaults for
 /// a given `diff_collapse_generated` setting or has been explicitly customized by the user.
@@ -46,7 +65,7 @@ impl FoldPolicy {
 }
 
 /// Full-screen scrollable diff view displaying commit metadata and patch.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct DiffView {
     /// Underlying commit diff data (`Arc`-shared across cache, worker, and UI to avoid deep clones).
     diff: std::sync::Arc<CommitDiff>,
@@ -76,6 +95,65 @@ pub struct DiffView {
     /// Optional 0-based initial target line (from CLI `tigrs show +N`), applied once
     /// the deferred `DiffDocument` is populated by [`Self::refresh_with_document`].
     initial_target_line: Option<usize>,
+    /// Repository generation (`GitEngine::generation()`) at which this diff was computed,
+    /// used to detect stale working-tree/synthetic diffs after `Action::Refresh` or watcher events.
+    source_generation: Option<u64>,
+    /// Terminal capabilities used when building/rebuilding this diff view's document.
+    caps: Option<TerminalCapabilities>,
+    /// True when this diff is a `StatusView` `"Unstaged"` section-header diff that intentionally
+    /// excludes `Unmerged` conflicts (unlike `MainView`'s folded `"Unstaged changes"` row).
+    excludes_unmerged: bool,
+    /// Repository-relative directory prefix (ending with `'/'`) when this diff represents a
+    /// collapsed untracked directory from `StatusView` (`status-show-untracked-dirs = false`).
+    untracked_dir_prefix: Option<Vec<u8>>,
+    /// Cached terminal layout & wrapping key from the last rendered frame.
+    last_wrap_layout: std::cell::Cell<Option<crate::diff::paint::WrapLayoutKey>>,
+}
+
+impl Clone for DiffView {
+    fn clone(&self) -> Self {
+        let cloned_blobs = self
+            .cached_blobs
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        let fallback = std::sync::OnceLock::new();
+        if let Some(existing) = self.unified_fallback_document.get() {
+            let _ = fallback.set(existing.clone());
+        }
+        Self {
+            diff: std::sync::Arc::clone(&self.diff),
+            document: std::sync::Arc::clone(&self.document),
+            unified_fallback_document: fallback,
+            nav: self.nav,
+            col_offset: self.col_offset,
+            status_item: self.status_item.clone(),
+            is_external_formatter: self.is_external_formatter,
+            folded_files: self.folded_files.clone(),
+            fold_policy: self.fold_policy,
+            hunk_extra_context: self.hunk_extra_context.clone(),
+            cached_blobs: std::sync::Arc::new(std::sync::Mutex::new(cloned_blobs)),
+            show_file_details: self.show_file_details,
+            initial_target_line: self.initial_target_line,
+            source_generation: self.source_generation,
+            caps: self.caps.clone(),
+            excludes_unmerged: self.excludes_unmerged,
+            untracked_dir_prefix: self.untracked_dir_prefix.clone(),
+            last_wrap_layout: std::cell::Cell::new(self.last_wrap_layout.get()),
+        }
+    }
+}
+
+/// Returns `true` when `row` is a `\ No newline at end of file` delimiter notice.
+#[inline]
+fn is_no_newline_row(row: &crate::diff::document::RowPair) -> bool {
+    row.left
+        .as_ref()
+        .is_some_and(|c| c.text.starts_with("\\ No newline"))
+        || row
+            .right
+            .as_ref()
+            .is_some_and(|c| c.text.starts_with("\\ No newline"))
 }
 
 impl DiffView {
@@ -84,14 +162,37 @@ impl DiffView {
         provider: crate::diff::BlobLineProvider<'_>,
         oid: ObjectId,
     ) -> Option<std::sync::Arc<[std::sync::Arc<str>]>> {
-        if let Ok(guard) = cache.lock()
-            && let Some(lines) = guard.get(&oid)
+        if !oid.is_null()
+            && let Ok(guard) = cache.lock()
+            && let Some(lines) = guard.get(&BlobCacheKey::Oid(oid))
         {
             return Some(std::sync::Arc::clone(lines));
         }
         let lines = provider(oid)?;
+        if !oid.is_null()
+            && let Ok(mut guard) = cache.lock()
+        {
+            guard.insert(BlobCacheKey::Oid(oid), std::sync::Arc::clone(&lines));
+        }
+        Some(lines)
+    }
+
+    fn lookup_or_cache_worktree_blob(
+        cache: &std::sync::Mutex<CachedBlobMap>,
+        provider: crate::diff::layout::WorktreeLineProvider<'_>,
+        path: &str,
+    ) -> Option<std::sync::Arc<[std::sync::Arc<str>]>> {
+        if let Ok(guard) = cache.lock()
+            && let Some(lines) = guard.get(&BlobCacheKey::WorktreePath(path.to_string()))
+        {
+            return Some(std::sync::Arc::clone(lines));
+        }
+        let lines = provider(path)?;
         if let Ok(mut guard) = cache.lock() {
-            guard.insert(oid, std::sync::Arc::clone(&lines));
+            guard.insert(
+                BlobCacheKey::WorktreePath(path.to_string()),
+                std::sync::Arc::clone(&lines),
+            );
         }
         Some(lines)
     }
@@ -152,6 +253,24 @@ impl DiffView {
         is_external_formatter: bool,
         options: &ViewOptions,
     ) -> Self {
+        Self::from_arc_and_document_with_blobs(
+            diff,
+            document,
+            status_item,
+            is_external_formatter,
+            options,
+            std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new())),
+        )
+    }
+
+    pub(crate) fn from_arc_and_document_with_blobs(
+        diff: std::sync::Arc<CommitDiff>,
+        document: std::sync::Arc<DiffDocument>,
+        status_item: Option<StatusItem>,
+        is_external_formatter: bool,
+        options: &ViewOptions,
+        cached_blobs: std::sync::Arc<std::sync::Mutex<CachedBlobMap>>,
+    ) -> Self {
         let folded_files = crate::diff::layout::default_folded_files(&diff, options);
         Self {
             diff,
@@ -166,12 +285,79 @@ impl DiffView {
                 collapse_generated: options.diff_collapse_generated,
             },
             hunk_extra_context: std::collections::BTreeMap::new(),
-            cached_blobs: std::sync::Arc::new(std::sync::Mutex::new(
-                std::collections::HashMap::new(),
-            )),
+            cached_blobs,
             show_file_details: false,
             initial_target_line: None,
+            source_generation: None,
+            caps: None,
+            excludes_unmerged: false,
+            untracked_dir_prefix: None,
+            last_wrap_layout: std::cell::Cell::new(None),
         }
+    }
+
+    /// Marks whether this `UnstagedSection` diff was built for `StatusView` (excluding `Unmerged`
+    /// conflicts) rather than `MainView`'s folded `"Unstaged changes"` row.
+    #[inline]
+    pub(crate) fn set_excludes_unmerged(&mut self, excludes: bool) {
+        self.excludes_unmerged = excludes;
+    }
+
+    /// Returns `true` when this `UnstagedSection` diff intentionally excludes `Unmerged` paths.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn excludes_unmerged(&self) -> bool {
+        self.excludes_unmerged
+    }
+
+    /// Records the directory prefix (ending with `'/'`) when this diff is scoped to a single
+    /// collapsed untracked directory in `StatusView`.
+    #[inline]
+    pub(crate) fn set_untracked_dir_prefix(&mut self, prefix: Option<Vec<u8>>) {
+        self.untracked_dir_prefix = prefix;
+    }
+
+    /// Returns the collapsed untracked directory prefix if this diff is directory-scoped.
+    #[inline]
+    #[must_use]
+    pub(crate) fn untracked_dir_prefix(&self) -> Option<&[u8]> {
+        self.untracked_dir_prefix.as_deref()
+    }
+
+    /// Records the terminal capabilities to reuse on subsequent interactive rebuilds
+    /// (fold/unfold, expand/shrink hunk context).
+    #[inline]
+    pub(crate) fn set_caps(&mut self, caps: TerminalCapabilities) {
+        self.caps = Some(caps);
+    }
+
+    /// Returns an immutable snapshot of cached blob lines for `DiffDocumentCache`.
+    pub(crate) fn snapshot_cached_blobs(&self) -> std::sync::Arc<CachedBlobMap> {
+        let map = self
+            .cached_blobs
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default();
+        std::sync::Arc::new(map)
+    }
+
+    /// Clears cached blob lines and forces any lazy narrow-terminal unified fallback to rebuild.
+    pub(crate) fn clear_cached_blobs(&mut self) {
+        self.cached_blobs = std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new()));
+        self.unified_fallback_document = std::sync::OnceLock::new();
+    }
+
+    /// Returns the repository generation at which this diff was computed, if known.
+    #[inline]
+    #[must_use]
+    pub(crate) fn source_generation(&self) -> Option<u64> {
+        self.source_generation
+    }
+
+    /// Stamps the repository generation at which this diff was computed.
+    #[inline]
+    pub(crate) fn set_source_generation(&mut self, generation: Option<u64>) {
+        self.source_generation = generation;
     }
 
     /// Sets a 0-based initial target line (from CLI `+N`), jumping immediately when the
@@ -222,6 +408,26 @@ impl DiffView {
         blob_provider: Option<crate::diff::BlobLineProvider>,
         cancel: &tigrs_core::CancellationToken,
     ) -> Option<Self> {
+        Self::new_cancellable_with_caps_and_source(
+            diff,
+            status_item,
+            options,
+            caps,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            cancel,
+        )
+    }
+
+    /// Creates a new `DiffView` with explicit terminal capabilities, per-file worktree support,
+    /// and cooperative cancellation.
+    pub(crate) fn new_cancellable_with_caps_and_source(
+        diff: impl Into<std::sync::Arc<CommitDiff>>,
+        status_item: Option<StatusItem>,
+        options: &ViewOptions,
+        caps: Option<&TerminalCapabilities>,
+        source: DiffBlobSource<'_>,
+        cancel: &tigrs_core::CancellationToken,
+    ) -> Option<Self> {
         if cancel.is_cancelled() {
             return None;
         }
@@ -235,7 +441,8 @@ impl DiffView {
         };
         let cached_blobs =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let skip_external_formatter = diff.is_shallow && diff.files.is_empty();
+        let skip_external_formatter =
+            status_item.is_some() || (diff.is_shallow && diff.files.is_empty());
         if !options.read_only
             && !skip_external_formatter
             && !options.diff_formatter.trim().is_empty()
@@ -262,23 +469,37 @@ impl DiffView {
                 cached_blobs,
                 show_file_details: false,
                 initial_target_line: None,
+                source_generation: None,
+                caps: Some(active_caps.clone()),
+                excludes_unmerged: false,
+                untracked_dir_prefix: None,
+                last_wrap_layout: std::cell::Cell::new(None),
             });
         }
         let folded_files = crate::diff::layout::default_folded_files(&diff, options);
         let empty_hunk_ctx = std::collections::BTreeMap::new();
-        let caching_provider =
-            |oid: ObjectId| Self::lookup_or_cache_blob(&cached_blobs, blob_provider?, oid);
-        let provider_ref: Option<crate::diff::BlobLineProvider<'_>> =
-            blob_provider.map(|_| &caching_provider as crate::diff::BlobLineProvider<'_>);
-        let document = crate::diff::layout::build_diff_document_cancellable_with_state(
-            &diff,
-            options,
-            active_caps,
-            provider_ref,
-            &folded_files,
-            &empty_hunk_ctx,
-            Some(cancel),
-        )?;
+        let caching_oid =
+            |oid: ObjectId| Self::lookup_or_cache_blob(&cached_blobs, source.oid_provider?, oid);
+        let oid_ref: Option<crate::diff::BlobLineProvider<'_>> = source
+            .oid_provider
+            .map(|_| &caching_oid as crate::diff::BlobLineProvider<'_>);
+        let caching_wt = |path: &str| {
+            Self::lookup_or_cache_worktree_blob(&cached_blobs, source.worktree_provider?, path)
+        };
+        let wt_ref: Option<crate::diff::layout::WorktreeLineProvider<'_>> = source
+            .worktree_provider
+            .map(|_| &caching_wt as crate::diff::layout::WorktreeLineProvider<'_>);
+        let document =
+            crate::diff::layout::build_diff_document_cancellable_with_state_and_worktree(
+                &diff,
+                options,
+                active_caps,
+                oid_ref,
+                wt_ref,
+                &folded_files,
+                &empty_hunk_ctx,
+                Some(cancel),
+            )?;
         Some(Self {
             diff,
             document: std::sync::Arc::new(document),
@@ -295,36 +516,54 @@ impl DiffView {
             cached_blobs,
             show_file_details: false,
             initial_target_line: None,
+            source_generation: None,
+            caps: Some(active_caps.clone()),
+            excludes_unmerged: false,
+            untracked_dir_prefix: None,
+            last_wrap_layout: std::cell::Cell::new(None),
         })
     }
 
-    pub(crate) fn build_documents(
+    pub(crate) fn build_documents_with_source(
         diff: &CommitDiff,
         options: &ViewOptions,
         caps: &TerminalCapabilities,
-        blob_provider: Option<crate::diff::BlobLineProvider>,
-    ) -> (DiffDocument, bool) {
+        source: DiffBlobSource<'_>,
+        allow_external_formatter: bool,
+    ) -> (
+        DiffDocument,
+        bool,
+        std::sync::Arc<std::sync::Mutex<CachedBlobMap>>,
+    ) {
         let default_folds = crate::diff::layout::default_folded_files(diff, options);
         let empty_hunk_ctx = std::collections::BTreeMap::new();
-        Self::build_documents_with_state(
+        let cached_blobs = std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new()));
+        let (doc, is_ext) = Self::build_documents_with_state_and_source(
             diff,
             options,
             caps,
-            blob_provider,
+            source,
             &default_folds,
             &empty_hunk_ctx,
-        )
+            &cached_blobs,
+            allow_external_formatter,
+        );
+        (doc, is_ext, cached_blobs)
     }
 
-    pub(crate) fn build_documents_with_state(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_documents_with_state_and_source(
         diff: &CommitDiff,
         options: &ViewOptions,
         caps: &TerminalCapabilities,
-        blob_provider: Option<crate::diff::BlobLineProvider>,
+        source: DiffBlobSource<'_>,
         folded_files: &std::collections::BTreeSet<usize>,
         hunk_extra_context: &std::collections::BTreeMap<(usize, usize), usize>,
+        cached_blobs: &std::sync::Arc<std::sync::Mutex<CachedBlobMap>>,
+        allow_external_formatter: bool,
     ) -> (DiffDocument, bool) {
-        let skip_external_formatter = diff.is_shallow && diff.files.is_empty();
+        let skip_external_formatter =
+            !allow_external_formatter || (diff.is_shallow && diff.files.is_empty());
         if !options.read_only
             && !skip_external_formatter
             && !options.diff_formatter.trim().is_empty()
@@ -337,14 +576,28 @@ impl DiffView {
         {
             return (doc, true);
         }
-        let doc = crate::diff::layout::build_diff_document_with_state(
+        let caching_oid =
+            |oid: ObjectId| Self::lookup_or_cache_blob(cached_blobs, source.oid_provider?, oid);
+        let oid_ref: Option<crate::diff::BlobLineProvider<'_>> = source
+            .oid_provider
+            .map(|_| &caching_oid as crate::diff::BlobLineProvider<'_>);
+        let caching_wt = |path: &str| {
+            Self::lookup_or_cache_worktree_blob(cached_blobs, source.worktree_provider?, path)
+        };
+        let wt_ref: Option<crate::diff::layout::WorktreeLineProvider<'_>> = source
+            .worktree_provider
+            .map(|_| &caching_wt as crate::diff::layout::WorktreeLineProvider<'_>);
+        let doc = crate::diff::layout::build_diff_document_cancellable_with_state_and_worktree(
             diff,
             options,
             caps,
-            blob_provider,
+            oid_ref,
+            wt_ref,
             folded_files,
             hunk_extra_context,
-        );
+            None,
+        )
+        .unwrap_or_default();
         (doc, false)
     }
 
@@ -364,19 +617,16 @@ impl DiffView {
         };
         let folded_files = crate::diff::layout::default_folded_files(&diff, options);
         let empty_hunk_ctx = std::collections::BTreeMap::new();
-        let cached_blobs =
-            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
-        let caching_provider =
-            |oid: ObjectId| Self::lookup_or_cache_blob(&cached_blobs, blob_provider?, oid);
-        let provider_ref: Option<crate::diff::BlobLineProvider<'_>> =
-            blob_provider.map(|_| &caching_provider as crate::diff::BlobLineProvider<'_>);
-        let (document, is_external_formatter) = Self::build_documents_with_state(
+        let cached_blobs = std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new()));
+        let (document, is_external_formatter) = Self::build_documents_with_state_and_source(
             &diff,
             options,
             active_caps,
-            provider_ref,
+            DiffBlobSource::from_oid_provider(blob_provider),
             &folded_files,
             &empty_hunk_ctx,
+            &cached_blobs,
+            status_item.is_none(),
         );
 
         Self {
@@ -395,6 +645,11 @@ impl DiffView {
             cached_blobs,
             show_file_details: false,
             initial_target_line: None,
+            source_generation: None,
+            caps: Some(active_caps.clone()),
+            excludes_unmerged: false,
+            untracked_dir_prefix: None,
+            last_wrap_layout: std::cell::Cell::new(None),
         }
     }
 
@@ -432,6 +687,18 @@ impl DiffView {
         }
     }
 
+    /// Replaces the current `DiffDocument` and its backing `cached_blobs` map so lazy
+    /// narrow-terminal unified fallback renders the same expanded context as `new_document`.
+    pub(crate) fn refresh_with_document_and_blobs(
+        &mut self,
+        new_document: std::sync::Arc<DiffDocument>,
+        is_external_formatter: bool,
+        new_blobs: std::sync::Arc<std::sync::Mutex<CachedBlobMap>>,
+    ) {
+        self.cached_blobs = new_blobs;
+        self.refresh_with_document(new_document, is_external_formatter);
+    }
+
     /// Refreshes the diff document with updated options and optional blob provider,
     /// preserving the semantic cursor anchor, fold state, and per-hunk context state.
     pub fn refresh(
@@ -450,20 +717,41 @@ impl DiffView {
         caps: &TerminalCapabilities,
         blob_provider: Option<crate::diff::BlobLineProvider>,
     ) {
+        self.refresh_with_caps_and_source(
+            options,
+            caps,
+            DiffBlobSource::from_oid_provider(blob_provider),
+        );
+    }
+
+    /// Refreshes the diff document using explicit terminal capabilities and per-file worktree source.
+    pub(crate) fn refresh_with_caps_and_source(
+        &mut self,
+        options: &ViewOptions,
+        caps: &TerminalCapabilities,
+        source: DiffBlobSource<'_>,
+    ) {
+        self.caps = Some(caps.clone());
         let cached_blobs = std::sync::Arc::clone(&self.cached_blobs);
-        let caching_provider =
-            |oid: ObjectId| Self::lookup_or_cache_blob(&cached_blobs, blob_provider?, oid);
-        let provider_ref: Option<crate::diff::BlobLineProvider<'_>> =
-            blob_provider.map(|_| &caching_provider as crate::diff::BlobLineProvider<'_>);
-        let (new_document, is_external_formatter) = Self::build_documents_with_state(
+        let (new_document, is_external_formatter) = Self::build_documents_with_state_and_source(
             &self.diff,
             options,
             caps,
-            provider_ref,
+            source,
             &self.folded_files,
             &self.hunk_extra_context,
+            &cached_blobs,
+            self.status_item.is_none(),
         );
         self.refresh_with_document(std::sync::Arc::new(new_document), is_external_formatter);
+    }
+
+    fn refresh_with_source(&mut self, options: &ViewOptions, source: DiffBlobSource<'_>) {
+        let caps = self
+            .caps
+            .clone()
+            .unwrap_or_else(TerminalCapabilities::detect);
+        self.refresh_with_caps_and_source(options, &caps, source);
     }
 
     /// Replaces the underlying `CommitDiff` and `status_item` after an interactive staging/unstaging
@@ -478,55 +766,131 @@ impl DiffView {
         blob_provider: Option<crate::diff::BlobLineProvider>,
         visible_height: usize,
     ) {
-        self.diff = diff.into();
-        self.status_item = Some(status_item);
-        if let Ok(mut guard) = self.cached_blobs.lock() {
-            guard.clear();
-        }
-        self.folded_files.retain(|&idx| idx < self.diff.files.len());
-        self.hunk_extra_context.retain(|&(f_idx, h_idx), _| {
-            self.diff
-                .files
-                .get(f_idx)
-                .is_some_and(|f| h_idx < f.hunks.len())
-        });
-        let cached_blobs = std::sync::Arc::clone(&self.cached_blobs);
-        let caching_provider =
-            |oid: ObjectId| Self::lookup_or_cache_blob(&cached_blobs, blob_provider?, oid);
-        let provider_ref: Option<crate::diff::BlobLineProvider<'_>> =
-            blob_provider.map(|_| &caching_provider as crate::diff::BlobLineProvider<'_>);
-        let (new_document, is_external_formatter) = Self::build_documents_with_state(
-            &self.diff,
+        self.replace_status_diff_preserving_state_with_source(
+            diff,
+            status_item,
             options,
             caps,
-            provider_ref,
-            &self.folded_files,
-            &self.hunk_extra_context,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            visible_height,
         );
-        self.refresh_with_document(std::sync::Arc::new(new_document), is_external_formatter);
+    }
+
+    pub(crate) fn replace_status_diff_preserving_state_with_source(
+        &mut self,
+        diff: impl Into<std::sync::Arc<CommitDiff>>,
+        status_item: StatusItem,
+        options: &ViewOptions,
+        caps: &TerminalCapabilities,
+        source: DiffBlobSource<'_>,
+        visible_height: usize,
+    ) {
+        self.status_item = Some(status_item);
+        self.replace_diff_preserving_state_with_source(diff, options, caps, source, visible_height);
+    }
+
+    /// Replaces the underlying `CommitDiff` (e.g. after manual `R` refresh of a worktree section
+    /// or status diff), clearing stale cached blobs while preserving folds, hunk expansions, and
+    /// semantic cursor anchoring.
+    pub(crate) fn replace_diff_preserving_state_with_source(
+        &mut self,
+        diff: impl Into<std::sync::Arc<CommitDiff>>,
+        options: &ViewOptions,
+        caps: &TerminalCapabilities,
+        source: DiffBlobSource<'_>,
+        visible_height: usize,
+    ) {
+        let old_diff = std::sync::Arc::clone(&self.diff);
+        let prev_folded_paths: std::collections::HashSet<&str> = self
+            .folded_files
+            .iter()
+            .filter_map(|&idx| old_diff.files.get(idx).map(|f| f.path.as_str()))
+            .collect();
+        let prev_known_paths: std::collections::HashSet<&str> =
+            old_diff.files.iter().map(|f| f.path.as_str()).collect();
+        let prev_hunk_ctx: Vec<(&str, u32, u32, usize)> = self
+            .hunk_extra_context
+            .iter()
+            .filter_map(|(&(f_idx, h_idx), &extra)| {
+                let f = old_diff.files.get(f_idx)?;
+                let h = f.hunks.get(h_idx)?;
+                Some((f.path.as_str(), h.old_start, h.new_start, extra))
+            })
+            .collect();
+
+        let new_diff: std::sync::Arc<CommitDiff> = diff.into();
+        let auto_folded = crate::diff::layout::default_folded_files(&new_diff, options);
+        let mut new_folded = std::collections::BTreeSet::new();
+        for (idx, f) in new_diff.files.iter().enumerate() {
+            if prev_folded_paths.contains(f.path.as_str())
+                || (!prev_known_paths.contains(f.path.as_str()) && auto_folded.contains(&idx))
+            {
+                new_folded.insert(idx);
+            }
+        }
+        let mut new_hunk_ctx = std::collections::BTreeMap::new();
+        for (path, old_start, new_start, extra) in prev_hunk_ctx {
+            if let Some((new_f_idx, new_f)) = new_diff
+                .files
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.path == path)
+                && let Some((new_h_idx, _)) = new_f
+                    .hunks
+                    .iter()
+                    .enumerate()
+                    .find(|(_, h)| h.old_start == old_start && h.new_start == new_start)
+            {
+                new_hunk_ctx.insert((new_f_idx, new_h_idx), extra);
+            }
+        }
+
+        self.diff = new_diff;
+        self.cached_blobs = std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new()));
+        self.folded_files = new_folded;
+        self.hunk_extra_context = new_hunk_ctx;
+        self.refresh_with_caps_and_source(options, caps, source);
         self.adjust_scroll(visible_height);
+    }
+
+    /// Returns `true` when the primary structured diff document was laid out for Side-by-Side display.
+    #[must_use]
+    pub fn is_side_by_side_document(&self) -> bool {
+        self.document.is_side_by_side
+    }
+
+    /// Returns `true` when this diff view represents an unstaged, untracked, or
+    /// unmerged working-tree diff whose target file content lives in the worktree.
+    #[must_use]
+    pub fn is_worktree_backed(&self) -> bool {
+        if let Some(item) = self.status_item.as_ref() {
+            return matches!(
+                item.section,
+                tigrs_git::StatusSection::Unstaged
+                    | tigrs_git::StatusSection::Untracked
+                    | tigrs_git::StatusSection::Unmerged
+            );
+        }
+        if let Some(ref kind) = self.diff.synthetic_kind {
+            return kind.is_worktree_backed();
+        }
+        self.diff.commit_id.is_null() && !self.title().contains("Staged")
     }
 
     /// Returns the working-tree relative path for fallback blob loading when this view
     /// represents an unstaged, untracked, or unmerged status diff.
     #[must_use]
     pub fn worktree_fallback_path(&self) -> Option<String> {
+        if !self.is_worktree_backed() {
+            return None;
+        }
         self.status_item
             .as_ref()
-            .and_then(|item| match item.section {
-                tigrs_git::StatusSection::Unstaged
-                | tigrs_git::StatusSection::Untracked
-                | tigrs_git::StatusSection::Unmerged => Some(item.path.clone()),
-                tigrs_git::StatusSection::Staged => None,
-            })
+            .map(|item| item.path.clone())
             .or_else(|| {
-                if self.diff.commit_id.is_null() && !self.title().contains("Staged") {
-                    self.selected_file_and_lineno()
-                        .map(|(file, _)| file.path.clone())
-                        .or_else(|| self.diff.files.first().map(|f| f.path.clone()))
-                } else {
-                    None
-                }
+                self.current_file_diff()
+                    .map(|file| file.path.clone())
+                    .or_else(|| self.diff.files.first().map(|f| f.path.clone()))
             })
     }
 
@@ -555,6 +919,19 @@ impl DiffView {
         blob_provider: Option<crate::diff::BlobLineProvider>,
         visible_height: usize,
     ) -> Option<String> {
+        self.toggle_fold_current_file_with_source(
+            options,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            visible_height,
+        )
+    }
+
+    pub(crate) fn toggle_fold_current_file_with_source(
+        &mut self,
+        options: &ViewOptions,
+        source: DiffBlobSource<'_>,
+        visible_height: usize,
+    ) -> Option<String> {
         let f_idx = self
             .document
             .line_to_file
@@ -570,7 +947,7 @@ impl DiffView {
             true
         };
         self.fold_policy.mark_custom();
-        self.refresh(options, blob_provider);
+        self.refresh_with_source(options, source);
         if let Some(&header_row) = self.document.file_indices.get(f_idx) {
             // If we just folded the file while cursor was inside its body, snap cursor to its header
             if now_folded || self.nav.cursor >= self.document.len() {
@@ -578,10 +955,11 @@ impl DiffView {
                 self.adjust_scroll(visible_height);
             }
         }
+        let cat = crate::i18n::catalog(options.locale());
         Some(if now_folded {
-            format!("Folded {path} (za or Enter to unfold)")
+            crate::i18n::fmt::fmt1(cat.diff.toast_folded, &path)
         } else {
-            format!("Unfolded {path}")
+            crate::i18n::fmt::fmt1(cat.diff.toast_unfolded, &path)
         })
     }
 
@@ -590,6 +968,19 @@ impl DiffView {
         &mut self,
         options: &ViewOptions,
         blob_provider: Option<crate::diff::BlobLineProvider>,
+        visible_height: usize,
+    ) -> String {
+        self.fold_all_files_with_source(
+            options,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            visible_height,
+        )
+    }
+
+    pub(crate) fn fold_all_files_with_source(
+        &mut self,
+        options: &ViewOptions,
+        source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> String {
         let cur_f = self
@@ -601,16 +992,17 @@ impl DiffView {
             .map(|i| i as usize);
         self.folded_files = (0..self.diff.files.len()).collect();
         self.fold_policy.mark_custom();
-        self.refresh(options, blob_provider);
+        self.refresh_with_source(options, source);
         if let Some(f_idx) = cur_f
             && let Some(&header_row) = self.document.file_indices.get(f_idx)
         {
             self.nav.cursor = header_row.min(self.document.len().saturating_sub(1));
             self.adjust_scroll(visible_height);
         }
-        format!(
-            "Folded all {} files (zR to unfold all)",
-            self.diff.files.len()
+        let cat = crate::i18n::catalog(options.locale());
+        crate::i18n::fmt::fmt1(
+            cat.diff.toast_folded_all,
+            &self.diff.files.len().to_string(),
         )
     }
 
@@ -621,11 +1013,28 @@ impl DiffView {
         blob_provider: Option<crate::diff::BlobLineProvider>,
         visible_height: usize,
     ) -> String {
+        self.unfold_all_files_with_source(
+            options,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            visible_height,
+        )
+    }
+
+    pub(crate) fn unfold_all_files_with_source(
+        &mut self,
+        options: &ViewOptions,
+        source: DiffBlobSource<'_>,
+        visible_height: usize,
+    ) -> String {
         self.folded_files.clear();
         self.fold_policy.mark_custom();
-        self.refresh(options, blob_provider);
+        self.refresh_with_source(options, source);
         self.adjust_scroll(visible_height);
-        format!("Unfolded all {} files", self.diff.files.len())
+        let cat = crate::i18n::catalog(options.locale());
+        crate::i18n::fmt::fmt1(
+            cat.diff.toast_unfolded_all,
+            &self.diff.files.len().to_string(),
+        )
     }
 
     /// Expands context lines around the hunk under the cursor by `step` lines (`+` / `=`).
@@ -634,6 +1043,21 @@ impl DiffView {
         step: usize,
         options: &ViewOptions,
         blob_provider: Option<crate::diff::BlobLineProvider>,
+        visible_height: usize,
+    ) -> Option<String> {
+        self.expand_current_hunk_context_with_source(
+            step,
+            options,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            visible_height,
+        )
+    }
+
+    pub(crate) fn expand_current_hunk_context_with_source(
+        &mut self,
+        step: usize,
+        options: &ViewOptions,
+        source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> Option<String> {
         let loc = self.document.selected_hunk(self.nav.cursor)?;
@@ -649,11 +1073,14 @@ impl DiffView {
             .get(loc.file_idx)
             .map_or("", |f| f.path.as_str())
             .to_string();
-        self.refresh(options, blob_provider);
+        self.refresh_with_source(options, source);
         self.adjust_scroll(visible_height);
-        Some(format!(
-            "Expanded hunk #{} in {file_path} (+{new_extra} extra context lines)",
-            loc.hunk_idx + 1
+        let cat = crate::i18n::catalog(options.locale());
+        Some(crate::i18n::fmt::fmt3(
+            cat.diff.toast_expanded_hunk,
+            &(loc.hunk_idx + 1).to_string(),
+            &file_path,
+            &new_extra.to_string(),
         ))
     }
 
@@ -665,11 +1092,27 @@ impl DiffView {
         blob_provider: Option<crate::diff::BlobLineProvider>,
         visible_height: usize,
     ) -> Option<String> {
+        self.shrink_current_hunk_context_with_source(
+            step,
+            options,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            visible_height,
+        )
+    }
+
+    pub(crate) fn shrink_current_hunk_context_with_source(
+        &mut self,
+        step: usize,
+        options: &ViewOptions,
+        source: DiffBlobSource<'_>,
+        visible_height: usize,
+    ) -> Option<String> {
         let loc = self.document.selected_hunk(self.nav.cursor)?;
         let key = (loc.file_idx, loc.hunk_idx);
         let cur_extra = self.hunk_extra_context.get(&key).copied().unwrap_or(0);
+        let cat = crate::i18n::catalog(options.locale());
         if cur_extra == 0 {
-            return Some("Hunk is already at default context level".to_string());
+            return Some(cat.diff.toast_hunk_already_default.to_string());
         }
         let next_extra = cur_extra.saturating_sub(step);
         if next_extra == 0 {
@@ -683,17 +1126,20 @@ impl DiffView {
             .get(loc.file_idx)
             .map_or("", |f| f.path.as_str())
             .to_string();
-        self.refresh(options, blob_provider);
+        self.refresh_with_source(options, source);
         self.adjust_scroll(visible_height);
         Some(if next_extra == 0 {
-            format!(
-                "Reset hunk #{} context to default in {file_path}",
-                loc.hunk_idx + 1
+            crate::i18n::fmt::fmt2(
+                cat.diff.toast_reset_hunk_context,
+                &(loc.hunk_idx + 1).to_string(),
+                &file_path,
             )
         } else {
-            format!(
-                "Shrank hunk #{} in {file_path} (+{next_extra} extra context lines)",
-                loc.hunk_idx + 1
+            crate::i18n::fmt::fmt3(
+                cat.diff.toast_shrank_hunk,
+                &(loc.hunk_idx + 1).to_string(),
+                &file_path,
+                &next_extra.to_string(),
             )
         })
     }
@@ -708,6 +1154,19 @@ impl DiffView {
         blob_provider: Option<crate::diff::BlobLineProvider>,
         visible_height: usize,
     ) -> Option<String> {
+        self.handle_enter_with_source(
+            options,
+            DiffBlobSource::from_oid_provider(blob_provider),
+            visible_height,
+        )
+    }
+
+    pub(crate) fn handle_enter_with_source(
+        &mut self,
+        options: &ViewOptions,
+        source: DiffBlobSource<'_>,
+        visible_height: usize,
+    ) -> Option<String> {
         let row = self.document.rows.get(self.nav.cursor)?;
         match row.row_type {
             DiffLineType::StatFile => {
@@ -720,20 +1179,20 @@ impl DiffView {
                 let path = self.diff.files.get(f_idx)?.path.clone();
                 if self.folded_files.remove(&f_idx) {
                     self.fold_policy.mark_custom();
-                    self.refresh(options, blob_provider);
+                    self.refresh_with_source(options, source);
                 }
                 if let Some(&target_row) = self.document.file_indices.get(f_idx) {
                     self.nav.cursor = target_row.min(self.document.len().saturating_sub(1));
                     self.adjust_scroll(visible_height);
-                    return Some(format!("Jumped to {path}"));
+                    let cat = crate::i18n::catalog(options.locale());
+                    return Some(crate::i18n::fmt::fmt1(cat.diff.toast_jumped_to, &path));
                 }
                 None
             }
             DiffLineType::FileHeader
             | DiffLineType::FileOld
             | DiffLineType::FileNew
-            | DiffLineType::ModeChange
-            | DiffLineType::Delimiter => {
+            | DiffLineType::ModeChange => {
                 if self
                     .document
                     .line_to_file
@@ -742,13 +1201,27 @@ impl DiffView {
                     .flatten()
                     .is_some()
                 {
-                    self.toggle_fold_current_file(options, blob_provider, visible_height)
+                    self.toggle_fold_current_file_with_source(options, source, visible_height)
+                } else {
+                    None
+                }
+            }
+            DiffLineType::Delimiter if !is_no_newline_row(row) => {
+                if self
+                    .document
+                    .line_to_file
+                    .get(self.nav.cursor)
+                    .copied()
+                    .flatten()
+                    .is_some()
+                {
+                    self.toggle_fold_current_file_with_source(options, source, visible_height)
                 } else {
                     None
                 }
             }
             DiffLineType::HunkHeader => {
-                self.expand_current_hunk_context(10, options, blob_provider, visible_height)
+                self.expand_current_hunk_context_with_source(10, options, source, visible_height)
             }
             _ => None,
         }
@@ -757,6 +1230,12 @@ impl DiffView {
     /// Returns the associated status item, if any.
     pub fn status_item(&self) -> Option<&StatusItem> {
         self.status_item.as_ref()
+    }
+
+    /// Updates the associated status item metadata in place without rebuilding the diff document.
+    #[inline]
+    pub(crate) fn set_status_item(&mut self, item: Option<StatusItem>) {
+        self.status_item = item;
     }
 
     /// Returns the selected file diff and hunk under cursor, if cursor is within a hunk.
@@ -785,6 +1264,71 @@ impl DiffView {
         Some((file, hunk, line_idx))
     }
 
+    fn resolve_content_row_lineno(
+        &self,
+        row: &crate::diff::RowPair,
+        is_deleted: bool,
+    ) -> Option<u32> {
+        let raw = if is_deleted {
+            row.left
+                .as_ref()
+                .and_then(|c| c.lineno)
+                .or_else(|| row.right.as_ref().and_then(|c| c.lineno))
+        } else if let Some(new_ln) = row.right.as_ref().and_then(|c| c.lineno) {
+            Some(new_ln)
+        } else if row.row_type != DiffLineType::DiffDel
+            && let Some(new_ln) = row.left.as_ref().and_then(|c| c.lineno)
+        {
+            Some(new_ln)
+        } else if let Some((_, hunk, line_idx)) = self.selected_line() {
+            Some(crate::editor::hunk_new_lineno(hunk, line_idx))
+        } else {
+            row.left.as_ref().and_then(|c| c.lineno)
+        };
+        raw.filter(|&n| n > 0)
+    }
+
+    /// Returns the source path when the currently selected file is a rename or copy.
+    #[must_use]
+    pub(crate) fn selected_file_source_path(&self) -> Option<&str> {
+        let file = self
+            .selected_line()
+            .map(|(f, _, _)| f)
+            .or_else(|| self.current_file_diff())?;
+        match &file.status {
+            tigrs_git::FileChangeStatus::Renamed { source_path, .. }
+            | tigrs_git::FileChangeStatus::Copied { source_path, .. } => Some(source_path.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Returns the `+Subproject commit ...` (or `-Subproject commit ...` for deleted)
+    /// line from the selected submodule's diff hunks when `new_id`/`old_id` is absent or null
+    /// (for example, an unstaged dirty submodule whose index line is `<old>..00000000 160000`).
+    #[must_use]
+    pub(crate) fn selected_submodule_summary_line(&self, is_deleted: bool) -> Option<String> {
+        let file = self
+            .selected_line()
+            .map(|(f, _, _)| f)
+            .or_else(|| self.current_file_diff())?;
+        let preferred_kind = if is_deleted {
+            tigrs_git::DiffLineKind::Remove
+        } else {
+            tigrs_git::DiffLineKind::Add
+        };
+        file.hunks
+            .iter()
+            .flat_map(|h| h.lines.iter())
+            .find(|l| l.kind == preferred_kind && l.content.starts_with("Subproject commit "))
+            .or_else(|| {
+                file.hunks
+                    .iter()
+                    .flat_map(|h| h.lines.iter())
+                    .find(|l| l.content.starts_with("Subproject commit "))
+            })
+            .map(|l| l.content.clone())
+    }
+
     /// Returns the selected `FileDiff` and 1-based file line number when the cursor
     /// is on a diff content row (`DiffAdd`, `DiffDel`, or `DiffContext`).
     #[must_use]
@@ -796,12 +1340,14 @@ impl DiffView {
         ) {
             return None;
         }
-        let file = self.current_file_diff()?;
-        let lineno = row
-            .right
-            .as_ref()
-            .and_then(|c| c.lineno)
-            .or_else(|| row.left.as_ref().and_then(|c| c.lineno))
+        let file = self
+            .selected_line()
+            .map(|(f, _, _)| f)
+            .or_else(|| self.current_file_diff())?;
+        let is_deleted =
+            file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+        let lineno = self
+            .resolve_content_row_lineno(row, is_deleted)
             .unwrap_or(1);
         Some((file, lineno))
     }
@@ -873,23 +1419,28 @@ impl DiffView {
     /// Moves the selection cursor down by `n` lines, updating the scroll viewport.
     pub fn move_down(&mut self, n: usize, visible_height: usize) {
         let total = self.document.len();
-        self.nav.move_down_by(n, total, visible_height);
+        if total == 0 {
+            return;
+        }
+        self.nav.cursor = self.nav.cursor.saturating_add(n).min(total - 1);
+        self.adjust_scroll(visible_height);
     }
 
     /// Moves the selection cursor up by `n` lines, updating the scroll viewport.
     pub fn move_up(&mut self, n: usize, visible_height: usize) {
-        self.nav.move_up_by(n, visible_height);
+        self.nav.cursor = self.nav.cursor.saturating_sub(n);
+        self.adjust_scroll(visible_height);
     }
 
     /// Moves the cursor down by one screen page.
     pub fn page_down(&mut self, visible_height: usize) {
-        let step = visible_height.saturating_sub(2).max(1);
+        let step = self.wrap_page_step_down(visible_height);
         self.move_down(step, visible_height);
     }
 
     /// Moves the cursor up by one screen page.
     pub fn page_up(&mut self, visible_height: usize) {
-        let step = visible_height.saturating_sub(2).max(1);
+        let step = self.wrap_page_step_up(visible_height);
         self.move_up(step, visible_height);
     }
 
@@ -901,7 +1452,11 @@ impl DiffView {
     /// Jumps directly to the bottom of the diff.
     pub fn end(&mut self, visible_height: usize) {
         let total = self.document.len();
-        self.nav.scroll_bottom(total, visible_height);
+        if total == 0 {
+            return;
+        }
+        self.nav.cursor = total - 1;
+        self.adjust_scroll(visible_height);
     }
 
     /// Jumps to the next diff hunk header after the cursor.
@@ -950,14 +1505,29 @@ impl DiffView {
     /// Scrolls the viewport down by `n` lines, clamping to available lines
     /// and keeping the cursor within the visible viewport.
     pub fn scroll_line_down(&mut self, n: usize, visible_height: usize) {
-        let total = self.document.len();
-        self.nav.scroll_line_down(n, total, visible_height);
+        if self.document.is_empty() || visible_height == 0 {
+            return;
+        }
+        let max_scroll = self.max_wrap_scroll(visible_height);
+        self.nav.scroll_offset = self.nav.scroll_offset.saturating_add(n).min(max_scroll);
+        if self.nav.cursor < self.nav.scroll_offset {
+            self.nav.cursor = self.nav.scroll_offset;
+        }
     }
 
     /// Scrolls the viewport up by `n` lines, clamping to 0
     /// and keeping the cursor within the visible viewport.
     pub fn scroll_line_up(&mut self, n: usize, visible_height: usize) {
-        self.nav.scroll_line_up(n, visible_height);
+        if self.document.is_empty() {
+            return;
+        }
+        self.nav.scroll_offset = self.nav.scroll_offset.saturating_sub(n);
+        if visible_height > 0 {
+            let last_visible = self.last_visible_wrap_row(visible_height);
+            if self.nav.cursor > last_visible {
+                self.nav.cursor = last_visible;
+            }
+        }
     }
 
     /// Returns the current horizontal column scroll offset.
@@ -1001,8 +1571,177 @@ impl DiffView {
     }
 
     /// Ensures the cursor remains visible within the viewport.
-    fn adjust_scroll(&mut self, visible_height: usize) {
-        self.nav.adjust_scroll(visible_height);
+    fn effective_wrap_key(&self) -> Option<crate::diff::paint::WrapLayoutKey> {
+        let mut key = self.last_wrap_layout.get()?;
+        key.is_side_by_side = self.document.is_side_by_side;
+        Some(key)
+    }
+
+    fn doc_row_height(
+        doc: &DiffDocument,
+        idx: usize,
+        key_opt: Option<crate::diff::paint::WrapLayoutKey>,
+    ) -> usize {
+        let Some(key) = key_opt.filter(|k| k.wrap_lines) else {
+            return 1;
+        };
+        doc.rows.get(idx).map_or(1, |row| {
+            crate::diff::paint::wrapped_row_height_with_key(row, key, doc.max_lineno_digits)
+        })
+    }
+
+    fn wrap_page_step_down(&self, visible_height: usize) -> usize {
+        let budget = visible_height.saturating_sub(2).max(1);
+        let key_opt = self.effective_wrap_key();
+        if !key_opt.is_some_and(|k| k.wrap_lines) {
+            return budget;
+        }
+        let total = self.document.len();
+        let mut used = 0usize;
+        let mut rows = 0usize;
+        while self.nav.cursor + rows + 1 < total {
+            let next_h = Self::doc_row_height(&self.document, self.nav.cursor + rows + 1, key_opt);
+            if rows > 0 && used + next_h > budget {
+                break;
+            }
+            used += next_h;
+            rows += 1;
+            if used >= budget {
+                break;
+            }
+        }
+        rows.max(1)
+    }
+
+    fn wrap_page_step_up(&self, visible_height: usize) -> usize {
+        let budget = visible_height.saturating_sub(2).max(1);
+        let key_opt = self.effective_wrap_key();
+        if !key_opt.is_some_and(|k| k.wrap_lines) {
+            return budget;
+        }
+        let mut used = 0usize;
+        let mut rows = 0usize;
+        while rows < self.nav.cursor {
+            let prev_idx = self.nav.cursor - rows - 1;
+            let prev_h = Self::doc_row_height(&self.document, prev_idx, key_opt);
+            if rows > 0 && used + prev_h > budget {
+                break;
+            }
+            used += prev_h;
+            rows += 1;
+            if used >= budget {
+                break;
+            }
+        }
+        rows.max(1)
+    }
+
+    fn max_wrap_scroll(&self, visible_height: usize) -> usize {
+        let total = self.document.len();
+        if total == 0 || visible_height == 0 {
+            return 0;
+        }
+        let key_opt = self.effective_wrap_key();
+        if !key_opt.is_some_and(|k| k.wrap_lines) {
+            return total.saturating_sub(visible_height);
+        }
+        let mut min_scroll = total - 1;
+        let mut used = Self::doc_row_height(&self.document, min_scroll, key_opt);
+        while min_scroll > 0 {
+            let prev_h = Self::doc_row_height(&self.document, min_scroll - 1, key_opt);
+            if used + prev_h > visible_height {
+                break;
+            }
+            used += prev_h;
+            min_scroll -= 1;
+        }
+        min_scroll
+    }
+
+    fn last_visible_wrap_row(&self, visible_height: usize) -> usize {
+        let total = self.document.len();
+        if total == 0 || visible_height == 0 {
+            return 0;
+        }
+        let key_opt = self.effective_wrap_key();
+        if !key_opt.is_some_and(|k| k.wrap_lines) {
+            return (self.nav.scroll_offset + visible_height).saturating_sub(1);
+        }
+        let mut used = 0usize;
+        let mut last_vis = self.nav.scroll_offset.min(total - 1);
+        for idx in self.nav.scroll_offset..total {
+            let h = Self::doc_row_height(&self.document, idx, key_opt);
+            if idx > self.nav.scroll_offset && used + h > visible_height {
+                break;
+            }
+            used += h;
+            last_vis = idx;
+            if used >= visible_height {
+                break;
+            }
+        }
+        last_vis
+    }
+
+    fn adjust_scroll_for_doc(
+        doc: &DiffDocument,
+        nav: &mut ViewportCursor,
+        visible_height: usize,
+        key_opt: Option<crate::diff::paint::WrapLayoutKey>,
+    ) {
+        if visible_height == 0 || doc.is_empty() {
+            return;
+        }
+        let last = doc.len() - 1;
+        if nav.cursor > last {
+            nav.cursor = last;
+        }
+        if nav.scroll_offset > last {
+            nav.scroll_offset = last;
+        }
+        if !key_opt.is_some_and(|k| k.wrap_lines) {
+            nav.adjust_scroll(visible_height);
+            return;
+        }
+        if nav.cursor < nav.scroll_offset {
+            nav.scroll_offset = nav.cursor;
+            return;
+        }
+        let mut min_scroll = nav.cursor;
+        let mut used = Self::doc_row_height(doc, nav.cursor, key_opt);
+        while min_scroll > nav.scroll_offset {
+            let prev_h = Self::doc_row_height(doc, min_scroll - 1, key_opt);
+            if used + prev_h > visible_height {
+                break;
+            }
+            used += prev_h;
+            min_scroll -= 1;
+        }
+        if nav.scroll_offset < min_scroll {
+            nav.scroll_offset = min_scroll;
+        }
+    }
+
+    /// Sets cursor position and adjusts viewport scroll using cached wrap heights.
+    pub(crate) fn set_cursor_wrap(&mut self, pos: usize, visible_height: usize) {
+        let total = self.document.len();
+        if total == 0 {
+            self.nav.reset();
+            return;
+        }
+        self.nav.cursor = pos.min(total - 1);
+        if visible_height > 0 {
+            let max_scroll = self.max_wrap_scroll(visible_height);
+            if self.nav.scroll_offset > max_scroll {
+                self.nav.scroll_offset = max_scroll;
+            }
+        }
+        self.adjust_scroll(visible_height);
+    }
+
+    pub(crate) fn adjust_scroll(&mut self, visible_height: usize) {
+        let key_opt = self.effective_wrap_key();
+        Self::adjust_scroll_for_doc(&self.document, &mut self.nav, visible_height, key_opt);
     }
 
     /// Returns the 0-based index of the file at or above the current cursor position.
@@ -1056,7 +1795,14 @@ impl DiffView {
         }
         let row = self.document.rows.get(self.nav.cursor)?;
         match row.row_type {
-            DiffLineType::FileHeader | DiffLineType::Delimiter | DiffLineType::ModeChange => {
+            DiffLineType::FileHeader | DiffLineType::ModeChange => {
+                let f_idx = self.current_file_index()?;
+                self.diff
+                    .files
+                    .get(f_idx)
+                    .map(crate::diff::layout::format_real_file_header)
+            }
+            DiffLineType::Delimiter if !is_no_newline_row(row) => {
                 let f_idx = self.current_file_index()?;
                 self.diff
                     .files
@@ -1077,11 +1823,13 @@ impl DiffView {
                     .and_then(|f| f.hunks.get(loc.hunk_idx))
                     .map(crate::diff::layout::format_real_hunk_header)
             }
-            _ => row
-                .left
-                .as_ref()
-                .or(row.right.as_ref())
-                .map(|c| c.text.to_string()),
+            _ => row.right.as_ref().or(row.left.as_ref()).map(|c| {
+                if self.is_external_formatter {
+                    tigrs_core::ansi::strip_control_chars(&c.text).into_owned()
+                } else {
+                    c.text.to_string()
+                }
+            }),
         }
     }
 
@@ -1115,6 +1863,8 @@ impl DiffView {
         let ascii = ctx.is_ascii();
 
         // 1. Title bar (Row 0) with File X of Y breadcrumb (P6)
+        let locale = options.locale();
+        let cat = crate::i18n::catalog(locale);
         let short_id = {
             let hex = self.diff.commit_id.to_hex().to_string();
             hex[..7.min(hex.len())].to_string()
@@ -1128,44 +1878,79 @@ impl DiffView {
             && let Some(f_idx) = self.current_file_index()
         {
             let sep = if ascii { "--" } else { "—" };
-            format!(" {} File {} of {}", sep, f_idx + 1, self.diff.files.len())
+            crate::i18n::fmt::fmt3(
+                cat.diff.title_breadcrumb,
+                sep,
+                &(f_idx + 1).to_string(),
+                &self.diff.files.len().to_string(),
+            )
         } else {
             String::new()
         };
-        let title_raw = format!(
-            "[diff]{} {}{} - {}",
-            ext_indicator, short_id, breadcrumb, self.diff.title
-        );
+        let display_title = cat.diff.diff_title(&self.diff);
+        let title_raw = format!("[diff]{ext_indicator} {short_id}{breadcrumb} - {display_title}");
         super::chrome::render_title_bar(canvas, ctx, &title_raw, None);
 
         // 2. Viewport body (Rows 1 .. height - 1)
-        let is_narrow_fallback = options.diff_layout == crate::options::DiffLayout::SideBySide
-            && w < options.side_by_side_min_width as usize;
+        let is_narrow_fallback =
+            self.document.is_side_by_side && w < options.side_by_side_min_width as usize;
 
-        if is_narrow_fallback && !self.is_external_formatter {
+        let (sticky_doc, sticky_top_row, sticky_top_wraps, sticky_cursor): (
+            &crate::diff::document::DiffDocument,
+            usize,
+            bool,
+            usize,
+        ) = if is_narrow_fallback && !self.is_external_formatter {
             let fallback_doc = self.unified_fallback_document.get_or_init(|| {
                 let mut unified_opts = options.clone();
                 unified_opts.diff_layout = crate::options::DiffLayout::Unified;
                 let cached_blobs = std::sync::Arc::clone(&self.cached_blobs);
-                let fallback_provider =
+                let fallback_oid =
                     |oid: ObjectId| -> Option<std::sync::Arc<[std::sync::Arc<str>]>> {
                         cached_blobs
                             .lock()
                             .ok()
-                            .and_then(|guard| guard.get(&oid).cloned())
+                            .and_then(|guard| guard.get(&BlobCacheKey::Oid(oid)).cloned())
                     };
-                crate::diff::layout::build_diff_document_with_state(
+                let cached_blobs_wt = std::sync::Arc::clone(&self.cached_blobs);
+                let fallback_wt = |path: &str| -> Option<std::sync::Arc<[std::sync::Arc<str>]>> {
+                    cached_blobs_wt.lock().ok().and_then(|guard| {
+                        guard
+                            .get(&BlobCacheKey::WorktreePath(path.to_string()))
+                            .cloned()
+                    })
+                };
+                let wt_ref: Option<crate::diff::layout::WorktreeLineProvider<'_>> = self
+                    .is_worktree_backed()
+                    .then_some(&fallback_wt as crate::diff::layout::WorktreeLineProvider<'_>);
+                crate::diff::layout::build_diff_document_cancellable_with_state_and_worktree(
                     &self.diff,
                     &unified_opts,
                     caps,
-                    Some(&fallback_provider),
+                    Some(&fallback_oid),
+                    wt_ref,
                     &self.folded_files,
                     &self.hunk_extra_context,
+                    None,
                 )
+                .unwrap_or_default()
             });
+            let fallback_key = crate::diff::paint::WrapLayoutKey::from_context(
+                false,
+                w,
+                ctx.options,
+                ctx.diff_theme,
+            );
+            self.last_wrap_layout.set(Some(fallback_key));
             let mapped_cursor = self.document.map_cursor_to(self.nav.cursor, fallback_doc);
             let screen_delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
-            let mapped_scroll = mapped_cursor.saturating_sub(screen_delta);
+            let mut fallback_nav = ViewportCursor::with_coordinates(
+                mapped_cursor,
+                mapped_cursor.saturating_sub(screen_delta),
+            );
+            Self::adjust_scroll_for_doc(fallback_doc, &mut fallback_nav, h, Some(fallback_key));
+            let mapped_scroll = fallback_nav.scroll_offset;
+            let mapped_cursor = fallback_nav.cursor;
             let viewport = crate::diff::paint::DiffViewport {
                 width: w.min(u16::MAX as usize) as u16,
                 height: h.min(u16::MAX as usize) as u16,
@@ -1174,8 +1959,17 @@ impl DiffView {
                 cursor: mapped_cursor,
                 is_external_formatter: false,
             };
-            crate::diff::paint::paint_diff(canvas, fallback_doc, ctx, &viewport);
+            let (top_row, top_wraps) =
+                crate::diff::paint::paint_diff_with_top_row(canvas, fallback_doc, ctx, &viewport);
+            (fallback_doc, top_row, top_wraps, mapped_cursor)
         } else {
+            let layout_key = crate::diff::paint::WrapLayoutKey::from_context(
+                self.document.is_side_by_side,
+                w,
+                ctx.options,
+                ctx.diff_theme,
+            );
+            self.last_wrap_layout.set(Some(layout_key));
             let viewport = crate::diff::paint::DiffViewport {
                 width: w.min(u16::MAX as usize) as u16,
                 height: h.min(u16::MAX as usize) as u16,
@@ -1184,24 +1978,26 @@ impl DiffView {
                 cursor: self.nav.cursor,
                 is_external_formatter: self.is_external_formatter,
             };
-            crate::diff::paint::paint_diff(canvas, &self.document, ctx, &viewport);
-        }
+            let (top_row, top_wraps) =
+                crate::diff::paint::paint_diff_with_top_row(canvas, &self.document, ctx, &viewport);
+            (&self.document, top_row, top_wraps, self.nav.cursor)
+        };
 
         // 2b. Adaptive Sticky File & Function Header (P2)
         let visible_height = h.saturating_sub(2);
         if options.diff_sticky_header
             && visible_height >= 10
-            && self.nav.cursor > self.nav.scroll_offset
-            && let Some(f_idx_u32) = self
-                .document
+            && !sticky_top_wraps
+            && sticky_cursor > sticky_top_row
+            && let Some(f_idx_u32) = sticky_doc
                 .line_to_file
-                .get(self.nav.scroll_offset)
+                .get(sticky_top_row)
                 .copied()
                 .flatten()
         {
             let f_idx = f_idx_u32 as usize;
-            if let Some(&file_header_row) = self.document.file_indices.get(f_idx)
-                && self.nav.scroll_offset > file_header_row
+            if let Some(&file_header_row) = sticky_doc.file_indices.get(f_idx)
+                && sticky_top_row > file_header_row
                 && let Some(file) = self.diff.files.get(f_idx)
             {
                 let status_chip = match &file.status {
@@ -1213,10 +2009,9 @@ impl DiffView {
                     tigrs_git::FileChangeStatus::TypeChanged => "T",
                 };
                 let lang = crate::diff::layout::detect_file_language_badge(&file.path);
-                let active_sym = self
-                    .document
+                let active_sym = sticky_doc
                     .line_to_hunk
-                    .get(self.nav.scroll_offset)
+                    .get(sticky_top_row)
                     .copied()
                     .flatten()
                     .and_then(|loc| file.hunks.get(loc.hunk_idx))
@@ -1247,7 +2042,11 @@ impl DiffView {
                     }
                     (None, None) => String::new(),
                 };
-                let pin = if ascii { "[pinned]" } else { "📌" };
+                let pin = if ascii {
+                    cat.diff.sticky_pinned_ascii
+                } else {
+                    "📌"
+                };
                 let sticky_raw = format!(
                     "{pin} {}/{}  {status_chip}  {}{sym_part}   +{} -{}",
                     f_idx + 1,
@@ -1279,42 +2078,53 @@ impl DiffView {
             let current = if total == 0 { 0 } else { self.nav.cursor + 1 };
             let pct = (current * 100).checked_div(total).unwrap_or(100);
             let file_ctx = self.current_file().unwrap_or("");
+            let cur_s = current.to_string();
+            let tot_s = total.to_string();
+            let pct_s = pct.to_string();
             let mut status_left = if let Some(item) = &self.status_item {
                 let action_hint = match item.section {
-                    StatusSection::Staged => "u: unstage hunk, 1: unstage line",
-                    StatusSection::Unstaged => "u: stage hunk, 1: stage line",
-                    StatusSection::Untracked | StatusSection::Unmerged => "u: stage hunk",
+                    StatusSection::Staged => cat.diff.status_hint_staged,
+                    StatusSection::Unstaged => cat.diff.status_hint_unstaged,
+                    StatusSection::Untracked => cat.diff.status_hint_untracked,
+                    StatusSection::Unmerged => cat.views.status_hint_unmerged,
                 };
-                format!(
-                    "[status-diff] line {current} of {total} ({pct}%) - {file_ctx} [{action_hint}]"
+                crate::i18n::fmt::fmt5(
+                    cat.diff.status_bar_status_diff,
+                    &cur_s,
+                    &tot_s,
+                    &pct_s,
+                    file_ctx,
+                    action_hint,
                 )
             } else if file_ctx.is_empty() {
-                format!("[diff] line {current} of {total} ({pct}%)")
+                crate::i18n::fmt::fmt3(cat.diff.status_bar_plain, &cur_s, &tot_s, &pct_s)
             } else {
-                format!("[diff] line {current} of {total} ({pct}%) - {file_ctx}")
+                crate::i18n::fmt::fmt4(cat.diff.status_bar_file, &cur_s, &tot_s, &pct_s, file_ctx)
             };
             if options.wrap_lines && self.col_offset == 0 {
-                status_left.push_str(" [wrap]");
+                status_left.push_str(cat.diff.status_suffix_wrap);
             } else if self.col_offset > 0 {
-                use std::fmt::Write as _;
-                let _ = write!(status_left, " [col +{}]", self.col_offset);
+                status_left.push_str(&crate::i18n::fmt::fmt1(
+                    cat.diff.status_suffix_col,
+                    &self.col_offset.to_string(),
+                ));
             }
             if !self.folded_files.is_empty() {
-                use std::fmt::Write as _;
-                let _ = write!(
-                    status_left,
-                    " [folded: {}/{}]",
-                    self.folded_files.len(),
-                    self.diff.files.len()
-                );
+                status_left.push_str(&crate::i18n::fmt::fmt2(
+                    cat.diff.status_suffix_folded,
+                    &self.folded_files.len().to_string(),
+                    &self.diff.files.len().to_string(),
+                ));
             }
-            if is_narrow_fallback {
-                use std::fmt::Write as _;
-                let _ = write!(
-                    status_left,
-                    " [unified layout: width {w} < {} min]",
-                    options.side_by_side_min_width
-                );
+            let show_narrow_badge = !self.is_external_formatter
+                && options.diff_layout == crate::options::DiffLayout::SideBySide
+                && w < options.side_by_side_min_width as usize;
+            if show_narrow_badge {
+                status_left.push_str(&crate::i18n::fmt::fmt2(
+                    cat.diff.status_suffix_narrow_fallback,
+                    &w.to_string(),
+                    &options.side_by_side_min_width.to_string(),
+                ));
             }
             super::chrome::render_status_bar(canvas, ctx, &status_left, None);
         }
@@ -1327,29 +2137,51 @@ impl DiffView {
         file: &FileDiff,
         ascii: bool,
     ) {
+        use crate::i18n::fmt::{fmt1, fmt2, fmt3, pick_plural};
+        use tigrs_core::ansi::{pad_display_width, truncate_display_width};
+        use unicode_width::UnicodeWidthStr;
+
+        let locale = ctx.options.locale();
+        let cat = crate::i18n::catalog(locale);
         let w = canvas.width();
         let card_w = w.saturating_sub(4).clamp(24, 76);
         let inner_w = card_w.saturating_sub(4);
         let start_col = w.saturating_sub(card_w) / 2;
         let status_desc = match &file.status {
-            tigrs_git::FileChangeStatus::Modified => "Modified".to_string(),
-            tigrs_git::FileChangeStatus::Added => "Added".to_string(),
-            tigrs_git::FileChangeStatus::Deleted => "Deleted".to_string(),
+            tigrs_git::FileChangeStatus::Modified => cat.diff.popover_status_modified.to_string(),
+            tigrs_git::FileChangeStatus::Added => cat.diff.popover_status_added.to_string(),
+            tigrs_git::FileChangeStatus::Deleted => cat.diff.popover_status_deleted.to_string(),
             tigrs_git::FileChangeStatus::Renamed {
                 source_path,
                 similarity_pct,
-            } => format!("Renamed from {source_path} ({similarity_pct}%)"),
+            } => fmt2(
+                cat.diff.popover_status_renamed,
+                source_path,
+                &similarity_pct.to_string(),
+            ),
             tigrs_git::FileChangeStatus::Copied {
                 source_path,
                 similarity_pct,
-            } => format!("Copied from {source_path} ({similarity_pct}%)"),
-            tigrs_git::FileChangeStatus::TypeChanged => "TypeChanged".to_string(),
+            } => fmt2(
+                cat.diff.popover_status_copied,
+                source_path,
+                &similarity_pct.to_string(),
+            ),
+            tigrs_git::FileChangeStatus::TypeChanged => {
+                cat.diff.popover_status_type_changed.to_string()
+            }
         };
         let mode_desc = match (file.old_mode, file.new_mode) {
-            (Some(o), Some(n)) if o != n => format!("mode {o:06o} -> {n:06o}"),
-            (None, Some(n)) | (Some(n), None) => format!("mode {n:06o}"),
-            (Some(o), Some(_)) => format!("mode {o:06o}"),
-            (None, None) => "mode 100644".to_string(),
+            (Some(o), Some(n)) if o != n => fmt2(
+                cat.diff.popover_mode_change,
+                &format!("{o:06o}"),
+                &format!("{n:06o}"),
+            ),
+            (None, Some(n)) | (Some(n), None) => {
+                fmt1(cat.diff.popover_mode_single, &format!("{n:06o}"))
+            }
+            (Some(o), Some(_)) => fmt1(cat.diff.popover_mode_single, &format!("{o:06o}")),
+            (None, None) => fmt1(cat.diff.popover_mode_single, "100644"),
         };
         let old_sha = file.old_id.as_ref().map_or_else(
             || "0000000".to_string(),
@@ -1359,34 +2191,84 @@ impl DiffView {
             || "0000000".to_string(),
             |id| id.to_hex().to_string()[..7].to_string(),
         );
-        let lang = crate::diff::layout::detect_file_language_badge(&file.path).unwrap_or("Text");
+        let lang = crate::diff::layout::detect_file_language_badge(&file.path)
+            .unwrap_or(cat.diff.popover_lang_text);
+        let labels = [
+            cat.diff.popover_label_path,
+            cat.diff.popover_label_status,
+            cat.diff.popover_label_blobs,
+            cat.diff.popover_label_header,
+            cat.diff.popover_label_changes,
+            cat.diff.popover_label_language,
+        ];
+        let label_w = labels
+            .iter()
+            .map(|s| UnicodeWidthStr::width(*s))
+            .max()
+            .unwrap_or(9)
+            + 2;
+        let changes_tpl = pick_plural(
+            locale,
+            file.hunks.len(),
+            cat.diff.popover_changes_one,
+            cat.diff.popover_changes_many,
+        );
+        let changes_val = fmt3(
+            changes_tpl,
+            &file.additions.to_string(),
+            &file.deletions.to_string(),
+            &file.hunks.len().to_string(),
+        );
         let body_lines = [
-            format!("Path:      {}", file.path),
-            format!("Status:    {status_desc} ({mode_desc})"),
-            format!("Blobs:     index {old_sha}..{new_sha}"),
-            format!("Header:    diff --git a/{} b/{}", file.path, file.path),
             format!(
-                "Changes:   +{} -{} across {} hunk(s)",
-                file.additions,
-                file.deletions,
-                file.hunks.len()
+                "{}{}",
+                pad_display_width(cat.diff.popover_label_path, label_w),
+                file.path
             ),
-            format!("Language:  {lang}"),
+            format!(
+                "{}{status_desc} ({mode_desc})",
+                pad_display_width(cat.diff.popover_label_status, label_w)
+            ),
+            format!(
+                "{}index {old_sha}..{new_sha}",
+                pad_display_width(cat.diff.popover_label_blobs, label_w)
+            ),
+            {
+                let old_path = match &file.status {
+                    tigrs_git::FileChangeStatus::Renamed { source_path, .. }
+                    | tigrs_git::FileChangeStatus::Copied { source_path, .. } => {
+                        source_path.as_str()
+                    }
+                    _ => file.path.as_str(),
+                };
+                format!(
+                    "{}diff --git a/{} b/{}",
+                    pad_display_width(cat.diff.popover_label_header, label_w),
+                    old_path,
+                    file.path
+                )
+            },
+            format!(
+                "{}{changes_val}",
+                pad_display_width(cat.diff.popover_label_changes, label_w)
+            ),
+            format!(
+                "{}{lang}",
+                pad_display_width(cat.diff.popover_label_language, label_w)
+            ),
         ];
         let (tl, tr, bl, br, hz, vt) = if ascii {
             ('+', '+', '+', '+', '-', '|')
         } else {
             ('┌', '┐', '└', '┘', '─', '│')
         };
-        let top_title = " File Details ";
-        let top_fill = hz
-            .to_string()
-            .repeat(card_w.saturating_sub(2 + top_title.len()));
+        let top_title = truncate_display_width(cat.diff.popover_title, card_w.saturating_sub(2));
+        let top_w = UnicodeWidthStr::width(top_title);
+        let top_fill = hz.to_string().repeat(card_w.saturating_sub(2 + top_w));
         let top_border = format!("{tl}{top_title}{top_fill}{tr}");
-        let bot_title = " y copy header   Esc / i close ";
-        let bot_fill = hz
-            .to_string()
-            .repeat(card_w.saturating_sub(2 + bot_title.len()));
+        let bot_title = truncate_display_width(cat.diff.popover_footer, card_w.saturating_sub(2));
+        let bot_w = UnicodeWidthStr::width(bot_title);
+        let bot_fill = hz.to_string().repeat(card_w.saturating_sub(2 + bot_w));
         let bot_border = format!("{bl}{bot_title}{bot_fill}{br}");
 
         let border_style = ctx.status_bar_style().add_attrs(CellAttrs::BOLD);
@@ -1449,11 +2331,44 @@ impl super::View for DiffView {
         self.render_to_canvas(canvas, ctx);
     }
 
+    fn set_cursor(&mut self, pos: usize, visible_height: usize) {
+        self.set_cursor_wrap(pos, visible_height);
+    }
+
+    fn move_down_by(&mut self, n: usize, visible_height: usize) {
+        self.move_down(n, visible_height);
+    }
+
+    fn move_up_by(&mut self, n: usize, visible_height: usize) {
+        self.move_up(n, visible_height);
+    }
+
     fn page_down(&mut self, visible_height: usize) {
         self.page_down(visible_height);
     }
 
-    fn matches_search(&self, index: usize, pat: &crate::search::SearchPattern) -> bool {
+    fn scroll_top(&mut self) {
+        self.home();
+    }
+
+    fn scroll_bottom(&mut self, visible_height: usize) {
+        self.end(visible_height);
+    }
+
+    fn scroll_line_down(&mut self, n: usize, visible_height: usize) {
+        self.scroll_line_down(n, visible_height);
+    }
+
+    fn scroll_line_up(&mut self, n: usize, visible_height: usize) {
+        self.scroll_line_up(n, visible_height);
+    }
+
+    fn matches_search(
+        &self,
+        index: usize,
+        pat: &crate::search::SearchPattern,
+        _locale: tigrs_core::Locale,
+    ) -> bool {
         self.line_text(index).is_some_and(|text| pat.is_match(text))
     }
 
@@ -1487,27 +2402,59 @@ impl super::View for DiffView {
 
     fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
         let commit_id = self.selected_commit_id();
-        if let Some((file, hunk, line_idx)) = self.selected_line() {
+        let file_blob_oid = |file: &FileDiff, is_deleted: bool| -> Option<ObjectId> {
+            let raw = if is_deleted {
+                file.old_id
+            } else {
+                file.new_id.or(file.old_id)
+            };
+            raw.filter(|oid| !oid.is_null() && *oid != tigrs_git::ObjectId::empty_tree(oid.kind()))
+        };
+        let file_is_submodule = |file: &FileDiff, is_deleted: bool| -> bool {
+            let mode = if is_deleted {
+                file.old_mode
+            } else {
+                file.new_mode.or(file.old_mode)
+            };
+            mode == Some(0o160_000)
+        };
+
+        if let Some(row) = self.document.rows.get(self.nav.cursor)
+            && matches!(
+                row.row_type,
+                DiffLineType::DiffAdd | DiffLineType::DiffDel | DiffLineType::DiffContext
+            )
+            && let Some(file) = self
+                .selected_line()
+                .map(|(f, _, _)| f)
+                .or_else(|| self.current_file_diff())
+        {
             let is_deleted =
                 file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+            let line = self.resolve_content_row_lineno(row, is_deleted);
             return Some(super::SelectedFileTarget::File {
                 path: file.path.clone(),
                 commit_id,
-                blob_oid: None,
-                line: Some(crate::editor::hunk_new_lineno(hunk, line_idx)),
-                is_submodule: false,
+                blob_oid: file_blob_oid(file, is_deleted),
+                line,
+                is_submodule: file_is_submodule(file, is_deleted),
                 is_deleted,
             });
         }
         if let Some((file, hunk)) = self.selected_hunk() {
             let is_deleted =
                 file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+            let line = if is_deleted {
+                (hunk.old_start > 0).then_some(hunk.old_start)
+            } else {
+                (hunk.new_start > 0).then_some(hunk.new_start)
+            };
             return Some(super::SelectedFileTarget::File {
                 path: file.path.clone(),
                 commit_id,
-                blob_oid: None,
-                line: Some(hunk.new_start),
-                is_submodule: false,
+                blob_oid: file_blob_oid(file, is_deleted),
+                line,
+                is_submodule: file_is_submodule(file, is_deleted),
                 is_deleted,
             });
         }
@@ -1517,9 +2464,9 @@ impl super::View for DiffView {
             return Some(super::SelectedFileTarget::File {
                 path: file.path.clone(),
                 commit_id,
-                blob_oid: None,
+                blob_oid: file_blob_oid(file, is_deleted),
                 line: None,
-                is_submodule: false,
+                is_submodule: file_is_submodule(file, is_deleted),
                 is_deleted,
             });
         }
@@ -1558,6 +2505,7 @@ mod tests {
         let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
         CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: sha1,
             parent_ids: vec![],
             author_name: Arc::from("Alice"),
@@ -1802,6 +2750,7 @@ mod tests {
         let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
         CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: sha1,
             parent_ids: vec![],
             author_name: Arc::from("Alice"),
@@ -2098,6 +3047,7 @@ mod tests {
         // 1. Merge commit with 0 files changed
         let empty_merge_diff = CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: sha1,
             parent_ids: vec![sha1, sha2],
             author_name: Arc::from("Author"),
@@ -2125,6 +3075,7 @@ mod tests {
         // 2. Diff with Rename, Copy, Deleted with mode, and Binary file
         let complex_diff = CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: sha1,
             parent_ids: vec![sha2],
             author_name: Arc::from("Author"),
@@ -2277,6 +3228,7 @@ mod tests {
         let shallow_oid = ObjectId::from_bytes_or_panic(&[0x55; 20]);
         let shallow_diff = CommitDiff {
             is_shallow: true,
+            synthetic_kind: None,
             commit_id: shallow_oid,
             parent_ids: Vec::new(),
             author_name: Arc::from("Alice Developer"),
@@ -2342,6 +3294,7 @@ mod tests {
         let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
         let diff = CommitDiff {
             is_shallow: false,
+            synthetic_kind: None,
             commit_id: sha1,
             parent_ids: vec![],
             author_name: Arc::from("Alice Developer"),
@@ -2440,5 +3393,213 @@ mod tests {
         via_set_cursor.set_cursor(4, 24);
         via_set_cursor.refresh_with_caps(&opts, &caps, None);
         assert_eq!(via_set_cursor.cursor_index(), 4);
+    }
+
+    #[test]
+    fn test_round23_ui_p0_7_wrap_aware_diff_view_navigation_and_scroll() {
+        let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
+        let long_lines: Vec<HunkLine> = (0..12)
+            .map(|i| HunkLine {
+                kind: DiffLineKind::Add,
+                content: format!("line_{i:02}_") + &"w".repeat(110),
+                no_newline_at_eof: false,
+            })
+            .collect();
+        let diff = CommitDiff {
+            is_shallow: false,
+            synthetic_kind: None,
+            commit_id: sha1,
+            parent_ids: vec![],
+            author_name: Arc::from("Alice"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("Wrapped navigation"),
+            body: None,
+            files: vec![FileDiff {
+                path: "wrap.txt".to_string(),
+                status: FileChangeStatus::Added,
+                old_id: None,
+                new_id: Some(sha1),
+                old_mode: None,
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 12,
+                deletions: 0,
+                hunks: vec![DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 12,
+                    func_context: None,
+                    lines: long_lines,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            stats: DiffSummaryStats {
+                files_changed: 1,
+                insertions: 12,
+                deletions: 0,
+            },
+        };
+        let opts = ViewOptions {
+            wrap_lines: true,
+            line_number: false,
+            ..Default::default()
+        };
+        let mut view = DiffView::new_with_options(diff, &opts, None);
+
+        // Prime cached wrap layout key via one render at narrow 40x10 viewport.
+        let mut buf = Vec::new();
+        view.render_with_options(&mut buf, 40, 10, &opts).unwrap();
+
+        let first_content = (0..view.line_count())
+            .find(|&i| view.document().rows[i].row_type == DiffLineType::DiffAdd)
+            .unwrap();
+        view.set_cursor_wrap(first_content, 10);
+        assert_eq!(view.cursor_index(), first_content);
+
+        // With ~120 chars at width 40 (~3-4 visual lines each), page_down(10) must NOT jump 8 doc rows.
+        view.page_down(10);
+        let jumped_rows = view.cursor_index() - first_content;
+        assert!(
+            (1..=4).contains(&jumped_rows),
+            "wrap-aware page_down(10) should jump 1..=4 tall rows, jumped {jumped_rows}"
+        );
+
+        // end(10) must keep scroll_offset near bottom, NOT stuck at 0 when total doc rows ~ 20.
+        view.end(10);
+        assert!(
+            view.scroll_offset() >= view.line_count().saturating_sub(4),
+            "end(10) must advance scroll_offset to bottom under wrapping: scroll={} total={}",
+            view.scroll_offset(),
+            view.line_count()
+        );
+
+        // Trait View::set_cursor and scroll_line_down must also honor wrap-aware bounds.
+        crate::view::View::set_cursor(&mut view, 0, 10);
+        assert_eq!(view.scroll_offset(), 0);
+        crate::view::View::scroll_line_down(&mut view, 2, 10);
+        assert_eq!(view.scroll_offset(), 2);
+    }
+
+    #[test]
+    fn test_round23_ui_p0_10_abutting_u3_hunks_banner_header_omits_false_zero_unchanged() {
+        let sha1 = ObjectId::empty_tree(gix::hash::Kind::Sha1);
+        let blob: std::sync::Arc<[Arc<str>]> = std::sync::Arc::from(
+            (1..=20)
+                .map(|i| Arc::from(format!("line {i}")))
+                .collect::<Vec<_>>(),
+        );
+        let hunk0_lines = (2..=8)
+            .map(|n| HunkLine {
+                kind: if n == 5 {
+                    DiffLineKind::Add
+                } else {
+                    DiffLineKind::Context
+                },
+                content: format!("line {n}"),
+                no_newline_at_eof: false,
+            })
+            .collect();
+        let hunk1_lines = (9..=15)
+            .map(|n| HunkLine {
+                kind: if n == 12 {
+                    DiffLineKind::Add
+                } else {
+                    DiffLineKind::Context
+                },
+                content: format!("line {n}"),
+                no_newline_at_eof: false,
+            })
+            .collect();
+        let diff = CommitDiff {
+            is_shallow: false,
+            synthetic_kind: None,
+            commit_id: sha1,
+            parent_ids: vec![],
+            author_name: Arc::from("Alice"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("Abutting hunks"),
+            body: None,
+            files: vec![FileDiff {
+                path: "abut.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                old_id: Some(sha1),
+                new_id: Some(sha1),
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_644),
+                is_binary: false,
+                additions: 2,
+                deletions: 0,
+                hunks: vec![
+                    DiffHunk {
+                        old_start: 2,
+                        old_len: 6,
+                        new_start: 2,
+                        new_len: 7,
+                        func_context: None,
+                        lines: hunk0_lines,
+                        ..Default::default()
+                    },
+                    DiffHunk {
+                        old_start: 8,
+                        old_len: 6,
+                        new_start: 9,
+                        new_len: 7,
+                        func_context: None,
+                        lines: hunk1_lines,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            stats: DiffSummaryStats {
+                files_changed: 1,
+                insertions: 2,
+                deletions: 0,
+            },
+        };
+        let provider = |_: ObjectId| Some(std::sync::Arc::clone(&blob));
+
+        // Default context 3 in Banner mode: hunk 1 abuts hunk 0 cleanly without "0 unchanged" or bridged.
+        let opts3 = ViewOptions {
+            diff_presentation: crate::options::DiffPresentation::Banner,
+            diff_context: 3,
+            ..Default::default()
+        };
+        let view3 = DiffView::new_with_options(diff.clone(), &opts3, Some(&provider));
+        let headers3: Vec<&str> = view3
+            .document()
+            .hunk_indices
+            .iter()
+            .filter_map(|&idx| view3.line_text(idx))
+            .collect();
+        assert_eq!(headers3.len(), 2);
+        assert!(
+            !headers3[1].contains("0 unchanged") && !headers3[1].contains("unchanged"),
+            "abutting -U3 hunk 1 header must not falsely report unchanged lines: {:?}",
+            headers3[1]
+        );
+
+        // Trimmed context 1 reveals the 4 unchanged context lines (lines 7..=10) in hunk 1's header.
+        let opts1 = ViewOptions {
+            diff_presentation: crate::options::DiffPresentation::Banner,
+            diff_context: 1,
+            ..Default::default()
+        };
+        let view1 = DiffView::new_with_options(diff, &opts1, Some(&provider));
+        let h1 = view1.line_text(view1.document().hunk_indices[1]).unwrap();
+        assert!(
+            h1.contains('4'),
+            "trimmed -U1 abutting hunk header must report 4 hidden lines: {h1:?}"
+        );
     }
 }
