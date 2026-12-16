@@ -58,6 +58,16 @@ pub(super) enum ConfigStreamMode {
     GitmodulesOnly,
 }
 
+/// Parsed configuration file retained by [`ConfigSanitizationScanner`] with explicit
+/// provenance flags so callers cannot conflate `allow_repo_format` and `in_include_if`.
+pub(super) struct ScannedConfigFile {
+    pub(super) worktree_base_dir: PathBuf,
+    pub(super) file: gix::config::File,
+    pub(super) allow_repo_format: bool,
+    pub(super) in_include_if: bool,
+    pub(super) is_nested_submodule: bool,
+}
+
 /// Stateful accumulator that discovers `filter`, `diff`, and `merge` drivers and object
 /// format settings across repository config files, `[include]` chains, and `info/attributes`.
 #[derive(Default)]
@@ -70,7 +80,7 @@ pub(super) struct ConfigSanitizationScanner {
     pub(super) visited_nested_gitdir_worktrees: std::collections::BTreeSet<(PathBuf, PathBuf)>,
     pub(super) watched_files: Vec<PathBuf>,
     pub(super) pre_read_fingerprints: Vec<(PathBuf, u64)>,
-    pub(super) config_files: Vec<(PathBuf, gix::config::File, bool, bool)>,
+    pub(super) config_files: Vec<ScannedConfigFile>,
     pub(super) repo_worktree_root: Option<PathBuf>,
     pub(super) user_safe_directories: Vec<String>,
     pub(super) repo_format_version: Option<u32>,
@@ -1328,12 +1338,13 @@ impl ConfigSanitizationScanner {
                     }
                 }
             }
-            self.config_files.push((
-                worktree_base_dir.to_path_buf(),
+            self.config_files.push(ScannedConfigFile {
+                worktree_base_dir: worktree_base_dir.to_path_buf(),
                 file,
+                allow_repo_format,
                 in_include_if,
                 is_nested_submodule,
-            ));
+            });
         }
         self.include_edges.insert(visit_key.clone(), node_edge_keys);
 
@@ -1564,10 +1575,11 @@ impl ConfigSanitizationScanner {
         }
 
         for idx in start_idx..self.config_files.len() {
-            let (cfg_wt_base, file, in_include_if, cfg_is_nested) = &self.config_files[idx];
-            let cfg_wt_base = cfg_wt_base.clone();
-            let in_include_if = *in_include_if;
-            let cfg_is_nested = *cfg_is_nested;
+            let entry = &self.config_files[idx];
+            let file = &entry.file;
+            let cfg_wt_base = entry.worktree_base_dir.clone();
+            let in_include_if = entry.in_include_if;
+            let cfg_is_nested = entry.is_nested_submodule;
             let mut worktree_vals = Vec::new();
             for key_variant in ["worktree", "workTree", "WORKTREE"] {
                 if let Some(wt_val) = file.string_by("core", None, key_variant) {

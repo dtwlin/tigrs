@@ -1402,7 +1402,6 @@ impl KeymapEngine {
             '%' => Action::ToggleOption(crate::options::OptionId::FileFilter),
             '^' => Action::ToggleOption(crate::options::OptionId::RevFilter),
             '*' => Action::ToggleOption(crate::options::OptionId::FileSize),
-            '&' => Action::ToggleOption(crate::options::OptionId::MainSpotlight),
 
             // Misc
             'e' => Action::Edit,
@@ -1418,6 +1417,9 @@ impl KeymapEngine {
         // --------------------------------------------------------------------
         bind_keys!(engine, KeymapScope::Main, [
             '*' => Action::ToggleOption(crate::options::OptionId::MainSpotlight),
+            '&' => Action::ToggleOption(crate::options::OptionId::MainSpotlightDimOthers),
+            'a' => Action::ToggleOption(crate::options::OptionId::MainAuthorColor),
+            'U' => Action::ToggleOption(crate::options::OptionId::MainPushStatus),
         ]);
 
         // --------------------------------------------------------------------
@@ -1450,6 +1452,7 @@ impl KeymapEngine {
             '_' => Action::ShrinkHunkContext,
             '0' => Action::ScrollFirstCol,
             'v' => Action::ToggleOption(crate::options::OptionId::DiffLayout),
+            'F' => Action::ToggleOption(crate::options::OptionId::DiffPresentation),
             'M' => Action::ToggleOption(crate::options::OptionId::ColorMoved),
             'S' => Action::ToggleOption(crate::options::OptionId::SyntaxHighlighting),
             'T' => Action::ToggleOption(crate::options::OptionId::SyntaxTheme),
@@ -1475,6 +1478,7 @@ impl KeymapEngine {
             '}' => Action::NextFile,
             '{' => Action::PrevFile,
             'v' => Action::ToggleOption(crate::options::OptionId::DiffLayout),
+            'F' => Action::ToggleOption(crate::options::OptionId::DiffPresentation),
             'M' => Action::ToggleOption(crate::options::OptionId::ColorMoved),
             'S' => Action::ToggleOption(crate::options::OptionId::SyntaxHighlighting),
             'T' => Action::ToggleOption(crate::options::OptionId::SyntaxTheme),
@@ -2446,5 +2450,69 @@ mod tests {
         let ctrl_dash = Key::parse("<Ctrl-->").expect("<Ctrl--> must parse cleanly");
         assert_eq!(ctrl_dash.code, KeyCode::Char('-'));
         assert_eq!(ctrl_dash.modifiers, KeyModifiers::CONTROL);
+    }
+
+    #[test]
+    fn test_documented_main_and_diff_option_shortcuts_are_bound() {
+        use crate::options::{MenuAction, OptionId, OptionMenuState};
+
+        let engine = KeymapEngine::default_tig();
+
+        // Main view: `*` spotlight, `&` dim others, `a` author color, `U` push status, `F` refs.
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('*')]),
+            KeymapLookupResult::Match(Action::ToggleOption(OptionId::MainSpotlight))
+        );
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('&')]),
+            KeymapLookupResult::Match(Action::ToggleOption(OptionId::MainSpotlightDimOthers))
+        );
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('a')]),
+            KeymapLookupResult::Match(Action::ToggleOption(OptionId::MainAuthorColor))
+        );
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('U')]),
+            KeymapLookupResult::Match(Action::ToggleOption(OptionId::MainPushStatus))
+        );
+        assert_eq!(
+            engine.lookup(KeymapScope::Main, &[Key::from_char('F')]),
+            KeymapLookupResult::Match(Action::ToggleOption(OptionId::CommitTitleRefs))
+        );
+
+        // Generic must not leak `&` -> MainSpotlight, and `F` stays FileName.
+        assert_eq!(
+            engine.lookup(KeymapScope::Generic, &[Key::from_char('&')]),
+            KeymapLookupResult::NoMatch
+        );
+        assert_eq!(
+            engine.lookup(KeymapScope::Generic, &[Key::from_char('F')]),
+            KeymapLookupResult::Match(Action::ToggleOption(OptionId::FileName))
+        );
+
+        // Diff and Stage views bind `F` to DiffPresentation (Banner -> Fancy -> Classic).
+        for scope in [KeymapScope::Diff, KeymapScope::Stage] {
+            assert_eq!(
+                engine.lookup(scope, &[Key::from_char('F')]),
+                KeymapLookupResult::Match(Action::ToggleOption(OptionId::DiffPresentation)),
+                "`F` must cycle DiffPresentation in {scope:?}"
+            );
+        }
+
+        // Option menu badges reflect all five bindings dynamically.
+        for (opt, expected) in [
+            (OptionId::MainSpotlight, "[*]"),
+            (OptionId::MainSpotlightDimOthers, "[&]"),
+            (OptionId::MainAuthorColor, "[a]"),
+            (OptionId::MainPushStatus, "[U]"),
+            (OptionId::DiffPresentation, "[F]"),
+        ] {
+            assert_eq!(
+                OptionMenuState::item_view_shortcut_for_keymap(MenuAction::Toggle(opt), &engine)
+                    .as_deref(),
+                Some(expected),
+                "Option menu badge mismatch for {opt:?}"
+            );
+        }
     }
 }

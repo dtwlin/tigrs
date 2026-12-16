@@ -752,6 +752,22 @@ impl<'a> TtyHandoverGuard<'a> {
     pub fn execute_command(&mut self, mut cmd: Command) -> Result<ExitStatus> {
         assert_fd_hygiene();
 
+        // When standard input is piped or redirected (e.g. `git diff | tigrs` or
+        // `tigrs status </dev/null`), interactive children such as editors or `:!sh`
+        // would inherit the exhausted pipe / `/dev/null` on fd 0 and immediately see
+        // EOF. Rebind child stdin to `/dev/tty` so handover stays interactive.
+        if self.controller.is_piped() {
+            let tty_in = std::fs::OpenOptions::new()
+                .read(true)
+                .open("/dev/tty")
+                .map_err(|err| {
+                    TigError::Terminal(format!(
+                        "Failed to open /dev/tty for interactive command: {err}"
+                    ))
+                })?;
+            cmd.stdin(std::process::Stdio::from(tty_in));
+        }
+
         // The child inherits tigrs' process group on purpose; see the type
         // documentation for why the foreground process group is never moved.
         let mut child = cmd.spawn().map_err(TigError::Io)?;

@@ -134,7 +134,12 @@ pub fn expand_file_items_with_hunk_context(
             let next_take = curr_spill.min(prev_missing);
             let bridged = prev_missing.saturating_sub(next_take) == 0
                 && curr_missing.saturating_sub(prev_take) == 0;
-            return (prev_take, next_take, bridged);
+            if bridged {
+                // Both hunks restore their full canonical context (`base_ctx.max(3)`) when
+                // `bridged == true`, so return zero spliced lines to avoid duplicating boundary lines.
+                return (0, 0, true);
+            }
+            return (prev_take, next_take, false);
         }
         let total_gap = gap_end - gap_start;
         if is_full {
@@ -752,5 +757,62 @@ mod tests {
             "expanded abutting hunks must never duplicate overlapping lines: {linos_u5:?}"
         );
         assert!(linos_u5.windows(2).all(|w| w[0] < w[1]));
+
+        // 3. Asymmetric per-hunk expansion (+10 on hunk 0 only, or hunk 1 only) under diff-context=1
+        //    bridges the abutting boundary without duplicating lines 9..=10 or 7..=8.
+        for expanded_hunk in [0usize, 1usize] {
+            let mut extra = std::collections::BTreeMap::new();
+            extra.insert((0usize, expanded_hunk), 10usize);
+            let items =
+                expand_file_items_with_hunk_context(0, &file, Some(&blob), 1, false, Some(&extra));
+            let linos: Vec<u32> = items
+                .iter()
+                .filter_map(|it| match it {
+                    ExpandedItem::Line(l) => l.new_lineno,
+                    ExpandedItem::HunkHeader { .. } => None,
+                })
+                .collect();
+            let mut sorted_dedup = linos.clone();
+            sorted_dedup.dedup();
+            assert_eq!(
+                linos, sorted_dedup,
+                "asymmetric expansion on hunk {expanded_hunk} must not duplicate boundary lines: {linos:?}"
+            );
+            assert!(
+                linos.windows(2).all(|w| w[0] < w[1]),
+                "asymmetric expansion on hunk {expanded_hunk} must stay strictly increasing: {linos:?}"
+            );
+            // Every boundary line 6..=11 must be present exactly once.
+            for expected in 6..=11 {
+                assert_eq!(
+                    linos.iter().filter(|&&n| n == expected).count(),
+                    1,
+                    "line {expected} missing or duplicated for hunk {expanded_hunk}: {linos:?}"
+                );
+            }
+        }
+
+        // 4. Partial unbridged asymmetric expansion (diff-context=0, +4 on hunk 0 or hunk 1)
+        //    reveals the single spilled line without duplication.
+        for (expanded_hunk, expected_linos) in [
+            (0usize, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 12]),
+            (1usize, vec![5, 8, 9, 10, 11, 12, 13, 14, 15, 16]),
+        ] {
+            let mut extra = std::collections::BTreeMap::new();
+            extra.insert((0usize, expanded_hunk), 4usize);
+            let items =
+                expand_file_items_with_hunk_context(0, &file, Some(&blob), 0, false, Some(&extra));
+            let linos: Vec<u32> = items
+                .iter()
+                .filter_map(|it| match it {
+                    ExpandedItem::Line(l) => l.new_lineno,
+                    ExpandedItem::HunkHeader { .. } => None,
+                })
+                .collect();
+            assert_eq!(
+                linos, expected_linos,
+                "partial asymmetric expansion on hunk {expanded_hunk} mismatch"
+            );
+        }
     }
 }

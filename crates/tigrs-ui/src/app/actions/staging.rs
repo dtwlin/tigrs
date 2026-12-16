@@ -104,6 +104,20 @@ fn diff_is_atomic_typechange(diff: &crate::view::DiffView, status_item: &StatusI
             .any(|f| f.status == tigrs_git::FileChangeStatus::TypeChanged)
 }
 
+fn diff_has_symlink(diff: &crate::view::DiffView) -> bool {
+    diff.diff()
+        .files
+        .iter()
+        .any(|f| f.old_mode == Some(0o120_000) || f.new_mode == Some(0o120_000))
+}
+
+fn diff_has_submodule(diff: &crate::view::DiffView) -> bool {
+    diff.diff()
+        .files
+        .iter()
+        .any(|f| f.old_mode == Some(0o160_000) || f.new_mode == Some(0o160_000))
+}
+
 /// Handles the `StatusUpdate` action: stages/unstages the selected file in `StatusView`
 /// or the selected hunk in `DiffView`.
 pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
@@ -155,9 +169,12 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
                 }
                 if status_item.section == StatusSection::Unmerged
                     || diff_is_atomic_typechange(diff, &status_item)
+                    || diff_has_symlink(diff)
+                    || diff_has_submodule(diff)
                 {
-                    // Unmerged combined diffs (`diff --cc`) and typechange pairs (`D` + `A` or `T`)
-                    // cannot be hunk-staged with `git apply --cached`; stage/unstage the whole path.
+                    // Unmerged combined diffs (`diff --cc`), typechange pairs (`D` + `A` or `T`),
+                    // symlinks (`120000`), and submodules (`160000`) are atomic entries; stage or
+                    // unstage the whole path directly instead of applying a hunk patch.
                     Some((status_item, None))
                 } else if let Some((file, hunk)) = diff.selected_hunk() {
                     Some((status_item, Some((file.clone(), hunk.clone()))))
@@ -233,6 +250,16 @@ pub fn handle_stage_update_line(app: &mut AppState, visible_height: usize) -> Fl
             app.ui.status_message = Some(cat.notices.stage_line_typechange_blocked.to_string());
             return Flow::Continue;
         }
+        if diff_has_symlink(diff) {
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.stage_line_symlink_blocked.to_string());
+            return Flow::Continue;
+        }
+        if diff_has_submodule(diff) {
+            let cat = crate::i18n::catalog(app.config.options.locale());
+            app.ui.status_message = Some(cat.notices.stage_line_submodule_blocked.to_string());
+            return Flow::Continue;
+        }
     }
     let action = app.views.diff().and_then(|diff| {
         let status_item = diff.status_item()?.clone();
@@ -278,6 +305,16 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
             .as_ref()
             .and_then(|it| crate::app::dispatch::untracked_dir_items(app, it));
         if let (Some(item), Some(engine)) = (item, &app.engine) {
+            if item.section == StatusSection::Unstaged
+                && item.status_code == 'M'
+                && engine.info().work_dir.as_deref().is_some_and(|wd| {
+                    tigrs_git::stage::is_checked_out_submodule_os(wd, item.os_path())
+                })
+            {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.revert_submodule_blocked.to_string());
+                return Flow::Continue;
+            }
             let res = match item.section {
                 StatusSection::Unstaged => {
                     engine.discard_file_changes_os(item.os_path(), item.os_old_path())
@@ -322,6 +359,8 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
             };
             let selected = diff.selected_hunk().map(|(f, h)| (f.clone(), h.clone()));
             let is_atomic_typechange = diff_is_atomic_typechange(diff, &status_item);
+            let has_symlink = diff_has_symlink(diff);
+            let has_submodule = diff_has_submodule(diff);
             let has_zero_hunks = !diff.diff().files.is_empty()
                 && diff.diff().files.iter().all(|f| f.hunks.is_empty());
             let Some(ref engine) = app.engine else {
@@ -329,7 +368,14 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
             };
             let res = match status_item.section {
                 StatusSection::Unstaged => {
-                    if is_atomic_typechange || (selected.is_none() && has_zero_hunks) {
+                    if has_submodule {
+                        app.ui.status_message =
+                            Some(cat.notices.revert_submodule_blocked.to_string());
+                        return Flow::Continue;
+                    } else if is_atomic_typechange
+                        || has_symlink
+                        || (selected.is_none() && has_zero_hunks)
+                    {
                         engine.discard_file_changes_os(
                             status_item.os_path(),
                             status_item.os_old_path(),

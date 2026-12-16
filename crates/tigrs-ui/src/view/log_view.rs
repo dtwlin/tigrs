@@ -1103,6 +1103,9 @@ impl super::View for LogView {
         if let Some((path, _)) = self.selected_file() {
             ctx.file = Some(path.to_string());
         }
+        if let Some(line) = self.selected_line() {
+            ctx.text = Some(line.raw_text.clone());
+        }
     }
 }
 

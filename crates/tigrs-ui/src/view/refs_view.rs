@@ -311,6 +311,7 @@ impl super::View for RefsView {
                 }
                 tigrs_git::RefKind::Other => {}
             }
+            ctx.text = Some(entry.name.clone());
         }
     }
 }

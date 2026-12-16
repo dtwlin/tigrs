@@ -742,6 +742,15 @@ impl super::View for BlameView {
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         ctx.file = Some(self.path().to_string());
         ctx.lineno = Some(self.cursor() + 1);
+        if let Some(line) = self.selected_line() {
+            ctx.text = Some(line.content.clone());
+            if let Some(ref src) = line.source_path {
+                ctx.file_old = Some(src.clone());
+            }
+            if line.source_line_number > 0 {
+                ctx.lineno_old = Some(line.source_line_number);
+            }
+        }
     }
 
     fn scroll_left(&mut self, n: usize) {

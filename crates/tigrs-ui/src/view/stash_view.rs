@@ -231,6 +231,7 @@ impl super::View for StashView {
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         if let Some(entry) = self.selected_stash() {
             ctx.stash = Some(format!("stash@{{{}}}", entry.index));
+            ctx.text = Some(entry.summary.clone());
         }
     }
 }

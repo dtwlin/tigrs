@@ -3462,3 +3462,120 @@ fn test_round23_p0_7_to_p0_17_non_security_correctness_regressions() {
         .expect("P0-17: sha256 blame must succeed");
     assert_eq!(res256.lines.len(), 2);
 }
+
+#[test]
+fn test_extensions_partial_clone_detected_in_primary_config_and_allows_missing_promisor_tree() {
+    let temp = tempfile::tempdir().unwrap();
+    let run_git = |dir: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    // 1. Primary `.git/config` with `[extensions] partialClone = origin` (and NO
+    //    `remote.origin.promisor` / `partialCloneFilter` / `.promisor` packfile).
+    let repo_dir = temp.path().join("partial_ext_repo");
+    std::fs::create_dir_all(repo_dir.join("sub")).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("root.txt"), "hello\n").unwrap();
+    std::fs::write(repo_dir.join("sub/nested.txt"), "nested\n").unwrap();
+    run_git(&repo_dir, &["add", "."]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    // Enable `extensions.partialClone = origin` in `.git/config` without promisor remote keys.
+    run_git(&repo_dir, &["config", "core.repositoryformatversion", "1"]);
+    run_git(&repo_dir, &["config", "extensions.partialClone", "origin"]);
+
+    // Verify `ConfigSanitizationScanner::has_partial_clone_config()` returns `true`.
+    let mut scanner = ConfigSanitizationScanner::default();
+    let git_dir = repo_dir.join(".git");
+    scanner.scan_git_dir(&git_dir, &repo_dir, true, false);
+    assert!(
+        scanner.has_partial_clone_config(),
+        "primary .git/config `[extensions] partialClone = origin` must be detected"
+    );
+
+    // Delete the loose `sub` tree object to simulate an unfetched promisor tree (with no
+    // `.promisor` packfile present), and verify `safe_git_command` still succeeds.
+    let sub_tree_oid = run_git(&repo_dir, &["rev-parse", "HEAD:sub"]);
+    let loose_sub = git_dir
+        .join("objects")
+        .join(&sub_tree_oid[..2])
+        .join(&sub_tree_oid[2..]);
+    std::fs::remove_file(&loose_sub).expect("remove loose sub tree object");
+
+    let safe_cmd = safe_git_command(&repo_dir);
+    assert!(
+        safe_cmd.is_ok(),
+        "safe_git_command must allow missing promisor tree when extensions.partialClone is set: {:?}",
+        safe_cmd.err()
+    );
+
+    // 2. `[extensions] partialClone = origin` ONLY inside an `[includeIf]` target (never
+    //    eligible for repo-format keys) must NOT trigger `has_partial_clone_config()`.
+    let inc_repo = temp.path().join("include_if_ext_repo");
+    std::fs::create_dir_all(&inc_repo).unwrap();
+    run_git(&inc_repo, &["init", "-b", "main"]);
+    let inc_cfg = inc_repo.join(".git/ext_inc.cfg");
+    std::fs::write(&inc_cfg, "[extensions]\n\tpartialClone = origin\n").unwrap();
+    let mut cfg_text = std::fs::read_to_string(inc_repo.join(".git/config")).unwrap();
+    cfg_text.push_str("[includeIf \"gitdir:.\"]\n\tpath = ext_inc.cfg\n");
+    std::fs::write(inc_repo.join(".git/config"), cfg_text).unwrap();
+
+    let mut inc_scanner = ConfigSanitizationScanner::default();
+    inc_scanner.scan_git_dir(&inc_repo.join(".git"), &inc_repo, true, false);
+    assert!(
+        !inc_scanner.has_partial_clone_config(),
+        "[extensions] partialClone inside [includeIf] must not set allow_repo_format"
+    );
+
+    // 3. Reftable AND SHA-256 partial clones with unfetched promisor subtrees under
+    //    `HEAD^{tree}` must succeed through `probe_index_and_head_via_locked_git` instead
+    //    of failing closed on `git ls-tree -r -z` under `GIT_NO_LAZY_FETCH=1`.
+    for (label, extra_init_args) in [
+        ("partial_reftable", &["--ref-format=reftable"][..]),
+        ("partial_sha256", &["--object-format=sha256"][..]),
+    ] {
+        let p_dir = temp.path().join(label);
+        std::fs::create_dir_all(p_dir.join("sub")).unwrap();
+        let mut init_args = vec!["init", "-b", "main"];
+        init_args.extend_from_slice(extra_init_args);
+        run_git(&p_dir, &init_args);
+        std::fs::write(p_dir.join("root.txt"), "hello\n").unwrap();
+        std::fs::write(p_dir.join("sub/nested.txt"), "nested\n").unwrap();
+        run_git(&p_dir, &["add", "."]);
+        run_git(&p_dir, &["commit", "-m", "initial"]);
+
+        run_git(&p_dir, &["config", "core.repositoryformatversion", "1"]);
+        run_git(&p_dir, &["config", "extensions.partialClone", "origin"]);
+
+        let sub_oid = run_git(&p_dir, &["rev-parse", "HEAD:sub"]);
+        let loose_sub_obj = p_dir
+            .join(".git/objects")
+            .join(&sub_oid[..2])
+            .join(&sub_oid[2..]);
+        std::fs::remove_file(&loose_sub_obj).expect("remove loose sub tree object");
+
+        let res = safe_git_command(&p_dir);
+        assert!(
+            res.is_ok(),
+            "{label}: safe_git_command must allow missing promisor subtree under HEAD: {:?}",
+            res.err()
+        );
+    }
+}

@@ -74,6 +74,49 @@ fn reject_directory_containing_nested_git(root: &Path, display_rel: &Path) -> Re
     Ok(())
 }
 
+const MODE_SYMLINK: u32 = 0o120_000;
+const MODE_SUBMODULE: u32 = 0o160_000;
+
+fn file_has_mode(file: &FileDiff, mode: u32) -> bool {
+    file.old_mode == Some(mode) || file.new_mode == Some(mode)
+}
+
+fn is_checked_out_submodule_dir(target_full: &Path) -> bool {
+    target_full
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_dir())
+        && target_full.join(".git").symlink_metadata().is_ok()
+}
+
+/// Returns `true` when `path` is a safe repo-relative directory inside `work_dir` containing a
+/// `.git` entry (i.e. a checked-out submodule or nested Git repository).
+#[must_use]
+pub fn is_checked_out_submodule_os(work_dir: &Path, path: &std::ffi::OsStr) -> bool {
+    let Ok(clean_path) = crate::path_security::RepoRelOsPath::parse(path) else {
+        return false;
+    };
+    if clean_path.verify_in_worktree(work_dir).is_err() {
+        return false;
+    }
+    is_checked_out_submodule_dir(&work_dir.join(clean_path.as_path()))
+}
+
+fn reject_line_staging_for_atomic_entry(file: &FileDiff) -> Result<()> {
+    if file_has_mode(file, MODE_SYMLINK) {
+        return Err(TigError::Git(
+            "Cannot stage or unstage individual lines of a symlink; stage or unstage the whole entry instead"
+                .to_string(),
+        ));
+    }
+    if file_has_mode(file, MODE_SUBMODULE) {
+        return Err(TigError::Git(
+            "Cannot stage or unstage individual lines of a submodule; stage or unstage the whole entry instead"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Stages an entire file (unstaged or untracked) using raw OS path bytes.
 pub fn stage_file_os(
     work_dir: &Path,
@@ -109,11 +152,7 @@ pub fn stage_file_os(
     // `git status` inside the submodule even when `diff.ignoreSubmodules=all` is set.
     // Stage valid gitlink HEAD updates directly via `git update-index --cacheinfo`.
     let target_full = work_dir.join(clean_path.as_path());
-    if target_full
-        .symlink_metadata()
-        .is_ok_and(|m| m.file_type().is_dir())
-        && target_full.join(".git").symlink_metadata().is_ok()
-    {
+    if is_checked_out_submodule_dir(&target_full) {
         let obj_dirs = crate::path_security::verify_nested_git_nonblocking(&target_full)?;
         // Open `sub/.git` with `open_path_as_is(true)` so an invalid decoy `sub/.git` can never
         // cause `gix` to fall back to treating `sub/` itself as a bare repository (where an
@@ -319,6 +358,14 @@ pub fn discard_file_changes_os(
         None
     };
 
+    let target_full = work_dir.join(clean_path.as_path());
+    let submodule_discard_err = || {
+        let display = clean_path.as_path().display();
+        TigError::Git(format!(
+            "Cannot discard submodule '{display}' via git restore; revert inside the submodule or run `git submodule update -- {display}`"
+        ))
+    };
+
     // 1. Try git restore --worktree
     let mut cmd = crate::path_security::safe_git_command(work_dir)?;
     cmd.args(["restore", "--worktree", "--"])
@@ -330,6 +377,9 @@ pub fn discard_file_changes_os(
     if let Ok(output) = cmd.output()
         && output.status.success()
     {
+        if clean_old.is_none() && is_checked_out_submodule_dir(&target_full) {
+            return Err(submodule_discard_err());
+        }
         return Ok(());
     }
 
@@ -347,6 +397,10 @@ pub fn discard_file_changes_os(
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err(TigError::Git(format!("git discard failed: {stderr}")));
+    }
+
+    if clean_old.is_none() && is_checked_out_submodule_dir(&target_full) {
+        return Err(submodule_discard_err());
     }
 
     Ok(())
@@ -988,6 +1042,12 @@ pub fn unstage_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result
 /// Discards a single unstaged hunk in the working tree.
 pub fn discard_hunk(work_dir: &Path, file: &FileDiff, hunk: &DiffHunk) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    if file_has_mode(file, MODE_SUBMODULE) {
+        let display = clean_path.as_path().display();
+        return Err(TigError::Git(format!(
+            "Cannot discard submodule '{display}' via hunk patch; revert inside the submodule or run `git submodule update -- {display}`"
+        )));
+    }
     let hunk_patch = synthesize_hunk_patch_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
@@ -1006,6 +1066,7 @@ pub fn stage_lines(
     line_indices: &[usize],
 ) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    reject_line_staging_for_atomic_entry(file)?;
     if let Some(line_patch) = synthesize_lines_patch_directed_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
@@ -1029,6 +1090,7 @@ pub fn unstage_lines(
     line_indices: &[usize],
 ) -> Result<()> {
     let clean_path = verify_hunk_target_path(work_dir, file.raw_path_bytes())?;
+    reject_line_staging_for_atomic_entry(file)?;
     if let Some(line_patch) = synthesize_lines_patch_directed_bytes_inner(
         &clean_path.to_raw_bytes(),
         hunk,
@@ -2442,5 +2504,202 @@ mod tests {
             git(&["show", ":repro.rs"]),
             "let alpha_value = 100;\nlet beta_value = 200;\nlet gamma_value = 301;\n"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_stage_rejects_partial_line_ops_on_symlink_and_submodule_and_submodule_discard() {
+        let (_dir, path) = create_test_repo();
+        let git_in = |dir: &Path, args: &[&str]| -> Vec<u8> {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(dir)
+                .output()
+                .expect("git cmd");
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+
+        // 1. Retargeted symlink (`120000`): line staging/unstaging must fail instead of writing
+        //    an empty 0-byte or multi-line symlink target into `.git/index`.
+        std::os::unix::fs::symlink("target_a", path.join("link")).unwrap();
+        git_in(&path, &["add", "link"]);
+        git_in(&path, &["commit", "-m", "add symlink"]);
+        fs::remove_file(path.join("link")).unwrap();
+        std::os::unix::fs::symlink("target_b", path.join("link")).unwrap();
+
+        let unstaged_link = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Unstaged,
+            "link".to_string(),
+            None,
+        );
+        let udiff = crate::status::compute_status_item_diff(&path, &unstaged_link).unwrap();
+        let ufile = &udiff.files[0];
+        let uhunk = &ufile.hunks[0];
+        assert_eq!(ufile.old_mode, Some(0o120_000));
+        assert_eq!(ufile.new_mode, Some(0o120_000));
+
+        for indices in [&[0][..], &[1][..], &[0, 1][..]] {
+            assert!(
+                stage_lines(&path, ufile, uhunk, indices).is_err(),
+                "stage_lines({indices:?}) must reject 120000 symlink"
+            );
+            assert_eq!(
+                git_in(&path, &["show", ":link"]),
+                b"target_a",
+                "index symlink must remain unmodified after rejected stage_lines({indices:?})"
+            );
+        }
+
+        stage_file(&path, "link", None).expect("whole-entry stage_file on symlink");
+        assert_eq!(git_in(&path, &["show", ":link"]), b"target_b");
+
+        let staged_link = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Staged,
+            "link".to_string(),
+            None,
+        );
+        let sdiff = crate::status::compute_status_item_diff(&path, &staged_link).unwrap();
+        let sfile = &sdiff.files[0];
+        let shunk = &sfile.hunks[0];
+        for indices in [&[0][..], &[1][..]] {
+            assert!(
+                unstage_lines(&path, sfile, shunk, indices).is_err(),
+                "unstage_lines({indices:?}) must reject 120000 symlink"
+            );
+            assert_eq!(
+                git_in(&path, &["show", ":link"]),
+                b"target_b",
+                "staged symlink must remain unmodified after rejected unstage_lines({indices:?})"
+            );
+        }
+
+        unstage_file(&path, "link", None).expect("whole-entry unstage_file on symlink");
+        assert_eq!(git_in(&path, &["show", ":link"]), b"target_a");
+        discard_file_changes(&path, "link", None).expect("discard_file_changes on symlink");
+        assert_eq!(
+            fs::read_link(path.join("link")).unwrap(),
+            std::path::Path::new("target_a")
+        );
+
+        // 2. Modified submodule (`160000`): line ops and silent-no-op discards must return Err,
+        //    while whole-entry stage_file/unstage_file still succeed atomically.
+        let (_sub_dir, sub_origin) = create_test_repo();
+        fs::write(sub_origin.join("f.txt"), "v1\n").unwrap();
+        git_in(&sub_origin, &["add", "f.txt"]);
+        git_in(&sub_origin, &["commit", "-m", "sub v1"]);
+        git_in(
+            &path,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_origin.to_str().unwrap(),
+                "sub",
+            ],
+        );
+        git_in(&path, &["commit", "-m", "add submodule"]);
+
+        let sub_path = path.join("sub");
+        let old_oid = String::from_utf8(git_in(&sub_path, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_string();
+        fs::write(sub_path.join("f.txt"), "v2\n").unwrap();
+        git_in(&sub_path, &["config", "user.name", "Tester"]);
+        git_in(&sub_path, &["config", "user.email", "tester@example.com"]);
+        git_in(&sub_path, &["config", "commit.gpgsign", "false"]);
+        git_in(&sub_path, &["add", "f.txt"]);
+        git_in(&sub_path, &["commit", "-m", "sub v2"]);
+        let new_oid = String::from_utf8(git_in(&sub_path, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(old_oid, new_oid);
+
+        assert!(is_checked_out_submodule_os(
+            &path,
+            std::ffi::OsStr::new("sub")
+        ));
+        assert!(!is_checked_out_submodule_os(
+            &path,
+            std::ffi::OsStr::new("link")
+        ));
+        assert!(!is_checked_out_submodule_os(
+            &path,
+            std::ffi::OsStr::new("../sub")
+        ));
+
+        let unstaged_sub = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Unstaged,
+            "sub".to_string(),
+            None,
+        );
+        let sub_udiff = crate::status::compute_status_item_diff(&path, &unstaged_sub).unwrap();
+        let sub_ufile = &sub_udiff.files[0];
+        let sub_uhunk = &sub_ufile.hunks[0];
+        assert_eq!(sub_ufile.old_mode, Some(0o160_000));
+        assert_eq!(sub_ufile.new_mode, Some(0o160_000));
+
+        for indices in [&[0][..], &[1][..]] {
+            assert!(
+                stage_lines(&path, sub_ufile, sub_uhunk, indices).is_err(),
+                "stage_lines({indices:?}) must reject 160000 submodule"
+            );
+        }
+        assert!(
+            discard_hunk(&path, sub_ufile, sub_uhunk).is_err(),
+            "discard_hunk must reject 160000 submodule instead of silently no-oping"
+        );
+        assert!(
+            discard_file_changes(&path, "sub", None).is_err(),
+            "discard_file_changes must reject 160000 submodule instead of silently no-oping"
+        );
+        let ls_before = String::from_utf8(git_in(&path, &["ls-files", "-s", "sub"])).unwrap();
+        assert!(ls_before.contains(&old_oid), "got: {ls_before}");
+        let head_after_discard = String::from_utf8(git_in(&sub_path, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(head_after_discard, new_oid);
+
+        stage_file(&path, "sub", None).expect("whole-entry stage_file on submodule");
+        let ls_staged = String::from_utf8(git_in(&path, &["ls-files", "-s", "sub"])).unwrap();
+        assert!(ls_staged.contains(&new_oid), "got: {ls_staged}");
+
+        let staged_sub = crate::status::StatusItem::new(
+            'M',
+            crate::status::StatusSection::Staged,
+            "sub".to_string(),
+            None,
+        );
+        let sub_staged_diff = crate::status::compute_status_item_diff(&path, &staged_sub).unwrap();
+        let sub_staged_file = &sub_staged_diff.files[0];
+        let sub_staged_hunk = &sub_staged_file.hunks[0];
+        for indices in [&[0][..], &[1][..]] {
+            assert!(
+                unstage_lines(&path, sub_staged_file, sub_staged_hunk, indices).is_err(),
+                "unstage_lines({indices:?}) must reject 160000 submodule"
+            );
+        }
+        let ls_still_staged = String::from_utf8(git_in(&path, &["ls-files", "-s", "sub"])).unwrap();
+        assert!(ls_still_staged.contains(&new_oid), "got: {ls_still_staged}");
+
+        unstage_file(&path, "sub", None).expect("whole-entry unstage_file on submodule");
+        let ls_unstaged = String::from_utf8(git_in(&path, &["ls-files", "-s", "sub"])).unwrap();
+        assert!(ls_unstaged.contains(&old_oid), "got: {ls_unstaged}");
     }
 }

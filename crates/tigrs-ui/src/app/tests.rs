@@ -11731,3 +11731,371 @@ fn test_round23_ui_p0_1_atomic_typechange_staging_and_revert() {
         "regular file content\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_atomic_symlink_and_submodule_staging_and_revert_actions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rp = tmp.path().join("repo");
+    std::fs::create_dir_all(&rp).unwrap();
+    let run_in = |dir: &std::path::Path, args: &[&str]| -> Vec<u8> {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} in {} failed: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out.stdout
+    };
+
+    run_in(&rp, &["init", "-b", "main"]);
+    run_in(&rp, &["config", "user.name", "Test"]);
+    run_in(&rp, &["config", "user.email", "test@example.com"]);
+    run_in(&rp, &["config", "commit.gpgsign", "false"]);
+    std::os::unix::fs::symlink("target_a", rp.join("link")).unwrap();
+    run_in(&rp, &["add", "link"]);
+    run_in(&rp, &["commit", "-m", "add symlink"]);
+
+    // Add a submodule and commit.
+    let sub_origin = tmp.path().join("sub_origin");
+    std::fs::create_dir_all(&sub_origin).unwrap();
+    run_in(&sub_origin, &["init", "-b", "main"]);
+    run_in(&sub_origin, &["config", "user.name", "Test"]);
+    run_in(&sub_origin, &["config", "user.email", "test@example.com"]);
+    run_in(&sub_origin, &["config", "commit.gpgsign", "false"]);
+    std::fs::write(sub_origin.join("f.txt"), "v1\n").unwrap();
+    run_in(&sub_origin, &["add", "f.txt"]);
+    run_in(&sub_origin, &["commit", "-m", "sub v1"]);
+    run_in(
+        &rp,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            sub_origin.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    run_in(&rp, &["commit", "-m", "add sub"]);
+
+    // Retarget symlink and advance submodule HEAD.
+    std::fs::remove_file(rp.join("link")).unwrap();
+    std::os::unix::fs::symlink("target_b", rp.join("link")).unwrap();
+    let sub_wt = rp.join("sub");
+    let old_oid = String::from_utf8(run_in(&sub_wt, &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_string();
+    std::fs::write(sub_wt.join("f.txt"), "v2\n").unwrap();
+    run_in(&sub_wt, &["config", "user.name", "Test"]);
+    run_in(&sub_wt, &["config", "user.email", "test@example.com"]);
+    run_in(&sub_wt, &["config", "commit.gpgsign", "false"]);
+    run_in(&sub_wt, &["add", "f.txt"]);
+    run_in(&sub_wt, &["commit", "-m", "sub v2"]);
+    let new_oid = String::from_utf8(run_in(&sub_wt, &["rev-parse", "HEAD"]))
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let eng = tigrs_git::GitEngine::open(Some(&rp)).unwrap();
+    let mut app = AppState::with_engine_and_config(Some(eng), None);
+    let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+    let cat = crate::i18n::catalog(app.config.options.locale());
+
+    for &loc in tigrs_core::Locale::ALL {
+        let c = crate::i18n::catalog(loc);
+        assert!(!c.notices.stage_line_symlink_blocked.is_empty());
+        assert!(!c.notices.stage_line_submodule_blocked.is_empty());
+        assert!(!c.notices.revert_submodule_blocked.is_empty());
+    }
+
+    let select_status_item =
+        |app: &mut AppState, section: tigrs_git::StatusSection, suffix: &str| {
+            let idx = (0..app.views.status().unwrap().line_count())
+                .find(|&i| {
+                    app.views.status_mut().unwrap().set_cursor(i, 24);
+                    app.views
+                        .status()
+                        .unwrap()
+                        .selected_item()
+                        .is_some_and(|it| it.section == section && it.path.ends_with(suffix))
+                })
+                .unwrap_or_else(|| panic!("item ({section:?}, *{suffix}) not found in StatusView"));
+            app.views.status_mut().unwrap().set_cursor(idx, 24);
+        };
+
+    // --- Symlink workflow ---
+    select_status_item(&mut app, tigrs_git::StatusSection::Unstaged, "link");
+    let _ = crate::app::actions::execute_action(&mut app, &Action::ViewStage, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+
+    for target_type in [
+        crate::view::DiffLineType::DiffDel,
+        crate::view::DiffLineType::DiffAdd,
+    ] {
+        let row = {
+            let dv = app.views.diff().unwrap();
+            (0..dv.line_count())
+                .find(|&i| dv.document().rows[i].row_type == target_type)
+                .expect("diff row for symlink")
+        };
+        app.views.diff_mut().unwrap().set_cursor_wrap(row, 24);
+        app.ui.status_message = None;
+        let _ = crate::app::actions::execute_action(&mut app, &Action::StageUpdateLine, 24);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.stage_line_symlink_blocked)
+        );
+        app.ui.status_message = None;
+        let _ = crate::app::actions::execute_action(&mut app, &Action::StageUpdatePart, 24);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.stage_line_symlink_blocked)
+        );
+        assert_eq!(run_in(&rp, &["show", ":link"]), b"target_a");
+    }
+
+    // `u` stages symlink atomically.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusUpdate, 24);
+    assert_eq!(run_in(&rp, &["show", ":link"]), b"target_b");
+
+    // Re-open the staged symlink in DiffView; verify line unstaging is blocked, then `u` unstages.
+    let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+    select_status_item(&mut app, tigrs_git::StatusSection::Staged, "link");
+    let _ = crate::app::actions::execute_action(&mut app, &Action::ViewStage, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    let staged_link_row = {
+        let dv = app.views.diff().unwrap();
+        (0..dv.line_count())
+            .find(|&i| dv.document().rows[i].row_type == crate::view::DiffLineType::DiffDel)
+            .expect("DiffDel row for staged symlink")
+    };
+    app.views
+        .diff_mut()
+        .unwrap()
+        .set_cursor_wrap(staged_link_row, 24);
+    app.ui.status_message = None;
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StageUpdateLine, 24);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.stage_line_symlink_blocked)
+    );
+    assert_eq!(run_in(&rp, &["show", ":link"]), b"target_b");
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusUpdate, 24);
+    assert_eq!(run_in(&rp, &["show", ":link"]), b"target_a");
+
+    // Re-open the unstaged symlink in DiffView and revert (`!`) back to `target_a`.
+    let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+    select_status_item(&mut app, tigrs_git::StatusSection::Unstaged, "link");
+    let _ = crate::app::actions::execute_action(&mut app, &Action::ViewStage, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusRevert, 24);
+    assert_eq!(
+        std::fs::read_link(rp.join("link")).unwrap(),
+        std::path::Path::new("target_a")
+    );
+
+    // --- Submodule workflow ---
+    let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+    select_status_item(&mut app, tigrs_git::StatusSection::Unstaged, "sub");
+    // `!` in StatusView must report revert_submodule_blocked instead of silently no-oping.
+    app.ui.status_message = None;
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusRevert, 24);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.revert_submodule_blocked)
+    );
+    assert_eq!(
+        String::from_utf8(run_in(&sub_wt, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim(),
+        new_oid
+    );
+
+    // Open submodule in DiffView.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::ViewStage, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    let sub_row = {
+        let dv = app.views.diff().unwrap();
+        (0..dv.line_count())
+            .find(|&i| dv.document().rows[i].row_type == crate::view::DiffLineType::DiffAdd)
+            .expect("DiffAdd row for submodule")
+    };
+    app.views.diff_mut().unwrap().set_cursor_wrap(sub_row, 24);
+
+    app.ui.status_message = None;
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StageUpdateLine, 24);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.stage_line_submodule_blocked)
+    );
+    app.ui.status_message = None;
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StageUpdatePart, 24);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.stage_line_submodule_blocked)
+    );
+    assert!(
+        String::from_utf8(run_in(&rp, &["ls-files", "-s", "sub"]))
+            .unwrap()
+            .contains(&old_oid)
+    );
+
+    // `!` in DiffView must report revert_submodule_blocked without running `git apply --reverse`.
+    app.ui.status_message = None;
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusRevert, 24);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.revert_submodule_blocked)
+    );
+    assert_eq!(
+        String::from_utf8(run_in(&sub_wt, &["rev-parse", "HEAD"]))
+            .unwrap()
+            .trim(),
+        new_oid
+    );
+
+    // `u` stages submodule atomically via `stage_file_os`.
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusUpdate, 24);
+    assert!(
+        String::from_utf8(run_in(&rp, &["ls-files", "-s", "sub"]))
+            .unwrap()
+            .contains(&new_oid)
+    );
+
+    // Re-open staged submodule in DiffView; verify line unstage is blocked, then `u` unstages.
+    let _ = crate::app::actions::view_switch::handle_view_status(&mut app);
+    select_status_item(&mut app, tigrs_git::StatusSection::Staged, "sub");
+    let _ = crate::app::actions::execute_action(&mut app, &Action::ViewStage, 24);
+    assert_eq!(app.active_view(), Some(ViewKind::Diff));
+    let staged_sub_row = {
+        let dv = app.views.diff().unwrap();
+        (0..dv.line_count())
+            .find(|&i| dv.document().rows[i].row_type == crate::view::DiffLineType::DiffAdd)
+            .expect("DiffAdd row for staged submodule")
+    };
+    app.views
+        .diff_mut()
+        .unwrap()
+        .set_cursor_wrap(staged_sub_row, 24);
+    app.ui.status_message = None;
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StageUpdateLine, 24);
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.stage_line_submodule_blocked)
+    );
+    let _ = crate::app::actions::execute_action(&mut app, &Action::StatusUpdate, 24);
+    assert!(
+        String::from_utf8(run_in(&rp, &["ls-files", "-s", "sub"]))
+            .unwrap()
+            .contains(&old_oid)
+    );
+}
+
+#[test]
+fn test_macro_context_populates_repo_prefix_cdup_head_remote_text_and_old_side() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_root = tmp.path().join("repo");
+    let nested = repo_root.join("a/b");
+    std::fs::create_dir_all(&nested).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .current_dir(&repo_root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    run_git(&["init", "-b", "main"]);
+    run_git(&["remote", "add", "origin", "https://example.com/origin.git"]);
+    run_git(&[
+        "remote",
+        "add",
+        "upstream",
+        "https://example.com/upstream.git",
+    ]);
+    run_git(&["config", "branch.main.remote", "upstream"]);
+    std::fs::write(nested.join("old.txt"), "line1\nline2\nline3\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "initial subject line"]);
+
+    // 1. Subdirectory engine: prefix = "a/b/", cdup = "../../", head = "main", remote = "upstream".
+    let sub_engine = GitEngine::open(Some(&nested)).unwrap();
+    let head_oid = sub_engine.head_commit_id().unwrap();
+    let mut main_view = crate::view::MainView::new("main".to_string());
+    main_view.append_commits(vec![tigrs_git::CommitSummary {
+        id: head_oid,
+        parents: tigrs_git::ParentIds::new(),
+        author_name: std::sync::Arc::from("Test User"),
+        author_time_secs: 1_700_000_000,
+        summary: Box::from("initial subject line"),
+    }]);
+    let mut app = AppState::with_engine_and_config(Some(sub_engine), None);
+    app.views.open_main(main_view);
+
+    let ctx = app.macro_context();
+    assert_eq!(ctx.repo_prefix.as_deref(), Some("a/b/"));
+    assert_eq!(ctx.repo_cdup.as_deref(), Some("../../"));
+    assert_eq!(ctx.repo_head.as_deref(), Some("main"));
+    assert_eq!(ctx.repo_remote.as_deref(), Some("upstream"));
+    assert_eq!(ctx.text.as_deref(), Some("initial subject line"));
+    let expanded = ctx
+        .expand(
+            "echo %(repo:prefix) %(repo:cdup) %(repo:head) %(repo:remote) %(text)",
+            |_| None,
+        )
+        .expect("all repo + text macros must expand");
+    assert_eq!(
+        expanded,
+        "echo 'a/b/' '../../' 'main' 'upstream' 'initial subject line'"
+    );
+
+    // 2. Repo root + detached HEAD falls back to full commit OID for repo:head and "origin" for repo:remote.
+    let head_sha = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+    run_git(&["checkout", "--detach", "HEAD"]);
+    let root_engine = GitEngine::open(Some(&repo_root)).unwrap();
+    let detached_app = AppState::with_engine_and_config(Some(root_engine), None);
+    let detached_ctx = detached_app.macro_context();
+    assert_eq!(detached_ctx.repo_prefix.as_deref(), Some(""));
+    assert_eq!(detached_ctx.repo_cdup.as_deref(), Some(""));
+    assert_eq!(detached_ctx.repo_head.as_deref(), Some(head_sha.as_str()));
+    assert_eq!(detached_ctx.repo_remote.as_deref(), Some("origin"));
+
+    // 3. PagerView populates `%(text)` even without a repository engine.
+    let pager = crate::view::PagerView::new(
+        "stdin".to_string(),
+        vec!["first piped line".to_string(), "second line".to_string()],
+    );
+    let mut pager_app = AppState::with_engine_and_config(None, None);
+    pager_app.views.open_pager(pager);
+    let pager_ctx = pager_app.macro_context();
+    assert_eq!(pager_ctx.text.as_deref(), Some("first piped line"));
+    assert_eq!(
+        pager_ctx.expand("printf %s %(text)", |_| None).unwrap(),
+        "printf %s 'first piped line'"
+    );
+}

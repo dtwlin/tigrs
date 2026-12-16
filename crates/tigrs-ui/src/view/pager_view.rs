@@ -266,6 +266,12 @@ impl super::View for PagerView {
     fn scroll_first_col(&mut self) {
         self.scroll_first_col();
     }
+
+    fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        if let Some(line) = self.lines.get(self.nav.cursor()) {
+            ctx.text = Some(tigrs_core::ansi::strip_control_chars(line).into_owned());
+        }
+    }
 }
 
 #[cfg(test)]

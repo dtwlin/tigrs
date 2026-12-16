@@ -319,6 +319,7 @@ impl super::View for GrepView {
         if let Some(m) = self.selected_match() {
             ctx.file = Some(m.path.clone());
             ctx.lineno = Some(m.line_num);
+            ctx.text = Some(m.content.clone());
         }
     }
 }

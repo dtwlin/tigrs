@@ -496,6 +496,9 @@ impl super::View for BlobView {
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         ctx.file = Some(self.path().to_string());
         ctx.lineno = Some(self.cursor() + 1);
+        if let Some(line) = self.blob.lines.get(self.cursor()) {
+            ctx.text = Some(line.to_string());
+        }
     }
 
     fn scroll_left(&mut self, n: usize) {

@@ -84,6 +84,23 @@ pub fn hunk_new_lineno(hunk: &DiffHunk, idx: usize) -> u32 {
     hunk.new_start + offset
 }
 
+/// Computes the 1-based line number in the *old* side of the file corresponding to
+/// `hunk.lines[idx]`.
+///
+/// Mirrors upstream `diff_get_lineno(view, line, /*old=*/true)` (src/diff.c:625-654):
+/// Starts at `hunk.old_start` and increments for every line strictly preceding `idx`
+/// that is not an addition. Cursor on an addition line therefore yields the old-side
+/// line that the addition precedes (or `0` when `hunk.old_start == 0` for newly added files).
+#[must_use]
+pub fn hunk_old_lineno(hunk: &DiffHunk, idx: usize) -> u32 {
+    let clamped_idx = idx.min(hunk.lines.len());
+    let offset = hunk.lines[..clamped_idx]
+        .iter()
+        .filter(|l| l.kind != DiffLineKind::Add)
+        .count() as u32;
+    hunk.old_start + offset
+}
+
 /// Resolves the editor command string following upstream Tig's exact precedence:
 ///
 /// `$TIG_EDITOR` -> `$GIT_EDITOR` -> `core.editor` -> `$VISUAL` -> `$EDITOR` -> `"vi"`.

@@ -955,8 +955,213 @@ fn test_pty_read_only_status_honors_global_excludes_file_and_read_only_symlink_w
         "clean symlink in read-only worktree must not be falsely flagged as dirty, screen:\n{rendered}"
     );
 
+    // Trigger an explicit reload (`R` -> `purge_worktree_caches` -> `gix::Repository::reload`)
+    // and verify promoted `core.symlinks` + global `core.excludesFile` survive the reload.
+    let pre_refresh_len = raw_screen.len();
+    master.write_all(b"R").expect("send refresh");
+    master.flush().expect("flush refresh");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if screen.contents().len() > pre_refresh_len {
+            std::thread::sleep(Duration::from_millis(250));
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    let post_refresh_raw = screen.contents();
+    let post_refresh_rendered = tigrs_core::ansi::strip_control_chars(&post_refresh_raw);
+    assert!(
+        !post_refresh_rendered.contains("secret.local"),
+        "globally ignored secret.local must remain hidden after `R` reload, screen:\n{post_refresh_rendered}"
+    );
+    assert!(
+        !post_refresh_rendered.contains("tracked_link"),
+        "clean symlink in 0555 worktree must remain clean after `R` reload, screen:\n{post_refresh_rendered}"
+    );
+
     master.write_all(b"Q").expect("send quit");
     master.flush().expect("flush");
     let status = wait_child_bounded(&mut child, &screen, "tigrs --read-only status");
     assert!(status.success(), "tigrs exited non-zero: {status}");
+}
+
+#[test]
+fn test_pty_piped_and_redirected_stdin_handover_rebinds_child_stdin_to_tty_and_allows_editor() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+
+    // Part A: Piped pager mode (`printf ... | tigrs`) running interactive `:!sh`
+    // must give the child `/dev/tty` on fd 0 rather than the exhausted pipe.
+    {
+        let Some(pty) = open_pty() else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fake_home = tempfile::tempdir().expect("temp home");
+        let marker_path = dir.path().join("piped_handover_marker.txt");
+        let input_path = dir.path().join("piped_input.txt");
+        std::fs::write(&input_path, "piped line 1\npiped line 2\n").unwrap();
+
+        let mut cmd = Command::new("setsid");
+        isolate_tigrs_env(&mut cmd, fake_home.path());
+        let mut child = cmd
+            .arg("--wait")
+            .arg("--ctty")
+            .arg("sh")
+            .arg("-c")
+            .arg(format!(
+                "'{}' < '{}'",
+                env!("CARGO_BIN_EXE_tigrs"),
+                input_path.display()
+            ))
+            .current_dir(dir.path())
+            .stdin(pty.slave.try_clone().expect("clone pts"))
+            .stdout(pty.slave.try_clone().expect("clone pts"))
+            .stderr(pty.slave.try_clone().expect("clone pts"))
+            .env("TERM", "xterm-256color")
+            .spawn()
+            .expect("spawn tigrs piped mode for handover test");
+
+        drop(cmd);
+        drop(pty.slave);
+        let mut master = pty.master.try_clone().expect("clone pty master");
+        let screen = Screen::capture(pty.master);
+
+        if !screen.wait_for("piped line 1", 1, Duration::from_secs(10)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "piped tigrs did not paint pager view; screen:\n{}",
+                tigrs_core::ansi::strip_control_chars(&screen.contents())
+            );
+        }
+
+        // Launch a foreground `:!` command that checks `test -t 0` and reads a line from stdin.
+        let prompt_cmd = format!(
+            ":!sh -c 'if test -t 0; then IFS= read -r line; printf \"TTY=yes:%s\\n\" \"$line\" > \"{}\"; else printf \"TTY=no\\n\" > \"{}\"; fi'\r",
+            marker_path.display(),
+            marker_path.display(),
+        );
+        master
+            .write_all(prompt_cmd.as_bytes())
+            .expect("send prompt command");
+        master.flush().expect("flush prompt");
+
+        // Wait briefly for the child shell to start and block on `read -r`, then type a line on the PTY.
+        std::thread::sleep(Duration::from_millis(300));
+        master
+            .write_all(b"hello-from-tty\r")
+            .expect("send line to child tty");
+        master.flush().expect("flush child line");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if marker_path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        master.write_all(b"Q").expect("send quit");
+        master.flush().expect("flush quit");
+        let status = wait_child_bounded(&mut child, &screen, "piped handover tigrs");
+        assert!(status.success(), "piped handover tigrs exited: {status}");
+
+        let marker = std::fs::read_to_string(&marker_path).unwrap_or_default();
+        assert_eq!(
+            marker.trim(),
+            "TTY=yes:hello-from-tty",
+            "foreground `:!` in piped mode must attach `/dev/tty` to child stdin"
+        );
+    }
+
+    // Part B: Repo view with redirected stdin (`tigrs status </dev/null`) must allow
+    // pressing `e` to launch `$EDITOR` with `/dev/tty` on fd 0 instead of refusing with
+    // "Cannot open editor in piped mode".
+    {
+        let Some(pty) = open_pty() else {
+            return;
+        };
+        let repo_dir = tempfile::tempdir().expect("temp repo");
+        let fake_home = tempfile::tempdir().expect("temp home");
+        init_comprehensive_repo(repo_dir.path());
+        let editor_marker = fake_home.path().join("editor_tty_marker.txt");
+        let editor_script = fake_home.path().join("fake_editor.sh");
+        std::fs::write(
+            &editor_script,
+            format!(
+                "#!/bin/sh\nif test -t 0; then\n  printf 'EDITOR_TTY=yes:%s\\n' \"$*\" > '{}'\nelse\n  printf 'EDITOR_TTY=no:%s\\n' \"$*\" > '{}'\nfi\n",
+                editor_marker.display(),
+                editor_marker.display(),
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&editor_script, std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+
+        let mut cmd = Command::new("setsid");
+        isolate_tigrs_env(&mut cmd, fake_home.path());
+        let mut child = cmd
+            .arg("--wait")
+            .arg("--ctty")
+            .arg("sh")
+            .arg("-c")
+            .arg(format!(
+                "'{}' status < /dev/null",
+                env!("CARGO_BIN_EXE_tigrs")
+            ))
+            .current_dir(repo_dir.path())
+            .stdin(pty.slave.try_clone().expect("clone pts"))
+            .stdout(pty.slave.try_clone().expect("clone pts"))
+            .stderr(pty.slave.try_clone().expect("clone pts"))
+            .env("TERM", "xterm-256color")
+            .env("TIG_EDITOR", &editor_script)
+            .env_remove("EDITOR")
+            .env_remove("GIT_EDITOR")
+            .spawn()
+            .expect("spawn tigrs status </dev/null");
+
+        drop(cmd);
+        drop(pty.slave);
+        let mut master = pty.master.try_clone().expect("clone pty master");
+        let screen = Screen::capture(pty.master);
+
+        if !screen.wait_for("modified hello.txt", 1, Duration::from_secs(10)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "tigrs status </dev/null did not focus hello.txt; screen:\n{}",
+                tigrs_core::ansi::strip_control_chars(&screen.contents())
+            );
+        }
+
+        // `StatusView` opens directly focused on `hello.txt`; press `e` to launch $EDITOR.
+        master.write_all(b"e").expect("press e to edit hello.txt");
+        master.flush().expect("flush");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if editor_marker.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+
+        master.write_all(b"Q").expect("send quit");
+        master.flush().expect("flush quit");
+        let status = wait_child_bounded(&mut child, &screen, "tigrs status </dev/null editor");
+        assert!(status.success(), "tigrs status </dev/null exited: {status}");
+
+        let marker = std::fs::read_to_string(&editor_marker).unwrap_or_default();
+        assert!(
+            marker.starts_with("EDITOR_TTY=yes:") && marker.contains("hello.txt"),
+            "pressing `e` in `tigrs status </dev/null` must invoke $EDITOR with TTY stdin on hello.txt, got: {marker:?}; screen:\n{}",
+            tigrs_core::ansi::strip_control_chars(&screen.contents())
+        );
+    }
 }

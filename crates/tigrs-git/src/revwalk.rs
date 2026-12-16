@@ -283,11 +283,13 @@ impl PathspecCommitMatch {
     }
 }
 
-fn eval_commit_treesame_pathspecs(
+fn eval_commit_treesame_pathspecs_with_exclusions(
     repo: &gix::Repository,
     new_tree_oid: ObjectId,
     parents: &[ObjectId],
     pathspecs: &[String],
+    has_exclusions: bool,
+    is_excluded: impl Fn(ObjectId) -> bool,
 ) -> PathspecCommitMatch {
     if parents.is_empty() {
         return if pathspecs
@@ -300,38 +302,66 @@ fn eval_commit_treesame_pathspecs(
         };
     }
 
-    let mut parent_trees =
-        smallvec::SmallVec::<[Option<ObjectId>; 2]>::with_capacity(parents.len());
-    for parent_id in parents {
+    // Git default history simplification (`revision.c:try_to_simplify_commit`):
+    // a commit is kept iff it differs from EVERY parent on at least one pathspec.
+    // Otherwise it is TREESAME to at least one parent and collapses to a SINGLE
+    // TREESAME parent (preferring an excluded/UNINTERESTING TREESAME parent when
+    // range exclusions are active, otherwise the first TREESAME parent in parent
+    // order), pruning all other parents from traversal.
+    let mut first_treesame: Option<ObjectId> = None;
+    for &parent_id in parents {
         let old_tree_oid =
-            crate::path_security::verify_loose_object_in_repo_nonblocking(repo, *parent_id)
+            crate::path_security::verify_loose_object_in_repo_nonblocking(repo, parent_id)
                 .ok()
-                .and_then(|()| repo.find_object(*parent_id).ok())
+                .and_then(|()| repo.find_object(parent_id).ok())
                 .and_then(|p| {
                     gix::objs::CommitRef::from_bytes(&p.data, parent_id.kind())
                         .ok()
                         .map(|c| c.tree())
                 });
-        parent_trees.push(old_tree_oid);
-    }
-
-    // Git TREESAME rule: a commit is kept iff it differs from EVERY parent on at least one
-    // pathspec; otherwise retain the TREESAME parent(s) so skipped commits simplify cleanly.
-    let mut treesame_parents = ParentIds::new();
-    for (&parent_id, &old_tree_oid) in parents.iter().zip(parent_trees.iter()) {
         if !pathspecs
             .iter()
             .any(|ps| pathspec_changed_merkle(repo, old_tree_oid, new_tree_oid, ps))
         {
-            treesame_parents.push(parent_id);
+            if has_exclusions && is_excluded(parent_id) {
+                let mut one = ParentIds::new();
+                one.push(parent_id);
+                return PathspecCommitMatch::Skipped(one);
+            }
+            if first_treesame.is_none() {
+                first_treesame = Some(parent_id);
+                if !has_exclusions {
+                    let mut one = ParentIds::new();
+                    one.push(parent_id);
+                    return PathspecCommitMatch::Skipped(one);
+                }
+            }
         }
     }
 
-    if treesame_parents.is_empty() {
-        PathspecCommitMatch::Kept
+    if let Some(parent_id) = first_treesame {
+        let mut one = ParentIds::new();
+        one.push(parent_id);
+        PathspecCommitMatch::Skipped(one)
     } else {
-        PathspecCommitMatch::Skipped(treesame_parents)
+        PathspecCommitMatch::Kept
     }
+}
+
+fn eval_commit_treesame_pathspecs(
+    repo: &gix::Repository,
+    new_tree_oid: ObjectId,
+    parents: &[ObjectId],
+    pathspecs: &[String],
+) -> PathspecCommitMatch {
+    eval_commit_treesame_pathspecs_with_exclusions(
+        repo,
+        new_tree_oid,
+        parents,
+        pathspecs,
+        false,
+        |_| false,
+    )
 }
 
 fn commit_treesame_modifies_pathspecs(
@@ -431,30 +461,28 @@ fn stream_commit_chunks_with_spec_inner(
     cancel: CancellationToken,
     rewrite_parents: ParentRewrite,
 ) -> impl Iterator<Item = Result<Vec<CommitSummary>>> + '_ {
-    let pathspecs = spec.pathspecs.clone();
-    let excluded = spec.excluded.clone();
-    let walk_dir = if matches!(spec.order, CommitOrder::Reverse) {
-        WalkDirection::Reverse
+    let use_streaming_pruned = !spec.pathspecs.is_empty()
+        && spec.excluded.is_empty()
+        && matches!(spec.order, CommitOrder::Default);
+    let (source, pathspec_walk) = if use_streaming_pruned {
+        (
+            CommitIdSource::Preordered(Vec::new()),
+            Some(StreamingPathspecWalk::Pending(Some(spec))),
+        )
     } else {
-        WalkDirection::Forward
+        (CommitIdSource::Pending(Some(spec)), None)
     };
-    let sync_repo = (!pathspecs.is_empty()).then(|| repo.clone().into_sync());
-    let source = CommitIdSource::Pending(Some(spec));
     CommitChunkIterator {
         repo,
         source,
+        pathspec_walk,
         chunk_size,
         first_batch_yielded: false,
         cancel,
         finished: false,
         source_exhausted: false,
-        walk_dir,
         rewrite_parents,
-        excluded,
         authors: AuthorInterner::default(),
-        pathspecs,
-        sync_repo,
-        worker_repos: parking_lot::Mutex::new(Vec::new()),
         pending_kept: std::collections::VecDeque::new(),
         filter_state: HashMap::new(),
     }
@@ -465,10 +493,9 @@ type WalkInfoIter<'a> =
 
 /// Lazily initialized source of `(ObjectId, ParentIds)` pairs ordered according to [`CommitOrder`].
 ///
-/// For `AuthorDate` and `Reverse`, only compact OID/parent metadata is buffered while ordering
-/// (avoiding full `CommitSummary` inflation across the entire history), and `AuthorDate` runs
-/// Kahn's topological sort over the full reachable DAG *before* downstream pathspec filtering so
-/// ancestor-descendant edges across filtered-out commits are never severed.
+/// For pathspec walks with range exclusions or non-default ordering (`Date`, `Topo`,
+/// `AuthorDate`, `Reverse`), runs Git-faithful parent-pruning history simplification and
+/// produces pre-simplified `(ObjectId, ParentIds)` pairs directly in [`Self::Preordered`].
 enum CommitIdSource<'a> {
     Pending(Option<RevwalkSpec>),
     Streaming(WalkInfoIter<'a>),
@@ -482,8 +509,14 @@ impl<'a> CommitIdSource<'a> {
         repo: &'a gix::Repository,
         spec: RevwalkSpec,
         cancel: &CancellationToken,
+        rewrite_parents: ParentRewrite,
     ) -> Result<Self> {
         cancel.check_cancelled()?;
+        if !spec.pathspecs.is_empty() {
+            let pop_order = collect_pruned_pathspec_commits(repo, &spec, cancel, rewrite_parents)?;
+            return Ok(Self::Preordered(pop_order));
+        }
+
         let sorting = match spec.order {
             CommitOrder::Default => gix::revision::walk::Sorting::ByCommitTime(
                 gix::revision::walk::CommitTimeOrder::NewestFirst,
@@ -565,7 +598,7 @@ impl<'a> CommitIdSource<'a> {
                     }
                 }
                 cancel.check_cancelled()?;
-                let pop_order = sort_nodes_by_author_date_topo(nodes, cancel)?;
+                let pop_order = sort_nodes_by_time_topo(nodes, cancel)?;
                 Ok(Self::Preordered(pop_order))
             }
         }
@@ -575,10 +608,11 @@ impl<'a> CommitIdSource<'a> {
         &mut self,
         repo: &'a gix::Repository,
         cancel: &CancellationToken,
+        rewrite_parents: ParentRewrite,
     ) -> Option<Result<(ObjectId, ParentIds)>> {
         if let Self::Pending(spec_slot) = self {
             let spec = spec_slot.take()?;
-            match Self::init(repo, spec, cancel) {
+            match Self::init(repo, spec, cancel, rewrite_parents) {
                 Ok(ready) => *self = ready,
                 Err(err) => return Some(Err(err)),
             }
@@ -614,26 +648,25 @@ impl<'a> CommitIdSource<'a> {
     }
 }
 
-/// Fast zero-allocation extractor for `author` Unix timestamp seconds from raw Git commit bytes.
+/// Fast zero-allocation extractor for a Unix timestamp from an `author` or `committer` header.
 #[inline]
-fn extract_author_time_fast(raw: &[u8]) -> i64 {
+fn extract_header_time_fast(raw: &[u8], start_prefix: &[u8], nl_prefix: &[u8]) -> i64 {
     let headers = if let Some(pos) = memchr::memmem::find(raw, b"\n\n") {
         &raw[..pos]
     } else {
         raw
     };
-    let author_line = if headers.starts_with(b"author ") {
-        let end = memchr::memchr(b'\n', headers).unwrap_or(headers.len());
-        Some(&headers[7..end])
-    } else if let Some(pos) = memchr::memmem::find(headers, b"\nauthor ") {
-        let start = pos + 8;
-        let rest = &headers[start..];
+    let line = if let Some(rest) = headers.strip_prefix(start_prefix) {
+        let end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
+        Some(&rest[..end])
+    } else if let Some(pos) = memchr::memmem::find(headers, nl_prefix) {
+        let rest = &headers[pos + nl_prefix.len()..];
         let end = memchr::memchr(b'\n', rest).unwrap_or(rest.len());
         Some(&rest[..end])
     } else {
         None
     };
-    if let Some(line) = author_line
+    if let Some(line) = line
         && let Some(gt_pos) = memchr::memrchr(b'>', line)
     {
         return parse_ascii_i64(&line[gt_pos + 1..]);
@@ -641,11 +674,503 @@ fn extract_author_time_fast(raw: &[u8]) -> i64 {
     0
 }
 
-/// Topologically orders compact commit nodes so children always precede their parents while
-/// prioritizing commits with newer `author_time_secs` (matching `git log --author-date-order`).
+/// Fast zero-allocation extractor for `author` Unix timestamp seconds from raw Git commit bytes.
+#[inline]
+fn extract_author_time_fast(raw: &[u8]) -> i64 {
+    extract_header_time_fast(raw, b"author ", b"\nauthor ")
+}
+
+/// Fast zero-allocation extractor for `committer` Unix timestamp seconds from raw Git commit bytes.
+#[inline]
+fn extract_committer_time_fast(raw: &[u8]) -> i64 {
+    extract_header_time_fast(raw, b"committer ", b"\ncommitter ")
+}
+
+fn load_commit_object(repo: &gix::Repository, commit_id: ObjectId) -> Result<gix::Object<'_>> {
+    crate::path_security::verify_loose_object_in_repo_nonblocking(repo, commit_id)
+        .map_err(TigError::Git)?;
+    repo.find_object(commit_id)
+        .map_err(|err| TigError::Git(format!("Failed to load commit {commit_id}: {err}")))
+}
+
+fn load_sorted_shallow_commits(repo: &gix::Repository) -> Vec<ObjectId> {
+    let mut shallow: Vec<ObjectId> = repo
+        .shallow_commits()
+        .ok()
+        .flatten()
+        .map(|commits| commits.iter().copied().collect())
+        .unwrap_or_default();
+    shallow.sort_unstable();
+    shallow
+}
+
+fn parse_commit_tree_and_parents(
+    commit_id: ObjectId,
+    raw: &[u8],
+    shallow: &[ObjectId],
+) -> Result<(ObjectId, ParentIds)> {
+    let commit = gix::objs::CommitRef::from_bytes(raw, commit_id.kind())
+        .map_err(|err| TigError::Git(format!("Corrupt commit {commit_id}: {err}")))?;
+    let parents = if !shallow.is_empty() && shallow.binary_search(&commit_id).is_ok() {
+        ParentIds::new()
+    } else {
+        commit.parents().collect()
+    };
+    Ok((commit.tree(), parents))
+}
+
+/// Streaming parent-pruning priority-queue walk for default-ordered pathspec queries without
+/// range exclusions. Mirrors Git's `revision.c:try_to_simplify_commit` by following only the
+/// first TREESAME parent of any skipped merge commit and pruning all other parents.
+enum StreamingPathspecWalk {
+    Pending(Option<RevwalkSpec>),
+    Active(PathspecPrunedWalk),
+}
+
+struct PathspecPrunedWalk {
+    heap: std::collections::BinaryHeap<(i64, std::cmp::Reverse<usize>, ObjectId)>,
+    visited: std::collections::HashSet<ObjectId>,
+    seq: usize,
+    shallow: Vec<ObjectId>,
+    pathspecs: Vec<String>,
+}
+
+impl PathspecPrunedWalk {
+    fn init(repo: &gix::Repository, spec: RevwalkSpec, cancel: &CancellationToken) -> Result<Self> {
+        cancel.check_cancelled()?;
+        let shallow = load_sorted_shallow_commits(repo);
+        let mut walk = Self {
+            heap: std::collections::BinaryHeap::new(),
+            visited: std::collections::HashSet::new(),
+            seq: 0,
+            shallow,
+            pathspecs: spec.pathspecs,
+        };
+        for tip in spec.included {
+            cancel.check_cancelled()?;
+            walk.enqueue(repo, tip)?;
+        }
+        Ok(walk)
+    }
+
+    fn enqueue(&mut self, repo: &gix::Repository, oid: ObjectId) -> Result<()> {
+        if !self.visited.insert(oid) {
+            return Ok(());
+        }
+        let obj = load_commit_object(repo, oid)?;
+        let ctime = extract_committer_time_fast(&obj.data);
+        let seq = self.seq;
+        self.seq = self.seq.saturating_add(1);
+        self.heap.push((ctime, std::cmp::Reverse(seq), oid));
+        Ok(())
+    }
+
+    fn step_one(
+        &mut self,
+        repo: &gix::Repository,
+        cancel: &CancellationToken,
+    ) -> Result<Option<ParsedCommitEval>> {
+        let Some((_, _, commit_id)) = self.heap.pop() else {
+            return Ok(None);
+        };
+        cancel.check_cancelled()?;
+        let obj = load_commit_object(repo, commit_id)?;
+        let (tree_id, parents) =
+            parse_commit_tree_and_parents(commit_id, &obj.data, &self.shallow)?;
+
+        if let PathspecCommitMatch::Skipped(treesame_parents) =
+            eval_commit_treesame_pathspecs(repo, tree_id, &parents, &self.pathspecs)
+        {
+            for &parent_id in &treesame_parents {
+                self.enqueue(repo, parent_id)?;
+            }
+            return Ok(Some(ParsedCommitEval::Skipped(commit_id, treesame_parents)));
+        }
+
+        for &parent_id in &parents {
+            self.enqueue(repo, parent_id)?;
+        }
+        let (raw_author, author_time_secs, summary) = extract_commit_metadata_fast(&obj.data, None);
+        Ok(Some(ParsedCommitEval::Kept((
+            commit_id,
+            parents,
+            smallvec::SmallVec::from_slice(raw_author),
+            author_time_secs,
+            summary,
+        ))))
+    }
+}
+
+/// Runs a complete parent-pruning pathspec traversal with Git-faithful `UNINTERESTING`
+/// propagation (matching `revision.c:limit_list` / `try_to_simplify_commit`), simplifies
+/// parents of kept commits, and orders the result according to `spec.order`.
+///
+/// Returns `(ObjectId, ParentIds)` in **reverse** pop order so `Vec::pop()` yields commits
+/// in the exact requested order.
+fn collect_pruned_pathspec_commits(
+    repo: &gix::Repository,
+    spec: &RevwalkSpec,
+    cancel: &CancellationToken,
+    rewrite_parents: ParentRewrite,
+) -> Result<Vec<(ObjectId, ParentIds)>> {
+    use std::cmp::Reverse;
+    use std::collections::BinaryHeap;
+
+    const FLAG_SEEN: u8 = 1;
+    const FLAG_UNINTERESTING: u8 = 2;
+    const FLAG_POPPED: u8 = 4;
+    const SLOP_LIMIT: usize = 5;
+
+    cancel.check_cancelled()?;
+    if spec.included.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let shallow = load_sorted_shallow_commits(repo);
+    let shallow_slice = shallow.as_slice();
+    let has_exclusions = !spec.excluded.is_empty();
+
+    let mut flags: HashMap<ObjectId, u8> = HashMap::new();
+    let mut heap: BinaryHeap<(i64, Reverse<usize>, ObjectId)> = BinaryHeap::new();
+    let mut seq = 0usize;
+    let mut interesting_in_heap = 0usize;
+    let mut slop = SLOP_LIMIT;
+    let mut oldest_interesting_time = i64::MAX;
+
+    for &ex in &spec.excluded {
+        cancel.check_cancelled()?;
+        let entry = flags.entry(ex).or_insert(0);
+        if *entry & FLAG_SEEN == 0 {
+            let obj = load_commit_object(repo, ex)?;
+            let ctime = extract_committer_time_fast(&obj.data);
+            *entry = FLAG_SEEN | FLAG_UNINTERESTING;
+            heap.push((ctime, Reverse(seq), ex));
+            seq = seq.saturating_add(1);
+        } else {
+            *entry |= FLAG_UNINTERESTING;
+        }
+    }
+
+    for &inc in &spec.included {
+        cancel.check_cancelled()?;
+        let entry = flags.entry(inc).or_insert(0);
+        if *entry & FLAG_UNINTERESTING != 0 || *entry & FLAG_SEEN != 0 {
+            continue;
+        }
+        let obj = load_commit_object(repo, inc)?;
+        let ctime = extract_committer_time_fast(&obj.data);
+        *entry = FLAG_SEEN;
+        heap.push((ctime, Reverse(seq), inc));
+        seq = seq.saturating_add(1);
+        interesting_in_heap += 1;
+    }
+
+    let mut kept_raw: Vec<(ObjectId, ParentIds, i64, i64)> = Vec::new();
+    let mut kept_set: std::collections::HashSet<ObjectId> = std::collections::HashSet::new();
+    let mut simplify_next: HashMap<ObjectId, ParentIds> = HashMap::new();
+    let mut steps = 0usize;
+
+    while let Some((ctime, _, cid)) = heap.pop() {
+        if steps.trailing_zeros() >= 8 {
+            cancel.check_cancelled()?;
+        }
+        steps = steps.saturating_add(1);
+
+        let cur_flags = flags.get(&cid).copied().unwrap_or(0);
+        if cur_flags & FLAG_UNINTERESTING != 0 {
+            if interesting_in_heap == 0 {
+                if ctime < oldest_interesting_time {
+                    if slop == 0 {
+                        break;
+                    }
+                    slop -= 1;
+                } else {
+                    slop = SLOP_LIMIT;
+                }
+            }
+            let Ok(obj) = load_commit_object(repo, cid) else {
+                continue;
+            };
+            let Ok((_, parents)) = parse_commit_tree_and_parents(cid, &obj.data, shallow_slice)
+            else {
+                continue;
+            };
+            for parent_id in parents {
+                let pf = flags.get(&parent_id).copied().unwrap_or(0);
+                if pf & FLAG_UNINTERESTING != 0 {
+                    continue;
+                }
+                if pf & FLAG_SEEN != 0 {
+                    flags.insert(parent_id, pf | FLAG_UNINTERESTING);
+                    slop = SLOP_LIMIT;
+                    if pf & FLAG_POPPED == 0 {
+                        interesting_in_heap = interesting_in_heap.saturating_sub(1);
+                    } else if let Ok(pobj) = load_commit_object(repo, parent_id) {
+                        // Clock-skew safety: `parent_id` was already popped earlier as
+                        // interesting; re-push as UNINTERESTING so its ancestors are marked too.
+                        let ptime = extract_committer_time_fast(&pobj.data);
+                        heap.push((ptime, Reverse(seq), parent_id));
+                        seq = seq.saturating_add(1);
+                    }
+                } else if let Ok(pobj) = load_commit_object(repo, parent_id) {
+                    let ptime = extract_committer_time_fast(&pobj.data);
+                    flags.insert(parent_id, FLAG_SEEN | FLAG_UNINTERESTING);
+                    heap.push((ptime, Reverse(seq), parent_id));
+                    seq = seq.saturating_add(1);
+                }
+            }
+            continue;
+        }
+
+        if cur_flags & FLAG_POPPED != 0 {
+            continue;
+        }
+        flags.insert(cid, cur_flags | FLAG_POPPED);
+        interesting_in_heap = interesting_in_heap.saturating_sub(1);
+        oldest_interesting_time = oldest_interesting_time.min(ctime);
+
+        let obj = load_commit_object(repo, cid)?;
+        let (tree_id, parents) = parse_commit_tree_and_parents(cid, &obj.data, shallow_slice)?;
+
+        let eval = eval_commit_treesame_pathspecs_with_exclusions(
+            repo,
+            tree_id,
+            &parents,
+            &spec.pathspecs,
+            has_exclusions,
+            |p| flags.get(&p).copied().unwrap_or(0) & FLAG_UNINTERESTING != 0,
+        );
+
+        match eval {
+            PathspecCommitMatch::Kept => {
+                let author_time = extract_author_time_fast(&obj.data);
+                kept_set.insert(cid);
+                kept_raw.push((cid, parents.clone(), ctime, author_time));
+                for parent_id in parents {
+                    let pf = flags.get(&parent_id).copied().unwrap_or(0);
+                    if pf & FLAG_SEEN == 0 {
+                        let pobj = load_commit_object(repo, parent_id)?;
+                        let ptime = extract_committer_time_fast(&pobj.data);
+                        flags.insert(parent_id, FLAG_SEEN);
+                        heap.push((ptime, Reverse(seq), parent_id));
+                        seq = seq.saturating_add(1);
+                        interesting_in_heap += 1;
+                    }
+                }
+            }
+            PathspecCommitMatch::Skipped(treesame_parents) => {
+                if rewrite_parents == ParentRewrite::Simplify {
+                    simplify_next.insert(cid, treesame_parents.clone());
+                }
+                for parent_id in treesame_parents {
+                    let pf = flags.get(&parent_id).copied().unwrap_or(0);
+                    if pf & FLAG_SEEN == 0 {
+                        let pobj = load_commit_object(repo, parent_id)?;
+                        let ptime = extract_committer_time_fast(&pobj.data);
+                        flags.insert(parent_id, FLAG_SEEN);
+                        heap.push((ptime, Reverse(seq), parent_id));
+                        seq = seq.saturating_add(1);
+                        interesting_in_heap += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    cancel.check_cancelled()?;
+
+    if has_exclusions {
+        kept_set.retain(|cid| flags.get(cid).copied().unwrap_or(0) & FLAG_UNINTERESTING == 0);
+        kept_raw.retain(|(cid, _, _, _)| kept_set.contains(cid));
+    }
+
+    let mut resolved_cache: HashMap<ObjectId, ParentIds> = HashMap::new();
+    let resolve_parent = |start: ObjectId, cache: &mut HashMap<ObjectId, ParentIds>| -> ParentIds {
+        let mut chain = Vec::new();
+        let mut cur = start;
+        let mut visiting = std::collections::HashSet::new();
+        let result = loop {
+            if flags.get(&cur).copied().unwrap_or(0) & FLAG_UNINTERESTING != 0 {
+                break ParentIds::new();
+            }
+            if kept_set.contains(&cur) {
+                let mut one = ParentIds::new();
+                one.push(cur);
+                break one;
+            }
+            if let Some(cached) = cache.get(&cur) {
+                break cached.clone();
+            }
+            if !visiting.insert(cur) {
+                break ParentIds::new();
+            }
+            let Some(next) = simplify_next.get(&cur).and_then(|ps| ps.first().copied()) else {
+                break ParentIds::new();
+            };
+            chain.push(cur);
+            cur = next;
+        };
+        for node in chain {
+            cache.insert(node, result.clone());
+        }
+        result
+    };
+
+    let simplified: Vec<(ObjectId, ParentIds, i64, i64)> = kept_raw
+        .into_iter()
+        .map(|(cid, raw_parents, ctime, atime)| {
+            let parents = if rewrite_parents == ParentRewrite::Simplify {
+                let mut out = ParentIds::new();
+                for p in raw_parents {
+                    for anc in resolve_parent(p, &mut resolved_cache) {
+                        if !out.contains(&anc) {
+                            out.push(anc);
+                        }
+                    }
+                }
+                out
+            } else {
+                raw_parents
+            };
+            (cid, parents, ctime, atime)
+        })
+        .collect();
+
+    match spec.order {
+        CommitOrder::Default => {
+            let mut pop_stack: Vec<(ObjectId, ParentIds)> = simplified
+                .into_iter()
+                .rev()
+                .map(|(id, p, _, _)| (id, p))
+                .collect();
+            pop_stack.shrink_to_fit();
+            Ok(pop_stack)
+        }
+        CommitOrder::Date => {
+            let nodes = simplified
+                .into_iter()
+                .map(|(id, p, ctime, _)| (id, p, ctime))
+                .collect();
+            sort_nodes_by_time_topo(nodes, cancel)
+        }
+        CommitOrder::AuthorDate => {
+            let nodes = simplified
+                .into_iter()
+                .map(|(id, p, _, atime)| (id, p, atime))
+                .collect();
+            sort_nodes_by_time_topo(nodes, cancel)
+        }
+        CommitOrder::Topo => {
+            let nodes = simplified
+                .into_iter()
+                .map(|(id, p, _, _)| (id, p))
+                .collect();
+            sort_nodes_by_topo(nodes, cancel)
+        }
+        CommitOrder::Reverse => {
+            let nodes = simplified
+                .into_iter()
+                .map(|(id, p, ctime, _)| (id, p, ctime))
+                .collect();
+            let mut pop_stack = sort_nodes_by_time_topo(nodes, cancel)?;
+            pop_stack.reverse();
+            Ok(pop_stack)
+        }
+    }
+}
+
+/// Topologically orders compact commit nodes using a LIFO stack so branch chains remain
+/// contiguous (matching `git log --topo-order`).
 ///
 /// Returns `(ObjectId, ParentIds)` in **reverse** pop order so the caller can `pop()` in O(1).
-fn sort_nodes_by_author_date_topo(
+fn sort_nodes_by_topo(
+    nodes: Vec<(ObjectId, ParentIds)>,
+    cancel: &CancellationToken,
+) -> Result<Vec<(ObjectId, ParentIds)>> {
+    let len = nodes.len();
+    if len <= 1 {
+        return Ok(nodes);
+    }
+
+    let mut id_to_idx: HashMap<ObjectId, usize> = HashMap::with_capacity(len);
+    for (idx, (id, _)) in nodes.iter().enumerate() {
+        if idx.trailing_zeros() >= 10 {
+            cancel.check_cancelled()?;
+        }
+        id_to_idx.insert(*id, idx);
+    }
+
+    let mut in_degree = vec![0usize; len];
+    let mut parent_indices: Vec<smallvec::SmallVec<[usize; 2]>> = Vec::with_capacity(len);
+    for (idx, (_, parents)) in nodes.iter().enumerate() {
+        if idx.trailing_zeros() >= 10 {
+            cancel.check_cancelled()?;
+        }
+        let mut p_idxs = smallvec::SmallVec::<[usize; 2]>::new();
+        for pid in parents {
+            if let Some(&p_idx) = id_to_idx.get(pid)
+                && !p_idxs.contains(&p_idx)
+            {
+                in_degree[p_idx] += 1;
+                p_idxs.push(p_idx);
+            }
+        }
+        parent_indices.push(p_idxs);
+    }
+    drop(id_to_idx);
+
+    let mut stack: Vec<usize> = Vec::new();
+    for idx in (0..len).rev() {
+        if in_degree[idx] == 0 {
+            stack.push(idx);
+        }
+    }
+
+    let mut order = Vec::with_capacity(len);
+    let mut popped = 0usize;
+    while let Some(idx) = stack.pop() {
+        if popped.trailing_zeros() >= 10 {
+            cancel.check_cancelled()?;
+        }
+        popped += 1;
+        order.push(idx);
+        for &p_idx in parent_indices[idx].iter().rev() {
+            in_degree[p_idx] = in_degree[p_idx].saturating_sub(1);
+            if in_degree[p_idx] == 0 {
+                stack.push(p_idx);
+            }
+        }
+    }
+    drop(parent_indices);
+    drop(in_degree);
+
+    if order.len() < len {
+        let mut emitted = vec![false; len];
+        for &idx in &order {
+            emitted[idx] = true;
+        }
+        for (idx, was_emitted) in emitted.into_iter().enumerate() {
+            if !was_emitted {
+                order.push(idx);
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<(ObjectId, ParentIds)>> = nodes.into_iter().map(Some).collect();
+    let mut pop_stack = Vec::with_capacity(len);
+    for idx in order.into_iter().rev() {
+        if let Some(entry) = slots[idx].take() {
+            pop_stack.push(entry);
+        }
+    }
+    Ok(pop_stack)
+}
+
+/// Topologically orders compact commit nodes so children always precede their parents while
+/// prioritizing commits with newer timestamps (matching `git log --date-order` / `--author-date-order`).
+///
+/// Returns `(ObjectId, ParentIds)` in **reverse** pop order so the caller can `pop()` in O(1).
+fn sort_nodes_by_time_topo(
     nodes: Vec<(ObjectId, ParentIds, i64)>,
     cancel: &CancellationToken,
 ) -> Result<Vec<(ObjectId, ParentIds)>> {
@@ -756,33 +1281,9 @@ impl AuthorInterner {
     }
 }
 
-/// RAII handle returning a warmed thread-local `gix::Repository` to the revwalk worker pool
-/// when a Rayon batch finishes so subsequent batches reuse warm pack/tree caches.
-struct BorrowedWorkerRepo<'pool> {
-    pool: &'pool parking_lot::Mutex<Vec<gix::Repository>>,
-    repo: Option<gix::Repository>,
-}
-
-impl Drop for BorrowedWorkerRepo<'_> {
-    fn drop(&mut self) {
-        if let Some(repo) = self.repo.take() {
-            let mut pool = self.pool.lock();
-            if pool.len() < 32 {
-                pool.push(repo);
-            }
-        }
-    }
-}
-
 enum FilterState {
     Kept,
     Skipped { parents: ParentIds, resolved: bool },
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum WalkDirection {
-    Forward,
-    Reverse,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -794,20 +1295,14 @@ enum ParentRewrite {
 struct CommitChunkIterator<'a> {
     repo: &'a gix::Repository,
     source: CommitIdSource<'a>,
+    pathspec_walk: Option<StreamingPathspecWalk>,
     chunk_size: usize,
     first_batch_yielded: bool,
     cancel: CancellationToken,
     finished: bool,
     source_exhausted: bool,
-    walk_dir: WalkDirection,
     rewrite_parents: ParentRewrite,
-    excluded: Vec<ObjectId>,
     authors: AuthorInterner,
-    pathspecs: Vec<String>,
-    /// Shared thread-safe repository handle used to materialize pathspec worker repos once.
-    sync_repo: Option<gix::ThreadSafeRepository>,
-    /// Pool of warmed Rayon worker repositories reused across pathspec batches.
-    worker_repos: parking_lot::Mutex<Vec<gix::Repository>>,
     pending_kept: std::collections::VecDeque<ParsedCommitRaw>,
     filter_state: HashMap<ObjectId, FilterState>,
 }
@@ -911,127 +1406,45 @@ enum ParsedCommitEval {
     Skipped(ObjectId, ParentIds),
 }
 
-/// Inflates and parses a single commit object using a thread-local repository handle.
-fn parse_commit_raw(
-    repo: &gix::Repository,
-    commit_id: ObjectId,
-    parents: ParentIds,
-    pathspecs: &[String],
-) -> std::result::Result<ParsedCommitEval, String> {
-    crate::path_security::verify_loose_object_in_repo_nonblocking(repo, commit_id)?;
-    let obj = repo
-        .find_object(commit_id)
-        .map_err(|err| format!("Failed to load commit {commit_id}: {err}"))?;
-
-    if !pathspecs.is_empty() {
-        let commit = gix::objs::CommitRef::from_bytes(&obj.data, commit_id.kind())
-            .map_err(|err| format!("Corrupt commit {commit_id}: {err}"))?;
-        if let PathspecCommitMatch::Skipped(treesame_parents) =
-            eval_commit_treesame_pathspecs(repo, commit.tree(), &parents, pathspecs)
-        {
-            return Ok(ParsedCommitEval::Skipped(commit_id, treesame_parents));
-        }
-    }
-
-    let (raw_author, author_time_secs, summary) = extract_commit_metadata_fast(&obj.data, None);
-    Ok(ParsedCommitEval::Kept((
-        commit_id,
-        parents,
-        smallvec::SmallVec::from_slice(raw_author),
-        author_time_secs,
-        summary,
-    )))
-}
-
 impl CommitChunkIterator<'_> {
     fn pull_pathspec_batch(&mut self) -> Result<bool> {
-        use rayon::prelude::*;
         const BATCH_TARGET: usize = 512;
 
         if self.source_exhausted {
             return Ok(false);
         }
 
-        let mut candidates: Vec<(ObjectId, ParentIds)> = Vec::with_capacity(BATCH_TARGET);
-        for _ in 0..BATCH_TARGET {
-            match self.source.next_commit(self.repo, &self.cancel) {
-                Some(Ok(entry)) => candidates.push(entry),
-                Some(Err(err)) => return Err(err),
-                None => {
-                    self.source_exhausted = true;
-                    break;
-                }
-            }
-        }
-
-        if candidates.is_empty() {
+        let Some(walk_slot) = self.pathspec_walk.as_mut() else {
+            self.source_exhausted = true;
             return Ok(false);
-        }
-
-        let results: Vec<std::result::Result<ParsedCommitEval, String>> = if candidates.len() >= 16
-        {
-            let sync_repo = self
-                .sync_repo
-                .get_or_insert_with(|| self.repo.clone().into_sync());
-            let sync_repo_ref: &gix::ThreadSafeRepository = sync_repo;
-            let worker_pool = &self.worker_repos;
-            let pathspecs = &self.pathspecs;
-            let cancel = &self.cancel;
-
-            let out = tigrs_core::pool::global_compute_pool().install(|| {
-                candidates
-                    .into_par_iter()
-                    .map_init(
-                        || {
-                            let repo = worker_pool.lock().pop().unwrap_or_else(|| {
-                                let mut tl_repo = sync_repo_ref.to_thread_local();
-                                tl_repo.object_cache_size_if_unset(16 * 1024 * 1024);
-                                tl_repo.objects.set_pack_cache(|| {
-                                    Box::new(gix::odb::pack::cache::lru::MemoryCappedHashmap::new(
-                                        16 * 1024 * 1024,
-                                    ))
-                                });
-                                tl_repo
-                            });
-                            BorrowedWorkerRepo {
-                                pool: worker_pool,
-                                repo: Some(repo),
-                            }
-                        },
-                        |borrowed, (cid, parents)| {
-                            if cancel.is_cancelled() {
-                                return Err("__cancelled__".to_string());
-                            }
-                            let tl_repo = borrowed
-                                .repo
-                                .as_ref()
-                                .expect("worker repository present during map");
-                            parse_commit_raw(tl_repo, cid, parents, pathspecs)
-                        },
-                    )
-                    .collect()
-            });
-
-            if self.cancel.is_cancelled() {
-                return Err(TigError::Cancelled);
-            }
-            out
-        } else {
-            candidates
-                .into_iter()
-                .map(|(cid, parents)| parse_commit_raw(self.repo, cid, parents, &self.pathspecs))
-                .collect()
         };
 
-        for res in results {
-            match res {
-                Ok(ParsedCommitEval::Kept(raw)) => {
+        if let StreamingPathspecWalk::Pending(spec_slot) = walk_slot {
+            let Some(spec) = spec_slot.take() else {
+                self.source_exhausted = true;
+                return Ok(false);
+            };
+            let active = PathspecPrunedWalk::init(self.repo, spec, &self.cancel)?;
+            *walk_slot = StreamingPathspecWalk::Active(active);
+        }
+
+        let StreamingPathspecWalk::Active(walk) = walk_slot else {
+            self.source_exhausted = true;
+            return Ok(false);
+        };
+
+        let mut progressed = false;
+        for _ in 0..BATCH_TARGET {
+            match walk.step_one(self.repo, &self.cancel)? {
+                Some(ParsedCommitEval::Kept(raw)) => {
+                    progressed = true;
                     if self.rewrite_parents == ParentRewrite::Simplify {
                         self.filter_state.insert(raw.0, FilterState::Kept);
                     }
                     self.pending_kept.push_back(raw);
                 }
-                Ok(ParsedCommitEval::Skipped(cid, treesame_parents)) => {
+                Some(ParsedCommitEval::Skipped(cid, treesame_parents)) => {
+                    progressed = true;
                     if self.rewrite_parents == ParentRewrite::Simplify {
                         self.filter_state.insert(
                             cid,
@@ -1042,18 +1455,17 @@ impl CommitChunkIterator<'_> {
                         );
                     }
                 }
-                Err(err_msg) if err_msg == "__cancelled__" => return Err(TigError::Cancelled),
-                Err(err_msg) => return Err(TigError::Git(err_msg)),
+                None => {
+                    self.source_exhausted = true;
+                    break;
+                }
             }
         }
 
-        Ok(true)
+        Ok(progressed)
     }
 
     fn resolve_single_ancestor(&mut self, root_target: ObjectId) -> Result<ParentIds> {
-        if self.excluded.contains(&root_target) {
-            return Ok(ParentIds::new());
-        }
         match self.filter_state.get(&root_target) {
             Some(FilterState::Kept) => {
                 let mut one = ParentIds::new();
@@ -1064,7 +1476,7 @@ impl CommitChunkIterator<'_> {
                 parents,
                 resolved: true,
             }) => return Ok(parents.clone()),
-            None if self.walk_dir == WalkDirection::Reverse || self.source_exhausted => {
+            None if self.source_exhausted => {
                 return Ok(ParentIds::new());
             }
             _ => {}
@@ -1077,13 +1489,7 @@ impl CommitChunkIterator<'_> {
             if self.cancel.is_cancelled() {
                 return Err(TigError::Cancelled);
             }
-            if self.excluded.contains(&oid) {
-                continue;
-            }
-            while !self.filter_state.contains_key(&oid)
-                && self.walk_dir != WalkDirection::Reverse
-                && !self.source_exhausted
-            {
+            while !self.filter_state.contains_key(&oid) && !self.source_exhausted {
                 if self.cancel.is_cancelled() {
                     return Err(TigError::Cancelled);
                 }
@@ -1194,11 +1600,12 @@ impl Iterator for CommitChunkIterator<'_> {
             self.chunk_size.clamp(1, 64)
         };
         let mut chunk = Vec::with_capacity(target_chunk_size);
-        let has_pathspecs = !self.pathspecs.is_empty();
+        let is_streaming_pathspec = self.pathspec_walk.is_some();
 
-        // Fast-path for unfiltered revwalks: sequential iteration over the warm pack delta cache
-        // combined with SIMD commit metadata extraction maximizes delta-base hit rates and keeps TTFF < 25ms.
-        if !has_pathspecs {
+        // Fast-path for unfiltered revwalks and pre-filtered pathspec revwalks: sequential
+        // iteration over the warm pack delta cache combined with SIMD commit metadata extraction
+        // maximizes delta-base hit rates and keeps TTFF < 25ms.
+        if !is_streaming_pathspec {
             while chunk.len() < target_chunk_size {
                 if self.cancel.is_cancelled() {
                     if !chunk.is_empty() {
@@ -1210,7 +1617,10 @@ impl Iterator for CommitChunkIterator<'_> {
                     return Some(Err(TigError::Cancelled));
                 }
 
-                match self.source.next_commit(self.repo, &self.cancel) {
+                match self
+                    .source
+                    .next_commit(self.repo, &self.cancel, self.rewrite_parents)
+                {
                     Some(Ok((commit_id, parents))) => match self.repo.find_object(commit_id) {
                         Ok(obj) => {
                             let (raw_author, author_time_secs, summary) =
@@ -2395,5 +2805,307 @@ mod tests {
         assert_eq!(kept_rev[0].summary.as_ref(), "C0");
         assert_eq!(kept_rev[1].summary.as_ref(), "C2_target_and_sub");
         assert_eq!(kept_rev[1].parents.as_slice(), &[kept_rev[0].id]);
+    }
+
+    #[test]
+    fn test_pathspec_history_simplification_prunes_non_treesame_and_redundant_merge_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_in = |rp: &Path, args: &[&str], ts: Option<&str>| -> String {
+            let mut cmd = std::process::Command::new("git");
+            cmd.current_dir(rp)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .args(args);
+            if let Some(d) = ts {
+                cmd.env("GIT_AUTHOR_DATE", d).env("GIT_COMMITTER_DATE", d);
+            }
+            let out = cmd.output().expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        // --- Case A: Conflict-resolved merge keeping main's version of foo.txt (TREESAME to P1 only) ---
+        let rp_a = dir.path().join("case_a");
+        std::fs::create_dir_all(&rp_a).unwrap();
+        run_in(&rp_a, &["init", "-b", "main"], None);
+        std::fs::write(rp_a.join("foo.txt"), "v0\n").unwrap();
+        run_in(&rp_a, &["add", "foo.txt"], None);
+        run_in(&rp_a, &["commit", "-m", "C0"], Some("1700000100 +0000"));
+        let c0_a = run_in(&rp_a, &["rev-parse", "HEAD"], None)
+            .trim()
+            .to_string();
+
+        run_in(&rp_a, &["checkout", "-b", "feat"], None);
+        std::fs::write(rp_a.join("foo.txt"), "feat_discarded\n").unwrap();
+        run_in(&rp_a, &["add", "foo.txt"], None);
+        run_in(&rp_a, &["commit", "-m", "C_feat"], Some("1700000200 +0000"));
+
+        run_in(&rp_a, &["checkout", "main"], None);
+        std::fs::write(rp_a.join("foo.txt"), "main_kept\n").unwrap();
+        run_in(&rp_a, &["add", "foo.txt"], None);
+        run_in(&rp_a, &["commit", "-m", "C_main"], Some("1700000300 +0000"));
+        let c_main_a = run_in(&rp_a, &["rev-parse", "HEAD"], None)
+            .trim()
+            .to_string();
+
+        // Merge with `-s ours`: M is TREESAME to P1 (C_main) and differs from P2 (C_feat).
+        run_in(
+            &rp_a,
+            &["merge", "-s", "ours", "--no-ff", "-m", "M_ours", "feat"],
+            Some("1700000400 +0000"),
+        );
+        std::fs::write(rp_a.join("foo.txt"), "tip\n").unwrap();
+        run_in(&rp_a, &["add", "foo.txt"], None);
+        run_in(&rp_a, &["commit", "-m", "C_tip"], Some("1700000500 +0000"));
+
+        let git_a_count: usize = run_in(
+            &rp_a,
+            &["rev-list", "--count", "HEAD", "--", "foo.txt"],
+            None,
+        )
+        .trim()
+        .parse()
+        .unwrap();
+        assert_eq!(git_a_count, 3);
+
+        let repo_a = gix::open(&rp_a).unwrap();
+        let head_a = repo_a.head_id().unwrap().detach();
+        for order in [
+            CommitOrder::Default,
+            CommitOrder::Date,
+            CommitOrder::Topo,
+            CommitOrder::AuthorDate,
+            CommitOrder::Reverse,
+        ] {
+            let spec = RevwalkSpec {
+                included: vec![head_a],
+                pathspecs: vec!["foo.txt".to_string()],
+                order,
+                ..Default::default()
+            };
+            let commits: Vec<CommitSummary> =
+                stream_commit_chunks_with_spec(&repo_a, spec, 16, CancellationToken::none())
+                    .unwrap()
+                    .flat_map(|b| b.unwrap())
+                    .collect();
+            let summaries: Vec<&str> = commits.iter().map(|c| c.summary.as_ref()).collect();
+            let expected = if order == CommitOrder::Reverse {
+                vec!["C0", "C_main", "C_tip"]
+            } else {
+                vec!["C_tip", "C_main", "C0"]
+            };
+            assert_eq!(
+                summaries, expected,
+                "Case A order={order:?} must prune discarded C_feat"
+            );
+            let c_tip = commits
+                .iter()
+                .find(|c| c.summary.as_ref() == "C_tip")
+                .unwrap();
+            let c_main = commits
+                .iter()
+                .find(|c| c.summary.as_ref() == "C_main")
+                .unwrap();
+            let c0 = commits.iter().find(|c| c.summary.as_ref() == "C0").unwrap();
+            assert_eq!(c_tip.parents.as_slice(), &[c_main.id]);
+            assert_eq!(c_main.parents.as_slice(), &[c0.id]);
+            assert!(c0.parents.is_empty());
+        }
+        assert_eq!(
+            count_commits_with_pathspecs_in_repo_cancellable(
+                &repo_a,
+                &RevwalkSpec {
+                    included: vec![head_a],
+                    pathspecs: vec!["foo.txt".to_string()],
+                    ..Default::default()
+                },
+                &CancellationToken::none(),
+            )
+            .unwrap(),
+            3
+        );
+        // Range exclusion `C_main..HEAD -- foo.txt` must return only `C_tip` (count = 1).
+        let excl_a_spec = RevwalkSpec {
+            included: vec![head_a],
+            excluded: vec![ObjectId::from_hex(c_main_a.as_bytes()).unwrap()],
+            pathspecs: vec!["foo.txt".to_string()],
+            ..Default::default()
+        };
+        let excl_a: Vec<CommitSummary> = stream_commit_chunks_with_spec(
+            &repo_a,
+            excl_a_spec.clone(),
+            16,
+            CancellationToken::none(),
+        )
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .collect();
+        assert_eq!(
+            excl_a
+                .iter()
+                .map(|c| c.summary.as_ref())
+                .collect::<Vec<_>>(),
+            vec!["C_tip"]
+        );
+        assert!(excl_a[0].parents.is_empty());
+        assert_eq!(
+            count_commits_with_pathspecs_in_repo_cancellable(
+                &repo_a,
+                &excl_a_spec,
+                &CancellationToken::none()
+            )
+            .unwrap(),
+            1
+        );
+        let _ = c0_a;
+
+        // --- Case B: Feature branch edits then reverts foo.txt before --no-ff merge (TREESAME to BOTH P1 & P2) ---
+        let rp_b = dir.path().join("case_b");
+        std::fs::create_dir_all(&rp_b).unwrap();
+        run_in(&rp_b, &["init", "-b", "main"], None);
+        std::fs::write(rp_b.join("foo.txt"), "v0\n").unwrap();
+        run_in(&rp_b, &["add", "foo.txt"], None);
+        run_in(&rp_b, &["commit", "-m", "C0"], Some("1700000100 +0000"));
+        let c0_b = run_in(&rp_b, &["rev-parse", "HEAD"], None)
+            .trim()
+            .to_string();
+
+        run_in(&rp_b, &["checkout", "-b", "feat"], None);
+        std::fs::write(rp_b.join("foo.txt"), "temp_edit\n").unwrap();
+        run_in(&rp_b, &["add", "foo.txt"], None);
+        run_in(
+            &rp_b,
+            &["commit", "-m", "C_feat1"],
+            Some("1700000200 +0000"),
+        );
+        std::fs::write(rp_b.join("foo.txt"), "v0\n").unwrap();
+        run_in(&rp_b, &["add", "foo.txt"], None);
+        run_in(
+            &rp_b,
+            &["commit", "-m", "C_feat2"],
+            Some("1700000300 +0000"),
+        );
+
+        run_in(&rp_b, &["checkout", "main"], None);
+        std::fs::write(rp_b.join("other.txt"), "unrelated\n").unwrap();
+        run_in(&rp_b, &["add", "other.txt"], None);
+        run_in(&rp_b, &["commit", "-m", "C_main"], Some("1700000400 +0000"));
+
+        run_in(
+            &rp_b,
+            &["merge", "--no-ff", "-m", "M_reverted", "feat"],
+            Some("1700000500 +0000"),
+        );
+        let m_b = run_in(&rp_b, &["rev-parse", "HEAD"], None)
+            .trim()
+            .to_string();
+
+        std::fs::write(rp_b.join("foo.txt"), "v1\n").unwrap();
+        run_in(&rp_b, &["add", "foo.txt"], None);
+        run_in(&rp_b, &["commit", "-m", "C_tip"], Some("1700000600 +0000"));
+
+        let reverted_git_count: usize = run_in(
+            &rp_b,
+            &["rev-list", "--count", "HEAD", "--", "foo.txt"],
+            None,
+        )
+        .trim()
+        .parse()
+        .unwrap();
+        assert_eq!(reverted_git_count, 2);
+
+        let repo_b = gix::open(&rp_b).unwrap();
+        let head_b = repo_b.head_id().unwrap().detach();
+        for order in [
+            CommitOrder::Default,
+            CommitOrder::Date,
+            CommitOrder::Topo,
+            CommitOrder::AuthorDate,
+            CommitOrder::Reverse,
+        ] {
+            let spec = RevwalkSpec {
+                included: vec![head_b],
+                pathspecs: vec!["foo.txt".to_string()],
+                order,
+                ..Default::default()
+            };
+            let commits: Vec<CommitSummary> =
+                stream_commit_chunks_with_spec(&repo_b, spec, 16, CancellationToken::none())
+                    .unwrap()
+                    .flat_map(|b| b.unwrap())
+                    .collect();
+            let summaries: Vec<&str> = commits.iter().map(|c| c.summary.as_ref()).collect();
+            let expected = if order == CommitOrder::Reverse {
+                vec!["C0", "C_tip"]
+            } else {
+                vec!["C_tip", "C0"]
+            };
+            assert_eq!(
+                summaries, expected,
+                "Case B order={order:?} must prune reverted side branch"
+            );
+            let c_tip = commits
+                .iter()
+                .find(|c| c.summary.as_ref() == "C_tip")
+                .unwrap();
+            let c0 = commits.iter().find(|c| c.summary.as_ref() == "C0").unwrap();
+            assert_eq!(
+                c_tip.parents.as_slice(),
+                &[c0.id],
+                "Case B order={order:?}: C_tip must have single parent [C0], not fabricated merge"
+            );
+        }
+        assert_eq!(
+            count_commits_with_pathspecs_in_repo_cancellable(
+                &repo_b,
+                &RevwalkSpec {
+                    included: vec![head_b],
+                    pathspecs: vec!["foo.txt".to_string()],
+                    ..Default::default()
+                },
+                &CancellationToken::none(),
+            )
+            .unwrap(),
+            2
+        );
+        // Range `C0..M_reverted -- foo.txt` must be completely empty (0 commits).
+        let reverted_excl_spec = RevwalkSpec {
+            included: vec![ObjectId::from_hex(m_b.as_bytes()).unwrap()],
+            excluded: vec![ObjectId::from_hex(c0_b.as_bytes()).unwrap()],
+            pathspecs: vec!["foo.txt".to_string()],
+            ..Default::default()
+        };
+        let excl_b: Vec<CommitSummary> = stream_commit_chunks_with_spec(
+            &repo_b,
+            reverted_excl_spec.clone(),
+            16,
+            CancellationToken::none(),
+        )
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .collect();
+        assert!(
+            excl_b.is_empty(),
+            "C0..M_reverted -- foo.txt must be empty, got: {excl_b:?}"
+        );
+        assert_eq!(
+            count_commits_with_pathspecs_in_repo_cancellable(
+                &repo_b,
+                &reverted_excl_spec,
+                &CancellationToken::none()
+            )
+            .unwrap(),
+            0
+        );
     }
 }

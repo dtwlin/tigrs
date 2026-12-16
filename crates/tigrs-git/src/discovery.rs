@@ -148,6 +148,12 @@ fn guard_related_repository(
     ))
 }
 
+/// Shared holder for the promoted trusted non-repository `core.excludesFile` path,
+/// refreshed whenever [`crate::invalidation::CacheInvalidator::purge_caches`] reloads
+/// the primary repository so related submodule opens inherit the latest value.
+pub(crate) type SharedPromotedExcludes =
+    std::sync::Arc<parking_lot::RwLock<Option<gix::bstr::BString>>>;
+
 /// Hardens the `gix` open options used for every repository `tigrs` opens in-process.
 ///
 /// The per-trust-level defaults are preserved (so a repository owned by another
@@ -167,15 +173,14 @@ fn guard_related_repository(
 fn harden_open_options_with_related_excludes(
     options: gix::open::Options,
     _trust: gix::sec::Trust,
-    promoted_excludes: std::sync::Arc<std::sync::OnceLock<Option<gix::bstr::BString>>>,
+    promoted_excludes: SharedPromotedExcludes,
 ) -> gix::open::Options {
     options
         .filter_config_section(allow_only_api_config_source)
         .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied())
         .configure_related_repository(move |related, related_opts| {
-            let excludes = promoted_excludes
-                .get()
-                .and_then(|opt| opt.as_deref().map(gix::bstr::BStr::new));
+            let guard = promoted_excludes.read();
+            let excludes = guard.as_deref().map(gix::bstr::BStr::new);
             guard_related_repository(related, related_opts, excludes)
         })
 }
@@ -199,7 +204,9 @@ fn harden_open_options_with_related_excludes(
 ///    Promoting only trusted non-repository sources (never `Local` or `Worktree`)
 ///    restores parity with Tier-2 `git` while keeping repo-local `core.excludesFile`
 ///    neutralized.
-fn promote_safe_gix_config(repo: &mut gix::Repository) -> Result<Option<gix::bstr::BString>> {
+pub(crate) fn promote_safe_gix_config(
+    repo: &mut gix::Repository,
+) -> Result<Option<gix::bstr::BString>> {
     let symlinks = repo
         .config_snapshot()
         .boolean("core.symlinks")
@@ -266,6 +273,55 @@ pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
         })
 }
 
+/// Reopens a worktree-backed repository from its working directory using the same hardened
+/// discovery options as [`discover_repository_with_shared_excludes`], preserving
+/// `repo.workdir()` for submodules and `--separate-git-dir` repositories where
+/// `gix::Repository::reload()` (which opens `self.git_dir()` with `open_path_as_is(true)`
+/// while `allow_only_api_config_source` filters local `core.worktree`) would otherwise
+/// discard the worktree.
+///
+/// Returns `None` if discovery metadata validation fails, reopening fails, the reopened
+/// repository does not retain a worktree, or its canonical `git_dir` no longer matches
+/// `expected_git_dir`.
+pub(crate) fn reopen_worktree_repository(
+    work_dir: &Path,
+    expected_git_dir: &Path,
+    promoted_excludes: Option<SharedPromotedExcludes>,
+) -> Option<gix::Repository> {
+    if crate::path_security::verify_discovery_metadata_nonblocking(work_dir).is_err() {
+        return None;
+    }
+    let shared =
+        promoted_excludes.unwrap_or_else(|| std::sync::Arc::new(parking_lot::RwLock::new(None)));
+    let related = std::sync::Arc::clone(&shared);
+    let reopened: gix::Repository = gix::ThreadSafeRepository::discover_opts(
+        work_dir,
+        gix::discover::upwards::Options::default(),
+        move |options, trust| {
+            harden_open_options_with_related_excludes(
+                options,
+                trust,
+                std::sync::Arc::clone(&related),
+            )
+        },
+    )
+    .ok()?
+    .into();
+
+    reopened.workdir()?;
+    let expected_canon = expected_git_dir
+        .canonicalize()
+        .unwrap_or_else(|_| expected_git_dir.to_path_buf());
+    let actual_canon = reopened
+        .git_dir()
+        .canonicalize()
+        .unwrap_or_else(|_| reopened.git_dir().to_path_buf());
+    if actual_canon != expected_canon {
+        return None;
+    }
+    Some(reopened)
+}
+
 /// Discovers and opens a Git repository starting from `path` (or current working directory).
 ///
 /// Traverses parent directories upwards until a `.git` directory or gitfile is found.
@@ -278,6 +334,15 @@ pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
 /// can introduce external commands or worktree path differentials between `gix` and the
 /// `git` CLI.
 pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, RepoInfo)> {
+    discover_repository_with_shared_excludes(path).map(|(repo, info, _)| (repo, info))
+}
+
+/// Discovers and opens a Git repository while also returning the shared promoted
+/// `core.excludesFile` slot so [`crate::invalidation::CacheInvalidator::purge_caches`]
+/// can keep related-repository opens synchronized across `gix::Repository::reload()`.
+pub(crate) fn discover_repository_with_shared_excludes(
+    path: Option<&Path>,
+) -> Result<(gix::Repository, RepoInfo, SharedPromotedExcludes)> {
     let cwd = std::env::current_dir()?;
     let start_path = match path {
         Some(p) if p.is_absolute() => p.to_path_buf(),
@@ -299,8 +364,8 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
     // planted FIFOs or procfs symlinks fail closed immediately instead of hanging startup.
     crate::path_security::verify_discovery_metadata_nonblocking(discover_start)?;
 
-    let promoted_excludes: std::sync::Arc<std::sync::OnceLock<Option<gix::bstr::BString>>> =
-        std::sync::Arc::new(std::sync::OnceLock::new());
+    let promoted_excludes: SharedPromotedExcludes =
+        std::sync::Arc::new(parking_lot::RwLock::new(None));
     let related_excludes = std::sync::Arc::clone(&promoted_excludes);
     let mut repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
         discover_start,
@@ -326,7 +391,7 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
     .into();
 
     let excludes = promote_safe_gix_config(&mut repo)?;
-    let _ = promoted_excludes.set(excludes);
+    *promoted_excludes.write() = excludes;
 
     let raw_git_dir = repo.git_dir();
     let git_dir = if raw_git_dir.is_absolute() {
@@ -388,7 +453,7 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
         is_bare,
     };
 
-    Ok((repo, info))
+    Ok((repo, info, promoted_excludes))
 }
 
 /// Resolves `path` component-by-component following symlinks (including dangling symlinks)
@@ -998,7 +1063,7 @@ mod tests {
         std::fs::write(excl_repo.join("plain.txt"), "visible untracked\n").unwrap();
 
         let open_unpromoted = || -> gix::Repository {
-            let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+            let slot: SharedPromotedExcludes = std::sync::Arc::new(parking_lot::RwLock::new(None));
             gix::ThreadSafeRepository::discover_opts(
                 &excl_repo,
                 gix::discover::upwards::Options::default(),
@@ -1169,7 +1234,7 @@ mod tests {
                 }
             };
 
-            let parent_engine =
+            let mut parent_engine =
                 crate::engine::GitEngine::open(Some(&parent_repo)).expect("open parent_repo");
             let report = parent_engine
                 .load_status(&tigrs_core::CancellationToken::none())
@@ -1177,6 +1242,203 @@ mod tests {
             assert!(
                 report.unstaged.is_empty() && report.untracked.is_empty(),
                 "read-only submodule with tracked symlink must stay clean, got: {report:?}"
+            );
+
+            // 5. Cache reloads (`purge_worktree_caches` / `purge_caches`) call `gix::Repository::reload()`,
+            //    which discards in-memory config edits; verify promoted `core.symlinks` and
+            //    read-only worktree cleanliness survive reloads without probing the worktree.
+            parent_engine
+                .purge_worktree_caches()
+                .expect("purge_worktree_caches on parent_repo");
+            let post_reload_parent = parent_engine
+                .load_status(&tigrs_core::CancellationToken::none())
+                .expect("load_status after reload with read-only submodule");
+            assert!(
+                post_reload_parent.unstaged.is_empty() && post_reload_parent.untracked.is_empty(),
+                "read-only submodule must stay clean after purge_worktree_caches, got: {post_reload_parent:?}"
+            );
+        }
+
+        // 6. Explicit `core.symlinks = false` and read-only `0555` worktree with tracked symlink
+        //    must both survive `GitEngine::purge_worktree_caches()` and `purge_caches()`.
+        {
+            let mut no_sym_engine =
+                crate::engine::GitEngine::open(repo_no_sym.workdir()).expect("open repo_no_sym");
+            assert!(
+                !no_sym_engine
+                    .repository()
+                    .filesystem_options()
+                    .expect("fs opts before reload")
+                    .symlink
+            );
+            no_sym_engine
+                .purge_worktree_caches()
+                .expect("purge_worktree_caches on repo_no_sym");
+            assert!(
+                !no_sym_engine
+                    .repository()
+                    .filesystem_options()
+                    .expect("fs opts after purge_worktree_caches")
+                    .symlink,
+                "core.symlinks = false must remain honored after purge_worktree_caches()"
+            );
+            no_sym_engine
+                .purge_caches()
+                .expect("purge_caches on repo_no_sym");
+            assert!(
+                !no_sym_engine
+                    .repository()
+                    .filesystem_options()
+                    .expect("fs opts after purge_caches")
+                    .symlink,
+                "core.symlinks = false must remain honored after purge_caches()"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let ro_reload_repo = temp.path().join("ro_reload_repo");
+            std::fs::create_dir_all(&ro_reload_repo).unwrap();
+            run_git(&ro_reload_repo, &["init", "-b", "main"]);
+            std::fs::write(ro_reload_repo.join("target.txt"), "hello\n").unwrap();
+            std::os::unix::fs::symlink("target.txt", ro_reload_repo.join("link")).unwrap();
+            run_git(&ro_reload_repo, &["add", "target.txt", "link"]);
+            run_git(&ro_reload_repo, &["commit", "-m", "init"]);
+
+            let _ro_guard = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&ro_reload_repo, std::fs::Permissions::from_mode(0o555))
+                    .unwrap();
+                RestorePermissions {
+                    path: ro_reload_repo.clone(),
+                    mode: 0o755,
+                }
+            };
+
+            let mut ro_engine =
+                crate::engine::GitEngine::open(Some(&ro_reload_repo)).expect("open ro_reload_repo");
+            let before = ro_engine
+                .load_status(&tigrs_core::CancellationToken::none())
+                .expect("status before reload");
+            assert!(before.unstaged.is_empty() && before.staged.is_empty());
+
+            ro_engine
+                .purge_worktree_caches()
+                .expect("purge_worktree_caches on 0555 worktree");
+            let after = ro_engine
+                .load_status(&tigrs_core::CancellationToken::none())
+                .expect("status after reload on 0555 worktree");
+            assert!(
+                after.unstaged.is_empty() && after.staged.is_empty() && after.untracked.is_empty(),
+                "0555 worktree with tracked symlink must stay clean after reload, got: {after:?}"
+            );
+        }
+
+        // 7. Opening `GitEngine` directly inside a Git submodule (`parent/sub/.git` ->
+        //    `../.git/modules/sub`) OR a `--separate-git-dir` repository must preserve
+        //    `repo.workdir()`, `!repo.is_bare()`, and Tier-1 `scan_status_gix` across
+        //    `purge_worktree_caches()` and `purge_caches()`.
+        {
+            let sub_src = temp.path().join("sub_reload_src");
+            std::fs::create_dir_all(&sub_src).unwrap();
+            run_git(&sub_src, &["init", "-b", "main"]);
+            std::fs::write(sub_src.join("inside.txt"), "v1\n").unwrap();
+            run_git(&sub_src, &["add", "inside.txt"]);
+            run_git(&sub_src, &["commit", "-m", "sub init"]);
+
+            let host_repo = temp.path().join("host_reload_repo");
+            std::fs::create_dir_all(&host_repo).unwrap();
+            run_git(&host_repo, &["init", "-b", "main"]);
+            std::fs::write(host_repo.join("root.txt"), "root\n").unwrap();
+            run_git(&host_repo, &["add", "root.txt"]);
+            run_git(&host_repo, &["commit", "-m", "host init"]);
+            run_git(
+                &host_repo,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    sub_src.to_str().unwrap(),
+                    "sub",
+                ],
+            );
+            run_git(&host_repo, &["commit", "-m", "add sub"]);
+
+            let sub_dir = host_repo.join("sub");
+            let mut sub_engine =
+                crate::engine::GitEngine::open(Some(&sub_dir)).expect("open submodule directly");
+            assert!(sub_engine.repository().workdir().is_some());
+            assert!(!sub_engine.repository().is_bare());
+
+            // Modify a tracked file inside the submodule, then reload caches.
+            std::fs::write(sub_dir.join("inside.txt"), "v2\n").unwrap();
+            sub_engine
+                .purge_worktree_caches()
+                .expect("purge_worktree_caches inside submodule");
+            assert!(
+                sub_engine.repository().workdir().is_some(),
+                "submodule repo.workdir() must not become None after purge_worktree_caches"
+            );
+            assert!(
+                !sub_engine.repository().is_bare(),
+                "submodule repo.is_bare() must remain false after purge_worktree_caches"
+            );
+            let (_, unstaged, _, _) = crate::status::scan_status_gix(
+                sub_engine.repository(),
+                &tigrs_core::CancellationToken::none(),
+            )
+            .expect("Tier-1 scan_status_gix must still work inside submodule after reload");
+            assert!(
+                unstaged.iter().any(|i| i.path == "inside.txt"),
+                "Tier-1 status inside reloaded submodule must detect modified inside.txt, got: {unstaged:?}"
+            );
+
+            sub_engine
+                .purge_caches()
+                .expect("purge_caches inside submodule");
+            assert!(sub_engine.repository().workdir().is_some());
+            assert!(!sub_engine.repository().is_bare());
+        }
+
+        {
+            let sep_git = temp.path().join("separate_gitdir_store");
+            let sep_wt = temp.path().join("separate_gitdir_wt");
+            std::fs::create_dir_all(&sep_wt).unwrap();
+            run_git(
+                &sep_wt,
+                &[
+                    "init",
+                    "-b",
+                    "main",
+                    "--separate-git-dir",
+                    sep_git.to_str().unwrap(),
+                ],
+            );
+            std::fs::write(sep_wt.join("alpha.txt"), "one\n").unwrap();
+            run_git(&sep_wt, &["add", "alpha.txt"]);
+            run_git(&sep_wt, &["commit", "-m", "separate init"]);
+
+            let mut sep_engine = crate::engine::GitEngine::open(Some(&sep_wt))
+                .expect("open --separate-git-dir repo");
+            assert!(sep_engine.repository().workdir().is_some());
+            std::fs::write(sep_wt.join("alpha.txt"), "two\n").unwrap();
+            sep_engine
+                .purge_worktree_caches()
+                .expect("purge_worktree_caches on --separate-git-dir repo");
+            assert!(
+                sep_engine.repository().workdir().is_some(),
+                "--separate-git-dir repo.workdir() must remain Some after reload"
+            );
+            assert!(!sep_engine.repository().is_bare());
+            let (_, unstaged, _, _) = crate::status::scan_status_gix(
+                sep_engine.repository(),
+                &tigrs_core::CancellationToken::none(),
+            )
+            .expect("Tier-1 scan_status_gix must still work on --separate-git-dir after reload");
+            assert!(
+                unstaged.iter().any(|i| i.path == "alpha.txt"),
+                "Tier-1 status on reloaded --separate-git-dir must detect alpha.txt, got: {unstaged:?}"
             );
         }
     }

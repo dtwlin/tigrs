@@ -463,6 +463,7 @@ impl super::View for TreeView {
             ctx.file = Some(path.to_string());
         }
         ctx.directory = Some(self.current_path().to_string());
+        ctx.text = self.row_text(self.cursor());
     }
 }
 

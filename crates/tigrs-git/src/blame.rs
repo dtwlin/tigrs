@@ -808,17 +808,27 @@ where
         debug_track_path: false,
     };
 
-    let outcome = match gix::blame::file(
-        odb,
-        gix::blame::Start::Commit(commit_oid),
-        cache,
-        &mut resource_cache,
-        bpath,
-        options,
-    ) {
-        Ok(outcome) => outcome,
-        Err(_e) if cancel.is_cancelled() => return Err(TigError::Cancelled),
-        Err(e) => return Err(TigError::Git(format!("gix blame failed: {e}"))),
+    // Guard against upstream `gix-blame` debug panic on merged unrelated histories
+    // (multiple root commits where a newer root is popped while an older root stays queued),
+    // converting a panic into a recoverable error so `compute_blame_cancellable` falls back to CLI.
+    let outcome = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gix::blame::file(
+            odb,
+            gix::blame::Start::Commit(commit_oid),
+            cache,
+            &mut resource_cache,
+            bpath,
+            options,
+        )
+    })) {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(_e)) if cancel.is_cancelled() => return Err(TigError::Cancelled),
+        Ok(Err(e)) => return Err(TigError::Git(format!("gix blame failed: {e}"))),
+        Err(_) => {
+            return Err(TigError::Git(
+                "gix blame panicked on multi-root history; falling back to CLI".to_string(),
+            ));
+        }
     };
     cancel.check_cancelled()?;
 
@@ -957,22 +967,13 @@ where
             continue;
         }
 
-        lines.push(BlameLine {
-            line_number: line_idx + 1,
-            commit_id: commit_oid,
-            short_commit_id: {
-                let hex = commit_oid.to_hex().to_string();
-                Arc::from(&hex[..SHORT_COMMIT_ID_LEN.min(hex.len())])
-            },
-            author: Arc::from("<unknown>"),
-            author_date: Arc::from(""),
-            summary: Arc::from(""),
-            content: content.to_string(),
-            is_hunk_start: line_idx == 0,
-            parent_commit_id: None,
-            source_path: None,
-            source_line_number: line_idx + 1,
-        });
+        // Never fabricate `<unknown>` / `HEAD` blame lines when `gix::blame::file` returns
+        // incomplete coverage (e.g. release builds on merged unrelated histories where
+        // `gix-blame`'s debug_assert is compiled out); surface an error so Tier-2 CLI takes over.
+        return Err(TigError::Git(format!(
+            "gix blame returned incomplete line coverage at line {}",
+            line_idx + 1
+        )));
     }
 
     Ok(BlameResult {
@@ -2122,5 +2123,103 @@ filename current_file.txt\n\
             );
         assert!(!txt_res.is_binary);
         assert_eq!(txt_res.lines.len(), 4);
+    }
+
+    #[test]
+    fn test_blame_merged_unrelated_histories_falls_back_cleanly_without_panic_or_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str], author: &str, date: &str| -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", author)
+                .env("GIT_AUTHOR_EMAIL", "author@example.com")
+                .env("GIT_COMMITTER_NAME", author)
+                .env("GIT_COMMITTER_EMAIL", "author@example.com")
+                .env("GIT_AUTHOR_DATE", date)
+                .env("GIT_COMMITTER_DATE", date)
+                .current_dir(path)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        run(&["init", "-b", "main"], "Root One", "1700000100 +0000");
+        std::fs::write(path.join("file.txt"), "line from root1\n").unwrap();
+        run(&["add", "file.txt"], "Root One", "1700000100 +0000");
+        run(&["commit", "-m", "root1"], "Root One", "1700000100 +0000");
+        let root1 = ObjectId::from_hex(
+            run(&["rev-parse", "HEAD"], "Root One", "1700000100 +0000")
+                .trim()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        run(
+            &["checkout", "--orphan", "other"],
+            "Root Two",
+            "1700000200 +0000",
+        );
+        run(&["rm", "-rf", "."], "Root Two", "1700000200 +0000");
+        std::fs::write(path.join("file.txt"), "line from root2\n").unwrap();
+        run(&["add", "file.txt"], "Root Two", "1700000200 +0000");
+        run(&["commit", "-m", "root2"], "Root Two", "1700000200 +0000");
+        let root2 = ObjectId::from_hex(
+            run(&["rev-parse", "HEAD"], "Root Two", "1700000200 +0000")
+                .trim()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        run(&["checkout", "main"], "Merger", "1700000300 +0000");
+        let _ = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(path)
+            .args(["merge", "--allow-unrelated-histories", "other"])
+            .output()
+            .expect("merge unrelated");
+        std::fs::write(path.join("file.txt"), "line from root1\nline from root2\n").unwrap();
+        run(&["add", "file.txt"], "Merger", "1700000300 +0000");
+        run(
+            &["commit", "-m", "merge unrelated"],
+            "Merger",
+            "1700000300 +0000",
+        );
+
+        let repo = gix::open(path).unwrap();
+        let head = repo.head_id().unwrap().detach();
+        let tok = tigrs_core::CancellationToken::none();
+
+        // Tier-1 `gix` must NOT panic in debug or fabricate `<unknown>` lines in release.
+        let gix_res = compute_blame_gix_cancellable(&repo, head, "file.txt", &tok);
+        assert!(
+            gix_res.is_err(),
+            "gix-blame incomplete/panicking multi-root result must surface as Err for CLI fallback, got: {gix_res:?}"
+        );
+
+        // Full `compute_blame_cancellable` falls back to Tier-2 CLI and blames both roots accurately.
+        let res = compute_blame_cancellable(&repo, Some(path), head, "file.txt", &tok)
+            .expect("compute_blame_cancellable must succeed on merged unrelated histories");
+        assert!(!res.is_binary);
+        assert_eq!(res.lines.len(), 2);
+        assert_eq!(res.lines[0].commit_id, root1);
+        assert_eq!(res.lines[0].author.as_ref(), "Root One");
+        assert_eq!(res.lines[0].summary.as_ref(), "root1");
+        assert_eq!(res.lines[0].content, "line from root1");
+        assert_eq!(res.lines[1].commit_id, root2);
+        assert_eq!(res.lines[1].author.as_ref(), "Root Two");
+        assert_eq!(res.lines[1].summary.as_ref(), "root2");
+        assert_eq!(res.lines[1].content, "line from root2");
     }
 }

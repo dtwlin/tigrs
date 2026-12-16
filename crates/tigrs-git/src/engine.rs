@@ -3,7 +3,7 @@
 
 //! Primary `GitEngine` abstraction orchestrating in-process gix operations and Tier-2 fallbacks.
 
-use crate::discovery::discover_repository;
+use crate::discovery::discover_repository_with_shared_excludes;
 use crate::reftable::{HeadState, resolve_head_state_via_cli};
 use crate::types::{CommitSummary, RepoInfo};
 use gix::ObjectId;
@@ -161,7 +161,7 @@ impl GitEngine {
         path: Option<&Path>,
         profile: tigrs_core::MemoryProfile,
     ) -> Result<Self> {
-        let (mut repo, info) = discover_repository(path)?;
+        let (mut repo, info, shared_excludes) = discover_repository_with_shared_excludes(path)?;
 
         let budget = crate::cache::GitMemoryBudget::for_profile(profile);
         configure_repo_caches(
@@ -180,7 +180,8 @@ impl GitEngine {
             None
         };
 
-        let invalidator = crate::invalidation::CacheInvalidator::new();
+        let invalidator =
+            crate::invalidation::CacheInvalidator::with_promoted_excludes(shared_excludes);
         let pack_dir = info.common_dir.join("objects").join("pack");
         let _ = invalidator.record_pack_stamps(&pack_dir);
 
@@ -353,6 +354,125 @@ impl GitEngine {
         }
     }
 
+    /// Resolves and caches `HeadState` for reftable repositories without holding the
+    /// `cached_head` read guard across subprocess execution or write-lock acquisition.
+    fn reftable_head_state(&self) -> Option<HeadState> {
+        let cached = self.cached_head.read().clone();
+        if let Some(head) = cached {
+            return Some(head);
+        }
+        let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
+        let head = resolve_head_state_via_cli(dir).ok()?;
+        *self.cached_head.write() = Some(head.clone());
+        Some(head)
+    }
+
+    /// Resolves the Git-usable `HEAD` ref name for `%(repo:head)`:
+    /// the short symbolic branch name (even when unborn, without `" (unborn)"`),
+    /// or the full commit OID when `HEAD` is detached.
+    #[must_use]
+    pub fn head_ref_name(&self) -> Option<String> {
+        if self.info.is_reftable {
+            let head = self.reftable_head_state()?;
+            return if head.is_detached {
+                head.commit
+                    .map(|id| id.to_string())
+                    .or_else(|| Some("HEAD".to_string()))
+            } else {
+                let clean = head
+                    .branch
+                    .strip_suffix(" (unborn)")
+                    .unwrap_or(&head.branch);
+                Some(tigrs_core::ansi::strip_control_chars(clean).into_owned())
+            };
+        }
+
+        let head = self.repo.head().ok()?;
+        match head.detach_repo() {
+            gix::HeadOwned::Symbolic(reference) => {
+                let full = reference.name.as_bstr().to_string();
+                let short = full.strip_prefix("refs/heads/").unwrap_or(&full);
+                Some(tigrs_core::ansi::strip_control_chars(short).into_owned())
+            }
+            gix::HeadOwned::Unborn(name) => {
+                let full = name.as_bstr().to_string();
+                let short = full.strip_prefix("refs/heads/").unwrap_or(&full);
+                Some(tigrs_core::ansi::strip_control_chars(short).into_owned())
+            }
+            gix::HeadOwned::Detached { target, .. } => Some(target.to_string()),
+        }
+    }
+
+    /// Resolves the repository's default remote name for `%(repo:remote)`:
+    /// `branch.<current>.remote` when on a symbolic branch with a configured remote,
+    /// falling back to `"origin"` when `[remote "origin"]` has a `url`, or the first
+    /// configured `[remote "<name>"]` with a `url`.
+    #[must_use]
+    pub fn default_remote(&self) -> Option<String> {
+        let symbolic_branch: Option<String> = if self.info.is_reftable {
+            self.reftable_head_state().and_then(|st| {
+                (!st.is_detached).then(|| {
+                    st.branch
+                        .strip_suffix(" (unborn)")
+                        .unwrap_or(&st.branch)
+                        .to_string()
+                })
+            })
+        } else {
+            self.repo.head().ok().and_then(|h| match h.detach_repo() {
+                gix::HeadOwned::Symbolic(reference) => {
+                    let full = reference.name.as_bstr().to_string();
+                    Some(
+                        full.strip_prefix("refs/heads/")
+                            .unwrap_or(&full)
+                            .to_string(),
+                    )
+                }
+                gix::HeadOwned::Unborn(name) => {
+                    let full = name.as_bstr().to_string();
+                    Some(
+                        full.strip_prefix("refs/heads/")
+                            .unwrap_or(&full)
+                            .to_string(),
+                    )
+                }
+                gix::HeadOwned::Detached { .. } => None,
+            })
+        };
+
+        let cfg = self.repo.config_snapshot();
+        if let Some(ref branch) = symbolic_branch
+            && let Some(raw_remote) =
+                cfg.string_by("branch", Some(branch.as_str().into()), "remote")
+        {
+            let remote = raw_remote.to_string();
+            let clean = tigrs_core::ansi::strip_control_chars(remote.trim());
+            if !clean.is_empty() {
+                return Some(clean.into_owned());
+            }
+        }
+        if cfg
+            .string_by("remote", Some("origin".into()), "url")
+            .is_some()
+        {
+            return Some("origin".to_string());
+        }
+        if let Some(sections) = cfg.plumbing().sections_by_name("remote") {
+            for section in sections {
+                if let Some(sub) = section.header().subsection_name()
+                    && (section.value("url").is_some() || section.value("fetch").is_some())
+                {
+                    let name = sub.to_string();
+                    let clean = tigrs_core::ansi::strip_control_chars(name.trim());
+                    if !clean.is_empty() {
+                        return Some(clean.into_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     /// Resolves `(HEAD commit, merge-base(HEAD, upstream))` for push-status calculation.
     ///
     /// Returns `(Some(head_oid), Some(merge_base_oid))` when `HEAD` has a resolvable upstream
@@ -367,10 +487,7 @@ impl GitEngine {
             return (None, None);
         };
         let upstream_oid = if self.info.is_reftable {
-            let head_state = self.cached_head.read().clone().or_else(|| {
-                let dir = self.info.work_dir.as_deref().unwrap_or(&self.info.git_dir);
-                resolve_head_state_via_cli(dir).ok()
-            });
+            let head_state = self.reftable_head_state();
             match head_state {
                 Some(ref st) if st.is_detached || st.commit.is_none() => None,
                 Some(ref st) => self
@@ -4314,5 +4431,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_reftable_head_ref_name_and_default_remote_do_not_deadlock_on_cache_miss() {
+        let dir = tempfile::tempdir().unwrap();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Test User")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "Test User")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .current_dir(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "--ref-format=reftable", "-b", "main"]);
+        run_git(&["remote", "add", "upstream", "https://example.com/repo.git"]);
+        run_git(&["config", "branch.main.remote", "upstream"]);
+        std::fs::write(dir.path().join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+
+        let eng = GitEngine::open(Some(dir.path())).expect("open reftable repo");
+        assert!(eng.info().is_reftable);
+
+        // Simulate cache miss after transient CLI failure during `purge_worktree_caches()`.
+        *eng.cached_head.write() = None;
+        assert_eq!(eng.head_ref_name().as_deref(), Some("main"));
+        assert!(eng.cached_head.read().is_some());
+
+        *eng.cached_head.write() = None;
+        assert_eq!(eng.default_remote().as_deref(), Some("upstream"));
+        assert!(eng.cached_head.read().is_some());
+
+        *eng.cached_head.write() = None;
+        let (head_opt, _) = eng.head_and_upstream_merge_base();
+        assert!(head_opt.is_some());
+        assert!(eng.cached_head.read().is_some());
     }
 }

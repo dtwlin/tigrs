@@ -254,6 +254,12 @@ impl super::View for ReflogView {
     fn selected_commit_id(&self) -> Option<tigrs_git::ObjectId> {
         self.selected_entry().map(|entry| entry.new_id)
     }
+
+    fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        if let Some(entry) = self.selected_entry() {
+            ctx.text = Some(entry.message.clone());
+        }
+    }
 }
 
 #[cfg(test)]

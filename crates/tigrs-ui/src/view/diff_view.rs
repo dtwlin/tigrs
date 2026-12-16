@@ -1288,6 +1288,42 @@ impl DiffView {
         raw.filter(|&n| n > 0)
     }
 
+    fn resolve_content_row_old_lineno(
+        &self,
+        row: &crate::diff::RowPair,
+        file: &FileDiff,
+    ) -> Option<u32> {
+        if file.status == tigrs_git::FileChangeStatus::Added {
+            return None;
+        }
+        let raw = if row.right.is_some() || row.row_type == DiffLineType::DiffDel {
+            // Side-by-side paired/context rows and all deletion rows carry the true old-side
+            // line number in `row.left`; unpaired side-by-side additions fall back to the hunk.
+            row.left.as_ref().and_then(|c| c.lineno).or_else(|| {
+                self.selected_line()
+                    .map(|(_, hunk, line_idx)| crate::editor::hunk_old_lineno(hunk, line_idx))
+            })
+        } else if let Some((_, hunk, line_idx)) = self.selected_line() {
+            // Unified context and addition rows store the new-side line number in `row.left`.
+            Some(crate::editor::hunk_old_lineno(hunk, line_idx))
+        } else if let (Some(new_ln), Some((_, hunk))) = (
+            row.left.as_ref().and_then(|c| c.lineno),
+            self.selected_hunk(),
+        ) {
+            // Expanded context row in unified mode: translate `new_ln` back to old-side
+            // via the enclosing hunk's boundary delta.
+            let delta = if new_ln < hunk.new_start {
+                i64::from(hunk.old_start) - i64::from(hunk.new_start)
+            } else {
+                i64::from(hunk.old_start + hunk.old_len) - i64::from(hunk.new_start + hunk.new_len)
+            };
+            u32::try_from(i64::from(new_ln) + delta).ok()
+        } else {
+            None
+        };
+        raw.filter(|&n| n > 0)
+    }
+
     /// Returns the source path when the currently selected file is a rename or copy.
     #[must_use]
     pub(crate) fn selected_file_source_path(&self) -> Option<&str> {
@@ -1570,10 +1606,12 @@ impl DiffView {
         self.is_external_formatter
     }
 
-    /// Ensures the cursor remains visible within the viewport.
+    /// Returns the effective wrap layout key matching `paint_diff_with_top_row`'s `soft_wrap`
+    /// predicate (`!is_external_formatter && options.wrap_lines && col_offset == 0`).
     fn effective_wrap_key(&self) -> Option<crate::diff::paint::WrapLayoutKey> {
         let mut key = self.last_wrap_layout.get()?;
         key.is_side_by_side = self.document.is_side_by_side;
+        key.wrap_lines = key.wrap_lines && !self.is_external_formatter && self.col_offset == 0;
         Some(key)
     }
 
@@ -1935,12 +1973,13 @@ impl DiffView {
                 )
                 .unwrap_or_default()
             });
-            let fallback_key = crate::diff::paint::WrapLayoutKey::from_context(
+            let mut fallback_key = crate::diff::paint::WrapLayoutKey::from_context(
                 false,
                 w,
                 ctx.options,
                 ctx.diff_theme,
             );
+            fallback_key.wrap_lines &= self.col_offset == 0;
             self.last_wrap_layout.set(Some(fallback_key));
             let mapped_cursor = self.document.map_cursor_to(self.nav.cursor, fallback_doc);
             let screen_delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
@@ -1948,7 +1987,12 @@ impl DiffView {
                 mapped_cursor,
                 mapped_cursor.saturating_sub(screen_delta),
             );
-            Self::adjust_scroll_for_doc(fallback_doc, &mut fallback_nav, h, Some(fallback_key));
+            Self::adjust_scroll_for_doc(
+                fallback_doc,
+                &mut fallback_nav,
+                h.saturating_sub(2),
+                Some(fallback_key),
+            );
             let mapped_scroll = fallback_nav.scroll_offset;
             let mapped_cursor = fallback_nav.cursor;
             let viewport = crate::diff::paint::DiffViewport {
@@ -2484,11 +2528,39 @@ impl super::View for DiffView {
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
-        if let Some((file, lineno)) = self.selected_file_and_lineno() {
+        let active_file = if let Some((file, lineno)) = self.selected_file_and_lineno() {
             ctx.file = Some(file.path.clone());
             ctx.lineno = Some(lineno as usize);
+            if let Some(row) = self.document.rows.get(self.nav.cursor) {
+                ctx.lineno_old = self
+                    .resolve_content_row_old_lineno(row, file)
+                    .map(|n| n as usize);
+            }
+            Some(file)
         } else if let Some(path) = self.current_file() {
             ctx.file = Some(path.to_string());
+            self.current_file_diff()
+        } else {
+            None
+        };
+        if let Some(file) = active_file {
+            ctx.file_old = match &file.status {
+                tigrs_git::FileChangeStatus::Renamed { source_path, .. }
+                | tigrs_git::FileChangeStatus::Copied { source_path, .. } => {
+                    Some(source_path.clone())
+                }
+                tigrs_git::FileChangeStatus::Added => None,
+                _ => Some(file.path.clone()),
+            };
+        }
+        if let Some(row) = self.document.rows.get(self.nav.cursor)
+            && let Some(cell) = row.right.as_ref().or(row.left.as_ref())
+        {
+            ctx.text = Some(if self.is_external_formatter {
+                tigrs_core::ansi::strip_control_chars(&cell.text).into_owned()
+            } else {
+                cell.text.to_string()
+            });
         }
     }
 }
@@ -3601,5 +3673,276 @@ mod tests {
             h1.contains('4'),
             "trimmed -U1 abutting hunk header must report 4 hidden lines: {h1:?}"
         );
+    }
+
+    #[test]
+    fn test_wrap_navigation_disabled_for_external_formatter_and_horizontal_scroll() {
+        use crate::diff::{DiffDocument, LineMarker, RowCell, RowPair};
+
+        let opts = ViewOptions {
+            wrap_lines: true,
+            ..Default::default()
+        };
+
+        // 1. External formatter with heavy ANSI SGR escapes: renderer disables soft-wrap
+        //    (1 screen row per document row), so `end()` and `page_down()` must NOT count
+        //    SGR escape bytes as wrapped screen rows.
+        let ext_rows: Vec<RowPair> = (0..40)
+            .map(|i| {
+                let raw = format!(
+                    "\x1b[38;2;255;128;64m\x1b[48;2;16;24;32mline {i:02} \x1b[1;32mcolored_token_{i:02}\x1b[0m"
+                );
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, raw, None),
+                    None,
+                    DiffLineType::DiffContext,
+                )
+            })
+            .collect();
+        let ext_doc = DiffDocument {
+            rows: ext_rows,
+            file_indices: Vec::new(),
+            hunk_indices: Vec::new(),
+            line_to_file: vec![None; 40],
+            line_to_hunk: vec![None; 40],
+            max_lineno_digits: 0,
+            is_side_by_side: false,
+        };
+        let mut ext_view = DiffView::new_with_options(make_test_diff(), &opts, None);
+        ext_view.refresh_with_document(Arc::new(ext_doc), true);
+
+        let mut sink = Vec::new();
+        ext_view
+            .render_with_options(&mut sink, 40, 22, &opts)
+            .unwrap();
+        let body_h = 20usize; // 22 - 2 chrome rows
+        ext_view.end(body_h);
+        assert_eq!(ext_view.cursor_index(), 39);
+        assert_eq!(
+            ext_view.scroll_offset(),
+            40 - body_h,
+            "external formatter `end()` must fill the full 20-row body viewport without SGR wrap inflation"
+        );
+        ext_view.home();
+        ext_view.page_down(body_h);
+        assert_eq!(
+            ext_view.cursor_index(),
+            body_h - 2,
+            "external formatter `page_down()` must advance a full unwrapped page"
+        );
+
+        // 2. Built-in diff with `wrap_lines = true` and `col_offset > 0`: horizontal panning
+        //    disables soft-wrap in `paint_diff_with_top_row`, so `end()` must match 1-row/item math.
+        let long_lines: Vec<HunkLine> = (0..30)
+            .map(|i| HunkLine {
+                kind: DiffLineKind::Add,
+                content: format!("long_line_{i:02}_") + &"x".repeat(140),
+                no_newline_at_eof: false,
+            })
+            .collect();
+        let mut long_diff = make_test_diff();
+        long_diff.files = vec![FileDiff {
+            path: "long.txt".to_string(),
+            status: FileChangeStatus::Added,
+            new_mode: Some(0o100_644),
+            additions: 30,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_len: 0,
+                new_start: 1,
+                new_len: 30,
+                func_context: None,
+                lines: long_lines,
+                raw_lines: Vec::new(),
+            }],
+            ..Default::default()
+        }];
+        long_diff.stats = DiffSummaryStats {
+            files_changed: 1,
+            insertions: 30,
+            deletions: 0,
+        };
+        let mut builtin_view = DiffView::new_with_options(long_diff, &opts, None);
+        let mut sink2 = Vec::new();
+        builtin_view
+            .render_with_options(&mut sink2, 40, 22, &opts)
+            .unwrap();
+        let total = builtin_view.line_count();
+        assert!(total > body_h);
+        builtin_view.scroll_right(4);
+        assert_eq!(builtin_view.col_offset(), 4);
+        builtin_view.end(body_h);
+        assert_eq!(
+            builtin_view.scroll_offset(),
+            total - body_h,
+            "horizontally scrolled diff (`col_offset > 0`) must use 1-row/item scroll math"
+        );
+    }
+
+    #[test]
+    fn test_populate_macro_context_file_old_lineno_old_and_text_across_layouts() {
+        let mut diff = make_test_diff();
+        diff.files = vec![
+            FileDiff {
+                path: "src/new_name.rs".to_string(),
+                status: FileChangeStatus::Renamed {
+                    source_path: "src/old_name.rs".to_string(),
+                    similarity_pct: 90,
+                },
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_644),
+                additions: 1,
+                deletions: 1,
+                hunks: vec![DiffHunk {
+                    // Intentionally shift old_start (10) != new_start (25) to catch any
+                    // confusion between unified `row.left.lineno` (new-side) and old-side.
+                    old_start: 10,
+                    old_len: 3,
+                    new_start: 25,
+                    new_len: 4,
+                    func_context: None,
+                    lines: vec![
+                        HunkLine {
+                            kind: DiffLineKind::Context,
+                            content: "ctx_before".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "let shared_prefix_value = old_token;".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "let shared_prefix_value = new_token;".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "pure_extra_added_line();".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Context,
+                            content: "ctx_after".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                    ],
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "src/brand_new.rs".to_string(),
+                status: FileChangeStatus::Added,
+                new_mode: Some(0o100_644),
+                additions: 1,
+                hunks: vec![DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    func_context: None,
+                    lines: vec![HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "brand_new_line".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        ];
+
+        for layout in [
+            crate::options::DiffLayout::Unified,
+            crate::options::DiffLayout::SideBySide,
+        ] {
+            let opts = ViewOptions {
+                diff_layout: layout,
+                ..ViewOptions::default()
+            };
+            let mut view = DiffView::new_with_options(diff.clone(), &opts, None);
+
+            // Context row before change: old=10, new=25
+            let ctx_idx = (0..view.line_count())
+                .find(|&i| view.line_text(i).is_some_and(|t| t.contains("ctx_before")))
+                .expect("find ctx_before");
+            view.set_cursor(ctx_idx, 20);
+            let mut ctx = tigrs_core::macro_ctx::MacroContext::default();
+            crate::view::View::populate_macro_context(&view, &mut ctx);
+            assert_eq!(ctx.file.as_deref(), Some("src/new_name.rs"));
+            assert_eq!(ctx.file_old.as_deref(), Some("src/old_name.rs"));
+            assert_eq!(ctx.lineno, Some(25));
+            assert_eq!(
+                ctx.lineno_old,
+                Some(10),
+                "context row in {layout:?} must report true old line 10, not new line 25"
+            );
+            assert_eq!(ctx.text.as_deref(), Some("ctx_before"));
+
+            // Changed/added row: in Unified `new_token` is idx=2 (old=12, new=26);
+            // in SideBySide `old_token` (old=11) is similarity-paired with `new_token` (new=26).
+            let add_idx = (0..view.line_count())
+                .find(|&i| view.line_text(i).is_some_and(|t| t.contains("new_token")))
+                .expect("find new_token");
+            view.set_cursor(add_idx, 20);
+            let mut add_ctx = tigrs_core::macro_ctx::MacroContext::default();
+            crate::view::View::populate_macro_context(&view, &mut add_ctx);
+            assert_eq!(add_ctx.file.as_deref(), Some("src/new_name.rs"));
+            assert_eq!(add_ctx.file_old.as_deref(), Some("src/old_name.rs"));
+            assert_eq!(add_ctx.lineno, Some(26));
+            let expected_old = if layout == crate::options::DiffLayout::SideBySide {
+                Some(11)
+            } else {
+                Some(12)
+            };
+            assert_eq!(add_ctx.lineno_old, expected_old);
+            assert_eq!(
+                add_ctx.text.as_deref(),
+                Some("let shared_prefix_value = new_token;")
+            );
+
+            // Pure unpaired addition row: old=12, new=27 in both layouts.
+            let extra_idx = (0..view.line_count())
+                .find(|&i| {
+                    view.line_text(i)
+                        .is_some_and(|t| t.contains("pure_extra_added_line"))
+                })
+                .expect("find pure_extra_added_line");
+            view.set_cursor(extra_idx, 20);
+            let mut extra_ctx = tigrs_core::macro_ctx::MacroContext::default();
+            crate::view::View::populate_macro_context(&view, &mut extra_ctx);
+            assert_eq!(extra_ctx.lineno, Some(27));
+            assert_eq!(extra_ctx.lineno_old, Some(12));
+            assert_eq!(extra_ctx.text.as_deref(), Some("pure_extra_added_line();"));
+
+            // Context row after change: old=12, new=28
+            let after_idx = (0..view.line_count())
+                .find(|&i| view.line_text(i).is_some_and(|t| t.contains("ctx_after")))
+                .expect("find ctx_after");
+            view.set_cursor(after_idx, 20);
+            let mut after_ctx = tigrs_core::macro_ctx::MacroContext::default();
+            crate::view::View::populate_macro_context(&view, &mut after_ctx);
+            assert_eq!(after_ctx.lineno, Some(28));
+            assert_eq!(after_ctx.lineno_old, Some(12));
+            assert_eq!(after_ctx.text.as_deref(), Some("ctx_after"));
+
+            // Newly added file: file_old and lineno_old must be None; lineno & text populated.
+            let new_idx = (0..view.line_count())
+                .find(|&i| {
+                    view.line_text(i)
+                        .is_some_and(|t| t.contains("brand_new_line"))
+                })
+                .expect("find brand_new_line");
+            view.set_cursor(new_idx, 20);
+            let mut new_ctx = tigrs_core::macro_ctx::MacroContext::default();
+            crate::view::View::populate_macro_context(&view, &mut new_ctx);
+            assert_eq!(new_ctx.file.as_deref(), Some("src/brand_new.rs"));
+            assert_eq!(new_ctx.file_old, None);
+            assert_eq!(new_ctx.lineno, Some(1));
+            assert_eq!(new_ctx.lineno_old, None);
+            assert_eq!(new_ctx.text.as_deref(), Some("brand_new_line"));
+        }
     }
 }

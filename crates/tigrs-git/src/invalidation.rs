@@ -90,6 +90,7 @@ struct RecordedPackState {
 pub struct CacheInvalidator {
     generation: RepoGeneration,
     pack_stamps: Arc<RwLock<RecordedPackState>>,
+    promoted_excludes: Option<crate::discovery::SharedPromotedExcludes>,
 }
 
 impl Default for CacheInvalidator {
@@ -105,6 +106,20 @@ impl CacheInvalidator {
         Self {
             generation: RepoGeneration::new(),
             pack_stamps: Arc::new(RwLock::new(RecordedPackState::default())),
+            promoted_excludes: None,
+        }
+    }
+
+    /// Creates a cache invalidator bound to the shared promoted `core.excludesFile` slot
+    /// so related-repository opens stay synchronized after `gix::Repository::reload()`.
+    #[must_use]
+    pub(crate) fn with_promoted_excludes(
+        promoted_excludes: crate::discovery::SharedPromotedExcludes,
+    ) -> Self {
+        Self {
+            generation: RepoGeneration::new(),
+            pack_stamps: Arc::new(RwLock::new(RecordedPackState::default())),
+            promoted_excludes: Some(promoted_excludes),
         }
     }
 
@@ -130,13 +145,59 @@ impl CacheInvalidator {
     ///
     /// 1. Clears in-process object memory (`repo.objects.reset_object_memory()`).
     /// 2. Forces a refresh of the cached `packed-refs` buffer.
-    /// 3. Reloads the `gix::Repository` handle in place (preserving hardened open options)
-    ///    so updated config, refs, index, and packfiles are picked up cleanly.
+    /// 3. Reloads the `gix::Repository` handle in place (preserving hardened open options
+    ///    and the working-tree binding even on submodules and `--separate-git-dir` repos,
+    ///    where `gix::Repository::reload()` would otherwise lose `workdir()` because
+    ///    `allow_only_api_config_source` filters local `core.worktree`), and re-applies
+    ///    promoted safe config (`core.symlinks`, trusted `core.excludesFile`).
     /// 4. Increments the monotonic generation counter.
     pub fn purge_caches(&self, repo: &mut gix::Repository) -> Result<u64> {
         repo.objects.reset_object_memory();
         let _ = repo.refs.force_refresh_packed_buffer();
-        let _ = repo.reload();
+        let prev_workdir = repo.workdir().map(Path::to_path_buf);
+        let prev_git_dir = repo.git_dir().to_path_buf();
+        let reloaded = if let Some(ref wd) = prev_workdir
+            && self.promoted_excludes.is_some()
+        {
+            if let Some(reopened) = crate::discovery::reopen_worktree_repository(
+                wd,
+                &prev_git_dir,
+                self.promoted_excludes.clone(),
+            ) {
+                *repo = reopened;
+                true
+            } else {
+                // Only fall back to `repo.reload()` when `prev_git_dir` can reconstruct
+                // its worktree without `core.worktree` (standard `.git` dir or linked
+                // worktree with `gitdir` backpointer); never overwrite a submodule or
+                // `--separate-git-dir` handle with a worktree-less handle.
+                let can_preserve_wt = prev_git_dir.file_name()
+                    == Some(std::ffi::OsStr::new(".git"))
+                    || prev_git_dir.join("gitdir").exists();
+                can_preserve_wt && repo.reload().is_ok()
+            }
+        } else if let Some(ref wd) = prev_workdir {
+            let can_preserve_wt = prev_git_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
+                || prev_git_dir.join("gitdir").exists();
+            if can_preserve_wt {
+                repo.reload().is_ok()
+            } else if let Some(reopened) =
+                crate::discovery::reopen_worktree_repository(wd, &prev_git_dir, None)
+            {
+                *repo = reopened;
+                true
+            } else {
+                false
+            }
+        } else {
+            repo.reload().is_ok()
+        };
+        if reloaded
+            && let Ok(excludes) = crate::discovery::promote_safe_gix_config(repo)
+            && let Some(ref shared) = self.promoted_excludes
+        {
+            *shared.write() = excludes;
+        }
         Ok(self.bump_generation())
     }
 

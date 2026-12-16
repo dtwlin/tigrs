@@ -1797,6 +1797,24 @@ impl AppState {
                 .work_dir
                 .as_ref()
                 .map(|p| p.display().to_string());
+            let prefix_parts: Vec<String> = engine
+                .info()
+                .prefix
+                .components()
+                .filter_map(|c| match c {
+                    std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                    _ => None,
+                })
+                .collect();
+            if prefix_parts.is_empty() {
+                ctx.repo_prefix = Some(String::new());
+                ctx.repo_cdup = Some(String::new());
+            } else {
+                ctx.repo_prefix = Some(format!("{}/", prefix_parts.join("/")));
+                ctx.repo_cdup = Some("../".repeat(prefix_parts.len()));
+            }
+            ctx.repo_head = engine.head_ref_name();
+            ctx.repo_remote = engine.default_remote();
         }
 
         // 2. Blob
@@ -1804,12 +1822,14 @@ impl AppState {
             ctx.blob = Some(blob.blob_oid().to_string());
         }
 
-        // 3. File, Directory, Line & Ref/Stash context (prioritize active view via
+        // 3. File, Directory, Line, Text & Ref/Stash context (prioritize active view via
         //    polymorphic View::populate_macro_context, falling back to open background
-        //    views only if the active view doesn't supply its own context)
+        //    views only if the active view doesn't supply its own file/ref context)
         let mut populated_from_active = false;
         if let Some(active_kind) = active_kind
-            && matches!(
+            && let Some(v) = self.view_ref(active_kind)
+        {
+            if matches!(
                 active_kind,
                 ViewKind::Status
                     | ViewKind::Grep
@@ -1820,16 +1840,21 @@ impl AppState {
                     | ViewKind::Refs
                     | ViewKind::Stash
                     | ViewKind::Log
-            )
-            && let Some(v) = self.view_ref(active_kind)
-        {
-            v.populate_macro_context(&mut ctx);
-            populated_from_active = true;
+            ) {
+                v.populate_macro_context(&mut ctx);
+                populated_from_active = true;
+            } else if matches!(
+                active_kind,
+                ViewKind::Main | ViewKind::Pager | ViewKind::Reflog
+            ) {
+                v.populate_macro_context(&mut ctx);
+            }
         }
 
         // Preserve split owner's ref/stash context when DiffView is focused in a
-        // `Refs | Diff` or `Stash | Diff` split.
+        // `Refs | Diff` or `Stash | Diff` split (keeping DiffView's `ctx.text`).
         if active_kind == Some(ViewKind::Diff) {
+            let active_text = ctx.text.take();
             if let Some((ViewKind::Refs, ViewKind::Diff)) = self.split_views()
                 && let Some(refs) = self.views.refs()
             {
@@ -1839,9 +1864,13 @@ impl AppState {
             {
                 View::populate_macro_context(stash, &mut ctx);
             }
+            if active_text.is_some() {
+                ctx.text = active_text;
+            }
         }
 
         if !populated_from_active {
+            let active_text = ctx.text.take();
             for fallback_kind in [
                 ViewKind::Diff,
                 ViewKind::Status,
@@ -1855,6 +1884,9 @@ impl AppState {
                     v.populate_macro_context(&mut ctx);
                     break;
                 }
+            }
+            if active_text.is_some() {
+                ctx.text = active_text;
             }
         }
 
@@ -2297,7 +2329,7 @@ fn apply_post_action_side_effects(
 
     if let Some(inv) = app.ui.pending_editor.take() {
         let exit_after_editor = std::mem::take(&mut app.ui.pending_exit_after_editor);
-        if tty.is_piped() {
+        if tty.is_piped() && app.active_view() == Some(ViewKind::Pager) && app.engine.is_none() {
             let cat = crate::i18n::catalog(app.config.options.locale());
             app.ui.status_message = Some(cat.notices.edit_piped_mode.to_string());
             return Flow::Continue;

@@ -839,8 +839,12 @@ impl super::View for StatusView {
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         if let Some(item) = self.selected_item() {
             ctx.file = Some(item.path.clone());
-            ctx.file_old.clone_from(&item.old_path);
+            ctx.file_old = item.old_path.clone().or_else(|| {
+                (item.section != StatusSection::Untracked && item.status_code != 'A')
+                    .then(|| item.path.clone())
+            });
         }
+        ctx.text = self.row_text(self.cursor_index());
     }
 
     fn cursor(&self) -> usize {

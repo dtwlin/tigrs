@@ -1206,4 +1206,16 @@ impl super::View for MainView {
     fn has_content(&self) -> bool {
         self.commit_count() > 0
     }
+
+    fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        match self.row(self.nav.cursor()) {
+            Some(MainRow::Commit(c)) => {
+                ctx.text = Some(c.summary.to_string());
+            }
+            Some(MainRow::Changes(ch)) => {
+                ctx.text = Some(ch.kind.title().to_string());
+            }
+            None => {}
+        }
+    }
 }

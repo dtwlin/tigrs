@@ -26,8 +26,7 @@ use super::refs_and_objects::{
 };
 use super::tree_dag::{
     MAX_TREE_DAG_DEPTH, MAX_TREE_DAG_UNIQUE_PAIRS, TreeDagMemo, open_hardened_fallback_odb,
-    verify_sha256_trees_dag_and_collect_gitlinks_nonblocking,
-    verify_sha256_trees_dag_bounded_nonblocking, verify_tree_dag_bounded_in_repo,
+    verify_sha256_trees_dag_and_collect_gitlinks_nonblocking, verify_tree_dag_bounded_in_repo,
     verify_tree_diff_dag_bounded_with_odb,
 };
 use super::worktree_guard::verify_raw_index_entry_safety;
@@ -37,13 +36,13 @@ use tigrs_core::error::{Result, TigError};
 impl ConfigSanitizationScanner {
     /// Returns `true` when scanned repository configuration enables partial clone / promisor.
     pub(super) fn has_partial_clone_config(&self) -> bool {
-        for (_, file, allow_repo_format, is_nested) in &self.config_files {
-            if *is_nested {
+        for entry in &self.config_files {
+            if entry.is_nested_submodule {
                 continue;
             }
-            for section in file.sections() {
+            for section in entry.file.sections() {
                 let name = section.header().name();
-                if *allow_repo_format && name.eq_ignore_ascii_case(b"extensions") {
+                if entry.allow_repo_format && name.eq_ignore_ascii_case(b"extensions") {
                     for key in section.value_names() {
                         let key_str: &str = key.as_ref();
                         if key_str.eq_ignore_ascii_case("partialclone")
@@ -1638,19 +1637,9 @@ impl ConfigSanitizationScanner {
             }
         }
 
-        let verify_hex_tree = |tree_hex: &str| -> std::result::Result<(), String> {
+        let verify_sha1_hex_tree = |tree_hex: &str| -> std::result::Result<(), String> {
             use gix::objs::FindHeader as _;
             let trimmed = tree_hex.trim();
-            if trimmed.len() == 64 {
-                return verify_sha256_trees_dag_bounded_nonblocking(
-                    git_dir,
-                    common_dir,
-                    obj_dirs,
-                    &[trimmed],
-                    !is_partial,
-                )
-                .map_err(|e| e.to_string());
-            }
             let Ok(tid) = gix::ObjectId::from_hex(trimmed.as_bytes()) else {
                 return Err(format!(
                     "Untrusted repository tree OID '{trimmed}' reported by Git probe is malformed"
@@ -1833,52 +1822,138 @@ impl ConfigSanitizationScanner {
 
         // 5. Inspect `HEAD^{tree}` directly without ever consulting `.git/index` or its unverified
         //    `TREE` cache-tree extension (avoiding `git diff-index --cached`, which trusts forged
-        //    subtree `TREE` entries via `cache_tree_matches_traversal`). Run `git ls-tree -r -z`
-        //    in the locked child process so huge pack `.idx` files (e.g. ~400 MiB on Linux kernel)
-        //    are never faulted into the parent `tigrs` process's resident memory.
+        //    subtree `TREE` entries via `cache_tree_matches_traversal`).
+        //    - For SHA-256 trees (64 hex chars), validate the DAG and collect gitlinks in a single
+        //      non-blocking `cat-file --batch` pass that tolerates missing promisor subtrees when
+        //      `is_partial` is true.
+        //    - For SHA-1 partial clones, validate the DAG and walk locally present subtrees
+        //      in-process so unfetched promisor subtrees do not fail `git ls-tree -r -z` under
+        //      `GIT_NO_LAZY_FETCH=1`.
+        //    - For non-partial SHA-1 repos, run `git ls-tree -r -z` in the locked child process
+        //      so huge pack `.idx` files (e.g. ~400 MiB on Linux kernel) are never faulted into
+        //      the parent `tigrs` process's resident memory.
         if need_head && let Some(ref head_hex) = head_tree_hex {
-            if let Err(msg) = verify_hex_tree(head_hex) {
-                self.security_error = Some(msg);
-                return;
-            }
-            let mut cmd =
-                match self.build_locked_probe_git_command(&git_bin, git_dir, common_dir, None) {
-                    Ok(c) => c,
-                    Err(e) => {
-                        self.security_error = Some(e.to_string());
-                        return;
+            let trimmed_head = head_hex.trim();
+            if trimmed_head.len() == 64 {
+                let lower_head = trimmed_head.to_ascii_lowercase();
+                let gitlinks_by_tree =
+                    match verify_sha256_trees_dag_and_collect_gitlinks_nonblocking(
+                        git_dir,
+                        common_dir,
+                        obj_dirs,
+                        &[lower_head.as_str()],
+                        !is_partial,
+                        MAX_DISCOVERED_GITLINKS,
+                    ) {
+                        Ok(map) => map,
+                        Err(e) => {
+                            self.security_error = Some(e.to_string());
+                            return;
+                        }
+                    };
+                if let Some(rels) = gitlinks_by_tree.get(&lower_head) {
+                    for rel in rels {
+                        if gitlink_paths.insert(rel.clone()) {
+                            self.total_gitlinks_discovered += 1;
+                            if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
+                                || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
+                            {
+                                self.security_error = Some(format!(
+                                    "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
+                                ));
+                                return;
+                            }
+                        }
                     }
-                };
-            cmd.args(["ls-tree", "-r", "-z", head_hex]);
-            let tree_out =
-                match Self::run_locked_probe_command(cmd, None, remaining_probe_bytes, deadline) {
-                    Ok(b) => b,
-                    Err(msg) => {
-                        self.security_error = Some(format!(
-                            "Failed to inspect HEAD tree gitlinks for '{}': {msg}",
-                            git_dir.display()
-                        ));
-                        return;
-                    }
-                };
-            for rec in tree_out.split(|&b| b == 0) {
-                if rec.is_empty() {
-                    continue;
                 }
-                let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
-                    continue;
-                };
-                if rec[..tab_pos].starts_with(b"160000 ")
-                    && gitlink_paths.insert(rec[tab_pos + 1..].to_vec())
-                {
-                    self.total_gitlinks_discovered += 1;
-                    if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
-                        || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
-                    {
+            } else {
+                if let Err(msg) = verify_sha1_hex_tree(trimmed_head) {
+                    self.security_error = Some(msg);
+                    return;
+                }
+                if is_partial {
+                    let Ok(tid) = gix::ObjectId::from_hex(trimmed_head.as_bytes()) else {
                         self.security_error = Some(format!(
-                            "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
+                            "Untrusted repository tree OID '{trimmed_head}' reported by Git probe is malformed"
                         ));
                         return;
+                    };
+                    let fallback_odb = if gix_repo.is_none() {
+                        match open_hardened_fallback_odb(&common_dir.join("objects"), tid.kind()) {
+                            Ok(odb) => Some(odb),
+                            Err(e) => {
+                                self.security_error = Some(e.to_string());
+                                return;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    let odb: &gix::odb::Handle = match (gix_repo, fallback_odb.as_ref()) {
+                        (Some(repo), _) => &repo.objects,
+                        (None, Some(odb)) => odb,
+                        (None, None) => return,
+                    };
+                    let mut visited_trees = 0usize;
+                    let mut gitlink_memo: std::collections::HashMap<gix::ObjectId, Vec<Vec<u8>>> =
+                        std::collections::HashMap::new();
+                    self.collect_gitlinks_from_odb_tree(
+                        odb,
+                        tid,
+                        obj_dirs,
+                        b"",
+                        gitlink_paths,
+                        &mut visited_trees,
+                        &mut gitlink_memo,
+                        0,
+                        true,
+                    );
+                } else {
+                    let mut cmd = match self
+                        .build_locked_probe_git_command(&git_bin, git_dir, common_dir, None)
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.security_error = Some(e.to_string());
+                            return;
+                        }
+                    };
+                    cmd.args(["ls-tree", "-r", "-z", trimmed_head]);
+                    let tree_out = match Self::run_locked_probe_command(
+                        cmd,
+                        None,
+                        remaining_probe_bytes,
+                        deadline,
+                    ) {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            self.security_error = Some(format!(
+                                "Failed to inspect HEAD tree gitlinks for '{}': {msg}",
+                                git_dir.display()
+                            ));
+                            return;
+                        }
+                    };
+                    for rec in tree_out.split(|&b| b == 0) {
+                        if rec.is_empty() {
+                            continue;
+                        }
+                        let Some(tab_pos) = rec.iter().position(|&b| b == b'\t') else {
+                            continue;
+                        };
+                        if rec[..tab_pos].starts_with(b"160000 ")
+                            && gitlink_paths.insert(rec[tab_pos + 1..].to_vec())
+                        {
+                            self.total_gitlinks_discovered += 1;
+                            if gitlink_paths.len() > MAX_DISCOVERED_GITLINKS
+                                || self.total_gitlinks_discovered > MAX_DISCOVERED_GITLINKS
+                            {
+                                self.security_error = Some(format!(
+                                    "Untrusted repository exceeds maximum safe gitlink count ({MAX_DISCOVERED_GITLINKS})"
+                                ));
+                                return;
+                            }
+                        }
                     }
                 }
             }
