@@ -17,16 +17,17 @@ use tigrs_core::error::{Result, TigError};
 /// ownership check says nothing about provenance: a repository cloned or
 /// unpacked from a hostile source is owned by whoever cloned it.
 ///
-/// `gix` consults this predicate exactly at the points where configuration can
-/// name an external program or a network endpoint:
+/// `gix` consults this predicate at the points where configuration can name an
+/// external program, a network endpoint, or certain filesystem/ignore paths:
 /// `filter.<driver>.clean`/`.smudge`/`.process`, `diff.<driver>.command`/
 /// `.textconv`, `merge.<driver>.command`, `core.sshCommand`, `ssh.variant`,
 /// `credential.helper`, remote URLs, `core.worktree`,
-/// `gitoxide.core.shallowFile`, and `core.useReplaceRefs`. Allowing only
-/// `Source::Api` leaves `gix_filter::Pipeline` and the `gix_diff`/`gix_merge`
-/// driver tables empty while allowing our explicit `core.useReplaceRefs=false`
-/// override to disable `refs/replace/*` (which `gix` otherwise defaults to
-/// enabled via `unwrap_or(true)` when all config sources are filtered out).
+/// `gitoxide.core.shallowFile`, `core.useReplaceRefs`, `core.symlinks`, and
+/// `core.excludesFile`. Allowing only `Source::Api` leaves `gix_filter::Pipeline`
+/// and the `gix_diff`/`gix_merge` driver tables empty while allowing our
+/// explicit `Source::Api` overrides (`core.useReplaceRefs=false`, plus the safe
+/// non-executable `core.symlinks` and trusted non-repo `core.excludesFile`
+/// promoted by [`promote_safe_gix_config`]).
 ///
 /// Two distinct zero-click attacks are closed by this, both triggered merely by
 /// rendering the status or diff view of a non-reftable repository:
@@ -43,6 +44,34 @@ use tigrs_core::error::{Result, TigError};
 /// `File::open` deadlocks on FIFOs planted under `.git/refs/replace/`.
 fn allow_only_api_config_source(meta: &gix::config::file::Metadata) -> bool {
     meta.source == gix::config::Source::Api
+}
+
+/// Accepts configuration originating from trusted non-repository scopes
+/// (`GitInstallation`, `System`, `Git` (`$XDG_CONFIG_HOME/git/config`), `User`
+/// (`~/.gitconfig` / `GIT_CONFIG_GLOBAL`), `Env`, `Cli`, `EnvOverride`) while
+/// unconditionally rejecting repository-local `.git/config` (`Local`),
+/// `.git/config.worktree` (`Worktree`), and any files they `[include]`/`[includeIf]`.
+fn is_trusted_non_repo_config_source(meta: &gix::config::file::Metadata) -> bool {
+    matches!(
+        meta.source,
+        gix::config::Source::GitInstallation
+            | gix::config::Source::System
+            | gix::config::Source::Git
+            | gix::config::Source::User
+            | gix::config::Source::Env
+            | gix::config::Source::Cli
+            | gix::config::Source::EnvOverride
+    )
+}
+
+/// Returns the platform default `core.symlinks=<bool>` override without performing
+/// any filesystem write probe.
+fn default_core_symlinks_override() -> &'static str {
+    if gix::fs::Capabilities::default().symlink {
+        "core.symlinks=true"
+    } else {
+        "core.symlinks=false"
+    }
 }
 
 /// Security-hardening `Source::Api` config overrides shared across every `gix` repository open
@@ -80,20 +109,42 @@ const HARDENED_GIX_CONFIG_OVERRIDES: &[&str] = &[
 /// Hardens `gix` open options for related repositories (submodules and linked worktrees)
 /// initiated by an opened repository, validating target gitdir metadata non-blockingly before
 /// `gix` opens any files inside it.
+///
+/// Always injects `core.symlinks=<platform_default>` under `Source::Api` so `gix` never
+/// creates/unlinks temporary `__file_link*` probe symlinks inside submodule worktrees, and
+/// optionally forwards a trusted non-repo `core.excludesFile` promoted from the parent open.
 fn guard_related_repository(
     related: gix::open::RelatedRepository<'_>,
     options: gix::open::Options,
+    promoted_excludes: Option<&gix::bstr::BStr>,
 ) -> gix::Result<std::ops::ControlFlow<(), gix::open::Options>> {
+    use gix::bstr::ByteSlice;
+
     if let Err(err) = crate::path_security::verify_related_git_dir_nonblocking(
         related.git_dir,
         related.inferred_worktree,
     ) {
         return Err(gix::error::Message::new(err.to_string()).into());
     }
+    let mut overrides: Vec<gix::bstr::BString> = HARDENED_GIX_CONFIG_OVERRIDES
+        .iter()
+        .copied()
+        .chain(std::iter::once(default_core_symlinks_override()))
+        .map(gix::bstr::BString::from)
+        .collect();
+    if let Some(excludes) = promoted_excludes {
+        // `gix::open::Options::config_overrides` trims ASCII whitespace around `=`,
+        // so only forward values that round-trip verbatim.
+        if !excludes.is_empty() && excludes.trim() == excludes.as_bytes() {
+            let mut kv = gix::bstr::BString::from("core.excludesFile=");
+            kv.extend_from_slice(excludes.as_bytes());
+            overrides.push(kv);
+        }
+    }
     Ok(std::ops::ControlFlow::Continue(
         options
             .filter_config_section(allow_only_api_config_source)
-            .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied()),
+            .config_overrides(overrides),
     ))
 }
 
@@ -108,23 +159,111 @@ fn guard_related_repository(
 /// `gitoxide.objects.allocLimit=134217728` (128 MiB) bounds object/index/pack
 /// allocations against untrusted OOM bombs, and `configure_related_repository`
 /// validates related submodules/worktrees non-blockingly before opening them.
-fn harden_open_options(options: gix::open::Options, _trust: gix::sec::Trust) -> gix::open::Options {
+///
+/// Note that `core.symlinks` is intentionally NOT pinned here so
+/// [`promote_safe_gix_config`] can read an explicit `core.symlinks` from
+/// repository/user config immediately after open and promote it (or the platform
+/// default) into `Source::Api` before any status/diff call runs.
+fn harden_open_options_with_related_excludes(
+    options: gix::open::Options,
+    _trust: gix::sec::Trust,
+    promoted_excludes: std::sync::Arc<std::sync::OnceLock<Option<gix::bstr::BString>>>,
+) -> gix::open::Options {
     options
         .filter_config_section(allow_only_api_config_source)
         .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied())
-        .configure_related_repository(guard_related_repository)
+        .configure_related_repository(move |related, related_opts| {
+            let excludes = promoted_excludes
+                .get()
+                .and_then(|opt| opt.as_deref().map(gix::bstr::BStr::new));
+            guard_related_repository(related, related_opts, excludes)
+        })
+}
+
+/// Promotes safe, non-executable configuration values into a programmatic
+/// [`gix::config::Source::Api`] section on `repo` so `allow_only_api_config_source`
+/// neither triggers worktree-mutating symlink probes nor discards trusted user
+/// global ignore files:
+///
+/// 1. `core.symlinks`: When `filter_config_section` rejects all non-API sources,
+///    `gix::Repository::filesystem_options()` and `gix::diff::resource_cache()`
+///    fall back to `gix_fs::Capabilities::probe_symlink()`, which creates and
+///    unlinks a dangling symlink (`__file_link<rand>`) in the worktree root on
+///    every status refresh — even under `--read-only`, breaking read-only
+///    worktrees (`EACCES` -> `symlink = false`) and overriding `core.symlinks = false`.
+///    Promoting the configured boolean (or platform default, with zero disk I/O)
+///    into `Source::Api` eliminates all probe writes while honoring `core.symlinks`.
+/// 2. `core.excludesFile`: `gix`'s `excludes_file()` also filters through
+///    `filter_config_section`, causing Tier-1 status to ignore user-global
+///    `core.excludesFile` from `~/.gitconfig` or `$XDG_CONFIG_HOME/git/config`.
+///    Promoting only trusted non-repository sources (never `Local` or `Worktree`)
+///    restores parity with Tier-2 `git` while keeping repo-local `core.excludesFile`
+///    neutralized.
+fn promote_safe_gix_config(repo: &mut gix::Repository) -> Result<Option<gix::bstr::BString>> {
+    let symlinks = repo
+        .config_snapshot()
+        .boolean("core.symlinks")
+        .unwrap_or_else(|| gix::fs::Capabilities::default().symlink);
+
+    let trusted_excludes = repo
+        .config_snapshot()
+        .plumbing()
+        .raw_value_filter_by(
+            "core",
+            None,
+            "excludesFile",
+            is_trusted_non_repo_config_source,
+        )
+        .ok()
+        .filter(|v| !v.is_empty());
+
+    let mut cfg = repo.config_snapshot_mut();
+    {
+        let mut section = cfg
+            .new_section_with_meta("core", None, gix::config::file::Metadata::api())
+            .map_err(|err| {
+                TigError::Git(format!(
+                    "Failed to initialize API core config section: {err}"
+                ))
+            })?;
+        let symlinks_val: &[u8] = if symlinks { b"true" } else { b"false" };
+        section
+            .push("symlinks", Some(gix::bstr::BStr::new(symlinks_val)))
+            .map_err(|err| {
+                TigError::Git(format!("Failed to promote core.symlinks config: {err}"))
+            })?;
+        if let Some(ref excludes) = trusted_excludes {
+            section
+                .push("excludesFile", Some(excludes.as_ref()))
+                .map_err(|err| {
+                    TigError::Git(format!("Failed to promote core.excludesFile config: {err}"))
+                })?;
+        }
+    }
+    cfg.commit()
+        .map_err(|err| TigError::Git(format!("Failed to commit promoted gix config: {err}")))?;
+
+    Ok(trusted_excludes)
 }
 
 /// Returns isolated, hardened `gix` open options that ignore global/system config,
 /// reject all non-API security-sensitive configuration sources, disable `refs/replace/*` and
-/// `multi-pack-index`, pin `core.disambiguate=none`, bound `gix` object/index/pack allocations to
+/// `multi-pack-index`, pin `core.disambiguate=none` and `core.symlinks=<platform_default>`
+/// (preventing worktree symlink probes), bound `gix` object/index/pack allocations to
 /// 128 MiB, pin `index.threads=1` to eliminate `IEOT` multi-threaded parser differentials, and
 /// guard related repository opens.
 pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
     gix::open::Options::isolated()
         .filter_config_section(allow_only_api_config_source)
-        .config_overrides(HARDENED_GIX_CONFIG_OVERRIDES.iter().copied())
-        .configure_related_repository(guard_related_repository)
+        .config_overrides(
+            HARDENED_GIX_CONFIG_OVERRIDES
+                .iter()
+                .copied()
+                .chain(std::iter::once(default_core_symlinks_override())),
+        )
+        .configure_related_repository(|related, options| {
+            guard_related_repository(related, options, None)
+        })
 }
 
 /// Discovers and opens a Git repository starting from `path` (or current working directory).
@@ -160,10 +299,19 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
     // planted FIFOs or procfs symlinks fail closed immediately instead of hanging startup.
     crate::path_security::verify_discovery_metadata_nonblocking(discover_start)?;
 
-    let repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
+    let promoted_excludes: std::sync::Arc<std::sync::OnceLock<Option<gix::bstr::BString>>> =
+        std::sync::Arc::new(std::sync::OnceLock::new());
+    let related_excludes = std::sync::Arc::clone(&promoted_excludes);
+    let mut repo: gix::Repository = gix::ThreadSafeRepository::discover_opts(
         discover_start,
         gix::discover::upwards::Options::default(),
-        harden_open_options,
+        move |options, trust| {
+            harden_open_options_with_related_excludes(
+                options,
+                trust,
+                std::sync::Arc::clone(&related_excludes),
+            )
+        },
     )
     .map_err(|err| {
         if gix::discover::upwards(discover_start).is_err() {
@@ -176,6 +324,9 @@ pub fn discover_repository(path: Option<&Path>) -> Result<(gix::Repository, Repo
         }
     })?
     .into();
+
+    let excludes = promote_safe_gix_config(&mut repo)?;
+    let _ = promoted_excludes.set(excludes);
 
     let raw_git_dir = repo.git_dir();
     let git_dir = if raw_git_dir.is_absolute() {
@@ -680,5 +831,353 @@ mod tests {
             .expect("valid core.worktree = .. pointing at repo root must succeed");
         assert!(info.git_dir.is_absolute());
         assert!(info.common_dir.is_absolute());
+    }
+
+    #[test]
+    fn test_is_trusted_non_repo_config_source() {
+        use gix::config::Source;
+        for source in [
+            Source::GitInstallation,
+            Source::System,
+            Source::Git,
+            Source::User,
+            Source::Local,
+            Source::Worktree,
+            Source::Env,
+            Source::Cli,
+            Source::Api,
+            Source::EnvOverride,
+        ] {
+            let meta = gix::config::file::Metadata {
+                path: None,
+                source,
+                level: 0,
+                trust: gix::sec::Trust::Full,
+            };
+            let expected = !matches!(source, Source::Local | Source::Worktree | Source::Api);
+            assert_eq!(
+                is_trusted_non_repo_config_source(&meta),
+                expected,
+                "source {source:?} trusted non-repo mismatch"
+            );
+        }
+    }
+
+    #[test]
+    fn test_load_status_does_not_probe_worktree_and_honors_core_symlinks_and_trusted_excludes() {
+        use std::process::Command;
+
+        #[cfg(unix)]
+        struct RestorePermissions {
+            path: std::path::PathBuf,
+            mode: u32,
+        }
+        #[cfg(unix)]
+        impl Drop for RestorePermissions {
+            fn drop(&mut self) {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &self.path,
+                    std::fs::Permissions::from_mode(self.mode),
+                );
+            }
+        }
+
+        let run_git = |dir: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .current_dir(dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} in {} failed: {}",
+                args,
+                dir.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+
+        // 1. Read-only worktree with a tracked symlink: `load_status` must NOT probe
+        //    the worktree with `__file_link*` (which would hit EACCES on 0555 and flip
+        //    `filesystem_options().symlink` to false, falsely marking `link` dirty).
+        let ro_repo = temp.path().join("ro_repo");
+        std::fs::create_dir_all(&ro_repo).unwrap();
+        run_git(&ro_repo, &["init", "-b", "main"]);
+        std::fs::write(ro_repo.join("a.txt"), "hello\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", ro_repo.join("link")).unwrap();
+        #[cfg(unix)]
+        run_git(&ro_repo, &["add", "a.txt", "link"]);
+        #[cfg(not(unix))]
+        run_git(&ro_repo, &["add", "a.txt"]);
+        run_git(&ro_repo, &["commit", "-m", "initial"]);
+
+        {
+            #[cfg(unix)]
+            let _ro_guard = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&ro_repo, std::fs::Permissions::from_mode(0o555)).unwrap();
+                RestorePermissions {
+                    path: ro_repo.clone(),
+                    mode: 0o755,
+                }
+            };
+
+            let engine = crate::engine::GitEngine::open(Some(&ro_repo)).expect("open ro_repo");
+            engine.set_read_only(true);
+            assert_eq!(
+                engine.repository().filesystem_options().unwrap().symlink,
+                gix::fs::Capabilities::default().symlink,
+                "read-only worktree must keep platform default symlink capability without probing"
+            );
+            let report = engine
+                .load_status(&tigrs_core::CancellationToken::none())
+                .expect("load_status on read-only worktree");
+            assert!(
+                report.staged.is_empty()
+                    && report.unstaged.is_empty()
+                    && report.untracked.is_empty()
+                    && report.unmerged.is_empty(),
+                "clean read-only repo with symlink must report clean status, got: {report:?}"
+            );
+
+            // Isolated hardened open must also avoid probing read-only worktrees.
+            let iso = gix::open_opts(&ro_repo, isolated_hardened_open_options())
+                .expect("isolated open on read-only worktree");
+            assert_eq!(
+                iso.filesystem_options().unwrap().symlink,
+                gix::fs::Capabilities::default().symlink,
+                "isolated_hardened_open_options must not probe read-only worktrees"
+            );
+        }
+
+        // 2. Explicit `core.symlinks = false` in `.git/config` must be honored rather than
+        //    overridden by `probe_symlink()`.
+        run_git(&ro_repo, &["config", "core.symlinks", "false"]);
+        let (repo_no_sym, _) =
+            discover_repository(Some(&ro_repo)).expect("discover repo with core.symlinks=false");
+        assert!(
+            !repo_no_sym.filesystem_options().unwrap().symlink,
+            "core.symlinks=false must be preserved in filesystem_options()"
+        );
+
+        // 3. Trusted non-repo `core.excludesFile` (`User` / `Git`) must be honored in Tier-1
+        //    `scan_status_gix`, while repo-local `Source::Local` `core.excludesFile` stays blocked
+        //    and an empty higher-priority `User` override suppresses a lower-priority `System` file.
+        let global_ignore = temp.path().join("global_ignore");
+        let hostile_ignore = temp.path().join("hostile_ignore");
+        std::fs::write(&global_ignore, "*.local\n").unwrap();
+        std::fs::write(&hostile_ignore, "*.hostile\n").unwrap();
+
+        let excl_repo = temp.path().join("excl_repo");
+        std::fs::create_dir_all(&excl_repo).unwrap();
+        run_git(&excl_repo, &["init", "-b", "main"]);
+        std::fs::write(excl_repo.join("tracked.txt"), "v1\n").unwrap();
+        run_git(&excl_repo, &["add", "tracked.txt"]);
+        run_git(&excl_repo, &["commit", "-m", "init"]);
+        run_git(
+            &excl_repo,
+            &[
+                "config",
+                "core.excludesFile",
+                hostile_ignore.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(excl_repo.join("secret.local"), "ignored globally\n").unwrap();
+        std::fs::write(excl_repo.join("evil.hostile"), "must not be ignored\n").unwrap();
+        std::fs::write(excl_repo.join("plain.txt"), "visible untracked\n").unwrap();
+
+        let open_unpromoted = || -> gix::Repository {
+            let slot = std::sync::Arc::new(std::sync::OnceLock::new());
+            gix::ThreadSafeRepository::discover_opts(
+                &excl_repo,
+                gix::discover::upwards::Options::default(),
+                move |mut opts, trust| {
+                    // Isolate from the test host's `~/.gitconfig` / `/etc/gitconfig` so only
+                    // `.git/config` (`Local`) and the sections explicitly added below are present.
+                    opts.permissions.config.git_binary = false;
+                    opts.permissions.config.system = false;
+                    opts.permissions.config.git = false;
+                    opts.permissions.config.user = false;
+                    opts.permissions.config.env = false;
+                    harden_open_options_with_related_excludes(
+                        opts,
+                        trust,
+                        std::sync::Arc::clone(&slot),
+                    )
+                },
+            )
+            .expect("open excl_repo")
+            .into()
+        };
+
+        // 3a. Without trusted global `core.excludesFile`, repo-local `hostile_ignore` stays ignored.
+        {
+            let mut repo = open_unpromoted();
+            let promoted = promote_safe_gix_config(&mut repo).expect("promote local-only");
+            assert!(
+                promoted.is_none(),
+                "repo-local core.excludesFile must never be promoted"
+            );
+            let (_, _, untracked, _) =
+                crate::status::scan_status_gix(&repo, &tigrs_core::CancellationToken::none())
+                    .expect("scan local-only");
+            let paths: Vec<&str> = untracked.iter().map(|i| i.path.as_str()).collect();
+            assert!(
+                paths.contains(&"evil.hostile"),
+                "repo-local core.excludesFile must stay blocked, got: {paths:?}"
+            );
+            assert!(paths.contains(&"secret.local"), "got: {paths:?}");
+            assert!(paths.contains(&"plain.txt"), "got: {paths:?}");
+        }
+
+        // 3b. Trusted `Source::User` and `Source::Git` (`$XDG_CONFIG_HOME/git/config`)
+        //     `core.excludesFile` are promoted and honored while `Source::Local` stays blocked.
+        for trusted_source in [gix::config::Source::User, gix::config::Source::Git] {
+            let mut repo = open_unpromoted();
+            {
+                let mut cfg = repo.config_snapshot_mut();
+                let mut sec = cfg
+                    .new_section_with_meta(
+                        "core",
+                        None,
+                        gix::config::file::Metadata::from(trusted_source),
+                    )
+                    .expect("add trusted core section");
+                sec.push(
+                    "excludesFile",
+                    Some(gix::bstr::BStr::new(
+                        global_ignore.as_os_str().as_encoded_bytes(),
+                    )),
+                )
+                .expect("push trusted excludesFile");
+                cfg.commit().expect("commit trusted config");
+            }
+            let promoted = promote_safe_gix_config(&mut repo).expect("promote trusted");
+            assert!(
+                promoted.is_some(),
+                "trusted {trusted_source:?} core.excludesFile must be promoted"
+            );
+            let (_, _, untracked, _) =
+                crate::status::scan_status_gix(&repo, &tigrs_core::CancellationToken::none())
+                    .expect("scan with trusted excludesFile");
+            let paths: Vec<&str> = untracked.iter().map(|i| i.path.as_str()).collect();
+            assert!(
+                !paths.contains(&"secret.local"),
+                "trusted {trusted_source:?} core.excludesFile must hide secret.local, got: {paths:?}"
+            );
+            assert!(
+                paths.contains(&"evil.hostile"),
+                "repo-local core.excludesFile must stay blocked alongside {trusted_source:?}, got: {paths:?}"
+            );
+            assert!(paths.contains(&"plain.txt"), "got: {paths:?}");
+        }
+
+        // 3c. Higher-priority empty `User` value overrides lower-priority `System` value.
+        {
+            let mut repo = open_unpromoted();
+            {
+                let mut cfg = repo.config_snapshot_mut();
+                let mut sys = cfg
+                    .new_section_with_meta(
+                        "core",
+                        None,
+                        gix::config::file::Metadata::from(gix::config::Source::System),
+                    )
+                    .expect("add system section");
+                sys.push(
+                    "excludesFile",
+                    Some(gix::bstr::BStr::new(
+                        global_ignore.as_os_str().as_encoded_bytes(),
+                    )),
+                )
+                .expect("push system excludesFile");
+                let mut usr = cfg
+                    .new_section_with_meta(
+                        "core",
+                        None,
+                        gix::config::file::Metadata::from(gix::config::Source::User),
+                    )
+                    .expect("add user section");
+                usr.push("excludesFile", Some(gix::bstr::BStr::new(b"")))
+                    .expect("push empty user excludesFile");
+                cfg.commit().expect("commit system+user config");
+            }
+            let promoted = promote_safe_gix_config(&mut repo).expect("promote empty override");
+            assert!(
+                promoted.is_none(),
+                "empty higher-priority User excludesFile must suppress lower-priority System file"
+            );
+            let (_, _, untracked, _) =
+                crate::status::scan_status_gix(&repo, &tigrs_core::CancellationToken::none())
+                    .expect("scan with empty user override");
+            let paths: Vec<&str> = untracked.iter().map(|i| i.path.as_str()).collect();
+            assert!(
+                paths.contains(&"secret.local"),
+                "secret.local should remain untracked when User sets empty excludesFile, got: {paths:?}"
+            );
+        }
+
+        // 4. Related submodule worktree (0555) with a tracked symlink must also remain clean
+        //    under `guard_related_repository` without probing the submodule worktree.
+        #[cfg(unix)]
+        {
+            let sub_origin = temp.path().join("sub_origin");
+            std::fs::create_dir_all(&sub_origin).unwrap();
+            run_git(&sub_origin, &["init", "-b", "main"]);
+            std::fs::write(sub_origin.join("sub.txt"), "sub\n").unwrap();
+            std::os::unix::fs::symlink("sub.txt", sub_origin.join("sublink")).unwrap();
+            run_git(&sub_origin, &["add", "sub.txt", "sublink"]);
+            run_git(&sub_origin, &["commit", "-m", "sub init"]);
+
+            let parent_repo = temp.path().join("parent_repo");
+            std::fs::create_dir_all(&parent_repo).unwrap();
+            run_git(&parent_repo, &["init", "-b", "main"]);
+            std::fs::write(parent_repo.join("root.txt"), "root\n").unwrap();
+            run_git(&parent_repo, &["add", "root.txt"]);
+            run_git(&parent_repo, &["commit", "-m", "parent init"]);
+            run_git(
+                &parent_repo,
+                &[
+                    "-c",
+                    "protocol.file.allow=always",
+                    "submodule",
+                    "add",
+                    sub_origin.to_str().unwrap(),
+                    "sub",
+                ],
+            );
+            run_git(&parent_repo, &["commit", "-m", "add sub"]);
+
+            let sub_wt = parent_repo.join("sub");
+            let _sub_ro_guard = {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&sub_wt, std::fs::Permissions::from_mode(0o555)).unwrap();
+                RestorePermissions {
+                    path: sub_wt,
+                    mode: 0o755,
+                }
+            };
+
+            let parent_engine =
+                crate::engine::GitEngine::open(Some(&parent_repo)).expect("open parent_repo");
+            let report = parent_engine
+                .load_status(&tigrs_core::CancellationToken::none())
+                .expect("load_status with read-only submodule");
+            assert!(
+                report.unstaged.is_empty() && report.untracked.is_empty(),
+                "read-only submodule with tracked symlink must stay clean, got: {report:?}"
+            );
+        }
     }
 }

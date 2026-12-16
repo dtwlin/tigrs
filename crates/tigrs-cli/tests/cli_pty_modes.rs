@@ -824,3 +824,139 @@ fn test_pty_round19_ambient_glob_and_icase_pathspecs_do_not_break_tigrs() {
         "expected alpha.txt staged under ambient GIT_GLOB_PATHSPECS/GIT_ICASE_PATHSPECS, got: {st:?}"
     );
 }
+
+#[test]
+fn test_pty_read_only_status_honors_global_excludes_file_and_read_only_symlink_worktree() {
+    #[cfg(unix)]
+    struct RestorePermissions {
+        path: std::path::PathBuf,
+        mode: u32,
+    }
+    #[cfg(unix)]
+    impl Drop for RestorePermissions {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ =
+                std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let root = tempfile::tempdir().expect("temp root");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    let repo_dir = root.path().join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(&repo_dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "-b", "main"]);
+    std::fs::write(repo_dir.join("tracked.txt"), "hello\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("tracked.txt", repo_dir.join("tracked_link")).unwrap();
+    #[cfg(unix)]
+    run_git(&["add", "tracked.txt", "tracked_link"]);
+    #[cfg(not(unix))]
+    run_git(&["add", "tracked.txt"]);
+    run_git(&["commit", "-m", "initial"]);
+
+    // Global ignore file configured via GIT_CONFIG_GLOBAL (Source::User).
+    let global_ignore = root.path().join("global_ignore");
+    std::fs::write(&global_ignore, "*.local\n").unwrap();
+    let global_gitconfig = root.path().join("gitconfig");
+    std::fs::write(
+        &global_gitconfig,
+        format!("[core]\n\texcludesFile = {}\n", global_ignore.display()),
+    )
+    .unwrap();
+
+    // One globally-ignored file (must NOT appear) and one genuine untracked file (MUST appear).
+    std::fs::write(repo_dir.join("secret.local"), "ignored\n").unwrap();
+    std::fs::write(repo_dir.join("visible_untracked.txt"), "show me\n").unwrap();
+
+    // Lock the worktree root read-only (0555) so any `probe_symlink` attempt fails with EACCES
+    // and would falsely report `tracked_link` as modified.
+    #[cfg(unix)]
+    let _ro_guard = {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&repo_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        RestorePermissions {
+            path: repo_dir.clone(),
+            mode: 0o755,
+        }
+    };
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let mut child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg(env!("CARGO_BIN_EXE_tigrs"))
+        .arg("-C")
+        .arg(&repo_dir)
+        .arg("--read-only")
+        .arg("status")
+        .env("GIT_CONFIG_GLOBAL", &global_gitconfig)
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("TERM", "xterm-256color")
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .spawn()
+        .expect("spawn tigrs --read-only status");
+
+    drop(cmd);
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    if !screen.wait_for("visible_untracked.txt", 1, Duration::from_secs(10)) {
+        let _ = child.kill();
+        let _ = child.wait();
+        panic!(
+            "tigrs --read-only status did not render visible_untracked.txt, screen:\n{}",
+            tigrs_core::ansi::strip_control_chars(&screen.contents())
+        );
+    }
+
+    let raw_screen = screen.contents();
+    let rendered = tigrs_core::ansi::strip_control_chars(&raw_screen);
+    assert!(
+        !rendered.contains("secret.local"),
+        "globally ignored secret.local must not appear in tigrs status, screen:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("tracked_link"),
+        "clean symlink in read-only worktree must not be falsely flagged as dirty, screen:\n{rendered}"
+    );
+
+    master.write_all(b"Q").expect("send quit");
+    master.flush().expect("flush");
+    let status = wait_child_bounded(&mut child, &screen, "tigrs --read-only status");
+    assert!(status.success(), "tigrs exited non-zero: {status}");
+}
