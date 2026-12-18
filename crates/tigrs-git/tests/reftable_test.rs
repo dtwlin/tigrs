@@ -260,3 +260,113 @@ fn test_reftable_resolve_revision_and_parse_rev_args_ranges() {
     assert_eq!(spec_sym.excluded, vec![tag_id]);
     assert_eq!(spec_sym.pathspecs, vec!["src/".to_string()]);
 }
+
+/// Regression: SHA-256 repositories (both `files` and `reftable` ref backends, e.g.
+/// `git init --object-format=sha256 --ref-format=reftable`) must open and support core
+/// queries without failing in `gix` config loading.
+#[test]
+fn test_sha256_files_and_reftable_repos_open_and_query() {
+    for ref_format in ["files", "reftable"] {
+        let dir = tempdir().expect("failed to create tempdir");
+        let path = dir.path();
+        let Ok(init_out) = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args([
+                "init",
+                "-b",
+                "main",
+                "--object-format=sha256",
+                &format!("--ref-format={ref_format}"),
+            ])
+            .current_dir(path)
+            .output()
+        else {
+            return;
+        };
+        if !init_out.status.success() {
+            eprintln!(
+                "git does not support --object-format=sha256 --ref-format={ref_format}, skipping"
+            );
+            continue;
+        }
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .expect("git failed")
+                .success();
+            assert!(ok, "git {args:?} failed for ref_format={ref_format}");
+        };
+        run(&["config", "user.email", "sha256-test@example.com"]);
+        run(&["config", "user.name", "SHA256 Tester"]);
+        std::fs::write(path.join("hello.txt"), "line 1\n").unwrap();
+        run(&["add", "hello.txt"]);
+        run(&["commit", "-m", "initial sha256 commit"]);
+        std::fs::write(path.join("hello.txt"), "line 1\nline 2\n").unwrap();
+        run(&["add", "hello.txt"]);
+        run(&["commit", "-m", "second sha256 commit"]);
+        run(&["tag", "v0.1"]);
+
+        let engine = GitEngine::open(Some(path))
+            .unwrap_or_else(|e| panic!("failed to open sha256+{ref_format} repo: {e}"));
+        assert_eq!(engine.info().is_reftable, ref_format == "reftable");
+
+        let head_id = engine
+            .head_commit_id()
+            .expect("sha256 head commit resolution failed");
+        assert_eq!(
+            head_id.to_hex().to_string().len(),
+            64,
+            "expected 64-char SHA-256 hex OID for ref_format={ref_format}"
+        );
+        assert_eq!(engine.current_branch().as_deref().ok(), Some("main"));
+
+        let (_src, token) = CancellationToken::new();
+        let commits = collect_commits(
+            engine
+                .stream_commits(Some(head_id), Some(50), token)
+                .expect("sha256 revwalk failed"),
+        );
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].summary.as_ref(), "second sha256 commit");
+        assert_eq!(commits[1].summary.as_ref(), "initial sha256 commit");
+
+        let diff = engine
+            .compute_commit_diff(head_id)
+            .expect("sha256 commit diff failed");
+        assert_eq!(diff.stats.files_changed, 1);
+
+        let status = engine
+            .load_status(&CancellationToken::none())
+            .expect("sha256 status failed");
+        assert!(
+            status.is_empty(),
+            "clean sha256 repo should have no changes"
+        );
+
+        let refs = engine.list_refs().expect("sha256 list_refs failed");
+        assert!(refs.iter().any(|r| r.name == "main"));
+        assert!(refs.iter().any(|r| r.name == "v0.1"));
+
+        let tree = engine
+            .read_tree(head_id, "")
+            .expect("sha256 read_tree failed");
+        assert!(tree.entries.iter().any(|e| e.name == "hello.txt"));
+
+        let reflog = engine
+            .read_reflog("HEAD")
+            .expect("sha256 read_reflog failed");
+        assert!(!reflog.is_empty());
+
+        let blame = engine
+            .blame_file(head_id, "hello.txt")
+            .expect("sha256 blame_file failed");
+        assert_eq!(blame.lines.len(), 2);
+    }
+}

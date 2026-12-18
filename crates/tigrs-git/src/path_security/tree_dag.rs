@@ -1973,7 +1973,9 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
             ConfigReadOutcome::Bytes(raw) => {
                 for line in raw.split(|&b| b == b'\n' || b == b'\r') {
                     let trimmed = line.trim_ascii();
-                    if let Ok(oid) = gix::ObjectId::from_hex(trimmed) {
+                    if let Ok(oid) = gix::ObjectId::from_hex(trimmed)
+                        && oid.kind() == start_commit.kind()
+                    {
                         shallow_set.insert(oid);
                     }
                 }
@@ -2125,11 +2127,14 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
     // each `MERGE_HEAD` tree directly (even if shallow/root) and enqueue wildcard ancestor walks.
     if commit_oid.is_none() {
         for mh_hex in read_merge_head_hexes_nonblocking(&git_dir)? {
-            let raw_mh = gix::ObjectId::from_hex(mh_hex.as_bytes()).map_err(|_| {
-                TigError::Security(format!(
-                    "Untrusted SHA-1 repository MERGE_HEAD contains invalid hash '{mh_hex}'"
-                ))
-            })?;
+            let raw_mh = gix::ObjectId::from_hex(mh_hex.as_bytes())
+                .ok()
+                .filter(|oid| oid.kind() == start_commit.kind())
+                .ok_or_else(|| {
+                    TigError::Security(format!(
+                        "Untrusted repository MERGE_HEAD contains invalid hash '{mh_hex}'"
+                    ))
+                })?;
             let Some(mh_cid) = peel_oid_to_commit_bounded_with_odb(odb, &obj_dirs, raw_mh)? else {
                 continue;
             };

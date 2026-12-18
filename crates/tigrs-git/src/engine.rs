@@ -3481,7 +3481,8 @@ mod tests {
             );
         }
 
-        // 4. P1-2: SHA-256 repo returns TigError::Git (open failure), NOT TigError::RepoNotFound.
+        // 4. SHA-256 repo opens cleanly (with `gix/sha256` enabled), while an unsupported
+        //    `extensions.objectFormat` returns TigError::Git (NOT TigError::RepoNotFound).
         let sha256_dir = tempfile::TempDir::new().unwrap();
         let sha_out = std::process::Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -3492,12 +3493,17 @@ mod tests {
             .output()
             .expect("git init sha256");
         if sha_out.status.success() {
+            GitEngine::open(Some(sha256_dir.path()))
+                .expect("SHA-256 repository should open cleanly");
+            let cfg_path = sha256_dir.path().join(".git/config");
+            let cfg_text = std::fs::read_to_string(&cfg_path).unwrap();
+            std::fs::write(&cfg_path, cfg_text.replace("sha256", "sha999")).unwrap();
             let Err(err) = GitEngine::open(Some(sha256_dir.path())) else {
-                panic!("sha256 open should fail");
+                panic!("unsupported objectFormat open should fail");
             };
             assert!(
                 !matches!(err, TigError::RepoNotFound(_)),
-                "SHA-256 repo open error must NOT be masked as RepoNotFound, got: {err:?}"
+                "Unsupported objectFormat open error must NOT be masked as RepoNotFound, got: {err:?}"
             );
         }
     }

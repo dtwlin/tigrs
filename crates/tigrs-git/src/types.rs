@@ -317,20 +317,20 @@ mod tests {
     /// length. A regression here directly translates into hundreds of megabytes
     /// of RSS on large repositories.
     ///
-    /// Current layout: `ObjectId` 24 (21 padded to pointer alignment) +
-    /// `ParentIds` 56 (8 capacity word + 48 inline buffer for two padded
-    /// `ObjectId`s) + `Arc<str>` 16 + `i64` 8 + `Box<str>` 16 = 120.
+    /// Current layout (with `gix/sha256` enabled): `ObjectId` 33 bytes (1-byte tag +
+    /// 32-byte digest, padded for alignment) + `ParentIds` (8-byte capacity word +
+    /// inline buffer for two `ObjectId`s) + `Arc<str>` 16 + `i64` 8 + `Box<str>` 16 = 160.
     ///
     /// The inline parent buffer is larger than the 16-byte `Box<[ObjectId]>`
     /// it replaced, but it is a net win: the boxed slice still had to store the
     /// same parent IDs on the heap, where a one-parent commit consumed a
-    /// 32-byte malloc bucket plus allocator bookkeeping. Inlining trades that
+    /// heap allocation plus allocator bookkeeping. Inlining trades that
     /// for zero allocator traffic across the entire revwalk.
     #[test]
     fn test_commit_summary_is_compact() {
         let size = std::mem::size_of::<CommitSummary>();
         assert!(
-            size <= 120,
+            size <= 160,
             "CommitSummary grew to {size} bytes; it is retained once per commit \
              across the entire history, so keep it compact"
         );

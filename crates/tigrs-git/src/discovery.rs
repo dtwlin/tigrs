@@ -382,8 +382,18 @@ pub(crate) fn discover_repository_with_shared_excludes(
         if gix::discover::upwards(discover_start).is_err() {
             TigError::RepoNotFound(start_path.clone())
         } else {
+            let mut detail = err.to_string();
+            let mut source = std::error::Error::source(&err);
+            while let Some(cause) = source {
+                let msg = cause.to_string();
+                if !msg.is_empty() && !detail.contains(&msg) {
+                    detail.push_str(": ");
+                    detail.push_str(&msg);
+                }
+                source = cause.source();
+            }
             TigError::Git(format!(
-                "Failed to open repository at '{}': {err}",
+                "Failed to open repository at '{}': {detail}",
                 start_path.display()
             ))
         }

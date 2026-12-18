@@ -2333,10 +2333,9 @@ fn test_round30_p0_icase_rename_oom_diff_amp_midx_dup_disambig_sha256_fifo_hexve
     init_repo(&repo_bl9b, &["--object-format=sha256"]);
     let bomb_9b = build_binary_tree_bomb(&repo_bl9b, 27);
     let file_9b = run_git_stdin(&repo_bl9b, &["hash-object", "-w", "--stdin"], b"hello\n");
-    let tree_p_9b = write_raw_tree(
-        &repo_bl9b,
-        &[("40000", "bomb", &bomb_9b), ("100644", "a.txt", &file_9b)],
-    );
+    // Omit `a.txt` from the parent tree so blaming `a.txt` triggers rename detection across
+    // the parent tree containing `bomb/` (exercising the native `gix` SHA-256 DAG validator).
+    let tree_p_9b = write_raw_tree(&repo_bl9b, &[("40000", "bomb", &bomb_9b)]);
     let commit_p_9b = run_git(&repo_bl9b, &["commit-tree", &tree_p_9b, "-m", "s256 bomb"]);
     let tree_c_9b = write_raw_tree(&repo_bl9b, &[("100644", "a.txt", &file_9b)]);
     let commit_c_9b = run_git(
