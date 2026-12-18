@@ -812,7 +812,8 @@ impl Config {
         if had_existing {
             Ok((serialized, persisted_count))
         } else {
-            let header = "# tigrs configuration — managed by tigrs Options Panel (press `o`)\n\n";
+            let header =
+                "# tigrs configuration — managed by tigrs Options & Config drawer (press `o`)\n\n";
             let final_output = if serialized.trim().is_empty() {
                 format!("{header}# All options are currently set to built-in defaults.\n")
             } else {

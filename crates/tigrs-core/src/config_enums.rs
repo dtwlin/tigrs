@@ -294,7 +294,7 @@ config_enum! {
         #[default]
         Full = "full", "default", "yes", "true", "on", "1";
         /// Abbreviated author name (e.g. `"L. Torvalds"`).
-        Abbreviated = "abbreviated", "abbr";
+        Abbreviated = "abbreviated", "abbr", "abbrev";
         /// Author email username before `@`.
         Email = "email", "email-user";
         /// Disable author column.

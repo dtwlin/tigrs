@@ -128,38 +128,19 @@ impl ModalState {
     /// Creates a context-aware option menu modal pre-selected on the tab matching `view`.
     #[must_use]
     pub fn option_menu_for_view(view: Option<crate::app::layout::ViewKind>) -> Self {
-        Self::option_menu_for_view_with_config(view, None)
-    }
-
-    /// Creates a context-aware option menu modal pre-selected on the tab matching `view`
-    /// and pre-configured with `config_file_path` for Save-As (`P`).
-    #[must_use]
-    pub fn option_menu_for_view_with_config(
-        view: Option<crate::app::layout::ViewKind>,
-        config_file_path: Option<std::path::PathBuf>,
-    ) -> Self {
-        Self::option_menu_for_view_with_config_and_locale(
-            view,
-            config_file_path,
-            tigrs_core::Locale::En,
-        )
+        Self::option_menu_for_view_with_locale(view, tigrs_core::Locale::En)
     }
 
     /// Creates a context-aware option menu modal pre-selected on the tab matching `view`,
-    /// remembering `config_file_path` for Save-As (`P`) and using `locale` for display and search.
+    /// using `locale` for display and search.
     #[must_use]
-    pub fn option_menu_for_view_with_config_and_locale(
+    pub fn option_menu_for_view_with_locale(
         view: Option<crate::app::layout::ViewKind>,
-        config_file_path: Option<std::path::PathBuf>,
         locale: tigrs_core::Locale,
     ) -> Self {
-        Self::OptionMenu(
-            crate::options::OptionMenuState::for_view_with_config_and_locale(
-                view,
-                config_file_path,
-                locale,
-            ),
-        )
+        Self::OptionMenu(crate::options::OptionMenuState::for_view_with_locale(
+            view, locale,
+        ))
     }
 
     /// Creates a Yes/No confirmation modal.
@@ -241,255 +222,207 @@ impl ModalState {
     }
 }
 
-/// Processes a keyboard event inside the interactive Options & Config Panel.
+/// Processes a keyboard event inside the interactive Options & Config drawer.
 fn handle_option_menu_key(
     menu: &mut crate::options::OptionMenuState,
     key: &KeyEvent,
 ) -> PromptResult {
-    if let Some(ref mut path_buf) = menu.save_as_input {
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            menu.save_as_input = None;
-            return PromptResult::None;
-        }
-        if key.code == KeyCode::Enter {
-            let trimmed = path_buf.trim().to_string();
-            menu.save_as_input = None;
-            return PromptResult::SaveConfig {
-                path: if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
-                },
-                minimal: menu.minimal_save,
-            };
-        }
-        match key.code {
-            KeyCode::Backspace => {
-                path_buf.pop();
-            }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                path_buf.clear();
-            }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && !c.is_control() =>
-            {
-                path_buf.push(c);
-            }
-            _ => {}
-        }
-        return PromptResult::None;
-    }
+    use crate::options::OptionMenuMode;
 
-    if menu.filter_active {
-        if key.code == KeyCode::Esc
-            || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
-        {
-            menu.filter_query.clear();
-            menu.filter_active = false;
-            menu.sync_selection_to_visible();
-            return PromptResult::None;
-        }
-        if key.code == KeyCode::Enter {
-            menu.filter_active = false;
-            return PromptResult::None;
-        }
-        if key.code == KeyCode::Up {
-            menu.filter_active = false;
-            menu.prev();
-            return PromptResult::None;
-        }
-        if key.code == KeyCode::Down {
-            menu.filter_active = false;
-            menu.next();
-            return PromptResult::None;
-        }
-        match key.code {
-            KeyCode::Backspace => {
-                if menu.filter_query.pop().is_none() {
-                    menu.filter_active = false;
+    // Any keypress dismisses a one-shot save/reset notice on the bottom line.
+    menu.notice = None;
+
+    match menu.mode {
+        OptionMenuMode::ConfirmResetAll => {
+            let no_ctrl_alt = !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            match key.code {
+                KeyCode::Char('y' | 'Y') if no_ctrl_alt => {
+                    menu.mode = OptionMenuMode::Browse;
+                    PromptResult::OptionChanged(MenuAction::ResetAll)
                 }
-                menu.sync_selection_to_visible();
+                KeyCode::Char('n' | 'N') if no_ctrl_alt => {
+                    menu.mode = OptionMenuMode::Browse;
+                    PromptResult::None
+                }
+                KeyCode::Enter | KeyCode::Esc => {
+                    menu.mode = OptionMenuMode::Browse;
+                    PromptResult::None
+                }
+                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    menu.mode = OptionMenuMode::Browse;
+                    PromptResult::None
+                }
+                _ => PromptResult::None,
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        }
+        OptionMenuMode::Search => {
+            if key.code == KeyCode::Esc
+                || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
                 menu.filter_query.clear();
+                menu.mode = OptionMenuMode::Browse;
                 menu.sync_selection_to_visible();
+                return PromptResult::None;
             }
-            KeyCode::Char(c)
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-                    && !c.is_control() =>
-            {
-                menu.filter_query.push(c);
-                menu.sync_selection_to_visible();
+            if key.code == KeyCode::Enter {
+                if menu.filter_query.trim().is_empty() {
+                    menu.filter_query.clear();
+                }
+                menu.mode = OptionMenuMode::Browse;
+                return PromptResult::None;
             }
-            _ => {}
+            if key.code == KeyCode::Up {
+                if menu.filter_query.trim().is_empty() {
+                    menu.filter_query.clear();
+                }
+                menu.mode = OptionMenuMode::Browse;
+                menu.prev();
+                return PromptResult::None;
+            }
+            if key.code == KeyCode::Down {
+                if menu.filter_query.trim().is_empty() {
+                    menu.filter_query.clear();
+                }
+                menu.mode = OptionMenuMode::Browse;
+                menu.next();
+                return PromptResult::None;
+            }
+            match key.code {
+                KeyCode::Backspace => {
+                    if menu.filter_query.pop().is_none() {
+                        menu.mode = OptionMenuMode::Browse;
+                    }
+                    menu.sync_selection_to_visible();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    menu.filter_query.clear();
+                    menu.sync_selection_to_visible();
+                }
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                        && !c.is_control() =>
+                {
+                    menu.filter_query.push(c);
+                    menu.sync_selection_to_visible();
+                }
+                _ => {}
+            }
+            PromptResult::None
         }
-        return PromptResult::None;
-    }
-
-    if key.code == KeyCode::Esc {
-        if !menu.filter_query.trim().is_empty() {
-            menu.filter_query.clear();
-            menu.sync_selection_to_visible();
-            return PromptResult::None;
-        }
-        menu.filter_query.clear();
-        return PromptResult::Cancel;
-    }
-    if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        return PromptResult::Cancel;
-    }
-    if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        return PromptResult::SaveConfig {
-            path: None,
-            minimal: menu.minimal_save,
-        };
-    }
-    if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        menu.page_up(5);
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
-        menu.page_down(5);
-        return PromptResult::None;
-    }
-    if key
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
-        && matches!(key.code, KeyCode::Char(_))
-    {
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::Char('q') || key.code == KeyCode::Char('o') {
-        return PromptResult::Cancel;
-    }
-    if key.code == KeyCode::Enter || key.code == KeyCode::Right {
-        if menu.visible_indices().is_empty() {
-            return PromptResult::None;
-        }
-        return PromptResult::OptionChanged(menu.current_item().action);
-    }
-    if key.code == KeyCode::Backspace && !menu.filter_query.trim().is_empty() {
-        menu.filter_query.pop();
-        menu.sync_selection_to_visible();
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::Left || key.code == KeyCode::Backspace {
-        if menu.visible_indices().is_empty() {
-            return PromptResult::None;
-        }
-        return PromptResult::OptionChanged(menu.current_prev_action());
-    }
-    if key.code == KeyCode::Up || key.code == KeyCode::Char('k') {
-        menu.prev();
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::Down || key.code == KeyCode::Char('j') {
-        menu.next();
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::Home {
-        menu.first();
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::End {
-        menu.last();
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::PageUp {
-        menu.page_up(5);
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::PageDown {
-        menu.page_down(5);
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::Tab {
-        menu.next_category_tab();
-        return PromptResult::None;
-    }
-    if key.code == KeyCode::BackTab {
-        menu.prev_category_tab();
-        return PromptResult::None;
-    }
-    if let KeyCode::Char(c) = key.code {
-        match c {
-            ' ' | 'l' | ']' => {
-                if menu.visible_indices().is_empty() {
+        OptionMenuMode::Browse => {
+            if key.code == KeyCode::Esc {
+                if !menu.filter_query.trim().is_empty() {
+                    menu.filter_query.clear();
+                    menu.sync_selection_to_visible();
                     return PromptResult::None;
                 }
-                return PromptResult::OptionChanged(menu.current_item().action);
+                menu.filter_query.clear();
+                return PromptResult::Cancel;
             }
-            'h' | '[' => {
-                if menu.visible_indices().is_empty() {
-                    return PromptResult::None;
-                }
-                return PromptResult::OptionChanged(menu.current_prev_action());
+            if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                return PromptResult::Cancel;
             }
-            'g' => {
-                menu.first();
-                return PromptResult::None;
-            }
-            'G' => {
-                menu.last();
-                return PromptResult::None;
-            }
-            '/' => {
-                menu.filter_active = true;
-                return PromptResult::None;
-            }
-            '1'..='5' => {
-                menu.set_category_tab(c as u8 - b'0');
-                return PromptResult::None;
-            }
-            'r' => {
-                if menu.visible_indices().is_empty() {
-                    return PromptResult::None;
-                }
-                if let Some(act) = menu.current_reset_action() {
-                    return PromptResult::OptionChanged(act);
-                }
-                return PromptResult::None;
-            }
-            'R' => {
-                return PromptResult::OptionChanged(MenuAction::ResetAll);
-            }
-            'M' => {
-                menu.minimal_save = !menu.minimal_save;
-                return PromptResult::None;
-            }
-            'p' => {
+            if key.code == KeyCode::Char('s') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 return PromptResult::SaveConfig {
                     path: None,
-                    minimal: menu.minimal_save,
+                    minimal: true,
                 };
             }
-            'P' => {
-                let initial = menu
-                    .config_file_path
-                    .clone()
-                    .or_else(tigrs_core::Config::default_config_path)
-                    .map_or_else(
-                        || "~/.config/tigrs/config.toml".to_string(),
-                        |p| p.display().to_string(),
-                    );
-                menu.save_as_input = Some(initial);
+            if key.code == KeyCode::Char('u') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                menu.page_up_viewport();
                 return PromptResult::None;
             }
-            _ => {}
-        }
-        if let Some(idx) = crate::options::OptionMenuState::find_hotkey(c) {
-            menu.select_by_index(idx);
-            return PromptResult::OptionChanged(menu.current_item().action);
+            if key.code == KeyCode::Char('d') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                menu.page_down_viewport();
+                return PromptResult::None;
+            }
+            if key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                && matches!(key.code, KeyCode::Char(_))
+            {
+                return PromptResult::None;
+            }
+            match key.code {
+                KeyCode::Char('q' | 'o') => PromptResult::Cancel,
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char(' ' | 'l' | ']') => {
+                    menu.sync_selection_to_visible();
+                    if menu.visible_indices().is_empty() {
+                        return PromptResult::None;
+                    }
+                    PromptResult::OptionChanged(menu.current_item().action)
+                }
+                KeyCode::Left | KeyCode::Char('h' | '[') => {
+                    menu.sync_selection_to_visible();
+                    if menu.visible_indices().is_empty() {
+                        return PromptResult::None;
+                    }
+                    PromptResult::OptionChanged(menu.current_prev_action())
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    menu.prev();
+                    PromptResult::None
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    menu.next();
+                    PromptResult::None
+                }
+                KeyCode::Home | KeyCode::Char('g') => {
+                    menu.first();
+                    PromptResult::None
+                }
+                KeyCode::End | KeyCode::Char('G') => {
+                    menu.last();
+                    PromptResult::None
+                }
+                KeyCode::PageUp => {
+                    menu.page_up_viewport();
+                    PromptResult::None
+                }
+                KeyCode::PageDown => {
+                    menu.page_down_viewport();
+                    PromptResult::None
+                }
+                KeyCode::Tab => {
+                    menu.next_category_tab();
+                    PromptResult::None
+                }
+                KeyCode::BackTab => {
+                    menu.prev_category_tab();
+                    PromptResult::None
+                }
+                KeyCode::Char('/') => {
+                    menu.mode = OptionMenuMode::Search;
+                    PromptResult::None
+                }
+                KeyCode::Char(c @ '1'..='5') => {
+                    menu.set_category_tab(c as u8 - b'0');
+                    PromptResult::None
+                }
+                KeyCode::Char('r') => {
+                    menu.sync_selection_to_visible();
+                    if menu.visible_indices().is_empty() {
+                        return PromptResult::None;
+                    }
+                    menu.current_reset_action()
+                        .map_or(PromptResult::None, PromptResult::OptionChanged)
+                }
+                KeyCode::Char('R') => {
+                    menu.mode = OptionMenuMode::ConfirmResetAll;
+                    PromptResult::None
+                }
+                KeyCode::Char('p') => PromptResult::SaveConfig {
+                    path: None,
+                    minimal: true,
+                },
+                _ => PromptResult::None,
+            }
         }
     }
-    PromptResult::None
 }
 
 /// The result of processing a key event in prompt mode.
@@ -503,11 +436,11 @@ pub enum PromptResult {
     Cancel,
     /// The user responded to a confirmation prompt.
     Confirm(bool),
-    /// Option menu entry activated and menu should close (`Enter` or direct hotkey).
+    /// Option menu entry activated and menu should close.
     OptionSelected(MenuAction),
-    /// Option modified in-place inside the interactive Options & Config Panel (`Space`, `[` / `]`, `r`, `R`); panel stays open.
+    /// Option modified in-place inside the interactive Options & Config drawer (`Space`, `←`/`→`, `r`, `R`); drawer stays open.
     OptionChanged(MenuAction),
-    /// User triggered config persistence from the Options & Config Panel (`p`, `Ctrl+S`, or `P` Save-As).
+    /// User triggered config persistence from the Options & Config drawer (`p` or `Ctrl+S`).
     SaveConfig {
         /// Optional custom target `.toml` path (`None` = default/active `config.toml`).
         path: Option<String>,
@@ -1254,23 +1187,13 @@ mod tests {
         let mut modal = ModalState::option_menu();
         let mut hist = HistoryManager::new(10);
 
-        // Starts on item 0: UI color theme [t]
-        assert!(
-            modal
-                .render_line(40)
-                .0
-                .contains("Toggle option UI color theme [t]")
-        );
+        // Starts on item 0: UI Color Theme
+        assert!(modal.render_line(40).0.contains("UI Color Theme"));
 
-        // Press Down to move to syntax theme [H]
+        // Press Down to move to Code Syntax Theme
         let res = modal.handle_key(&key(KeyCode::Down), &mut hist);
         assert_eq!(res, PromptResult::None);
-        assert!(
-            modal
-                .render_line(40)
-                .0
-                .contains("Toggle option syntax theme [H]")
-        );
+        assert!(modal.render_line(40).0.contains("Code Syntax Theme"));
 
         // Press Enter to cycle/toggle in-place (menu stays open!)
         let res = modal.handle_key(&key(KeyCode::Enter), &mut hist);
@@ -1279,12 +1202,64 @@ mod tests {
             PromptResult::OptionChanged(MenuAction::Toggle(OptionId::SyntaxTheme))
         );
 
-        // Test direct hotkey selection: press 'W' toggles ignore-space in-place
+        // Former per-option hotkeys, M, P, and Backspace outside search must do nothing.
         let mut modal2 = ModalState::option_menu();
-        let res = modal2.handle_key(&key(KeyCode::Char('W')), &mut hist);
+        for ch in [
+            '.', 'D', 'S', 'H', 'A', 'T', '~', 'b', '#', '*', 'W', 'w', 'I', 'F', 'C', 'u', 'X',
+            '%', '^', '$', 'd', '|', 'y', 's', 'c', 'm', 't', 'i', 'L', 'V', 'K', 'B', 'E', 'a',
+            '&', 'U', '+', '=', '!', '_', '?', '@', ';', 'x', 'z', 'M', 'P', 'Z',
+        ] {
+            let res = modal2.handle_key(&key(KeyCode::Char(ch)), &mut hist);
+            assert_eq!(
+                res,
+                PromptResult::None,
+                "key {ch:?} outside the menu key table must do nothing"
+            );
+            assert_eq!(modal2.as_option_menu().unwrap().selected, 0);
+        }
         assert_eq!(
-            res,
-            PromptResult::OptionChanged(MenuAction::Toggle(OptionId::IgnoreSpace))
+            modal2.handle_key(&key(KeyCode::Backspace), &mut hist),
+            PromptResult::None,
+            "Backspace outside search must do nothing"
+        );
+
+        // R enters ConfirmResetAll: Enter / n / Esc cancel, stray keys ignored, y confirms.
+        assert_eq!(
+            modal2.handle_key(&key(KeyCode::Char('R')), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            modal2.as_option_menu().unwrap().mode,
+            crate::options::OptionMenuMode::ConfirmResetAll
+        );
+        assert_eq!(
+            modal2.handle_key(&key(KeyCode::Char('x')), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            modal2.as_option_menu().unwrap().mode,
+            crate::options::OptionMenuMode::ConfirmResetAll
+        );
+        assert_eq!(
+            modal2.handle_key(&key(KeyCode::Enter), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            modal2.as_option_menu().unwrap().mode,
+            crate::options::OptionMenuMode::Browse
+        );
+        // R then y emits ResetAll and returns to Browse
+        assert_eq!(
+            modal2.handle_key(&key(KeyCode::Char('R')), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            modal2.handle_key(&key(KeyCode::Char('y')), &mut hist),
+            PromptResult::OptionChanged(MenuAction::ResetAll)
+        );
+        assert_eq!(
+            modal2.as_option_menu().unwrap().mode,
+            crate::options::OptionMenuMode::Browse
         );
 
         // Test inline '/' search filter and Esc clearing filter before cancelling
@@ -1441,12 +1416,7 @@ mod tests {
         let mut opt_modal = ModalState::option_menu();
         let _ = opt_modal.handle_key(&key(KeyCode::Down), &mut hist);
         let _ = opt_modal.handle_key(&key(KeyCode::Up), &mut hist);
-        assert!(
-            opt_modal
-                .render_line(40)
-                .0
-                .contains("Toggle option UI color theme [t]")
-        );
+        assert!(opt_modal.render_line(40).0.contains("UI Color Theme"));
 
         // 6. Confirmation with Ctrl-c
         let mut confirm_modal = ModalState::confirm(
@@ -1495,44 +1465,76 @@ mod tests {
     }
 
     #[test]
-    fn test_option_menu_cross_tab_hotkey_switches_tab() {
+    fn test_option_menu_stray_letter_does_not_switch_tab() {
         let mut modal = ModalState::option_menu_for_view(Some(crate::app::layout::ViewKind::Diff));
         let mut hist = HistoryManager::new(10);
 
-        // Start on Diff tab; press 'D' (Date, which lives on History tab).
+        // Start on Diff tab; pressing former hotkey 'D' must do nothing and stay on Diff tab.
         let res = modal.handle_key(&key(KeyCode::Char('D')), &mut hist);
-        assert_eq!(
-            res,
-            PromptResult::OptionChanged(MenuAction::Toggle(crate::options::OptionId::Date))
-        );
+        assert_eq!(res, PromptResult::None);
         if let ModalState::OptionMenu(ref menu) = modal {
-            assert_eq!(menu.category, Some(crate::options::OptionCategory::History));
-            assert!(
-                menu.visible_indices().contains(&menu.selected),
-                "cross-tab hotkey must keep selected item visible in active tab"
-            );
+            assert_eq!(menu.category, Some(crate::options::OptionCategory::Diff));
         } else {
             panic!("expected OptionMenu");
         }
     }
 
     #[test]
-    fn test_option_menu_save_as_uses_active_config_file_path() {
-        let custom_path = std::path::PathBuf::from("/tmp/custom-tigrs-config.toml");
-        let mut modal = ModalState::option_menu_for_view_with_config(
-            Some(crate::app::layout::ViewKind::Main),
-            Some(custom_path),
-        );
+    fn test_option_menu_notice_clears_on_next_key() {
+        let mut modal = ModalState::option_menu();
         let mut hist = HistoryManager::new(10);
+        modal.as_option_menu_mut().unwrap().notice = Some("Saved!".to_string());
+        let _ = modal.handle_key(&key(KeyCode::Down), &mut hist);
+        assert_eq!(modal.as_option_menu().unwrap().notice, None);
+    }
 
-        let _ = modal.handle_key(&key(KeyCode::Char('P')), &mut hist);
-        if let ModalState::OptionMenu(ref menu) = modal {
-            assert_eq!(
-                menu.save_as_input.as_deref(),
-                Some("/tmp/custom-tigrs-config.toml")
+    #[test]
+    fn test_option_menu_whitespace_search_clears_on_exit() {
+        let mut hist = HistoryManager::new(10);
+        for exit_key in [KeyCode::Enter, KeyCode::Down, KeyCode::Up] {
+            let mut modal = ModalState::option_menu();
+            let _ = modal.handle_key(&key(KeyCode::Char('/')), &mut hist);
+            let _ = modal.handle_key(&key(KeyCode::Char(' ')), &mut hist);
+            let _ = modal.handle_key(&key(KeyCode::Char(' ')), &mut hist);
+            assert_eq!(modal.as_option_menu().unwrap().filter_query, "  ");
+            let _ = modal.handle_key(&key(exit_key), &mut hist);
+            let menu = modal.as_option_menu().unwrap();
+            assert_eq!(menu.mode, crate::options::OptionMenuMode::Browse);
+            assert!(
+                menu.filter_query.is_empty(),
+                "Whitespace-only filter_query must clear when leaving Search via {exit_key:?}"
             );
-        } else {
-            panic!("expected OptionMenu");
+        }
+    }
+
+    #[test]
+    fn test_option_menu_actions_sync_stale_selection_to_visible_item() {
+        let mut hist = HistoryManager::new(10);
+        for (press, expected) in [
+            (
+                KeyCode::Char(' '),
+                PromptResult::OptionChanged(crate::options::MenuAction::Toggle(OptionId::Language)),
+            ),
+            (
+                KeyCode::Left,
+                PromptResult::OptionChanged(crate::options::MenuAction::Prev(OptionId::Language)),
+            ),
+            (
+                KeyCode::Char('r'),
+                PromptResult::OptionChanged(crate::options::MenuAction::Reset(OptionId::Language)),
+            ),
+        ] {
+            let mut modal = ModalState::option_menu();
+            {
+                let menu = modal.as_option_menu_mut().unwrap();
+                menu.selected = 0; // UiTheme (hidden once filter_query is set directly)
+                menu.filter_query = "language".to_string();
+            }
+            let res = modal.handle_key(&key(press), &mut hist);
+            assert_eq!(
+                res, expected,
+                "Pressing {press:?} with stale selected=0 must act on visible Language row"
+            );
         }
     }
 

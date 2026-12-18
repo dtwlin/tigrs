@@ -60,19 +60,17 @@ pub struct UiPalette {
     pub cursor_row: DiffStyle,
 
     // --- Options & Config Panel (`o`) Drawer ---
-    /// Top category tab bar in the Options drawer.
+    /// Top title bar in the Options drawer.
     pub drawer_header: DiffStyle,
+    /// Secondary chrome bar (tab row, description line, key-hint line) in the Options drawer.
+    pub drawer_bar: DiffStyle,
     /// Unmodified option row in the Options drawer.
     pub drawer_row_normal: DiffStyle,
-    /// Non-default (`*`) option row in the Options drawer.
-    pub drawer_row_modified: DiffStyle,
     /// Unsaved (`●`) option row in the Options drawer.
     pub drawer_row_unsaved: DiffStyle,
     /// Currently focused cursor row in the Options drawer.
     pub drawer_row_selected: DiffStyle,
-    /// Target TOML path & sync badge status row in the Options drawer.
-    pub drawer_info_bar: DiffStyle,
-    /// Bottom keybinding hint bar in the Options drawer.
+    /// Bottom keybinding hint / notice bar in the Options drawer.
     pub drawer_footer: DiffStyle,
 
     // --- Main / Log / Blame / Ref Columns ---
@@ -235,11 +233,10 @@ impl UiPalette {
             },
             cursor_row: DiffStyle::attrs_only(Attrs::REVERSE),
             drawer_header: style_fg_bg(Color::White, Color::Blue, Attrs::BOLD),
+            drawer_bar: style_fg_bg(Color::White, Color::Black, Attrs::empty()),
             drawer_row_normal: style_fg_bg(Color::White, Color::Black, Attrs::empty()),
-            drawer_row_modified: style_fg_bg(Color::Cyan, Color::Black, Attrs::empty()),
             drawer_row_unsaved: style_fg_bg(Color::Yellow, Color::Black, Attrs::empty()),
             drawer_row_selected: DiffStyle::attrs_only(Attrs::BOLD.union(Attrs::REVERSE)),
-            drawer_info_bar: style_fg_bg(Color::Cyan, Color::Black, Attrs::empty()),
             drawer_footer: DiffStyle::attrs_only(Attrs::REVERSE),
             commit_id_fg: Color::Yellow,
             date_fg: Color::Yellow,
@@ -893,11 +890,10 @@ impl UiPalette {
             read_only_badge: style_fg_bg(title_fg, secondary, Attrs::BOLD),
             cursor_row: style_fg_bg(text, surface1, Attrs::BOLD),
             drawer_header: style_fg_bg(title_fg, primary, Attrs::BOLD),
+            drawer_bar: style_fg_bg(text, surface0, Attrs::empty()),
             drawer_row_normal: style_fg_bg(text, mantle, Attrs::empty()),
-            drawer_row_modified: style_fg_bg(secondary, mantle, Attrs::empty()),
             drawer_row_unsaved: style_fg_bg(yellow, mantle, Attrs::BOLD),
             drawer_row_selected: style_fg_bg(text, surface1, Attrs::BOLD),
-            drawer_info_bar: style_fg_bg(secondary, surface0, Attrs::empty()),
             drawer_footer: style_fg_bg(title_fg, secondary, Attrs::BOLD),
             commit_id_fg: yellow,
             date_fg: yellow,

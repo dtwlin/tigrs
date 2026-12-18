@@ -681,8 +681,8 @@ fn test_pty_config_overrides_warnings_and_piped_mode_i18n() {
 fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
     let repo = create_i18n_test_repo();
 
-    // Part A: Open Options -> Tab 1 -> press `i` twice (Auto -> en -> zh-CN) -> verify
-    // "Restart tigrs to apply" -> save (`p`) -> quit (`Q`) -> relaunch in zh-CN!
+    // Part A: Open Options -> Tab 1 -> move down 3 rows to Language -> press Space twice
+    // (Auto -> en -> zh-CN) -> verify "Restart tigrs to apply" -> save (`p`) -> quit (`q`) -> relaunch in zh-CN!
     {
         let home = TempDir::new().expect("home");
         let Some(_) = run_tigrs_pty(
@@ -694,9 +694,10 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
             &[
                 (b"o", Some("Options & Config")),
                 (b"1", Some("Language")),
-                (b"i", Some("2/9")),
-                (b"i", Some("Restart tigrs to apply")),
-                (b"p", Some("• Language")),
+                (b"jjj", Some("Auto (English)")),
+                (b" ", Some("English")),
+                (b" ", Some("Restart tigrs to apply")),
+                (b"p", Some("Saved 1 modified option")),
                 (b"q", Some("Saved 1 modified option")),
             ],
         ) else {
@@ -722,8 +723,9 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
         .expect("pty");
     }
 
-    // Part B: Launch `tigrs --lang fr --read-only`, open `o`, toggle unrelated `id` (`X`),
-    // save (`p`), quit (`Q`) -> verify NEITHER `language = "fr"` NOR `read_only = true` leaked!
+    // Part B: Launch `tigrs --lang fr --read-only`, open `o` (Tab 3 History & Graph),
+    // move down 7 rows to `id` and press Space, save (`p`), quit (`q`) -> verify NEITHER
+    // `language = "fr"` NOR `read_only = true` leaked!
     {
         let home = TempDir::new().expect("home");
         let _ = run_tigrs_pty(
@@ -734,8 +736,8 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
             "commits chargés",
             &[
                 (b"o", Some("Options")),
-                (b"X", Some("● Colonne SHA commit")),
-                (b"p", Some("• Colonne SHA commit")),
+                (b"jjjjjjj ", Some("● Colonne SHA commit")),
+                (b"p", Some("option")),
                 (b"q", Some("option")),
             ],
         )
@@ -758,7 +760,7 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
     }
 
     // Part C: Pre-seed non-default `language = "de"` and `read_only = true`, launch with
-    // `--lang fr --update-mode`, toggle unrelated `id` (`X`), save (`p`), and verify the
+    // `--lang fr --update-mode`, toggle unrelated `id`, save (`p`), and verify the
     // saved config preserves BOTH `language = "de"` and `read_only = true` without leaking!
     {
         let home = TempDir::new().expect("home");
@@ -775,8 +777,8 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
             "commits chargés",
             &[
                 (b"o", Some("Options")),
-                (b"X", Some("● Colonne SHA commit")),
-                (b"p", Some("• Colonne SHA commit")),
+                (b"jjjjjjj ", Some("● Colonne SHA commit")),
+                (b"p", Some("option")),
                 (b"q", Some("option")),
             ],
         )
@@ -802,7 +804,7 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
         );
     }
 
-    // Part D: Pre-seed `language = "de"`, launch with `TIGRS_LANG=es`, toggle `id` (`X`),
+    // Part D: Pre-seed `language = "de"`, launch with `TIGRS_LANG=es`, toggle `id`,
     // save (`p`), and verify `TIGRS_LANG=es` does not overwrite `language = "de"`.
     {
         let home = TempDir::new().expect("home");
@@ -816,8 +818,8 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
             "commits cargados",
             &[
                 (b"o", Some("Opciones")),
-                (b"X", Some("● Columna SHA")),
-                (b"p", Some("• Columna SHA")),
+                (b"jjjjjjj ", Some("● Columna SHA")),
+                (b"p", Some("opci")),
                 (b"q", Some("opci")),
             ],
         )
@@ -836,7 +838,7 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
     }
 
     // Part E: Launch on `TERM=linux` (where `supports_unicode_box == false`), open `o`,
-    // toggle unrelated `id` (`X`), save (`p`) -> must NOT leak `line_graphics = "ascii"`!
+    // toggle unrelated `id`, save (`p`) -> must NOT leak `line_graphics = "ascii"`!
     {
         let home = TempDir::new().expect("home");
         let _ = run_tigrs_pty(
@@ -846,9 +848,9 @@ fn test_pty_interactive_language_save_relaunch_and_zero_leak_overrides() {
             &[("TERM", "linux"), ("LC_ALL", "C.UTF-8")],
             "Initial i18n test commit",
             &[
-                (b"o", Some("✓ Saved (0)")),
-                (b"X", Some("● Commit SHA Column")),
-                (b"p", Some("• Commit SHA Column")),
+                (b"o", Some("Options & Config")),
+                (b"jjjjjjj ", Some("* Commit SHA Column")),
+                (b"p", Some("Saved 1 modified option")),
                 (b"q", Some("Saved 1 modified option")),
             ],
         )

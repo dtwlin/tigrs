@@ -40,8 +40,8 @@ editor_line_number = true
 history_size = 500
 
 # Read-only repository protection (default: false).
-# Launch with `--read-only` (`--ro`), set `read_only = true` here, or toggle `[R] read-only`
-# in the Options Panel (`o`) / run `:set read-only = true` (`:read-only` / `:ro`) to lock
+# Launch with `--read-only` (`--ro`), set `read_only = true` here, toggle Read-Only Lock
+# in the Options drawer (`o`), or run `:set read-only = true` (`:read-only` / `:ro`) to lock
 # the repository into Read-Only Mode (`[RO]`).
 read_only = false
 
@@ -153,7 +153,7 @@ show_untracked = true
 # Show untracked directories in the status view
 status_show_untracked_dirs = true
 
-# UI view color theme (toggleable via 't' in Options Panel 'o' or ':set ui-theme = <name>')
+# UI view color theme (adjustable via UI Color Theme in Options drawer 'o' or ':set ui-theme = <name>')
 # Supported themes across 4 families:
 # - Adaptive:      "default" (terminal-native ANSI foreground/background)
 # - Dark:          "catppuccin-mocha", "dracula", "tokyo-night", "gruvbox-dark", "nord",

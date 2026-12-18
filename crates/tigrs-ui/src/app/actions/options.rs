@@ -13,9 +13,8 @@ use crate::prompt::ModalState;
 pub fn handle_options_action(app: &mut AppState, action: &Action) -> Option<Flow> {
     match action {
         Action::Options => {
-            app.modal = Some(ModalState::option_menu_for_view_with_config_and_locale(
+            app.modal = Some(ModalState::option_menu_for_view_with_locale(
                 app.active_view(),
-                app.config.config_file_path.clone(),
                 app.config.options.locale(),
             ));
             Some(Flow::Continue)

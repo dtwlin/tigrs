@@ -517,9 +517,8 @@ fn option_menu_renders_language_row_restart_hint_and_override_hint_across_all_lo
             Language::En
         };
         app.config.options.language = target_lang;
-        app.modal = Some(ModalState::option_menu_for_view_with_config_and_locale(
+        app.modal = Some(ModalState::option_menu_for_view_with_locale(
             app.active_view(),
-            None,
             locale,
         ));
         // Switch to tab 1 (`Theme & UI`) and select Language row (4th row, index 3).
@@ -531,7 +530,7 @@ fn option_menu_renders_language_row_restart_hint_and_override_hint_across_all_lo
             let mut term = HeadlessTerminal::new(w, h);
             render_active(&app, &mut term, w, h).expect("render OptionMenu");
             assert_no_placeholder_leaks(&term, &format!("OptionMenu restart {locale} {w}x{h}"));
-            if w >= 120 {
+            if w >= 80 {
                 let dump = term.screen_text();
                 assert!(
                     dump.contains(restart_marker(locale)),
@@ -541,9 +540,9 @@ fn option_menu_renders_language_row_restart_hint_and_override_hint_across_all_lo
             }
         }
 
-        // Case B: CLI `--lang` override -> row & footer show `--lang` session indicator,
+        // Case B: CLI `--lang` override -> description line shows `--lang` session indicator,
         // and when user also changes `language`, BOTH session override AND restart hint appear
-        // in both row and footer without any East Asian Ambiguous `·` separator.
+        // without any East Asian Ambiguous `·` separator.
         let mut app_cli = AppState::with_engine_and_config_and_locale(
             None,
             None,
@@ -557,9 +556,8 @@ fn option_menu_renders_language_row_restart_hint_and_override_hint_across_all_lo
         );
         app_cli.views.set_main(MainView::new("main".to_string()));
         app_cli.config.options.language = Language::Fr;
-        app_cli.modal = Some(ModalState::option_menu_for_view_with_config_and_locale(
+        app_cli.modal = Some(ModalState::option_menu_for_view_with_locale(
             app_cli.active_view(),
-            None,
             locale,
         ));
         handle_event_with_dimensions(&key(KeyCode::Char('1')), &mut app_cli, 120, 30);
@@ -576,13 +574,13 @@ fn option_menu_renders_language_row_restart_hint_and_override_hint_across_all_lo
                 && dump_cli.contains(restart_marker(locale)),
             "OptionMenu CLI override+pending {locale}: missing combined notice:\n{dump_cli}"
         );
-        let footer_line = term_cli.line_text(29);
+        let desc_line = term_cli.line_text(28);
         assert!(
-            footer_line.contains("(--lang)") && footer_line.contains(restart_marker(locale)),
-            "OptionMenu footer {locale} dropped override/restart notice: {footer_line:?}"
+            desc_line.contains("(--lang)") && desc_line.contains(restart_marker(locale)),
+            "OptionMenu description line {locale} dropped override/restart notice: {desc_line:?}"
         );
 
-        // Case C: `TIGRS_LANG` env override -> row & footer show `(TIGRS_LANG)`.
+        // Case C: `TIGRS_LANG` env override -> description line shows `(TIGRS_LANG)`.
         let mut app_env = AppState::with_engine_and_config_and_locale(
             None,
             None,
@@ -595,9 +593,8 @@ fn option_menu_renders_language_row_restart_hint_and_override_hint_across_all_lo
             &[],
         );
         app_env.views.set_main(MainView::new("main".to_string()));
-        app_env.modal = Some(ModalState::option_menu_for_view_with_config_and_locale(
+        app_env.modal = Some(ModalState::option_menu_for_view_with_locale(
             app_env.active_view(),
-            None,
             locale,
         ));
         handle_event_with_dimensions(&key(KeyCode::Char('1')), &mut app_env, 120, 30);
@@ -713,9 +710,18 @@ fn lang_override_never_leaks_into_saved_config_on_save_save_as_reset_or_source()
         "explicit :set language = fr was not persisted:\n{saved_fr}"
     );
 
-    // ResetAll (`R` in Options menu) resets options.language back to Auto while preserving frozen session locale!
+    // ResetAll (`R` + `y` in Options menu) resets options.language back to Auto while preserving frozen session locale!
+    // Pressing `R` then `Enter` cancels without resetting.
     handle_event_with_dimensions(&key(KeyCode::Char('o')), &mut app, 120, 30);
     handle_event_with_dimensions(&key(KeyCode::Char('R')), &mut app, 120, 30);
+    handle_event_with_dimensions(&key(KeyCode::Enter), &mut app, 120, 30);
+    assert_eq!(
+        app.config.options.language,
+        Language::Fr,
+        "R then Enter must cancel ResetAll"
+    );
+    handle_event_with_dimensions(&key(KeyCode::Char('R')), &mut app, 120, 30);
+    handle_event_with_dimensions(&key(KeyCode::Char('y')), &mut app, 120, 30);
     handle_event_with_dimensions(&key(KeyCode::Char('q')), &mut app, 120, 30);
     assert_eq!(app.config.options.language, Language::Auto);
     assert_eq!(app.config.options.locale(), Locale::ZhCn);
@@ -1012,6 +1018,7 @@ fn read_only_update_mode_reset_all_and_option_menu_badges_are_consistent() {
     app2.views.set_main(MainView::new("main".to_string()));
     handle_event_with_dimensions(&key(KeyCode::Char('o')), &mut app2, 120, 30);
     handle_event_with_dimensions(&key(KeyCode::Char('R')), &mut app2, 120, 30);
+    handle_event_with_dimensions(&key(KeyCode::Char('y')), &mut app2, 120, 30);
     assert_eq!(app2.config.persisted_read_only, Some(false));
     handle_event_with_dimensions(&key(KeyCode::Char('p')), &mut app2, 120, 30);
     handle_event_with_dimensions(&key(KeyCode::Char('q')), &mut app2, 120, 30);
@@ -1231,37 +1238,40 @@ fn round1_review_regressions_diff_cache_key_menu_height_r_guard_and_line_plurals
         DiffRenderKey::from_options(&options_for_locale(Locale::ZhCn), ColorProfile::Ansi256);
     assert_ne!(key_en, key_zh);
 
-    // 2. OptionMenuState::panel_height_for_locale and render_panel_lines_with_keymap stay in sync
-    //    even when the caller constructs an English-default menu and renders against zh-CN options.
+    // 2. OptionMenuState::panel_height_for_locale and render_panel_lines stay in sync
+    //    even when the caller constructs an English-default menu (selected == 0) and
+    //    renders against zh-CN options where row 0 is filtered out.
     let mut menu = OptionMenuState::new();
     menu.filter_query = "语言".to_string();
     let zh_opts = options_for_locale(Locale::ZhCn);
-    let defaults = ViewOptions::default();
-    let km = KeymapEngine::new();
     let expected_h = menu.panel_height_for_locale(100, 18, Locale::ZhCn);
-    assert!(expected_h >= 3, "zh-CN filter should match Language row");
-    let lines =
-        menu.render_panel_lines_with_keymap(&zh_opts, &zh_opts, &defaults, &km, None, 100, 18);
+    assert_eq!(expected_h, 18, "drawer height stays steady while filtering");
+    let lines = menu.render_panel_lines(&zh_opts, &zh_opts, 100, 18);
     assert_eq!(lines.len(), expected_h);
-    let rendered = lines.join("\n");
+    let mut zh_term = HeadlessTerminal::new(100, expected_h as u16);
+    for line in &lines {
+        use std::io::Write as _;
+        zh_term.write_all(line.as_bytes()).unwrap();
+    }
     assert!(
-        rendered.contains("语言"),
-        "rendered panel must include Chinese Language row:\n{rendered}"
+        zh_term.line_text(2).contains("▸") && zh_term.line_text(2).contains("显示语言"),
+        "rendered panel must focus Chinese Language row even when selected == 0:\n{}",
+        zh_term.screen_text()
+    );
+    assert!(
+        zh_term
+            .line_text(expected_h - 2)
+            .contains("界面显示语言 (重启 tigrs 后生效)"),
+        "description bar must match visible Language row rather than hidden row 0:\n{}",
+        zh_term.screen_text()
     );
     // Tiny terminal compact fallback (`width < 30` or `height < 8`) never panics across locales.
     for &loc in Locale::ALL {
-        let mut m = OptionMenuState::for_view_with_config_and_locale(None, None, loc);
+        let mut m = OptionMenuState::for_view_with_locale(None, loc);
         m.filter_query = "diff".to_string();
         assert_eq!(m.panel_height_for_locale(15, 5, loc), 1);
-        let compact_lines = m.render_panel_lines_with_keymap(
-            &options_for_locale(loc),
-            &options_for_locale(loc),
-            &defaults,
-            &km,
-            None,
-            15,
-            5,
-        );
+        let loc_opts = options_for_locale(loc);
+        let compact_lines = m.render_panel_lines(&loc_opts, &loc_opts, 15, 5);
         assert_eq!(compact_lines.len(), 1);
     }
 
@@ -1275,11 +1285,11 @@ fn round1_review_regressions_diff_cache_key_menu_height_r_guard_and_line_plurals
         &[],
     );
     app.views.set_main(MainView::new("main".to_string()));
-    let mut empty_menu = OptionMenuState::for_view_with_config_and_locale(None, None, Locale::ZhCn);
+    let mut empty_menu = OptionMenuState::for_view_with_locale(None, Locale::ZhCn);
     // Point hidden `selected` at `OptionId::Language` while the filter hides every row.
     empty_menu.selected = 3;
     empty_menu.filter_query = "zzzz_no_option_matches_this_query".to_string();
-    empty_menu.filter_active = false;
+    empty_menu.mode = tigrs_ui::options::OptionMenuMode::Browse;
     assert!(empty_menu.visible_indices().is_empty());
     app.modal = Some(ModalState::OptionMenu(empty_menu));
     handle_event_with_dimensions(&key(KeyCode::Char('r')), &mut app, 100, 24);
@@ -1557,15 +1567,14 @@ fn round2_review_regressions_capabilities_isolation_worktree_section_diffs_and_f
         "BlobView opened from UnstagedSection showed stale HEAD instead of live worktree:\n{blob_screen}"
     );
 
-    // 4. OptionMenu empty-filter footer hides stale `:set ...`, Backspace pops filter query,
+    // 4. OptionMenu empty-filter description stays blank, Backspace outside search is a no-op,
     //    and compact 1-line mode reflects the active filter query.
-    let mut zmenu = OptionMenuState::for_view_with_config_and_locale(None, None, Locale::En);
+    let mut zmenu = OptionMenuState::for_view_with_locale(None, Locale::En);
     zmenu.filter_query = "zzz_nomatch".to_string();
-    zmenu.filter_active = false;
+    zmenu.mode = tigrs_ui::options::OptionMenuMode::Browse;
     let defaults = ViewOptions::default();
-    let km = KeymapEngine::new();
     let panel_txt = zmenu
-        .render_panel_lines_with_keymap(&defaults, &defaults, &defaults, &km, None, 100, 12)
+        .render_panel_lines(&defaults, &defaults, 100, 12)
         .join("\n");
     assert!(
         !panel_txt.contains(":set "),
@@ -1581,8 +1590,8 @@ fn round2_review_regressions_capabilities_isolation_worktree_section_diffs_and_f
     handle_event_with_dimensions(&key(KeyCode::Backspace), &mut modal_app, 100, 24);
     if let Some(ModalState::OptionMenu(ref m)) = modal_app.modal {
         assert_eq!(
-            m.filter_query, "zzz_nomatc",
-            "Backspace outside filter_active should pop a character from non-empty filter_query"
+            m.filter_query, "zzz_nomatch",
+            "Backspace outside Search mode must be a no-op"
         );
     } else {
         panic!("OptionMenu modal closed unexpectedly on Backspace");
@@ -2071,9 +2080,9 @@ fn round3_review_regressions_multi_file_worktree_deleted_wrap_sticky_and_line_gr
         "single-item reset of LineGraphics must reset persisted preference to Utf8 while keeping ASCII clamp"
     );
 
-    let mut ws_menu = OptionMenuState::for_view_with_config_and_locale(None, None, Locale::En);
+    let mut ws_menu = OptionMenuState::for_view_with_locale(None, Locale::En);
     ws_menu.filter_query = "   ".to_string();
-    ws_menu.filter_active = false;
+    ws_menu.mode = tigrs_ui::options::OptionMenuMode::Browse;
     cap_app.modal = Some(ModalState::OptionMenu(ws_menu));
     handle_event_with_dimensions(&key(KeyCode::Esc), &mut cap_app, 100, 24);
     assert!(
@@ -3780,7 +3789,7 @@ fn round10_review_regressions_context_trim_stage_resurrect_parent_popover_and_re
         .position(|it| matches!(it.action, MenuAction::DiffContext(_)))
         .expect("diff context item");
     let mut menu = OptionMenuState::new();
-    menu.select_by_index(diff_ctx_idx);
+    menu.selected = diff_ctx_idx;
     assert_eq!(
         menu.current_reset_action(),
         Some(MenuAction::ResetDiffContext)

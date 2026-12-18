@@ -4901,6 +4901,30 @@ fn feed_keymap_key(app: &mut AppState, key_entry: Key, visible_height: usize) ->
     Flow::Continue
 }
 
+/// Sanitizes a status message into a single-line drawer notice, stripping terminal escape
+/// sequences and normalizing tabs and newlines to spaces.
+fn sanitize_single_line_notice(msg: &str) -> String {
+    // Map bare `\r` before `strip_control_chars` (which drops `\r`) so CR-delimited
+    // text stays space-separated rather than running words together.
+    let normalized_cr: std::borrow::Cow<'_, str> = if msg.contains('\r') {
+        std::borrow::Cow::Owned(msg.replace('\r', "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(msg)
+    };
+    let clean = tigrs_core::ansi::strip_control_chars(&normalized_cr);
+    let mut out = String::with_capacity(clean.len());
+    for ch in clean.chars() {
+        if matches!(ch, '\n' | '\t') {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// Dispatches a key event to the active modal overlay (`Prompt`, `OptionMenu`, or `Confirm`).
 fn handle_modal_key_event(
     app: &mut AppState,
@@ -4910,6 +4934,15 @@ fn handle_modal_key_event(
     let Some(ref mut modal) = app.modal else {
         return Flow::Continue;
     };
+    if let ModalState::OptionMenu(ref mut menu) = *modal {
+        let (w, h) = app
+            .ui
+            .last_terminal_size
+            .map_or((80, visible_height.max(24)), |(tw, th)| {
+                (tw as usize, th as usize)
+            });
+        menu.set_viewport_rows(crate::options::OptionMenuState::drawer_list_rows(w, h));
+    }
     let result = modal.handle_key(key, &mut app.ui.history);
     match result {
         PromptResult::None => Flow::Continue,
@@ -4935,13 +4968,25 @@ fn handle_modal_key_event(
         }
         PromptResult::OptionChanged(menu_action) => {
             app.apply_menu_action(menu_action);
+            if matches!(menu_action, crate::options::MenuAction::ResetAll)
+                && let Some(ModalState::OptionMenu(ref mut menu)) = app.modal
+            {
+                menu.notice = app
+                    .ui
+                    .status_message
+                    .as_deref()
+                    .map(sanitize_single_line_notice);
+            }
             Flow::Continue
         }
         PromptResult::SaveConfig { path, minimal } => {
             app.save_config_to_toml(path.as_deref(), minimal);
             if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
-                menu.config_file_path
-                    .clone_from(&app.config.config_file_path);
+                menu.notice = app
+                    .ui
+                    .status_message
+                    .as_deref()
+                    .map(sanitize_single_line_notice);
             }
             Flow::Continue
         }

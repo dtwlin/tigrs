@@ -38,6 +38,8 @@ pub enum HelpRow {
 #[derive(Debug)]
 pub struct HelpView {
     rows: Vec<HelpRow>,
+    /// Extra canonical action/option search terms per row index (for shortened action labels).
+    search_extras: std::collections::HashMap<usize, String>,
     nav: ViewportCursor,
 }
 
@@ -67,120 +69,113 @@ impl HelpView {
     ) -> Self {
         use crate::app::layout::ViewKind;
         use crate::canvas::display_width_graphemes;
-        use crate::keymap::{Action, Key, KeySequence, KeymapScope};
+        use crate::keymap::{Action, KeySequence, KeymapScope};
         use crate::options::OptionId;
-        use crossterm::event::{KeyCode, KeyModifiers};
 
         const MAX_KEY_W: usize = KEY_COL_WIDTH - 2;
         const MAX_ACT_W: usize = ACTION_COL_WIDTH - 2;
         let cat = crate::i18n::catalog(locale);
 
-        let format_compact_key = |k: Key| -> String {
-            let has_ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-            let has_alt = k.modifiers.contains(KeyModifiers::ALT);
-            let has_shift = k.modifiers.contains(KeyModifiers::SHIFT);
-            if has_ctrl || has_alt || has_shift {
-                let mut out = String::from("<");
-                if has_ctrl {
-                    out.push_str("C-");
-                }
-                if has_alt {
-                    out.push_str("M-");
-                }
-                if has_shift {
-                    out.push_str("S-");
-                }
-                match k.code {
-                    KeyCode::Char(c) => out.push(c.to_ascii_lowercase()),
-                    KeyCode::PageDown => out.push_str("PgDn"),
-                    KeyCode::PageUp => out.push_str("PgUp"),
-                    _ => {
-                        let full = Key::from_code(k.code).to_string();
-                        out.push_str(full.trim_start_matches('<').trim_end_matches('>'));
-                    }
-                }
-                out.push('>');
-                out
-            } else {
-                match k.code {
-                    KeyCode::PageDown => "<PgDn>".to_string(),
-                    KeyCode::PageUp => "<PgUp>".to_string(),
-                    KeyCode::Char('<') => "<".to_string(),
-                    KeyCode::Char('#') => "#".to_string(),
-                    _ => k.to_string(),
+        let format_seq = |seq: &KeySequence| -> String { format_compact_seq(seq) };
+
+        let explicit_shown: std::cell::RefCell<
+            std::collections::HashMap<OptionId, Vec<(KeymapScope, KeySequence)>>,
+        > = std::cell::RefCell::new(std::collections::HashMap::new());
+
+        let record_explicit = |scope: KeymapScope, action: &Action, seqs: &[KeySequence]| {
+            if let Action::ToggleOption(id) = *action
+                && !seqs.is_empty()
+            {
+                let mut map = explicit_shown.borrow_mut();
+                let entry = map.entry(id).or_default();
+                for seq in seqs {
+                    entry.push((scope, seq.clone()));
                 }
             }
         };
 
-        let format_seq = |seq: &KeySequence| -> String {
-            let mut s = String::new();
-            for &k in seq.as_slice() {
-                s.push_str(&format_compact_key(k));
-            }
-            s
-        };
+        let join_keys_tracking =
+            |seqs: &[KeySequence], sep: &str, max_w: usize| -> (String, Vec<KeySequence>) {
+                if seqs.is_empty() {
+                    return (cat.help.unbound.to_string(), Vec::new());
+                }
+                let mut out = String::new();
+                let mut included = Vec::new();
+                for seq in seqs {
+                    let tok = format_seq(seq);
+                    if out.is_empty() {
+                        if display_width_graphemes(&tok) <= max_w {
+                            out.push_str(&tok);
+                            included.push(seq.clone());
+                        } else {
+                            out.push_str(crate::canvas::truncate_graphemes_to_width(&tok, max_w));
+                            included.push(seq.clone());
+                            break;
+                        }
+                    } else {
+                        let cand_w = display_width_graphemes(&out)
+                            + display_width_graphemes(sep)
+                            + display_width_graphemes(&tok);
+                        if cand_w <= max_w {
+                            out.push_str(sep);
+                            out.push_str(&tok);
+                            included.push(seq.clone());
+                        }
+                    }
+                }
+                (out, included)
+            };
 
         let join_keys = |seqs: &[KeySequence], sep: &str, max_w: usize| -> String {
-            if seqs.is_empty() {
-                return cat.help.unbound.to_string();
-            }
-            let mut out = String::new();
-            for seq in seqs {
-                let tok = format_seq(seq);
-                if out.is_empty() {
-                    if display_width_graphemes(&tok) <= max_w {
-                        out.push_str(&tok);
-                    } else {
-                        out.push_str(tigrs_core::ansi::truncate_display_width(&tok, max_w));
-                        break;
-                    }
-                } else {
-                    let cand_w = display_width_graphemes(&out)
-                        + display_width_graphemes(sep)
-                        + display_width_graphemes(&tok);
-                    if cand_w <= max_w {
-                        out.push_str(sep);
-                        out.push_str(&tok);
-                    }
-                }
-            }
-            out
+            join_keys_tracking(seqs, sep, max_w).0
         };
 
         let keys_for = |scope: KeymapScope, action: Action| -> String {
             let seqs = keymap.keys_for_action_in_scope(scope, &action);
-            join_keys(&seqs, ", ", MAX_KEY_W)
+            let (formatted, included) = join_keys_tracking(&seqs, ", ", MAX_KEY_W);
+            record_explicit(scope, &action, &included);
+            formatted
         };
 
         let pair_keys = |scope: KeymapScope, a: Action, b: Action| -> String {
             let a_seqs = keymap.keys_for_action_in_scope(scope, &a);
             let b_seqs = keymap.keys_for_action_in_scope(scope, &b);
-            let a_str = a_seqs.first().map_or_else(|| "—".to_string(), format_seq);
-            let b_str = b_seqs.first().map_or_else(|| "—".to_string(), format_seq);
+            if let Some(first) = a_seqs.first() {
+                record_explicit(scope, &a, std::slice::from_ref(first));
+            }
+            if let Some(first) = b_seqs.first() {
+                record_explicit(scope, &b, std::slice::from_ref(first));
+            }
+            let a_str = a_seqs.first().map_or_else(|| "-".to_string(), format_seq);
+            let b_str = b_seqs.first().map_or_else(|| "-".to_string(), format_seq);
             let combined = format!("{a_str} / {b_str}");
             if display_width_graphemes(&combined) <= MAX_KEY_W {
                 combined
             } else {
-                tigrs_core::ansi::truncate_display_width(&combined, MAX_KEY_W).to_string()
+                crate::canvas::truncate_graphemes_to_width(&combined, MAX_KEY_W).to_string()
             }
         };
 
         let triple_keys = |scope: KeymapScope, a: Action, b: Action, c: Action| -> String {
             let pick = |act: Action| {
-                keymap
-                    .keys_for_action_in_scope(scope, &act)
-                    .first()
-                    .map_or_else(|| "—".to_string(), format_seq)
+                let seqs = keymap.keys_for_action_in_scope(scope, &act);
+                if let Some(first) = seqs.first() {
+                    record_explicit(scope, &act, std::slice::from_ref(first));
+                    format_seq(first)
+                } else {
+                    "-".to_string()
+                }
             };
             let combined = format!("{} / {} / {}", pick(a), pick(b), pick(c));
             if display_width_graphemes(&combined) <= MAX_KEY_W {
                 combined
             } else {
-                tigrs_core::ansi::truncate_display_width(&combined, MAX_KEY_W).to_string()
+                crate::canvas::truncate_graphemes_to_width(&combined, MAX_KEY_W).to_string()
             }
         };
 
         let mut rows = Vec::new();
+        let mut search_extras = std::collections::HashMap::new();
 
         let add_section = |rows: &mut Vec<HelpRow>, title: &str| {
             if !rows.is_empty() {
@@ -191,8 +186,8 @@ impl HelpView {
 
         let add_binding = |rows: &mut Vec<HelpRow>, key: &str, action: &str, desc: &str| {
             rows.push(HelpRow::Binding {
-                key: tigrs_core::ansi::truncate_display_width(key, MAX_KEY_W).to_string(),
-                action: tigrs_core::ansi::truncate_display_width(action, MAX_ACT_W).to_string(),
+                key: crate::canvas::truncate_graphemes_to_width(key, MAX_KEY_W).to_string(),
+                action: crate::canvas::truncate_graphemes_to_width(action, MAX_ACT_W).to_string(),
                 description: desc.to_string(),
             });
         };
@@ -208,9 +203,14 @@ impl HelpView {
             cat.help.desc_about_version,
         );
         let ver_key = keys_for(KeymapScope::Generic, Action::ShowVersion);
+        let ver_label = if ver_key == cat.help.unbound {
+            "--version".to_string()
+        } else {
+            format!("{ver_key}, --version")
+        };
         add_binding(
             &mut rows,
-            &format!("{ver_key}, --version"),
+            &ver_label,
             ":version",
             cat.help.desc_show_version,
         );
@@ -638,6 +638,36 @@ impl HelpView {
             "toggle-graphics",
             cat.help.desc_toggle_graphics,
         );
+        // Generate rows for every additional active option toggle binding not already shown
+        // on the explicit rows above (including Committer, FileName, FileSize, DiffPresentation,
+        // CommitTitleOverflow, MainSpotlightDimOthers, MainAuthorColor, MainPushStatus, and any
+        // custom or multi-scope user binding across all non-Search scopes).
+        let explicit_map = explicit_shown.borrow();
+        for desc in crate::options::OPTIONS_REGISTRY {
+            let covered = explicit_map.get(&desc.id).map_or(&[][..], Vec::as_slice);
+            let groups = collect_uncovered_option_groups(desc.id, keymap, covered);
+            let action_label = help_action_label(desc, MAX_ACT_W);
+            let title = cat.options.entries.get(desc.id).title;
+            let needs_search_extra = action_label != desc.id.action_name()
+                || !action_label.contains(desc.canonical_name);
+            for (scopes, seqs) in groups {
+                let bound_keys = join_keys(&seqs, ", ", MAX_KEY_W);
+                let desc_text = if scopes.as_slice() == [KeymapScope::Generic] {
+                    title.to_string()
+                } else {
+                    let scope_names: Vec<&str> = scopes.iter().map(|s| s.as_str()).collect();
+                    format!("{title} [{}]", scope_names.join(", "))
+                };
+                let row_idx = rows.len();
+                add_binding(&mut rows, &bound_keys, &action_label, &desc_text);
+                if needs_search_extra {
+                    search_extras.insert(
+                        row_idx,
+                        format!("{} {}", desc.id.action_name(), desc.canonical_name),
+                    );
+                }
+            }
+        }
         add_binding(
             &mut rows,
             &keys_for(KeymapScope::Generic, Action::Refresh),
@@ -719,6 +749,7 @@ impl HelpView {
 
         Self {
             rows,
+            search_extras,
             nav: ViewportCursor::new(),
         }
     }
@@ -972,7 +1003,218 @@ impl super::View for HelpView {
         _locale: tigrs_core::Locale,
     ) -> bool {
         self.row_text(index).is_some_and(|text| pat.is_match(&text))
+            || self
+                .search_extras
+                .get(&index)
+                .is_some_and(|extra| pat.is_match(extra))
     }
+}
+
+/// Selects the cleanest untruncated action/option label fitting within `max_w` columns.
+fn help_action_label(desc: &crate::options::OptionDescriptor, max_w: usize) -> String {
+    let action_name = desc.id.action_name();
+    if crate::canvas::display_width_graphemes(action_name) <= max_w {
+        return action_name.to_string();
+    }
+    if crate::canvas::display_width_graphemes(desc.canonical_name) <= max_w {
+        return desc.canonical_name.to_string();
+    }
+    if let Some(&alias) = desc
+        .aliases
+        .iter()
+        .find(|&&a| crate::canvas::display_width_graphemes(a) <= max_w)
+    {
+        return alias.to_string();
+    }
+    if max_w <= 1 {
+        return crate::canvas::truncate_graphemes_to_width(desc.canonical_name, max_w).to_string();
+    }
+    let prefix = crate::canvas::truncate_graphemes_to_width(desc.canonical_name, max_w - 1);
+    format!("{prefix}…")
+}
+
+/// Formats a single [`Key`](crate::keymap::Key) compactly for display in [`HelpView`].
+fn format_compact_key(k: crate::keymap::Key) -> String {
+    use crate::keymap::Key;
+    use crossterm::event::{KeyCode, KeyModifiers};
+
+    let has_ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let has_alt = k.modifiers.contains(KeyModifiers::ALT);
+    let has_shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    if has_ctrl || has_alt || has_shift {
+        let mut out = String::from("<");
+        if has_ctrl {
+            out.push_str("C-");
+        }
+        if has_alt {
+            out.push_str("M-");
+        }
+        if has_shift {
+            out.push_str("S-");
+        }
+        match k.code {
+            KeyCode::Char(' ') => out.push_str("Space"),
+            KeyCode::Char(c) if has_ctrl && !has_alt && !has_shift => {
+                out.push(c.to_ascii_lowercase());
+            }
+            KeyCode::Char(c) => out.push(c),
+            KeyCode::PageDown => out.push_str("PgDn"),
+            KeyCode::PageUp => out.push_str("PgUp"),
+            _ => {
+                let full = Key::from_code(k.code).to_string();
+                out.push_str(full.trim_start_matches('<').trim_end_matches('>'));
+            }
+        }
+        out.push('>');
+        out
+    } else {
+        match k.code {
+            KeyCode::PageDown => "<PgDn>".to_string(),
+            KeyCode::PageUp => "<PgUp>".to_string(),
+            KeyCode::Char('<') => "<".to_string(),
+            KeyCode::Char('#') => "#".to_string(),
+            _ => k.to_string(),
+        }
+    }
+}
+
+/// Formats a [`KeySequence`](crate::keymap::KeySequence) compactly for display in [`HelpView`].
+fn format_compact_seq(seq: &crate::keymap::KeySequence) -> String {
+    let mut s = String::new();
+    for &k in seq.as_slice() {
+        s.push_str(&format_compact_key(k));
+    }
+    s
+}
+
+/// Returns the category-primary non-`Generic` view scopes for an option.
+const fn option_primary_view_scopes(
+    id: crate::options::OptionId,
+) -> &'static [crate::keymap::KeymapScope] {
+    use crate::keymap::KeymapScope;
+    use crate::options::OptionCategory;
+
+    match id.descriptor().category {
+        OptionCategory::Diff => &[
+            KeymapScope::Diff,
+            KeymapScope::Stage,
+            KeymapScope::Blob,
+            KeymapScope::Blame,
+        ],
+        OptionCategory::History => &[KeymapScope::Main, KeymapScope::Log],
+        OptionCategory::Files => &[KeymapScope::Status, KeymapScope::Tree, KeymapScope::Grep],
+        OptionCategory::Appearance => &[
+            KeymapScope::Diff,
+            KeymapScope::Stage,
+            KeymapScope::Blob,
+            KeymapScope::Blame,
+            KeymapScope::Main,
+        ],
+    }
+}
+
+/// Collects all active `(scopes, keys)` groups for `id` in `keymap` that are not already
+/// displayed by the hand-curated rows recorded in `explicit_covered`.
+///
+/// - Uncovered `Generic` keys are emitted first with `scopes = [Generic]`.
+/// - Non-`Generic`, non-`Search` scopes emit only their scope-own active keys (excluding keys
+///   already active in `Generic` or covered by an explicit row), grouping scopes that share
+///   identical key sequence lists while preserving deterministic scope order.
+fn collect_uncovered_option_groups(
+    id: crate::options::OptionId,
+    keymap: &crate::keymap::KeymapEngine,
+    explicit_covered: &[(crate::keymap::KeymapScope, crate::keymap::KeySequence)],
+) -> Vec<(
+    Vec<crate::keymap::KeymapScope>,
+    Vec<crate::keymap::KeySequence>,
+)> {
+    use crate::keymap::{Action, KeySequence, KeymapScope};
+
+    let action = Action::ToggleOption(id);
+    let is_covered = |scope: KeymapScope, seq: &KeySequence| -> bool {
+        explicit_covered.iter().any(|(exp_scope, exp_seq)| {
+            exp_seq == seq
+                && (*exp_scope == scope
+                    || (*exp_scope == KeymapScope::Diff
+                        && matches!(
+                            scope,
+                            KeymapScope::Stage | KeymapScope::Blob | KeymapScope::Blame
+                        ))
+                    || (scope == KeymapScope::Generic && *exp_scope != KeymapScope::Search))
+        })
+    };
+
+    let mut groups: Vec<(Vec<KeymapScope>, Vec<KeySequence>)> = Vec::new();
+    let generic_keys = keymap.keys_for_action_in_scope(KeymapScope::Generic, &action);
+    let uncovered_generic: Vec<KeySequence> = generic_keys
+        .iter()
+        .filter(|seq| !is_covered(KeymapScope::Generic, seq))
+        .cloned()
+        .collect();
+    if !uncovered_generic.is_empty() {
+        groups.push((vec![KeymapScope::Generic], uncovered_generic));
+    }
+
+    let primary_scopes = option_primary_view_scopes(id);
+    let mut scoped_groups: Vec<(Vec<KeymapScope>, Vec<KeySequence>)> = Vec::new();
+    let ordered_scopes = primary_scopes
+        .iter()
+        .copied()
+        .chain(KeymapScope::ALL.into_iter().filter(|&s| {
+            s != KeymapScope::Generic && s != KeymapScope::Search && !primary_scopes.contains(&s)
+        }));
+
+    for scope in ordered_scopes {
+        let own_keys = keymap.own_keys_for_action_in_scope(scope, &action);
+        let uncovered_own: Vec<KeySequence> = own_keys
+            .into_iter()
+            .filter(|seq| !generic_keys.contains(seq) && !is_covered(scope, seq))
+            .collect();
+        if uncovered_own.is_empty() {
+            continue;
+        }
+        if let Some((existing_scopes, _)) = scoped_groups
+            .iter_mut()
+            .find(|(_, keys)| *keys == uncovered_own)
+        {
+            existing_scopes.push(scope);
+        } else {
+            scoped_groups.push((vec![scope], uncovered_own));
+        }
+    }
+
+    groups.extend(scoped_groups);
+    groups
+}
+
+/// Resolves the primary in-view keyboard shortcut for `id` in `keymap` across its relevant scopes.
+#[cfg(test)]
+pub(crate) fn option_view_shortcut_for_keymap(
+    id: crate::options::OptionId,
+    keymap: &crate::keymap::KeymapEngine,
+) -> Option<String> {
+    use crate::keymap::{Action, KeymapScope};
+
+    let action = Action::ToggleOption(id);
+    let generic_keys = keymap.keys_for_action_in_scope(KeymapScope::Generic, &action);
+    for &scope in option_primary_view_scopes(id) {
+        let own = keymap.own_keys_for_action_in_scope(scope, &action);
+        if let Some(first) = own.first() {
+            return Some(format_compact_seq(first));
+        }
+    }
+    if let Some(first) = generic_keys.first() {
+        return Some(format_compact_seq(first));
+    }
+    for scope in KeymapScope::ALL {
+        if scope == KeymapScope::Generic || scope == KeymapScope::Search {
+            continue;
+        }
+        if let Some(first) = keymap.own_keys_for_action_in_scope(scope, &action).first() {
+            return Some(format_compact_seq(first));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1013,30 +1255,33 @@ mod tests {
 
     #[test]
     fn test_help_view_column_widths_never_collide() {
-        let view = HelpView::new();
-        for (idx, row) in view.rows.iter().enumerate() {
-            if let HelpRow::Binding {
-                key,
-                action,
-                description,
-            } = row
-            {
-                let key_w = display_width_graphemes(key);
-                let act_w = display_width_graphemes(action);
-                assert!(
-                    key_w <= KEY_COL_WIDTH - 2,
-                    "Row {idx} key {key:?} width {key_w} exceeds max {}",
-                    KEY_COL_WIDTH - 2
-                );
-                assert!(
-                    act_w <= ACTION_COL_WIDTH - 2,
-                    "Row {idx} action {action:?} width {act_w} exceeds max {}",
-                    ACTION_COL_WIDTH - 2
-                );
-                assert!(
-                    !description.is_empty(),
-                    "Row {idx} ({key}) must have a non-empty description"
-                );
+        let engine = crate::keymap::KeymapEngine::default_tig();
+        for &locale in tigrs_core::Locale::ALL {
+            let view = HelpView::from_keymap_with_locale(&engine, locale);
+            for (idx, row) in view.rows.iter().enumerate() {
+                if let HelpRow::Binding {
+                    key,
+                    action,
+                    description,
+                } = row
+                {
+                    let key_w = display_width_graphemes(key);
+                    let act_w = display_width_graphemes(action);
+                    assert!(
+                        key_w <= KEY_COL_WIDTH - 2,
+                        "Locale {locale} row {idx} key {key:?} width {key_w} exceeds max {}",
+                        KEY_COL_WIDTH - 2
+                    );
+                    assert!(
+                        act_w <= ACTION_COL_WIDTH - 2,
+                        "Locale {locale} row {idx} action {action:?} width {act_w} exceeds max {}",
+                        ACTION_COL_WIDTH - 2
+                    );
+                    assert!(
+                        !description.is_empty(),
+                        "Locale {locale} row {idx} ({key}) must have a non-empty description"
+                    );
+                }
             }
         }
     }
@@ -1190,6 +1435,244 @@ mod tests {
         assert!(
             has_custom_run,
             "HelpView::from_keymap must list custom Run bindings"
+        );
+    }
+
+    #[test]
+    fn test_help_view_lists_every_default_bound_option_key() {
+        use crate::keymap::{Action, Key, KeymapEngine, KeymapScope};
+        use crate::options::OptionId;
+        use crate::search::SearchPattern;
+        use crate::view::View as _;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let engine = KeymapEngine::default_tig();
+        let view = HelpView::from_keymap(&engine);
+
+        // 1. Non-circular audit: inspect `engine.all_bindings()` directly and verify every
+        //    default `ToggleOption` binding has a matching key in HelpView.
+        let mut bound_options = std::collections::HashSet::new();
+        for (scope, seq, action) in engine.all_bindings() {
+            if scope == KeymapScope::Search {
+                continue;
+            }
+            if let Action::ToggleOption(id) = action {
+                bound_options.insert((id, format_compact_seq(&seq)));
+            }
+        }
+        assert!(
+            !bound_options.is_empty(),
+            "Default keymap must contain ToggleOption bindings"
+        );
+        for (id, bound_key) in &bound_options {
+            let found = view.rows.iter().any(|r| {
+                matches!(
+                    r,
+                    HelpRow::Binding { key, .. }
+                        if key == bound_key
+                            || key.split('/').any(|part| part.trim() == bound_key)
+                            || key.split(',').any(|part| part.trim() == bound_key)
+                )
+            });
+            assert!(
+                found,
+                "Default bound option {id:?} (key {bound_key:?}) missing from HelpView"
+            );
+        }
+
+        // 2. All 8 generated default-bound option rows use clean untruncated labels + scope tags.
+        for (id, expected_key, expected_act, expected_scope_tag) in [
+            (OptionId::Committer, "T", "toggle-committer", None),
+            (OptionId::FileName, "F", "toggle-filename", None),
+            (OptionId::FileSize, "*", "toggle-file-size", None),
+            (OptionId::CommitTitleOverflow, "$", "title-overflow", None),
+            (
+                OptionId::DiffPresentation,
+                "F",
+                "diff-presentation",
+                Some("[diff, stage]"),
+            ),
+            (
+                OptionId::MainSpotlightDimOthers,
+                "&",
+                "spotlight-dim-others",
+                Some("[main]"),
+            ),
+            (
+                OptionId::MainAuthorColor,
+                "a",
+                "main-author-color",
+                Some("[main]"),
+            ),
+            (
+                OptionId::MainPushStatus,
+                "U",
+                "main-push-status",
+                Some("[main]"),
+            ),
+        ] {
+            let matching_row = view.rows.iter().find(|r| {
+                matches!(
+                    r,
+                    HelpRow::Binding { key, action, .. }
+                        if key == expected_key && action == expected_act
+                )
+            });
+            let Some(HelpRow::Binding {
+                action,
+                description,
+                ..
+            }) = matching_row
+            else {
+                panic!(
+                    "HelpView missing clean generated row for {id:?} (key={expected_key:?}, action={expected_act:?})"
+                );
+            };
+            assert!(
+                !action.ends_with('…'),
+                "Generated default row for {id:?} must not truncate action: {action:?}"
+            );
+            match expected_scope_tag {
+                Some(tag) => assert!(
+                    description.ends_with(tag),
+                    "Non-Generic generated row for {id:?} must carry scope tag {tag:?}, got {description:?}"
+                ),
+                None => assert!(
+                    !description.ends_with(']'),
+                    "Generic generated row for {id:?} must not carry a view scope tag, got {description:?}"
+                ),
+            }
+        }
+
+        // 3. Full action names and canonical names remain searchable via View::matches_search.
+        for query in [
+            "toggle-diff-presentation",
+            "toggle-main-spotlight-dim-others",
+            "toggle-title-overflow",
+            "commit-title-overflow",
+            "toggle-main-author-color",
+            "toggle-main-push-status",
+            "file-name",
+        ] {
+            let pat = SearchPattern::new(query, Some(false));
+            let matched = (0..view.line_count())
+                .any(|idx| view.matches_search(idx, &pat, tigrs_core::Locale::En));
+            assert!(
+                matched,
+                "HelpView search must match full action/canonical name {query:?}"
+            );
+        }
+
+        // 4. Custom multi-scope bindings, masked Generic fallback, secondary keys, and
+        //    additional scopes on explicit options are never dropped or mis-scoped.
+        let mut custom_km = KeymapEngine::default_tig();
+        custom_km
+            .bind_str("main", "C", "toggle-show-changes")
+            .unwrap();
+        custom_km.bind_str("grep", "F", "none").unwrap();
+        custom_km.bind_str("grep", "z", "toggle-filename").unwrap();
+        custom_km.bind_str("blame", "x", "toggle-filename").unwrap();
+        custom_km.bind_str("status", "t", "cycle-ui-theme").unwrap();
+        custom_km.bind_str("refs", "t", "cycle-ui-theme").unwrap();
+        custom_km
+            .bind_str("main", "b", "toggle-main-author-color")
+            .unwrap();
+        custom_km.bind_str("diff", "L", "toggle-lineno").unwrap();
+        custom_km.bind_str("diff", "x", "toggle-word-diff").unwrap();
+        custom_km.bind_str("generic", "v", "none").unwrap();
+
+        let custom_view = HelpView::from_keymap(&custom_km);
+        let has_binding = |want_key: &str, want_act: &str, want_desc_sub: &str| {
+            custom_view.rows.iter().any(|r| {
+                matches!(
+                    r,
+                    HelpRow::Binding {
+                        key,
+                        action,
+                        description
+                    } if key == want_key && action == want_act && description.contains(want_desc_sub)
+                )
+            })
+        };
+        assert!(
+            has_binding("C", "toggle-show-changes", "[main]"),
+            "Custom cross-category binding main.C = toggle-show-changes must appear"
+        );
+        // Generic `F` for FileName must stay Generic (no `[grep]` tag) even when masked in grep,
+        // while grep's `z` and blame's `x` each appear in their own scoped rows.
+        assert!(
+            custom_view.rows.iter().any(|r| matches!(
+                r,
+                HelpRow::Binding { key, action, description }
+                    if key == "F" && action == "toggle-filename" && !description.contains('[')
+            )),
+            "Generic FileName binding `F` must remain unscoped when grep masks `F` and binds `z`"
+        );
+        assert!(
+            has_binding("z", "toggle-filename", "[grep]"),
+            "Grep own binding `z` for FileName must appear with [grep] scope tag"
+        );
+        assert!(
+            has_binding("x", "toggle-filename", "[blame]"),
+            "Non-primary Blame binding `x` for FileName must not be dropped when Generic is bound"
+        );
+        assert!(
+            has_binding("t", "cycle-ui-theme", "[status, refs]"),
+            "Multi-scope identical binding status.t + refs.t must group both scopes"
+        );
+        assert!(
+            has_binding("a, b", "main-author-color", "[main]")
+                || has_binding("b, a", "main-author-color", "[main]"),
+            "Secondary binding main.b for MainAuthorColor must appear alongside 'a'"
+        );
+        assert!(
+            has_binding("L", "toggle-lineno", "[diff]"),
+            "Additional diff.L binding on explicit Generic option LineNumber must not be dropped"
+        );
+        assert!(
+            custom_view.rows.iter().any(|r| matches!(
+                r,
+                HelpRow::Binding { key, action, description }
+                    if key == "w" && action == "toggle-word-diff" && !description.contains('[')
+            )),
+            "Generic `w` for WordDiff must not be dropped when diff.x shadows pair_keys first()"
+        );
+        assert!(
+            custom_view.rows.iter().any(|r| matches!(
+                r,
+                HelpRow::Binding { key, action, .. }
+                    if action == ":version" && key == "--version"
+            )),
+            "Unbinding generic.v must render clean `--version` instead of truncated `(unbound)`"
+        );
+
+        // Also verify fully unbinding an explicit option from Generic and rebinding it in Diff.
+        let mut rebind_km = KeymapEngine::default_tig();
+        rebind_km.bind_str("generic", "#", "none").unwrap();
+        rebind_km.bind_str("generic", ".", "none").unwrap();
+        rebind_km.bind_str("diff", "#", "toggle-lineno").unwrap();
+        let rebind_view = HelpView::from_keymap(&rebind_km);
+        assert!(
+            rebind_view.rows.iter().any(|r| matches!(
+                r,
+                HelpRow::Binding { key, action, description }
+                    if key == "#" && action == "toggle-lineno" && description.contains("[diff]")
+            )),
+            "Rebound explicit option diff.# = toggle-lineno must appear after unbinding generic"
+        );
+
+        // 5. `format_compact_key` preserves Alt+uppercase case and renders <C-Space> cleanly.
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::Char('A'), KeyModifiers::ALT)),
+            "<M-A>"
+        );
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::Char('a'), KeyModifiers::ALT)),
+            "<M-a>"
+        );
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::Char(' '), KeyModifiers::CONTROL)),
+            "<C-Space>"
         );
     }
 }

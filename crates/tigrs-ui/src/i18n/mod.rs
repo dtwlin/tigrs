@@ -218,51 +218,62 @@ mod tests {
         for &locale in Locale::ALL {
             let cat = catalog(locale);
 
-            // Every OptionId title must fit within the 26-column setting column.
+            // Every OptionId title must fit <= 24 cols and every description <= 78 cols.
             for desc in OPTIONS_REGISTRY {
                 let id = desc.id;
-                let title = cat.options.entries.get(id).title;
-                let w = UnicodeWidthStr::width(title);
+                let entry = cat.options.entries.get(id);
+                let title_w = UnicodeWidthStr::width(entry.title);
                 assert!(
-                    w <= 26,
-                    "locale {locale} option {id:?} title {title:?} width {w} > 26"
+                    title_w <= 24,
+                    "locale {locale} option {id:?} title {:?} width {title_w} > 24",
+                    entry.title
+                );
+                let desc_w = UnicodeWidthStr::width(entry.desc);
+                assert!(
+                    desc_w <= 78,
+                    "locale {locale} option {id:?} desc {:?} width {desc_w} > 78",
+                    entry.desc
                 );
             }
 
-            // Special menu entries also sit in the 26-column setting column.
+            // Special menu entries also respect title <= 24 and desc <= 78.
             assert!(
-                UnicodeWidthStr::width(cat.options.diff_context_title) <= 26,
-                "locale {locale} diff_context_title exceeds 26 cols"
+                UnicodeWidthStr::width(cat.options.diff_context_title) <= 24,
+                "locale {locale} diff_context_title exceeds 24 cols"
             );
             assert!(
-                UnicodeWidthStr::width(cat.options.reset_all_title) <= 26,
-                "locale {locale} reset_all_title exceeds 26 cols"
+                UnicodeWidthStr::width(cat.options.diff_context_desc) <= 78,
+                "locale {locale} diff_context_desc exceeds 78 cols"
+            );
+            assert!(
+                UnicodeWidthStr::width(cat.options.reset_all_title) <= 24,
+                "locale {locale} reset_all_title exceeds 24 cols"
+            );
+            assert!(
+                UnicodeWidthStr::width(cat.options.confirm_reset_all) <= 78,
+                "locale {locale} confirm_reset_all exceeds 78 cols"
             );
 
-            // Language picker widget ("◀ " + " <label> " + " 9/9 ▶") must fit <= 28 cols.
-            let total = Language::ALL.len();
-            for (idx, &lang) in Language::ALL.iter().enumerate() {
-                let idx_1 = idx + 1;
+            // Language display value ("Auto (<native>)" / "<native>") fits comfortably at 80 cols.
+            for &lang in Language::ALL {
                 match lang {
                     Language::Auto => {
                         for &sys_loc in Locale::ALL {
                             let label =
                                 fmt::fmt1(cat.options.lang_auto_label, sys_loc.native_name());
-                            let rendered = format!("◀  {label}  {idx_1}/{total} ▶");
-                            let w = UnicodeWidthStr::width(rendered.as_str());
+                            let w = UnicodeWidthStr::width(label.as_str());
                             assert!(
-                                w <= 28,
-                                "locale {locale} Auto({sys_loc}) widget {rendered:?} width {w} > 28"
+                                w <= 30,
+                                "locale {locale} Auto({sys_loc}) label {label:?} width {w} > 30"
                             );
                         }
                     }
                     other => {
                         let label = other.resolve(Locale::En).native_name();
-                        let rendered = format!("◀  {label}  {idx_1}/{total} ▶");
-                        let w = UnicodeWidthStr::width(rendered.as_str());
+                        let w = UnicodeWidthStr::width(label);
                         assert!(
-                            w <= 28,
-                            "locale {locale} widget {rendered:?} width {w} > 28"
+                            w <= 30,
+                            "locale {locale} language label {label:?} width {w} > 30"
                         );
                     }
                 }
@@ -286,8 +297,20 @@ mod tests {
                 cat.views.blame_loading_author
             );
 
-            // OptionMenu header (panel_title + 5 tabs + longest count "(17)" + short badge) <= 120 cols.
-            let mut header_w = UnicodeWidthStr::width(cat.options.panel_title) + 2;
+            // OptionMenu header (panel_title + unsaved badge) fits <= 78 cols.
+            let title_w = UnicodeWidthStr::width(cat.options.panel_title);
+            let unsaved_badge = format!(" ● {} ", fmt::fmt1(cat.options.badge_unsaved, "45"));
+            let badge_w = UnicodeWidthStr::width(unsaved_badge.as_str());
+            assert!(
+                title_w + badge_w <= 78,
+                "locale {locale} OptionMenu header {} + {} = {} > 78",
+                title_w,
+                badge_w,
+                title_w + badge_w
+            );
+
+            // OptionMenu numbered tab strip fits <= 78 cols.
+            let mut tabs_w = 0usize;
             for (i, cat_tab) in [
                 Some(OptionCategory::Appearance),
                 Some(OptionCategory::Diff),
@@ -299,29 +322,62 @@ mod tests {
             .enumerate()
             {
                 let label = cat_tab.map_or(cat.options.cat_all, |c| cat.options.category_label(c));
-                let tab = format!(" {}:{} ", i + 1, label);
-                header_w += UnicodeWidthStr::width(tab.as_str()) + 1;
+                let tab = format!(" {} {} ", i + 1, label);
+                tabs_w += UnicodeWidthStr::width(tab.as_str());
             }
-            header_w += UnicodeWidthStr::width("(17) ");
-            let unsaved_short = fmt::fmt1(cat.options.badge_unsaved_short, "44");
-            let saved_short = fmt::fmt1(cat.options.badge_saved_short, "44");
-            let badge_w = UnicodeWidthStr::width(unsaved_short.as_str())
-                .max(UnicodeWidthStr::width(saved_short.as_str()));
             assert!(
-                header_w + badge_w <= 120,
-                "locale {locale} OptionMenu header width {} + {} = {} > 120",
-                header_w,
-                badge_w,
-                header_w + badge_w
+                tabs_w <= 78,
+                "locale {locale} OptionMenu tab strip width {tabs_w} > 78"
             );
 
-            // OptionMenu footer_hints fits comfortably within a 100-col terminal.
-            let hints_w = UnicodeWidthStr::width(cat.options.footer_hints);
-            assert!(
-                hints_w <= 100,
-                "locale {locale} footer_hints {:?} width {hints_w} > 100",
-                cat.options.footer_hints
-            );
+            // OptionMenu browse and search key lines fit <= 78 cols in both UTF-8 and ASCII modes.
+            for graphics in [
+                tigrs_core::LineGraphics::Utf8,
+                tigrs_core::LineGraphics::Ascii,
+            ] {
+                let glyphs = crate::options::menu::PanelGlyphs::for_graphics(graphics);
+                let browse =
+                    crate::options::OptionMenuState::format_browse_key_line(cat, &glyphs, 78);
+                let browse_w = UnicodeWidthStr::width(browse.as_str());
+                assert!(
+                    browse_w <= 78 && browse.contains(cat.options.hint_reset),
+                    "locale {locale} ({graphics:?}) full browse key line {browse:?} width {browse_w} > 78"
+                );
+                let search =
+                    crate::options::OptionMenuState::format_search_key_line(cat, &glyphs, 78);
+                let search_w = UnicodeWidthStr::width(search.as_str());
+                assert!(
+                    search_w <= 78,
+                    "locale {locale} ({graphics:?}) search key line {search:?} width {search_w} > 78"
+                );
+            }
+
+            // Combined Language description notice (session override + pending restart) fits at 80 cols.
+            for source in [tigrs_core::LocaleSource::Cli, tigrs_core::LocaleSource::Env] {
+                let pending_lang = if locale == Locale::En {
+                    Language::Es
+                } else {
+                    Language::En
+                };
+                let ctx = tigrs_core::LocaleContext {
+                    system: locale,
+                    active: locale,
+                    source,
+                    startup_config: locale,
+                };
+                let opts = crate::options::ViewOptions {
+                    language: pending_lang,
+                    ..crate::options::ViewOptions::default()
+                }
+                .with_locale_context(ctx);
+                let notice = crate::options::OptionMenuState::language_notice(&opts, cat)
+                    .expect("override + pending change must produce combined language notice");
+                let notice_w = UnicodeWidthStr::width(notice.as_str());
+                assert!(
+                    notice_w <= 78,
+                    "locale {locale} ({source:?}) combined language_notice {notice:?} width {notice_w} > 78"
+                );
+            }
         }
     }
 

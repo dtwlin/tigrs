@@ -1209,6 +1209,37 @@ impl KeymapEngine {
         None
     }
 
+    /// Returns all active key sequences explicitly bound to `action` in `scope`'s own table
+    /// (excluding sequences inherited from [`KeymapScope::Generic`] and excluding sequences
+    /// masked to [`Action::None`] or overridden to another action in `scope`).
+    #[must_use]
+    pub fn own_keys_for_action_in_scope(
+        &self,
+        scope: KeymapScope,
+        action: &Action,
+    ) -> Vec<KeySequence> {
+        let mut results = Vec::new();
+        if let Some(table) = self.tables.get(&scope) {
+            let mut path = Vec::new();
+            let mut pairs = Vec::new();
+            table.collect_bindings(&mut path, &mut pairs);
+            for (seq, act) in pairs {
+                if &act == action
+                    && matches!(
+                        self.lookup(scope, seq.as_slice()),
+                        KeymapLookupResult::Match(ref resolved)
+                            | KeymapLookupResult::Ambiguous(ref resolved)
+                            if resolved == action
+                    )
+                    && !results.contains(&seq)
+                {
+                    results.push(seq);
+                }
+            }
+        }
+        results
+    }
+
     /// Returns all active key sequences bound to `action` in `scope` (excluding sequences
     /// masked to [`Action::None`] or overridden to another action in `scope`), ordered by
     /// insertion order in the scope trie.
@@ -1218,30 +1249,27 @@ impl KeymapEngine {
         scope: KeymapScope,
         action: &Action,
     ) -> Vec<KeySequence> {
-        let mut results = Vec::new();
-        let mut collect_from = |table_scope: KeymapScope| {
-            if let Some(table) = self.tables.get(&table_scope) {
-                let mut path = Vec::new();
-                let mut pairs = Vec::new();
-                table.collect_bindings(&mut path, &mut pairs);
-                for (seq, act) in pairs {
-                    if &act == action
-                        && matches!(
-                            self.lookup(scope, seq.as_slice()),
-                            KeymapLookupResult::Match(ref resolved)
-                                | KeymapLookupResult::Ambiguous(ref resolved)
-                                if resolved == action
-                        )
-                        && !results.contains(&seq)
-                    {
-                        results.push(seq);
-                    }
+        let mut results = self.own_keys_for_action_in_scope(scope, action);
+        if scope != KeymapScope::Generic
+            && scope != KeymapScope::Search
+            && let Some(table) = self.tables.get(&KeymapScope::Generic)
+        {
+            let mut path = Vec::new();
+            let mut pairs = Vec::new();
+            table.collect_bindings(&mut path, &mut pairs);
+            for (seq, act) in pairs {
+                if &act == action
+                    && matches!(
+                        self.lookup(scope, seq.as_slice()),
+                        KeymapLookupResult::Match(ref resolved)
+                            | KeymapLookupResult::Ambiguous(ref resolved)
+                            if resolved == action
+                    )
+                    && !results.contains(&seq)
+                {
+                    results.push(seq);
                 }
             }
-        };
-        collect_from(scope);
-        if scope != KeymapScope::Generic && scope != KeymapScope::Search {
-            collect_from(KeymapScope::Generic);
         }
         results
     }
@@ -2454,7 +2482,7 @@ mod tests {
 
     #[test]
     fn test_documented_main_and_diff_option_shortcuts_are_bound() {
-        use crate::options::{MenuAction, OptionId, OptionMenuState};
+        use crate::options::OptionId;
 
         let engine = KeymapEngine::default_tig();
 
@@ -2499,19 +2527,18 @@ mod tests {
             );
         }
 
-        // Option menu badges reflect all five bindings dynamically.
+        // Help view shortcut resolution reflects all five bindings dynamically.
         for (opt, expected) in [
-            (OptionId::MainSpotlight, "[*]"),
-            (OptionId::MainSpotlightDimOthers, "[&]"),
-            (OptionId::MainAuthorColor, "[a]"),
-            (OptionId::MainPushStatus, "[U]"),
-            (OptionId::DiffPresentation, "[F]"),
+            (OptionId::MainSpotlight, "*"),
+            (OptionId::MainSpotlightDimOthers, "&"),
+            (OptionId::MainAuthorColor, "a"),
+            (OptionId::MainPushStatus, "U"),
+            (OptionId::DiffPresentation, "F"),
         ] {
             assert_eq!(
-                OptionMenuState::item_view_shortcut_for_keymap(MenuAction::Toggle(opt), &engine)
-                    .as_deref(),
+                crate::view::help_view::option_view_shortcut_for_keymap(opt, &engine).as_deref(),
                 Some(expected),
-                "Option menu badge mismatch for {opt:?}"
+                "Help view shortcut mismatch for {opt:?}"
             );
         }
     }

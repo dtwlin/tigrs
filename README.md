@@ -21,12 +21,6 @@ A blazing-fast, security-hardened Git TUI inspired by [**tig**](https://jonas.gi
 
 `tigrs` is a terminal UI (TUI) for `git`.
 
-<p align="center">
-  <img src="docs/screenshots/diff-and-themes-demo.gif" alt="tigrs Side-by-Side Diff View and Live Theme Switcher" width="100%" />
-  <br />
-  <em>Side-by-side diff review (<code>v</code>), sticky file &amp; function banners, inline word-diff highlights, and live theme switching (<code>o</code> &rarr; <code>t</code>).</em>
-</p>
-
 ---
 
 <a id="highlights"></a>
@@ -61,11 +55,9 @@ Developers constantly `git clone` unfamiliar open-source projects, pull-request 
 <a id="see-it-in-action"></a>
 ## 🎬 See It in Action
 
-### 1. Live Settings Drawer (`o`), Theme Picker (`t`) & Read-Only Lock (`[RO]`)
+### 1. Live Settings Drawer (`o`), Live Themes & Read-Only Lock (`[RO]`)
 
-Press **`o`** from any screen to adjust settings with **`←` / `→` / `Space`**, search options with **`/`**, and watch the interface update immediately behind the drawer. Press **`p`** to persist your changes to disk, or lock the repository into **Read-Only Mode (`[RO]`)** when auditing code:
-
-![tigrs Options Menu, Live Themes, and Read-Only Mode](docs/screenshots/options-and-readonly-demo.gif)
+Press **`o`** from any screen to adjust settings with **`←` / `→` / `Space`**, search options with **`/`**, and watch the interface update immediately behind the drawer. Press **`p`** to persist your changes to disk, or lock the repository into **Read-Only Mode (`[RO]`)** when auditing code.
 
 ### 2. Blame Time-Travel (`b`), File Tree (`t`) & Split Patch Preview (`Enter`)
 
@@ -221,7 +213,7 @@ tigrs --lang zh-CN        # Launch in Simplified Chinese for this session
 `tigrs` supports **8 UI languages**: `en` (English), `zh-CN` (简体中文), `zh-TW` (繁體中文), `es` (Español), `ja` (日本語), `fr` (Français), `de` (Deutsch), and `pt-BR` (Português; `pt_PT` locales map to `pt-BR`). Non-English translations are currently **beta** pending native-speaker review—feedback and PRs improving phrasing are welcome.
 
 * **Precedence:** `--lang <LANG>` → `TIGRS_LANG=<LANG>` → `[general].language` in `config.toml` (default `"auto"`) → system locale (`LC_ALL`, `LC_MESSAGES`, `LANGUAGE`, `LANG`, gated on a UTF-8 locale and non-VT100 console for CJK) → `en`.
-* **Startup-Frozen Locale:** Changing **Language** inside `o` (`1:Theme & UI` → `Language [i]`, or `:set language = <code|auto>`) persists your preference without hot-swapping mid-session and takes effect on the next `tigrs` launch. Session overrides (`--lang` / `TIGRS_LANG`) never overwrite your saved `config.toml` language when saving unrelated options.
+* **Startup-Frozen Locale:** Changing **Language** inside `o` (`1 Theme & UI` → `Language`, or `:set language = <code|auto>`) persists your preference without hot-swapping mid-session and takes effect on the next `tigrs` launch. Session overrides (`--lang` / `TIGRS_LANG`) never overwrite your saved `config.toml` language when saving unrelated options.
 * **Canonical English Layer:** Error diagnostics, raw `git` stderr output, commit/patch headers, view tags (`[main]`, `[status]`, `[diff]`, …), `[RO]`, CLI flags, `:set`/`:toggle` command names, and `config.toml` keys remain English for searchability and script stability.
 
 </details>
@@ -231,7 +223,7 @@ tigrs --lang zh-CN        # Launch in Simplified Chinese for this session
 
 <br>
 
-Press **`o`** and hit **`t`** (or run `:set ui-theme = <name>`) to switch themes live:
+Press **`o`** and select **UI Color Theme** (or run `:set ui-theme = <name>`) to switch themes live:
 
 * **Adaptive (Terminal Native)**: `default`
 * **Dark Themes**: `tokyo-night`, `dracula`, `catppuccin-mocha`, `gruvbox-dark`, `nord`, `solarized-dark`, `github-dark`
@@ -257,7 +249,7 @@ Press **`o`** and hit **`t`** (or run `:set ui-theme = <name>`) to switch themes
 | `zM` / `zR` | Diff / Stage | Fold all files (`zM`) or unfold all files (`zR`) |
 | `zW` | Diff / Stage | Toggle soft line wrapping for long lines |
 | `M` | Diff / Stage | Highlight moved or refactored blocks of code |
-| `y` | Main / Diff | Copy commit SHA, raw `git diff` commit/file/hunk header, or selected diff line to the system clipboard via OSC 52 (bounded to 64 KiB) |
+| `y` | Diff / Stage | Copy raw `git diff` commit/file/hunk header or selected diff line to the system clipboard via OSC 52 (bounded to 64 KiB) |
 | `e` | Any file view | Open the current file and line in your `$EDITOR` |
 | `,` | Blame / Diff | Step backward to the parent commit |
 | `:ro` / `:rw` | Command prompt (`:`) | Lock into Read-Only Mode (`[RO]`) or unlock into Update Mode |

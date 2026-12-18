@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // Copyright (C) 2026 David Lin <dtwlin@gmail.com>
 
-//! View options, display settings toggles, and interactive option menu for tigrs.
+//! View options, display settings toggles, and interactive Options & Config drawer for tigrs.
 //!
-//! Provides 100% parity with Tig's display options and 18-item toggle menu (`o`),
-//! supporting direct key shortcuts, command line toggling (`:toggle <name>`),
-//! and interactive menu navigation with hotkey selection.
+//! Provides Tig-compatible display options, in-view toggle shortcuts, command-line
+//! configuration (`:set` / `:toggle`), and the interactive Options & Config drawer (`o`).
 
 // These option enums are shared with the config-file layer, which parses,
 // validates, and serializes them via `config_enum!`; see `tigrs_core::config_enums`.
@@ -648,7 +647,7 @@ impl ViewOptions {
         }
         self.diff_context = match config.view.diff_context {
             tigrs_core::DiffContextLines::Full => Self::DIFF_CONTEXT_FULL,
-            tigrs_core::DiffContextLines::Lines(n) => n as usize,
+            tigrs_core::DiffContextLines::Lines(n) => (n as usize).min(Self::DIFF_CONTEXT_FULL - 1),
         };
         self.colors.clone_from(&config.colors);
         self.memory_profile = config.performance.memory_profile;
@@ -880,14 +879,6 @@ mod tests {
     #[test]
     fn test_all_toggle_menu_items_present() {
         assert_eq!(TOGGLE_MENU_ITEMS.len(), 45);
-        let hotkeys: Vec<char> = TOGGLE_MENU_ITEMS.iter().map(|it| it.hotkey).collect();
-        for ch in [
-            '.', 'D', 'S', 'H', 'A', 'T', '~', 'b', '#', '*', 'W', 'w', 'I', 'F', 'C', 'u', 'X',
-            '%', '^', '$', 'd', '|', 'y', 's', 'c', 'm', 't', 'i', 'L', 'V', 'K', 'B', 'E', 'a',
-            '&', 'U', '+', '=', '!', '_', '?', '@', ';', 'x', 'z',
-        ] {
-            assert!(hotkeys.contains(&ch), "missing menu hotkey {ch:?}");
-        }
 
         // Every OptionId in OPTIONS_REGISTRY must appear in TOGGLE_MENU_ITEMS.
         for desc in OPTIONS_REGISTRY {
@@ -899,23 +890,23 @@ mod tests {
                 desc.id
             );
         }
-
-        // Hotkeys must be unique for the menu's single-key lookup to be unambiguous.
-        let mut sorted = hotkeys.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        assert_eq!(sorted.len(), hotkeys.len(), "duplicate menu hotkey");
     }
 
     #[test]
-    fn test_option_menu_navigation_and_hotkeys() {
+    fn test_option_menu_navigation_and_compact_line() {
         let mut menu = OptionMenuState::new();
         assert_eq!(menu.selected, 0);
-        assert_eq!(menu.current_item().hotkey, 't');
+        assert_eq!(
+            menu.current_item().action,
+            MenuAction::Toggle(OptionId::UiTheme)
+        );
 
         menu.next();
         assert_eq!(menu.selected, 1);
-        assert_eq!(menu.current_item().hotkey, 'H');
+        assert_eq!(
+            menu.current_item().action,
+            MenuAction::Toggle(OptionId::SyntaxTheme)
+        );
 
         menu.prev();
         assert_eq!(menu.selected, 0);
@@ -923,31 +914,19 @@ mod tests {
         // Wrap around backward
         menu.prev();
         assert_eq!(menu.selected, TOGGLE_MENU_ITEMS.len() - 1);
-        assert_eq!(menu.current_item().hotkey, '*');
+        assert_eq!(
+            menu.current_item().action,
+            MenuAction::Toggle(OptionId::FileSize)
+        );
 
         // Wrap around forward
         menu.next();
         assert_eq!(menu.selected, 0);
 
-        // Hotkey lookup
-        assert_eq!(OptionMenuState::find_hotkey('W'), Some(14));
-        assert!(OptionMenuState::find_hotkey('y').is_some());
-        assert!(OptionMenuState::find_hotkey('s').is_some());
-        assert!(OptionMenuState::find_hotkey('c').is_some());
-        assert!(OptionMenuState::find_hotkey('m').is_some());
-        assert!(OptionMenuState::find_hotkey('S').is_some());
-        assert!(OptionMenuState::find_hotkey('H').is_some());
-        assert!(OptionMenuState::find_hotkey('t').is_some());
-        assert!(OptionMenuState::find_hotkey('L').is_some());
-        assert!(OptionMenuState::find_hotkey('V').is_some());
-        assert!(OptionMenuState::find_hotkey('b').is_some());
-        assert!(OptionMenuState::find_hotkey('I').is_some());
-        assert!(OptionMenuState::find_hotkey('E').is_some());
-        assert_eq!(OptionMenuState::find_hotkey('Z'), None);
-
-        // Render line
-        let line = menu.render_line(50);
-        assert!(line.contains("Toggle option UI color theme [t]"));
+        // Render compact 1-line fallback with live option value
+        let opts = ViewOptions::default();
+        let line = menu.render_line_with_options(50, &opts);
+        assert!(line.contains("UI Color Theme: default"));
         assert!(line.ends_with(&format!("(1 of {})", TOGGLE_MENU_ITEMS.len())));
     }
 
@@ -1315,23 +1294,17 @@ mod tests {
         assert_eq!(menu.category, Some(OptionCategory::Diff));
         assert_eq!(menu.visible_indices().len(), 13);
 
-        let lines = menu.render_panel_lines(
-            &reloaded_opts,
-            &default_baseline,
-            &default_baseline,
-            Some(&custom_toml_path),
-            120,
-            12,
-        );
-        assert!(lines.len() >= 6);
-        assert!(lines[0].contains("Options & Config"));
-        assert!(lines[0].contains(" 2:Diff & Code (13) "));
+        let lines = menu.render_panel_lines(&reloaded_opts, &default_baseline, 120, 14);
+        assert_eq!(lines.len(), 14);
         let joined = lines.join("\n");
+        assert!(joined.contains("Options & Config"));
+        assert!(joined.contains(" 2 Diff & Code "));
         assert!(joined.contains("Diff Layout"));
+        assert!(joined.contains("side-by-side"));
         assert!(joined.contains("Ignore Whitespace"));
         assert!(!joined.contains("(ignore-space)"));
-        assert!(joined.contains(":set diff-layout = side-by-side"));
-        assert!(joined.contains("TOML: [view].diff_layout"));
+        assert!(!joined.contains(":set diff-layout"));
+        assert!(!joined.contains("TOML:"));
     }
 
     #[test]
@@ -1586,5 +1559,110 @@ mod tests {
         opts_explicit.write_into_config(&mut cfg_explicit);
         assert!(cfg_explicit.view.syntax_theme_explicit);
         assert_eq!(cfg_explicit.view.syntax_theme, "Nord");
+    }
+
+    #[test]
+    fn test_option_display_value_roundtrips_through_set_by_name() {
+        let mut opts = ViewOptions::default();
+        for desc in OPTIONS_REGISTRY {
+            let initial = opts.option_value_string(desc.id);
+            let mut steps = 0usize;
+            loop {
+                let raw = opts.option_value_string(desc.id);
+                let disp = opts.option_display_value(MenuAction::Toggle(desc.id), Locale::En);
+                let mut probe = ViewOptions::default();
+                // Every raw `option_value_string` must parse cleanly through `:set`.
+                probe
+                    .set_by_name(desc.canonical_name, &raw)
+                    .unwrap_or_else(|e| {
+                        panic!(
+                            "option_value_string({:?}) = {raw:?} rejected by set_by_name: {e}",
+                            desc.id
+                        )
+                    });
+                assert_eq!(
+                    probe.option_value_string(desc.id),
+                    raw,
+                    "set_by_name round-trip drifted for {:?} value {raw:?}",
+                    desc.id
+                );
+                // Non-boolean, non-Language display values must equal canonical `:set` values.
+                if desc.id != OptionId::Language && !matches!(disp.as_str(), "On" | "Off") {
+                    let mut disp_probe = ViewOptions::default();
+                    disp_probe
+                        .set_by_name(desc.canonical_name, &disp)
+                        .unwrap_or_else(|e| {
+                            panic!(
+                                "option_display_value({:?}) = {disp:?} rejected by set_by_name: {e}",
+                                desc.id
+                            )
+                        });
+                    assert_eq!(
+                        disp_probe.option_value_string(desc.id),
+                        raw,
+                        "option_display_value({:?}) = {disp:?} did not round-trip to {raw:?}",
+                        desc.id
+                    );
+                }
+                let _ = opts.toggle_by_id(desc.id);
+                steps += 1;
+                if opts.option_value_string(desc.id) == initial || steps > 64 {
+                    break;
+                }
+            }
+            assert_eq!(
+                opts.option_value_string(desc.id),
+                initial,
+                "Cycling {:?} failed to return to initial state within 64 steps",
+                desc.id
+            );
+        }
+
+        // AuthorFormat displays canonical "abbreviated" and accepts legacy "abbrev" alias.
+        opts.author_format = AuthorFormat::Abbreviated;
+        assert_eq!(
+            opts.option_display_value(MenuAction::Toggle(OptionId::Author), Locale::En),
+            "abbreviated"
+        );
+        assert_eq!(opts.option_value_string(OptionId::Author), "abbreviated");
+        let mut alias_probe = ViewOptions::default();
+        alias_probe.set_by_name("author", "abbrev").unwrap();
+        assert_eq!(alias_probe.author_format, AuthorFormat::Abbreviated);
+    }
+
+    #[test]
+    fn test_round2_diff_context_bounds_and_reset_ui_theme_noop_preserves_syntax_theme() {
+        let mut opts = ViewOptions::default();
+
+        // `:set diff-context` rejects values exceeding `u32::MAX` (including `usize::MAX`
+        // sentinel collision) while accepting `diff_context`, valid u32 counts, and `full`.
+        assert!(
+            opts.set_by_name("diff-context", &usize::MAX.to_string())
+                .is_err()
+        );
+        assert!(!opts.is_full_context());
+        assert_eq!(opts.diff_context, 3);
+
+        assert!(opts.set_by_name("diff-context", "5000000000").is_err());
+        assert_eq!(opts.diff_context, 3);
+
+        opts.set_by_name("diff_context", "7").unwrap();
+        assert_eq!(opts.diff_context, 7);
+        opts.set_by_name("diff-context", "full").unwrap();
+        assert!(opts.is_full_context());
+
+        // Resetting `UiTheme` when already at `Default` must be a no-op and must NOT
+        // clobber a user's customized `syntax_theme`.
+        let mut theme_opts = ViewOptions {
+            syntax_theme: "Solarized (light)".to_string(),
+            ..ViewOptions::default()
+        };
+        let (_msg, eff) = theme_opts.reset_by_id(OptionId::UiTheme);
+        assert_eq!(eff, OptionEffect::None);
+        assert_eq!(theme_opts.ui_theme, UiThemeId::Default);
+        assert_eq!(
+            theme_opts.syntax_theme, "Solarized (light)",
+            "resetting already-default ui_theme must not clobber custom syntax_theme"
+        );
     }
 }

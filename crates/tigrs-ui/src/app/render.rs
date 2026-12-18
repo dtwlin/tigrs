@@ -137,10 +137,7 @@ impl TerminalRenderer {
     }
 }
 
-static DEFAULT_VIEW_OPTIONS: std::sync::LazyLock<crate::options::ViewOptions> =
-    std::sync::LazyLock::new(crate::options::ViewOptions::default);
-
-/// Paints any active Options Panel drawer, command/search prompt, or status message
+/// Paints any active Options drawer, command/search prompt, or status message
 /// directly onto `canvas`, returning an optional 1-based hardware cursor column for
 /// active text-entry prompts.
 fn paint_overlay_to_canvas(
@@ -161,8 +158,11 @@ fn paint_overlay_to_canvas(
 
     if let Some(ref modal) = app.modal {
         match modal {
-            crate::prompt::ModalState::OptionMenu(menu) if height >= 8 && width >= 30 => {
-                let max_panel_rows = (height * 3 / 5).clamp(6, 18);
+            crate::prompt::ModalState::OptionMenu(menu)
+                if height >= crate::options::OptionMenuState::MIN_TERMINAL_HEIGHT
+                    && width >= crate::options::OptionMenuState::MIN_DRAWER_WIDTH =>
+            {
+                let max_panel_rows = crate::options::OptionMenuState::drawer_max_rows(height);
                 let panel_h = menu.panel_height_for_locale(
                     width,
                     max_panel_rows,
@@ -176,19 +176,15 @@ fn paint_overlay_to_canvas(
                     &app.config.options,
                     &disk_current,
                     &app.config.saved_options_baseline,
-                    &DEFAULT_VIEW_OPTIONS,
-                    &app.ui.keymap,
-                    app.config.config_file_path.as_deref(),
                     max_panel_rows,
                 );
                 None
             }
-            crate::prompt::ModalState::OptionMenu(_) => {
-                let (text, cursor_x) = modal.render_line(width);
-                let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
+            crate::prompt::ModalState::OptionMenu(menu) => {
+                let text = menu.render_line_with_options(width, &app.config.options);
                 canvas.fill_row(height - 1, bar_style);
                 canvas.put_str(0, height - 1, &text, bar_style);
-                Some(cursor_col_1based)
+                None
             }
             crate::prompt::ModalState::Prompt(prompt) => {
                 let (prompt_text, cursor_x) = prompt.render_line(width);

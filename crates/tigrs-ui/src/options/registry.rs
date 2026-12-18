@@ -43,9 +43,7 @@ pub struct OptionDescriptor {
     pub canonical_name: &'static str,
     /// Accepted alias names in `config.toml` and `:set` / `:toggle` commands.
     pub aliases: &'static [&'static str],
-    /// Single-character hotkey in the interactive options menu (`o`).
-    pub menu_hotkey: Option<char>,
-    /// Short lowercase label shown in compact fallback menu lines.
+    /// Short lowercase label used for search matching in the Options drawer.
     pub menu_label: Option<&'static str>,
     /// Title-Case label displayed in the interactive Options & Config Panel.
     pub human_title: &'static str,
@@ -69,92 +67,6 @@ pub struct OptionDescriptor {
     pub set: OptionSetterFn,
 }
 
-struct WidgetStyles {
-    on: crate::canvas::Style,
-    off: crate::canvas::Style,
-    active: crate::canvas::Style,
-    dim: crate::canvas::Style,
-    slot_width: usize,
-    limit: usize,
-    locale: Locale,
-}
-
-fn write_bool_pill(
-    canvas: &mut crate::canvas::Canvas<'_>,
-    x: usize,
-    y: usize,
-    value: bool,
-    styles: &WidgetStyles,
-) -> usize {
-    let cat = catalog(styles.locale);
-    if value {
-        canvas.put_str_max(x, y, cat.options.bool_on_pill, styles.limit, styles.on)
-    } else {
-        canvas.put_str_max(x, y, cat.options.bool_off_pill, styles.limit, styles.off)
-    }
-}
-
-fn write_choices_pill(
-    canvas: &mut crate::canvas::Canvas<'_>,
-    x: usize,
-    y: usize,
-    choices: &[&str],
-    active: &str,
-    styles: &WidgetStyles,
-) -> usize {
-    use crate::canvas::{Style, display_width_graphemes};
-
-    let mut plain_w = 2usize; // "◀ "
-    for (i, &c) in choices.iter().enumerate() {
-        if i > 0 {
-            plain_w += 3; // " · "
-        }
-        if c.eq_ignore_ascii_case(active) {
-            plain_w += 2 + display_width_graphemes(c);
-        } else {
-            plain_w += display_width_graphemes(c);
-        }
-    }
-    plain_w += 2; // " ▶"
-
-    let limit = styles.limit;
-    let mut col = 0usize;
-    let mut push = |c: &mut crate::canvas::Canvas<'_>, s: &str, st: Style| {
-        if col < limit {
-            col += c.put_str_max(x + col, y, s, limit - col, st);
-        }
-    };
-
-    if plain_w > styles.slot_width {
-        let idx = choices
-            .iter()
-            .position(|&c| c.eq_ignore_ascii_case(active))
-            .unwrap_or(0);
-        let idx_str = format!(" ({}/{}) ▶", idx + 1, choices.len());
-        push(canvas, "◀ ", styles.dim);
-        push(canvas, " ", styles.active);
-        push(canvas, active, styles.active);
-        push(canvas, " ", styles.active);
-        push(canvas, &idx_str, styles.dim);
-    } else {
-        push(canvas, "◀ ", styles.dim);
-        for (i, &choice) in choices.iter().enumerate() {
-            if i > 0 {
-                push(canvas, " · ", styles.dim);
-            }
-            if choice.eq_ignore_ascii_case(active) {
-                push(canvas, " ", styles.active);
-                push(canvas, choice, styles.active);
-                push(canvas, " ", styles.active);
-            } else {
-                push(canvas, choice, styles.dim);
-            }
-        }
-        push(canvas, " ▶", styles.dim);
-    }
-    col
-}
-
 fn parse_bool(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "1" | "on" => Some(true),
@@ -174,7 +86,7 @@ fn parse_config_bool_str(value: &str) -> bool {
 ///
 /// Generates [`OptionId`], [`OptionId::action_name`], [`OptionId::descriptor`],
 /// [`OPTIONS_REGISTRY`], `ViewOptions` toggle/prev/set mutators, value formatting,
-/// options-panel widget rendering, and `apply_config` / `write_into_config` syncing.
+/// options-drawer display values, and `apply_config` / `write_into_config` syncing.
 macro_rules! define_options {
     (
         $(
@@ -185,7 +97,6 @@ macro_rules! define_options {
                 action: $action_name:literal,
                 canonical: $canonical:literal,
                 aliases: $aliases:expr,
-                hotkey: $hotkey:literal,
                 menu_label: $menu_label:literal,
                 human_title: $human_title:literal,
                 category: $category:expr,
@@ -232,7 +143,6 @@ macro_rules! define_options {
                     id: OptionId::$variant,
                     canonical_name: $canonical,
                     aliases: $aliases,
-                    menu_hotkey: Some($hotkey),
                     menu_label: Some($menu_label),
                     human_title: $human_title,
                     category: $category,
@@ -266,17 +176,10 @@ macro_rules! define_options {
                 }
             }
 
-            fn render_option_id_widget(
-                &self,
-                canvas: &mut crate::canvas::Canvas<'_>,
-                x: usize,
-                y: usize,
-                id: OptionId,
-                styles: &WidgetStyles,
-            ) -> usize {
+            fn option_id_display_value(&self, id: OptionId, locale: Locale) -> String {
                 match id {
                     $(
-                        OptionId::$variant => define_options!(@widget self, canvas, x, y, styles, $field, $kind_tag ( $($kind_args)* )),
+                        OptionId::$variant => define_options!(@display_value self, locale, $field, $kind_tag ( $($kind_args)* )),
                     )*
                 }
             }
@@ -363,10 +266,6 @@ macro_rules! define_options {
         }
     };
 
-    (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
-        define_options!(@methods $variant, $field, $canonical, $toggle_fn, $prev_fn, $set_fn, config_enum($ty, $sec . $ckey));
-    };
-
     (@methods $variant:ident, $field:ident, $canonical:literal, $toggle_fn:ident, $prev_fn:ident, $set_fn:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
         /// Cycles this option forward to its next variant and returns the `:set` status message.
         pub fn $toggle_fn(&mut self) -> String {
@@ -433,9 +332,6 @@ macro_rules! define_options {
     (@value_string $self:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
         $self.$field.as_str().to_string()
     };
-    (@value_string $self:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
-        $self.$field.as_str().to_string()
-    };
     (@value_string $self:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
         $self.$field.as_str().to_string()
     };
@@ -446,31 +342,43 @@ macro_rules! define_options {
         $self.$vfn()
     };
 
-    // ---- Option widget painters ---------------------------------------------
+    // ---- Option display values ----------------------------------------------
 
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, bool($sec:ident . $ckey:ident)) => {
-        write_bool_pill($canvas, $x, $y, $self.$field, $styles)
+    (@display_value $self:ident, $locale:ident, $field:ident, bool($sec:ident . $ckey:ident)) => {
+        if $self.$field {
+            catalog($locale).options.val_on
+        } else {
+            catalog($locale).options.val_off
+        }
+        .to_string()
     };
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, bool_str($sec:ident . $ckey:ident, $on:literal, $off:literal)) => {
-        write_bool_pill($canvas, $x, $y, $self.$field, $styles)
+    (@display_value $self:ident, $locale:ident, $field:ident, bool_str($sec:ident . $ckey:ident, $on:literal, $off:literal)) => {
+        if $self.$field {
+            catalog($locale).options.val_on
+        } else {
+            catalog($locale).options.val_off
+        }
+        .to_string()
     };
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, bool_custom($sec:ident . $ckey:ident)) => {
-        write_bool_pill($canvas, $x, $y, $self.$field, $styles)
+    (@display_value $self:ident, $locale:ident, $field:ident, bool_custom($sec:ident . $ckey:ident)) => {
+        if $self.$field {
+            catalog($locale).options.val_on
+        } else {
+            catalog($locale).options.val_off
+        }
+        .to_string()
     };
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
-        write_choices_pill($canvas, $x, $y, <$ty>::EXPECTED, $self.$field.as_str(), $styles)
+    (@display_value $self:ident, $locale:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field.as_str().to_string()
     };
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
-        write_choices_pill($canvas, $x, $y, $choices, $self.$disp(), $styles)
+    (@display_value $self:ident, $locale:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field.as_str().to_string()
     };
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
-        write_choices_pill($canvas, $x, $y, <$ty>::EXPECTED, $self.$field.as_str(), $styles)
+    (@display_value $self:ident, $locale:ident, $field:ident, config_enum_custom_set($ty:ty, $sec:ident . $ckey:ident)) => {
+        $self.$field.as_str().to_string()
     };
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, config_enum_custom_set($ty:ty, $sec:ident . $ckey:ident)) => {
-        write_choices_pill($canvas, $x, $y, <$ty>::EXPECTED, $self.$field.as_str(), $styles)
-    };
-    (@widget $self:ident, $canvas:ident, $x:ident, $y:ident, $styles:ident, $field:ident, custom($vfn:ident, $wfn:ident)) => {
-        $self.$wfn($canvas, $x, $y, $styles)
+    (@display_value $self:ident, $locale:ident, $field:ident, custom($vfn:ident, $dfn:ident)) => {
+        $self.$dfn($locale)
     };
 
     // ---- Config synchronization ---------------------------------------------
@@ -485,9 +393,6 @@ macro_rules! define_options {
         $self.$field = parse_config_bool_str(&$cfg.$sec.$ckey);
     };
     (@apply_config $self:ident, $cfg:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
-        $self.$field = $cfg.$sec.$ckey;
-    };
-    (@apply_config $self:ident, $cfg:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
         $self.$field = $cfg.$sec.$ckey;
     };
     (@apply_config $self:ident, $cfg:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
@@ -510,9 +415,6 @@ macro_rules! define_options {
     (@write_config $self:ident, $cfg:ident, $field:ident, config_enum($ty:ty, $sec:ident . $ckey:ident)) => {
         $cfg.$sec.$ckey = $self.$field;
     };
-    (@write_config $self:ident, $cfg:ident, $field:ident, config_enum_short($ty:ty, $sec:ident . $ckey:ident, $choices:expr, $disp:ident)) => {
-        $cfg.$sec.$ckey = $self.$field;
-    };
     (@write_config $self:ident, $cfg:ident, $field:ident, config_enum_if_changed($ty:ty, $sec:ident . $ckey:ident)) => {
         $cfg.$sec.$ckey = $self.$field;
     };
@@ -530,7 +432,6 @@ define_options! {
         action: "toggle-lineno",
         canonical: "line-number",
         aliases: &["lineno", "line_number", "number", "nu"],
-        hotkey: '.',
         menu_label: "line numbers",
         human_title: "Line Numbers",
         category: OptionCategory::Diff,
@@ -549,7 +450,6 @@ define_options! {
         action: "toggle-date",
         canonical: "date",
         aliases: &[],
-        hotkey: 'D',
         menu_label: "dates",
         human_title: "Commit Date",
         category: OptionCategory::History,
@@ -564,11 +464,10 @@ define_options! {
     /// Commit author display format (`author`).
     Author {
         field: author_format,
-        kind: config_enum_short(AuthorFormat, view.author, &["full", "abbrev", "email", "no"], author_short_str),
+        kind: config_enum(AuthorFormat, view.author),
         action: "toggle-author",
         canonical: "author",
         aliases: &[],
-        hotkey: 'A',
         menu_label: "author",
         human_title: "Commit Author",
         category: OptionCategory::History,
@@ -587,12 +486,11 @@ define_options! {
         action: "toggle-committer",
         canonical: "committer",
         aliases: &[],
-        hotkey: 'T',
         menu_label: "committer",
-        human_title: "Committer Column",
+        human_title: "Log Committer Header",
         category: OptionCategory::History,
         toml: ("view", "committer"),
-        description: "Display committer alongside or instead of author",
+        description: "Show Committer and CommitDate instead of Author and Date in log view",
         effect: OptionEffect::None,
         invalidates_screen: false,
         toggle_fn: toggle_committer,
@@ -606,7 +504,6 @@ define_options! {
         action: "toggle-graphic",
         canonical: "line-graphics",
         aliases: &["graphics", "graphic"],
-        hotkey: '~',
         menu_label: "graphics",
         human_title: "Box & Graph Chars",
         category: OptionCategory::Appearance,
@@ -625,7 +522,6 @@ define_options! {
         action: "toggle-rev-graph",
         canonical: "commit-title-graph",
         aliases: &["rev-graph"],
-        hotkey: 'b',
         menu_label: "revision graph",
         human_title: "Revision Graph",
         category: OptionCategory::History,
@@ -644,7 +540,6 @@ define_options! {
         action: "toggle-filename",
         canonical: "file-name",
         aliases: &["filename"],
-        hotkey: '#',
         menu_label: "file names",
         human_title: "File Name Column",
         category: OptionCategory::Files,
@@ -663,7 +558,6 @@ define_options! {
         action: "toggle-file-size",
         canonical: "file-size",
         aliases: &[],
-        hotkey: '*',
         menu_label: "file sizes",
         human_title: "File Size Column",
         category: OptionCategory::Files,
@@ -682,7 +576,6 @@ define_options! {
         action: "toggle-ignore-space",
         canonical: "ignore-space",
         aliases: &[],
-        hotkey: 'W',
         menu_label: "space changes",
         human_title: "Ignore Whitespace",
         category: OptionCategory::Diff,
@@ -701,7 +594,6 @@ define_options! {
         action: "toggle-word-diff",
         canonical: "word-diff",
         aliases: &["word_diff"],
-        hotkey: 'w',
         menu_label: "word diff",
         human_title: "Inline Word Diff",
         category: OptionCategory::Diff,
@@ -720,12 +612,11 @@ define_options! {
         action: "toggle-commit-order",
         canonical: "commit-order",
         aliases: &[],
-        hotkey: 'I',
         menu_label: "commit order",
         human_title: "Commit Sort Order",
         category: OptionCategory::History,
         toml: ("view", "commit_order"),
-        description: "Commit sorting order in main log view",
+        description: "Commit sort order in main view (default, topo, date, author-date, reverse)",
         effect: OptionEffect::ReloadHistory,
         invalidates_screen: false,
         toggle_fn: toggle_commit_order,
@@ -739,7 +630,6 @@ define_options! {
         action: "toggle-refs",
         canonical: "commit-title-refs",
         aliases: &["refs"],
-        hotkey: 'F',
         menu_label: "reference display",
         human_title: "Branch & Tag Badges",
         category: OptionCategory::History,
@@ -758,7 +648,6 @@ define_options! {
         action: "toggle-show-changes",
         canonical: "show-changes",
         aliases: &["show_changes"],
-        hotkey: 'C',
         menu_label: "local change display",
         human_title: "Uncommitted Changes",
         category: OptionCategory::Files,
@@ -777,7 +666,6 @@ define_options! {
         action: "toggle-show-untracked",
         canonical: "show-untracked",
         aliases: &["show_untracked"],
-        hotkey: 'u',
         menu_label: "untracked change display",
         human_title: "Untracked Files",
         category: OptionCategory::Files,
@@ -796,7 +684,6 @@ define_options! {
         action: "toggle-id",
         canonical: "id",
         aliases: &[],
-        hotkey: 'X',
         menu_label: "commit ID display",
         human_title: "Commit SHA Column",
         category: OptionCategory::History,
@@ -815,7 +702,6 @@ define_options! {
         action: "toggle-file-filter",
         canonical: "file-filter",
         aliases: &[],
-        hotkey: '%',
         menu_label: "file filtering",
         human_title: "Pathspec Filter",
         category: OptionCategory::Files,
@@ -834,7 +720,6 @@ define_options! {
         action: "toggle-rev-filter",
         canonical: "rev-filter",
         aliases: &[],
-        hotkey: '^',
         menu_label: "revision filtering",
         human_title: "Revision Filter",
         category: OptionCategory::Files,
@@ -849,11 +734,10 @@ define_options! {
     /// Highlight commit title overflow past column threshold (`commit-title-overflow`).
     CommitTitleOverflow {
         field: commit_title_overflow,
-        kind: custom(value_commit_title_overflow, widget_commit_title_overflow),
+        kind: custom(value_commit_title_overflow, display_commit_title_overflow),
         action: "toggle-title-overflow",
         canonical: "commit-title-overflow",
         aliases: &["title-overflow"],
-        hotkey: '$',
         menu_label: "commit title overflow display",
         human_title: "Title Overflow (>50c)",
         category: OptionCategory::History,
@@ -872,12 +756,11 @@ define_options! {
         action: "toggle-untracked-dirs",
         canonical: "status-show-untracked-dirs",
         aliases: &["untracked-dirs"],
-        hotkey: 'd',
         menu_label: "untracked directory info",
-        human_title: "Untracked Dirs",
+        human_title: "Expand Untracked Dirs",
         category: OptionCategory::Files,
         toml: ("view", "status_show_untracked_dirs"),
-        description: "Show untracked directories as collapsed entries in status view",
+        description: "List files inside untracked dirs in status view (Off collapses dirs)",
         effect: OptionEffect::RefreshChanges,
         invalidates_screen: false,
         toggle_fn: toggle_status_show_untracked_dirs,
@@ -891,7 +774,6 @@ define_options! {
         action: "toggle-vertical-split",
         canonical: "vertical-split",
         aliases: &[],
-        hotkey: '|',
         menu_label: "view split",
         human_title: "Split Orientation",
         category: OptionCategory::Appearance,
@@ -910,7 +792,6 @@ define_options! {
         action: "toggle-diff-presentation",
         canonical: "diff-presentation",
         aliases: &["presentation"],
-        hotkey: 'y',
         menu_label: "presentation style",
         human_title: "Diff Header Style",
         category: OptionCategory::Diff,
@@ -936,7 +817,6 @@ define_options! {
             "single",
             "unified",
         ],
-        hotkey: 's',
         menu_label: "diff layout",
         human_title: "Diff Layout",
         category: OptionCategory::Diff,
@@ -955,7 +835,6 @@ define_options! {
         action: "toggle-diff-indicator",
         canonical: "diff-indicator",
         aliases: &["indicator"],
-        hotkey: '+',
         menu_label: "diff +/- indicators",
         human_title: "Diff +/- Signs",
         category: OptionCategory::Diff,
@@ -974,7 +853,6 @@ define_options! {
         action: "toggle-word-diff-pairing",
         canonical: "word-diff-pairing",
         aliases: &["pairing"],
-        hotkey: '=',
         menu_label: "word diff pairing",
         human_title: "Word Diff Pairing",
         category: OptionCategory::Diff,
@@ -993,7 +871,6 @@ define_options! {
         action: "toggle-mouse",
         canonical: "mouse",
         aliases: &[],
-        hotkey: 'm',
         menu_label: "mouse support",
         human_title: "Mouse Support",
         category: OptionCategory::Appearance,
@@ -1012,7 +889,6 @@ define_options! {
         action: "toggle-syntax-highlighting",
         canonical: "syntax-highlighting",
         aliases: &["syntax-highlight", "syntax"],
-        hotkey: 'S',
         menu_label: "syntax highlighting",
         human_title: "Syntax Highlighting",
         category: OptionCategory::Appearance,
@@ -1027,11 +903,10 @@ define_options! {
     /// Active syntax highlighting color theme (`syntax-theme`).
     SyntaxTheme {
         field: syntax_theme,
-        kind: custom(value_syntax_theme, widget_syntax_theme),
+        kind: custom(value_syntax_theme, display_syntax_theme),
         action: "cycle-syntax-theme",
         canonical: "syntax-theme",
         aliases: &["theme"],
-        hotkey: 'H',
         menu_label: "syntax theme",
         human_title: "Code Syntax Theme",
         category: OptionCategory::Appearance,
@@ -1050,7 +925,6 @@ define_options! {
         action: "toggle-read-only",
         canonical: "read-only",
         aliases: &["readonly", "read_only", "ro"],
-        hotkey: '!',
         menu_label: "read-only mode",
         human_title: "Read-Only Lock",
         category: OptionCategory::Appearance,
@@ -1065,11 +939,10 @@ define_options! {
     /// Active UI color theme across all views and chrome (`ui-theme`).
     UiTheme {
         field: ui_theme,
-        kind: custom(value_ui_theme, widget_ui_theme),
+        kind: custom(value_ui_theme, display_ui_theme),
         action: "cycle-ui-theme",
         canonical: "ui-theme",
         aliases: &["color-theme", "ui_theme", "color_theme", "uitheme"],
-        hotkey: 't',
         menu_label: "UI color theme",
         human_title: "UI Color Theme",
         category: OptionCategory::Appearance,
@@ -1088,7 +961,6 @@ define_options! {
         action: "toggle-wrap-lines",
         canonical: "wrap-lines",
         aliases: &["wrap_lines", "wrap", "line-wrap"],
-        hotkey: 'L',
         menu_label: "wrap long lines",
         human_title: "Soft Wrap Lines",
         category: OptionCategory::Diff,
@@ -1107,7 +979,6 @@ define_options! {
         action: "toggle-color-moved",
         canonical: "color-moved",
         aliases: &["color_moved", "moved-blocks"],
-        hotkey: 'V',
         menu_label: "color moved blocks",
         human_title: "Moved Code Detection",
         category: OptionCategory::Diff,
@@ -1126,7 +997,6 @@ define_options! {
         action: "toggle-diff-sticky-header",
         canonical: "diff-sticky-header",
         aliases: &["diff_sticky_header", "sticky-header", "sticky_header"],
-        hotkey: 'K',
         menu_label: "sticky file header",
         human_title: "Sticky File Header",
         category: OptionCategory::Diff,
@@ -1145,12 +1015,11 @@ define_options! {
         action: "toggle-diff-hints",
         canonical: "diff-hints",
         aliases: &["diff_hints", "banner-hints"],
-        hotkey: 'B',
         menu_label: "diff banner hints",
         human_title: "Banner Key Hints",
         category: OptionCategory::Diff,
         toml: ("view", "diff_hints"),
-        description: "Contextual keyboard action hint chips in diff file banners (auto, always, never)",
+        description: "Action key hints in diff file banners (auto, always, never)",
         effect: OptionEffect::RefreshDiff,
         invalidates_screen: false,
         toggle_fn: toggle_diff_hints,
@@ -1164,7 +1033,6 @@ define_options! {
         action: "toggle-diff-collapse-generated",
         canonical: "diff-collapse-generated",
         aliases: &["diff_collapse_generated", "collapse-generated"],
-        hotkey: 'E',
         menu_label: "collapse generated files",
         human_title: "Collapse Generated Files",
         category: OptionCategory::Diff,
@@ -1183,7 +1051,6 @@ define_options! {
         action: "toggle-main-author-color",
         canonical: "main-author-color",
         aliases: &["main_author_color", "author-color", "author_color"],
-        hotkey: 'a',
         menu_label: "author color",
         human_title: "Author Coloring",
         category: OptionCategory::History,
@@ -1202,7 +1069,6 @@ define_options! {
         action: "toggle-main-spotlight",
         canonical: "main-spotlight",
         aliases: &["main_spotlight", "spotlight"],
-        hotkey: '&',
         menu_label: "author/ancestry spotlight",
         human_title: "Commit Spotlight",
         category: OptionCategory::History,
@@ -1221,7 +1087,6 @@ define_options! {
         action: "toggle-main-spotlight-dim-others",
         canonical: "main-spotlight-dim-others",
         aliases: &["main_spotlight_dim_others", "spotlight-dim-others"],
-        hotkey: '_',
         menu_label: "spotlight dim others",
         human_title: "Spotlight Dim Others",
         category: OptionCategory::History,
@@ -1240,7 +1105,6 @@ define_options! {
         action: "toggle-main-dim-unreachable",
         canonical: "main-dim-unreachable",
         aliases: &["main_dim_unreachable", "dim-unreachable"],
-        hotkey: '?',
         menu_label: "dim unreachable",
         human_title: "Dim Unreachable Commits",
         category: OptionCategory::History,
@@ -1259,7 +1123,6 @@ define_options! {
         action: "toggle-main-push-status",
         canonical: "main-push-status",
         aliases: &["main_push_status", "push-status"],
-        hotkey: 'U',
         menu_label: "push status indicator",
         human_title: "Push Status Indicator",
         category: OptionCategory::History,
@@ -1278,7 +1141,6 @@ define_options! {
         action: "toggle-main-date-heat",
         canonical: "main-date-heat",
         aliases: &["main_date_heat", "date-heat"],
-        hotkey: '@',
         menu_label: "date heatmap",
         human_title: "Date Age Heatmap",
         category: OptionCategory::History,
@@ -1297,7 +1159,6 @@ define_options! {
         action: "toggle-main-subject-rules",
         canonical: "main-subject-rules",
         aliases: &["main_subject_rules", "subject-rules"],
-        hotkey: ';',
         menu_label: "subject rules",
         human_title: "Commit Subject Rules",
         category: OptionCategory::History,
@@ -1316,7 +1177,6 @@ define_options! {
         action: "toggle-main-unique-prefix",
         canonical: "main-unique-prefix",
         aliases: &["main_unique_prefix", "unique-prefix"],
-        hotkey: 'x',
         menu_label: "unique SHA prefix",
         human_title: "Unique SHA Prefix",
         category: OptionCategory::History,
@@ -1335,7 +1195,6 @@ define_options! {
         action: "toggle-main-dim-merges",
         canonical: "main-dim-merges",
         aliases: &["main_dim_merges", "dim-merges"],
-        hotkey: 'z',
         menu_label: "dim merge subjects",
         human_title: "Dim Merge Subjects",
         category: OptionCategory::History,
@@ -1350,11 +1209,10 @@ define_options! {
     /// UI display language (`language`, applied on restart).
     Language {
         field: language,
-        kind: custom(value_language, widget_language),
+        kind: custom(value_language, display_language),
         action: "toggle-language",
         canonical: "language",
         aliases: &["lang", "locale"],
-        hotkey: 'i',
         menu_label: "language",
         human_title: "Language",
         category: OptionCategory::Appearance,
@@ -1429,11 +1287,15 @@ impl ViewOptions {
         let def = Self::default();
         let val = def.option_value_string(id);
         let desc = id.descriptor();
-        let set_msg = (desc.set)(self, desc.canonical_name, &val)
-            .ok()
-            .map(|(m, _)| m);
+        let set_msg = if prev_val == val {
+            None
+        } else {
+            (desc.set)(self, desc.canonical_name, &val)
+                .ok()
+                .map(|(m, _)| m)
+        };
         let new_val = self.option_value_string(id);
-        let effect = if new_val == prev_val && desc.effect == OptionEffect::ReloadHistory {
+        let effect = if new_val == prev_val {
             OptionEffect::None
         } else {
             desc.effect
@@ -1521,13 +1383,6 @@ impl ViewOptions {
         }
     }
 
-    fn author_short_str(&self) -> &'static str {
-        match self.author_format {
-            AuthorFormat::Abbreviated => "abbrev",
-            other => other.as_str(),
-        }
-    }
-
     fn value_commit_title_overflow(&self) -> String {
         self.commit_title_overflow
             .map_or_else(|| "no".to_string(), |v| v.to_string())
@@ -1545,90 +1400,24 @@ impl ViewOptions {
         self.language.as_str().to_string()
     }
 
-    fn widget_commit_title_overflow(
-        &self,
-        canvas: &mut crate::canvas::Canvas<'_>,
-        x: usize,
-        y: usize,
-        styles: &WidgetStyles,
-    ) -> usize {
-        let cat = catalog(styles.locale);
+    fn display_commit_title_overflow(&self, locale: Locale) -> String {
         match self.commit_title_overflow {
-            Some(limit_col) => {
-                let p = fmt1(cat.options.overflow_col_pill, &limit_col.to_string());
-                canvas.put_str_max(x, y, &p, styles.limit, styles.on)
-            }
-            None => canvas.put_str_max(x, y, cat.options.bool_off_pill, styles.limit, styles.off),
+            Some(limit_col) => limit_col.to_string(),
+            None => catalog(locale).options.val_off.to_string(),
         }
     }
 
-    fn widget_syntax_theme(
-        &self,
-        canvas: &mut crate::canvas::Canvas<'_>,
-        x: usize,
-        y: usize,
-        styles: &WidgetStyles,
-    ) -> usize {
-        let themes = crate::highlight::available_theme_names();
-        let pos = themes
-            .iter()
-            .position(|&t| t.eq_ignore_ascii_case(&self.syntax_theme))
-            .map_or(1, |i| i + 1);
-        let suffix = format!(" ({}/{}) ▶", pos, themes.len());
-        let max_name = styles
-            .slot_width
-            .saturating_sub(7 + suffix.len().saturating_sub(2))
-            .max(6);
-        let short_name = tigrs_core::ansi::truncate_display_width(&self.syntax_theme, max_name);
-        let pill = format!(" {short_name} ");
-        let mut col = 0usize;
-        col += canvas.put_str_max(x + col, y, "◀ ", styles.limit - col, styles.dim);
-        if col < styles.limit {
-            col += canvas.put_str_max(x + col, y, &pill, styles.limit - col, styles.active);
-        }
-        if col < styles.limit {
-            col += canvas.put_str_max(x + col, y, &suffix, styles.limit - col, styles.dim);
-        }
-        col
+    fn display_syntax_theme(&self, _locale: Locale) -> String {
+        self.syntax_theme.clone()
     }
 
-    fn widget_ui_theme(
-        &self,
-        canvas: &mut crate::canvas::Canvas<'_>,
-        x: usize,
-        y: usize,
-        styles: &WidgetStyles,
-    ) -> usize {
-        let cat = catalog(styles.locale);
-        let suffix = format!(
-            " {} {}/{} ▶",
-            cat.options.theme_family_label(self.ui_theme),
-            self.ui_theme.position(),
-            UiThemeId::ALL.len()
-        );
-        let pill = format!(" {} ", self.ui_theme.as_str());
-        let mut col = 0usize;
-        col += canvas.put_str_max(x + col, y, "◀ ", styles.limit - col, styles.dim);
-        if col < styles.limit {
-            col += canvas.put_str_max(x + col, y, &pill, styles.limit - col, styles.active);
-        }
-        if col < styles.limit {
-            col += canvas.put_str_max(x + col, y, &suffix, styles.limit - col, styles.dim);
-        }
-        col
+    fn display_ui_theme(&self, _locale: Locale) -> String {
+        self.ui_theme.as_str().to_string()
     }
 
-    fn widget_language(
-        &self,
-        canvas: &mut crate::canvas::Canvas<'_>,
-        x: usize,
-        y: usize,
-        styles: &WidgetStyles,
-    ) -> usize {
-        use crate::canvas::display_width_graphemes;
-
-        let cat = catalog(styles.locale);
-        let label = match self.language {
+    fn display_language(&self, locale: Locale) -> String {
+        let cat = catalog(locale);
+        match self.language {
             Language::Auto => fmt1(
                 cat.options.lang_auto_label,
                 self.system_locale().native_name(),
@@ -1637,122 +1426,31 @@ impl ViewOptions {
                 .resolve(self.system_locale())
                 .native_name()
                 .to_string(),
-        };
-        let suffix = format!(" {}/{} ▶", self.language.position(), Language::ALL.len());
-        let suffix_w = display_width_graphemes(&suffix);
-        let max_label = styles.slot_width.saturating_sub(4 + suffix_w).max(6);
-        let short_label = tigrs_core::ansi::truncate_display_width(&label, max_label);
-        let pill = format!(" {short_label} ");
-        let mut col = 0usize;
-        col += canvas.put_str_max(x + col, y, "◀ ", styles.limit - col, styles.dim);
-        if col < styles.limit {
-            col += canvas.put_str_max(x + col, y, &pill, styles.limit - col, styles.active);
         }
-        if col < styles.limit {
-            col += canvas.put_str_max(x + col, y, &suffix, styles.limit - col, styles.dim);
-        }
-        col
     }
 
-    /// Paints the interactive option value widget pill (` ● ON  `, ` ○ OFF `, or
-    /// `◀  active  · other ▶`) directly onto `canvas` starting at `(x, y)` within
-    /// `slot_width` columns, padded with `base_style`.
-    ///
-    /// Returns the number of columns written (`slot_width.min(remaining_width)`).
-    #[allow(clippy::too_many_arguments)]
-    pub fn render_option_widget_to_canvas(
-        &self,
-        canvas: &mut crate::canvas::Canvas<'_>,
-        x: usize,
-        y: usize,
-        action: MenuAction,
-        base_style: crate::canvas::Style,
-        palette: &crate::ui_theme::UiPalette,
-        slot_width: usize,
-    ) -> usize {
-        use crate::canvas::{CellAttrs, Color, Style};
-
-        let on_style = if self.no_color {
-            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
-        } else if palette.id == UiThemeId::Default {
-            Style::fg_bg(Color::Black, Color::Green, CellAttrs::BOLD)
-        } else {
-            let fg = palette.title_bar_active.fg.unwrap_or(Color::Black);
-            Style::fg_bg(fg, palette.ref_branch_fg, CellAttrs::BOLD)
-        };
-        let off_style = if self.no_color {
-            Style::attrs_only(CellAttrs::DIM)
-        } else if palette.id == UiThemeId::Default {
-            Style::fg_bg(Color::White, Color::Black, CellAttrs::DIM)
-        } else {
-            Style {
-                fg: palette.muted_style.fg,
-                bg: palette.status_bar.bg,
-                attrs: CellAttrs::DIM,
-            }
-        };
-        let active_style = if self.no_color {
-            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
-        } else if palette.id == UiThemeId::Default {
-            Style::fg_bg(Color::Black, Color::Cyan, CellAttrs::BOLD)
-        } else {
-            palette.drawer_footer
-        };
-        let dim_style = base_style.add_attrs(CellAttrs::DIM);
-        let limit = slot_width.min(canvas.width().saturating_sub(x));
-        if limit == 0 {
-            return 0;
-        }
-        let styles = WidgetStyles {
-            on: on_style,
-            off: off_style,
-            active: active_style,
-            dim: dim_style,
-            slot_width,
-            limit,
-            locale: self.locale(),
-        };
-
-        let cat = catalog(self.locale());
-        let written = match action {
+    /// Formats the plain-text current value for `action` in the Options & Config drawer.
+    #[must_use]
+    pub fn option_display_value(&self, action: MenuAction, locale: Locale) -> String {
+        let cat = catalog(locale);
+        match action {
             MenuAction::DiffContext(_) | MenuAction::ResetDiffContext => {
-                let val = if self.diff_context == Self::DIFF_CONTEXT_FULL {
+                if self.diff_context == Self::DIFF_CONTEXT_FULL {
                     cat.options.diff_context_full.to_string()
                 } else {
                     fmt_plural1(
-                        self.locale(),
+                        locale,
                         self.diff_context,
                         cat.options.diff_context_lines_one,
                         cat.options.diff_context_lines_many,
                     )
-                };
-                let mut col = 0usize;
-                col += canvas.put_str_max(x + col, y, "◀ ", limit - col, dim_style);
-                if col < limit {
-                    let pill = format!(" {val} ");
-                    col += canvas.put_str_max(x + col, y, &pill, limit - col, active_style);
                 }
-                if col < limit {
-                    col += canvas.put_str_max(
-                        x + col,
-                        y,
-                        cat.options.diff_context_range_suffix,
-                        limit - col,
-                        dim_style,
-                    );
-                }
-                col
             }
             MenuAction::Toggle(id) | MenuAction::Prev(id) | MenuAction::Reset(id) => {
-                self.render_option_id_widget(canvas, x, y, id, &styles)
+                self.option_id_display_value(id, locale)
             }
-            MenuAction::ResetAll => 0,
-        };
-
-        if written < limit {
-            canvas.fill_rect(x + written, y, limit - written, 1, ' ', base_style);
+            MenuAction::ResetAll => String::new(),
         }
-        limit
     }
 
     /// Returns `true` if the given menu action's underlying option differs between `self` and `other`.
@@ -1852,7 +1550,6 @@ impl ViewOptions {
             return (desc.set)(self, variable, value);
         }
         let key_lower = variable.to_ascii_lowercase();
-        let val_text = value.trim().to_ascii_lowercase();
         match key_lower.as_str() {
             "update-mode" | "update_mode" | "rw" => {
                 if let Some(b) = parse_bool(value) {
@@ -1979,23 +1676,27 @@ impl ViewOptions {
                     ))
                 }
             }
-            "diff-context" | "context" => {
-                if val_text == "full" {
-                    self.diff_context = Self::DIFF_CONTEXT_FULL;
-                    Ok((
-                        ":set diff-context = full".to_string(),
-                        OptionEffect::RefreshDiff,
-                    ))
-                } else if let Ok(n) = value.trim().parse::<usize>() {
-                    self.diff_context = n;
-                    Ok((
-                        format!(":set diff-context = {n}"),
-                        OptionEffect::RefreshDiff,
-                    ))
-                } else {
-                    Err(format!(
-                        "Invalid value for 'diff-context': '{value}' (expected integer or 'full')"
-                    ))
+            "diff-context" | "diff_context" | "context" => {
+                match value.trim().parse::<tigrs_core::DiffContextLines>() {
+                    Ok(tigrs_core::DiffContextLines::Full) => {
+                        self.diff_context = Self::DIFF_CONTEXT_FULL;
+                        Ok((
+                            ":set diff-context = full".to_string(),
+                            OptionEffect::RefreshDiff,
+                        ))
+                    }
+                    Ok(tigrs_core::DiffContextLines::Lines(n))
+                        if usize::try_from(n).is_ok_and(|v| v != Self::DIFF_CONTEXT_FULL) =>
+                    {
+                        self.diff_context = n as usize;
+                        Ok((
+                            format!(":set diff-context = {n}"),
+                            OptionEffect::RefreshDiff,
+                        ))
+                    }
+                    _ => Err(format!(
+                        "Invalid value for 'diff-context': '{value}' (expected non-negative integer or 'full')"
+                    )),
                 }
             }
             "tab-size" | "tab_size" => {
@@ -2218,13 +1919,13 @@ impl ViewOptions {
         }
     }
 
-    /// Cycles the configured UI display language forward (`i` / `:toggle language`).
+    /// Cycles the configured UI display language forward (`:toggle language` or Options drawer).
     pub fn toggle_language(&mut self) -> String {
         self.language = self.language.next();
         self.format_language_change_toast()
     }
 
-    /// Cycles the configured UI display language backward (`Left` / `[` in Options Panel).
+    /// Cycles the configured UI display language backward (`Left` / `[` in Options drawer).
     pub fn prev_language(&mut self) -> String {
         self.language = self.language.prev();
         self.format_language_change_toast()

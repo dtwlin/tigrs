@@ -1158,9 +1158,20 @@ fn test_app_option_menu_workflow() {
     handle_event(&key(KeyCode::Esc), &mut app, 24);
     assert!(app.modal.is_none());
 
-    // 4. Press 'o' and then press direct hotkey 'W' to toggle ignore-space in-place, then 'q' to close
+    // 4. Press 'o', verify former hotkeys 'W' and '|' do nothing, then use '/' search to cycle ignore-space & vertical-split
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
     handle_event(&key(KeyCode::Char('W')), &mut app, 24);
+    assert_eq!(
+        app.config.options.ignore_space,
+        crate::options::IgnoreSpace::No,
+        "former hotkey 'W' must do nothing inside the Options drawer"
+    );
+    handle_event(&key(KeyCode::Char('/')), &mut app, 24);
+    for ch in "ignore-space".chars() {
+        handle_event(&key(KeyCode::Char(ch)), &mut app, 24);
+    }
+    handle_event(&key(KeyCode::Enter), &mut app, 24);
+    handle_event(&key(KeyCode::Right), &mut app, 24);
     assert!(app.modal.is_some());
     assert_eq!(
         app.config.options.ignore_space,
@@ -1173,9 +1184,20 @@ fn test_app_option_menu_workflow() {
     handle_event(&key(KeyCode::Char('q')), &mut app, 24);
     assert!(app.modal.is_none());
 
-    // 5. Press 'o' and then press hotkey '|' to cycle vertical-split in-place, then 'o' to close
+    // 5. Press 'o', search vertical-split, cycle it, then 'o' to close
     handle_event(&key(KeyCode::Char('o')), &mut app, 24);
     handle_event(&key(KeyCode::Char('|')), &mut app, 24);
+    assert_eq!(
+        app.config.options.vertical_split,
+        crate::options::VerticalSplitMode::Auto,
+        "former hotkey '|' must do nothing inside the Options drawer"
+    );
+    handle_event(&key(KeyCode::Char('/')), &mut app, 24);
+    for ch in "vertical-split".chars() {
+        handle_event(&key(KeyCode::Char(ch)), &mut app, 24);
+    }
+    handle_event(&key(KeyCode::Enter), &mut app, 24);
+    handle_event(&key(KeyCode::Char(' ')), &mut app, 24);
     assert!(app.modal.is_some());
     assert_eq!(
         app.config.options.vertical_split,
@@ -4561,25 +4583,34 @@ fn test_options_panel_interactive_save_and_source_workflow() {
     let target_toml = dir.path().join("my_saved_config.toml");
 
     let mut app = AppState::default();
+    app.config.config_file_path = Some(target_toml.clone());
     app.views.set_main(MainView::new("main".to_string()));
     app.push_view(ViewKind::Main);
 
-    // 1. Open Options & Config Panel via 'o'
+    // 1. Open Options & Config drawer via 'o'
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('o')), &mut app, 100, 30);
     assert!(matches!(app.modal, Some(ModalState::OptionMenu(_))));
 
-    // 2. Press '.' hotkey to toggle line-number in-place (panel stays open!)
+    // 2. Search line-number via '/' and toggle it with Space (drawer stays open!)
     assert!(!app.config.options.line_number);
-    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('.')), &mut app, 100, 30);
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('/')), &mut app, 100, 30);
+    for ch in "line-number".chars() {
+        let _ = handle_event_with_dimensions(&key_event(KeyCode::Char(ch)), &mut app, 100, 30);
+    }
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Enter), &mut app, 100, 30);
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char(' ')), &mut app, 100, 30);
     assert!(app.config.options.line_number);
     assert!(
         app.modal.is_some(),
-        "Options panel must remain open after hotkey/Space toggle"
+        "Options drawer must remain open after Space toggle"
     );
 
-    // 3. Press '3' for History & Graph tab, then 'D' to select and cycle Date Format forward, then '[' backward and ']' forward
+    // 3. Press '3' for History & Graph tab, move down 3 rows to Commit Date, cycle forward/backward
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('3')), &mut app, 100, 30);
-    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('D')), &mut app, 100, 30);
+    for _ in 0..3 {
+        let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('j')), &mut app, 100, 30);
+    }
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Right), &mut app, 100, 30);
     assert_eq!(
         app.config.options.date_format,
         crate::options::DateFormat::Short
@@ -4595,27 +4626,60 @@ fn test_options_panel_interactive_save_and_source_workflow() {
         crate::options::DateFormat::Short
     );
 
-    // 4. Render the active screen with the Options Panel open and verify panel contents
+    // 4. Render the active screen with the Options drawer open and verify contents
     let mut render_buf = Vec::new();
     render_active(&app, &mut render_buf, 100, 30).unwrap();
     let rendered_str = String::from_utf8_lossy(&render_buf);
     assert!(rendered_str.contains("Options & Config"));
     assert!(rendered_str.contains("Commit Date"));
 
-    // 5. Press 'P' (Save-As), clear default path with Ctrl+U, type custom path, and press Enter
-    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('P')), &mut app, 100, 30);
-    let ctrl_u = Event::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
-    let _ = handle_event_with_dimensions(&ctrl_u, &mut app, 100, 30);
-    for ch in target_toml.to_string_lossy().chars() {
-        let _ = handle_event_with_dimensions(&key_event(KeyCode::Char(ch)), &mut app, 100, 30);
-    }
-    let _ = handle_event_with_dimensions(&key_event(KeyCode::Enter), &mut app, 100, 30);
+    // 5. Press 'p' to save to the active config path; verify save notice appears on the bottom line
+    //    while the drawer stays open, and clears on the next keypress.
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('p')), &mut app, 100, 30);
     assert!(
         target_toml.exists(),
-        "Custom TOML file should be created on disk"
+        "Config TOML file should be created on disk by 'p'"
+    );
+    let mut term_saved = crate::headless::HeadlessTerminal::new(100, 30);
+    render_active(&app, &mut term_saved, 100, 30).unwrap();
+    assert!(
+        term_saved.line_text(29).contains("Saved "),
+        "Save result must appear on the bottom line while drawer stays open: {:?}",
+        term_saved.line_text(29)
+    );
+    // Next keypress clears the notice and restores the key hint line.
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('j')), &mut app, 100, 30);
+    let mut term_next = crate::headless::HeadlessTerminal::new(100, 30);
+    render_active(&app, &mut term_next, 100, 30).unwrap();
+    assert!(
+        term_next.line_text(29).contains("p save") && term_next.line_text(29).contains("q close"),
+        "Key hint line must return on the next key: {:?}",
+        term_next.line_text(29)
     );
 
-    // 6. Close panel with 'q', reset options with ':set line-number = no', then ':source <path>'
+    // 5b. Failed save is visible on the bottom line while the drawer is open and clears on next key.
+    let missing_dir_target = dir.path().join("no_such_dir").join("blocked.toml");
+    // Creating a directory at the target file path guarantees write failure on every OS.
+    std::fs::create_dir_all(&missing_dir_target).unwrap();
+    app.config.config_file_path = Some(missing_dir_target);
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('p')), &mut app, 100, 30);
+    let mut term_err = crate::headless::HeadlessTerminal::new(100, 30);
+    render_active(&app, &mut term_err, 100, 30).unwrap();
+    assert!(
+        term_err.line_text(29).contains("Failed to save config"),
+        "Failed save error must appear while drawer stays open: {:?}",
+        term_err.line_text(29)
+    );
+    let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('k')), &mut app, 100, 30);
+    let mut term_err_cleared = crate::headless::HeadlessTerminal::new(100, 30);
+    render_active(&app, &mut term_err_cleared, 100, 30).unwrap();
+    assert!(
+        term_err_cleared.line_text(29).contains("p save"),
+        "Key hint line must return after error notice is cleared: {:?}",
+        term_err_cleared.line_text(29)
+    );
+
+    // 6. Close panel with 'q', reset options, then ':source <path>' restores saved values.
     let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('q')), &mut app, 100, 30);
     assert!(app.modal.is_none());
 
@@ -4632,6 +4696,62 @@ fn test_options_panel_interactive_save_and_source_workflow() {
         app.config.options.date_format,
         crate::options::DateFormat::Short,
         ":source must restore saved date = short"
+    );
+}
+
+#[test]
+fn test_option_menu_notice_sanitizes_control_chars_and_newlines() {
+    assert_eq!(
+        super::sanitize_single_line_notice("Saved\x1b[31m!\x1b[0m\r\nNext\tline\rTail"),
+        "Saved! Next line Tail"
+    );
+    assert_eq!(
+        super::sanitize_single_line_notice("Err:\n\t\r\npermission denied"),
+        "Err: permission denied"
+    );
+
+    // End-to-end check: a failed save whose path contains newlines/tabs renders as a
+    // clean single-line drawer notice with no raw control characters.
+    let dir = tempfile::tempdir().unwrap();
+    let weird_dir = dir.path().join("line1\nline2\tdir");
+    if std::fs::create_dir_all(&weird_dir).is_ok() {
+        let mut app = AppState::default();
+        app.config.config_file_path = Some(weird_dir);
+        app.views.set_main(MainView::new("main".to_string()));
+        app.push_view(ViewKind::Main);
+        let key_event = |code: KeyCode| Event::Key(KeyEvent::from(code));
+        let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('o')), &mut app, 100, 30);
+        let _ = handle_event_with_dimensions(&key_event(KeyCode::Char('p')), &mut app, 100, 30);
+        let notice = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_option_menu)
+            .and_then(|m| m.notice.as_deref())
+            .expect("failed save should populate drawer notice");
+        assert!(
+            !notice.contains('\n') && !notice.contains('\r') && !notice.contains('\t'),
+            "Drawer notice must not contain raw newlines or tabs: {notice:?}"
+        );
+    }
+}
+
+#[test]
+fn test_option_menu_compact_fallback_keeps_hardware_cursor_hidden() {
+    let mut app = AppState::default();
+    app.views.set_main(MainView::new("main".to_string()));
+    app.push_view(ViewKind::Main);
+    let mut menu = crate::options::OptionMenuState::new();
+    menu.mode = crate::options::OptionMenuMode::Search;
+    menu.filter_query = "date".to_string();
+    app.modal = Some(ModalState::OptionMenu(menu));
+
+    // Tiny height triggers the 1-line compact fallback (`height < 8`).
+    let mut buf = Vec::new();
+    render_active(&app, &mut buf, 60, 6).unwrap();
+    let rendered = String::from_utf8_lossy(&buf);
+    assert!(
+        !rendered.contains("\x1b[?25h"),
+        "Compact 1-line OptionMenu fallback must not unhide the hardware cursor: {rendered:?}"
     );
 }
 

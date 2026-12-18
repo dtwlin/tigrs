@@ -1579,16 +1579,63 @@ pub fn display_width_graphemes(s: &str) -> usize {
     }
     let mut total = 0usize;
     for g in s.graphemes(true) {
-        if g == "\t" {
-            total += 1;
-        } else if g.chars().any(is_disallowed_cell_char) {
-            let clean: String = g.chars().filter(|&c| !is_disallowed_cell_char(c)).collect();
-            total += grapheme_display_width(&clean);
-        } else {
-            total += grapheme_display_width(g);
-        }
+        total += cell_grapheme_width(g);
     }
     total
+}
+
+/// Computes the cell display width of a single extended grapheme cluster using
+/// the exact same rules as [`display_width_graphemes`] and [`Canvas::put_str`].
+fn cell_grapheme_width(g: &str) -> usize {
+    if g == "\t" {
+        1
+    } else if g.chars().any(is_disallowed_cell_char) {
+        let clean: String = g.chars().filter(|&c| !is_disallowed_cell_char(c)).collect();
+        grapheme_display_width(&clean)
+    } else {
+        grapheme_display_width(g)
+    }
+}
+
+/// Returns the longest prefix of `s` along extended grapheme cluster boundaries
+/// whose [`display_width_graphemes`] width does not exceed `max_width`.
+#[must_use]
+pub fn truncate_graphemes_to_width(s: &str, max_width: usize) -> &str {
+    if is_printable_ascii(s) {
+        return &s[..s.len().min(max_width)];
+    }
+    let mut total = 0usize;
+    let mut byte_end = 0usize;
+    for (byte_idx, g) in s.grapheme_indices(true) {
+        let w = cell_grapheme_width(g);
+        if total + w > max_width {
+            break;
+        }
+        total += w;
+        byte_end = byte_idx + g.len();
+    }
+    &s[..byte_end]
+}
+
+/// Returns the longest suffix of `s` along extended grapheme cluster boundaries
+/// whose [`display_width_graphemes`] width does not exceed `max_width`.
+#[must_use]
+pub fn truncate_graphemes_tail_to_width(s: &str, max_width: usize) -> &str {
+    if is_printable_ascii(s) {
+        let start = s.len().saturating_sub(max_width);
+        return &s[start..];
+    }
+    let mut total = 0usize;
+    let mut byte_start = s.len();
+    for (byte_idx, g) in s.grapheme_indices(true).rev() {
+        let w = cell_grapheme_width(g);
+        if total + w > max_width {
+            break;
+        }
+        total += w;
+        byte_start = byte_idx;
+    }
+    &s[byte_start..]
 }
 
 /// Applies SGR parameters from an inline CSI sequence (`\x1b[...m`) or skips
