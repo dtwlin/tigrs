@@ -2127,99 +2127,159 @@ filename current_file.txt\n\
 
     #[test]
     fn test_blame_merged_unrelated_histories_falls_back_cleanly_without_panic_or_unknown() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path();
-        let run = |args: &[&str], author: &str, date: &str| -> String {
-            let out = std::process::Command::new("git")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", author)
-                .env("GIT_AUTHOR_EMAIL", "author@example.com")
-                .env("GIT_COMMITTER_NAME", author)
-                .env("GIT_COMMITTER_EMAIL", "author@example.com")
-                .env("GIT_AUTHOR_DATE", date)
-                .env("GIT_COMMITTER_DATE", date)
-                .current_dir(path)
-                .args(args)
-                .output()
-                .expect("spawn git");
-            assert!(
-                out.status.success(),
-                "git {:?} failed: {}",
-                args,
-                String::from_utf8_lossy(&out.stderr)
+        for (obj_fmt, ref_fmt) in [
+            ("sha1", "files"),
+            ("sha256", "files"),
+            ("sha256", "reftable"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path();
+            let spawn_git = |args: &[&str], author: &str, date: &str| -> std::process::Output {
+                // Force `user.useConfigOnly=true` so tests can never silently rely on a
+                // workstation's GECOS full name (which is absent on CI runners).
+                std::process::Command::new("git")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_COUNT", "1")
+                    .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+                    .env("GIT_CONFIG_VALUE_0", "true")
+                    .env("GIT_AUTHOR_NAME", author)
+                    .env("GIT_AUTHOR_EMAIL", "author@example.com")
+                    .env("GIT_COMMITTER_NAME", author)
+                    .env("GIT_COMMITTER_EMAIL", "author@example.com")
+                    .env("GIT_AUTHOR_DATE", date)
+                    .env("GIT_COMMITTER_DATE", date)
+                    .current_dir(path)
+                    .args(args)
+                    .output()
+                    .expect("spawn git")
+            };
+            let init_out = spawn_git(
+                &[
+                    "init",
+                    "-b",
+                    "main",
+                    &format!("--object-format={obj_fmt}"),
+                    &format!("--ref-format={ref_fmt}"),
+                ],
+                "Root One",
+                "1700000100 +0000",
             );
-            String::from_utf8_lossy(&out.stdout).to_string()
-        };
+            if !init_out.status.success() {
+                assert!(
+                    !(obj_fmt == "sha1" && ref_fmt == "files"),
+                    "git init failed: {}",
+                    String::from_utf8_lossy(&init_out.stderr)
+                );
+                eprintln!(
+                    "git does not support --object-format={obj_fmt} --ref-format={ref_fmt}, skipping"
+                );
+                continue;
+            }
+            let run = |args: &[&str], author: &str, date: &str| -> String {
+                let out = spawn_git(args, author, date);
+                assert!(
+                    out.status.success(),
+                    "({obj_fmt}/{ref_fmt}) git {:?} failed: {}",
+                    args,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                String::from_utf8_lossy(&out.stdout).to_string()
+            };
 
-        run(&["init", "-b", "main"], "Root One", "1700000100 +0000");
-        std::fs::write(path.join("file.txt"), "line from root1\n").unwrap();
-        run(&["add", "file.txt"], "Root One", "1700000100 +0000");
-        run(&["commit", "-m", "root1"], "Root One", "1700000100 +0000");
-        let root1 = ObjectId::from_hex(
-            run(&["rev-parse", "HEAD"], "Root One", "1700000100 +0000")
-                .trim()
-                .as_bytes(),
-        )
-        .unwrap();
+            std::fs::write(path.join("file.txt"), "line from root1\n").unwrap();
+            run(&["add", "file.txt"], "Root One", "1700000100 +0000");
+            run(&["commit", "-m", "root1"], "Root One", "1700000100 +0000");
+            let root1 = ObjectId::from_hex(
+                run(&["rev-parse", "HEAD"], "Root One", "1700000100 +0000")
+                    .trim()
+                    .as_bytes(),
+            )
+            .unwrap();
 
-        run(
-            &["checkout", "--orphan", "other"],
-            "Root Two",
-            "1700000200 +0000",
-        );
-        run(&["rm", "-rf", "."], "Root Two", "1700000200 +0000");
-        std::fs::write(path.join("file.txt"), "line from root2\n").unwrap();
-        run(&["add", "file.txt"], "Root Two", "1700000200 +0000");
-        run(&["commit", "-m", "root2"], "Root Two", "1700000200 +0000");
-        let root2 = ObjectId::from_hex(
-            run(&["rev-parse", "HEAD"], "Root Two", "1700000200 +0000")
-                .trim()
-                .as_bytes(),
-        )
-        .unwrap();
+            run(
+                &["checkout", "--orphan", "other"],
+                "Root Two",
+                "1700000200 +0000",
+            );
+            run(&["rm", "-rf", "."], "Root Two", "1700000200 +0000");
+            std::fs::write(path.join("file.txt"), "line from root2\n").unwrap();
+            run(&["add", "file.txt"], "Root Two", "1700000200 +0000");
+            run(&["commit", "-m", "root2"], "Root Two", "1700000200 +0000");
+            let root2 = ObjectId::from_hex(
+                run(&["rev-parse", "HEAD"], "Root Two", "1700000200 +0000")
+                    .trim()
+                    .as_bytes(),
+            )
+            .unwrap();
 
-        run(&["checkout", "main"], "Merger", "1700000300 +0000");
-        let _ = std::process::Command::new("git")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .current_dir(path)
-            .args(["merge", "--allow-unrelated-histories", "other"])
-            .output()
-            .expect("merge unrelated");
-        std::fs::write(path.join("file.txt"), "line from root1\nline from root2\n").unwrap();
-        run(&["add", "file.txt"], "Merger", "1700000300 +0000");
-        run(
-            &["commit", "-m", "merge unrelated"],
-            "Merger",
-            "1700000300 +0000",
-        );
+            run(&["checkout", "main"], "Merger", "1700000300 +0000");
+            let merge_out = spawn_git(
+                &["merge", "--allow-unrelated-histories", "other"],
+                "Merger",
+                "1700000300 +0000",
+            );
+            assert_eq!(
+                merge_out.status.code(),
+                Some(1),
+                "({obj_fmt}/{ref_fmt}) expected add/add merge conflict (exit 1), got status={:?}, stdout={:?}, stderr={:?}",
+                merge_out.status,
+                String::from_utf8_lossy(&merge_out.stdout),
+                String::from_utf8_lossy(&merge_out.stderr),
+            );
+            assert!(
+                path.join(".git/MERGE_HEAD").is_file(),
+                "({obj_fmt}/{ref_fmt}) git merge must write .git/MERGE_HEAD so commit produces a true 2-parent merge"
+            );
+            std::fs::write(path.join("file.txt"), "line from root1\nline from root2\n").unwrap();
+            run(&["add", "file.txt"], "Merger", "1700000300 +0000");
+            run(
+                &["commit", "-m", "merge unrelated"],
+                "Merger",
+                "1700000300 +0000",
+            );
 
-        let repo = gix::open(path).unwrap();
-        let head = repo.head_id().unwrap().detach();
-        let tok = tigrs_core::CancellationToken::none();
+            let head = ObjectId::from_hex(
+                run(&["rev-parse", "HEAD"], "Merger", "1700000300 +0000")
+                    .trim()
+                    .as_bytes(),
+            )
+            .unwrap();
+            let repo = gix::open(path).unwrap();
+            let parents: Vec<ObjectId> = repo
+                .find_commit(head)
+                .unwrap()
+                .parent_ids()
+                .map(gix::Id::detach)
+                .collect();
+            assert_eq!(
+                parents,
+                vec![root1, root2],
+                "({obj_fmt}/{ref_fmt}) HEAD must be a 2-parent merge of the two unrelated roots"
+            );
+            let tok = tigrs_core::CancellationToken::none();
 
-        // Tier-1 `gix` must NOT panic in debug or fabricate `<unknown>` lines in release.
-        let gix_res = compute_blame_gix_cancellable(&repo, head, "file.txt", &tok);
-        assert!(
-            gix_res.is_err(),
-            "gix-blame incomplete/panicking multi-root result must surface as Err for CLI fallback, got: {gix_res:?}"
-        );
+            // Tier-1 `gix` must NOT panic in debug or fabricate `<unknown>` lines in release.
+            let gix_res = compute_blame_gix_cancellable(&repo, head, "file.txt", &tok);
+            assert!(
+                gix_res.is_err(),
+                "({obj_fmt}/{ref_fmt}) gix-blame incomplete/panicking multi-root result must surface as Err for CLI fallback, got: {gix_res:?}"
+            );
 
-        // Full `compute_blame_cancellable` falls back to Tier-2 CLI and blames both roots accurately.
-        let res = compute_blame_cancellable(&repo, Some(path), head, "file.txt", &tok)
-            .expect("compute_blame_cancellable must succeed on merged unrelated histories");
-        assert!(!res.is_binary);
-        assert_eq!(res.lines.len(), 2);
-        assert_eq!(res.lines[0].commit_id, root1);
-        assert_eq!(res.lines[0].author.as_ref(), "Root One");
-        assert_eq!(res.lines[0].summary.as_ref(), "root1");
-        assert_eq!(res.lines[0].content, "line from root1");
-        assert_eq!(res.lines[1].commit_id, root2);
-        assert_eq!(res.lines[1].author.as_ref(), "Root Two");
-        assert_eq!(res.lines[1].summary.as_ref(), "root2");
-        assert_eq!(res.lines[1].content, "line from root2");
+            // Full `compute_blame_cancellable` falls back to Tier-2 CLI and blames both roots accurately.
+            let res = compute_blame_cancellable(&repo, Some(path), head, "file.txt", &tok)
+                .expect("compute_blame_cancellable must succeed on merged unrelated histories");
+            assert!(!res.is_binary);
+            assert_eq!(res.lines.len(), 2);
+            assert_eq!(res.lines[0].commit_id, root1);
+            assert_eq!(res.lines[0].author.as_ref(), "Root One");
+            assert_eq!(res.lines[0].summary.as_ref(), "root1");
+            assert_eq!(res.lines[0].content, "line from root1");
+            assert_eq!(res.lines[1].commit_id, root2);
+            assert_eq!(res.lines[1].author.as_ref(), "Root Two");
+            assert_eq!(res.lines[1].summary.as_ref(), "root2");
+            assert_eq!(res.lines[1].content, "line from root2");
+        }
     }
 }
