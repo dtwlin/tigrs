@@ -40,15 +40,23 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
 ) -> Result<(RepoSanitizationPlan, Vec<(PathBuf, u64)>)> {
     let mut scanner = ConfigSanitizationScanner::default();
     let meta = discover_git_metadata_dirs_with_watched(work_dir, &mut scanner.security_error);
+    let canonical_work_dir = work_dir
+        .canonicalize()
+        .unwrap_or_else(|_| work_dir.to_path_buf());
     let effective_wt_root = meta.repo_worktree_root.clone().or_else(|| {
         if meta.work_dir_is_valid_bare {
             return None;
         }
         let wt_git = meta.dirs.last()?;
         let parent = wt_git.parent()?;
+        let wt_git_canon = wt_git.canonicalize().unwrap_or_else(|_| wt_git.clone());
+        let parent_canon = parent
+            .canonicalize()
+            .unwrap_or_else(|_| parent.to_path_buf());
         if wt_git.file_name() == Some(std::ffi::OsStr::new(".git"))
             && wt_git != work_dir
-            && work_dir.starts_with(parent)
+            && wt_git_canon != canonical_work_dir
+            && (work_dir.starts_with(parent) || canonical_work_dir.starts_with(&parent_canon))
         {
             Some(parent.to_path_buf())
         } else {

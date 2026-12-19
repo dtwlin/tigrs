@@ -96,6 +96,17 @@ fn test_round3_top_level_proc_symlinks_config_hooks_and_symlink_bomb() {
                 matches!(err, TigError::Security(_)),
                 "variant={variant} got={err:?}"
             );
+            // Also verify via a symlinked repo path (e.g. macOS `/var` -> `/private/var`
+            // or a user-created symlink) so `effective_wt_root` fallback never bypasses
+            // worktree `.gitattributes` / `.gitignore` scanning when `work_dir` is uncanonical.
+            let link_r = temp.path().join(format!("link_top_{variant}"));
+            std::os::unix::fs::symlink(&r, &link_r).unwrap();
+            let link_err = build_repo_config_sanitization(&link_r)
+                .expect_err("top-level /proc symlink via symlinked work_dir must fail closed");
+            assert!(
+                matches!(link_err, TigError::Security(_)),
+                "symlinked variant={variant} got={link_err:?}"
+            );
         }
 
         // 3. Symlink-before-`..` visited_configs shadowing must NOT skip sub/evil.inc.

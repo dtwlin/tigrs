@@ -1047,16 +1047,25 @@ fn test_round18_head_fallback_fifo_case_git_and_gitignore_dirs_index_norm_lexica
     std::fs::create_dir_all(&r2).unwrap();
     run_git(&r2, &["init", "--ref-format=files"]);
     let eng_r2 = crate::engine::GitEngine::open(Some(&r2)).unwrap();
-    std::fs::create_dir_all(r2.join(".GIT")).unwrap();
-    mkfifo(&r2.join(".GIT/.gitignore"));
+    // On case-sensitive filesystems, `.GIT` is distinct from `.git`. On case-insensitive
+    // volumes (e.g. macOS APFS), `.GIT` aliases `.git` itself, so removing `.GIT` would
+    // delete the repository's real `.git` metadata before F2b/F2c run.
+    if !r2.join(".GIT").exists() {
+        std::fs::create_dir_all(r2.join(".GIT")).unwrap();
+        mkfifo(&r2.join(".GIT/.gitignore"));
+        assert!(
+            matches!(
+                eng_r2.load_status(&tigrs_core::CancellationToken::none()),
+                Err(TigError::Security(_))
+            ),
+            "R18 F2a: root .GIT/.gitignore FIFO must fail closed in load_status"
+        );
+        std::fs::remove_dir_all(r2.join(".GIT")).unwrap();
+    }
     assert!(
-        matches!(
-            eng_r2.load_status(&tigrs_core::CancellationToken::none()),
-            Err(TigError::Security(_))
-        ),
-        "R18 F2a: root .GIT/.gitignore FIFO must fail closed in load_status"
+        r2.join(".git").is_dir(),
+        "R18 F2: repository .git directory must remain intact before testing sub/.GIT"
     );
-    std::fs::remove_dir_all(r2.join(".GIT")).unwrap();
     std::fs::create_dir_all(r2.join("sub/.GIT/child/.git")).unwrap();
     mkfifo(&r2.join("sub/.GIT/child/.git/HEAD"));
     assert!(
