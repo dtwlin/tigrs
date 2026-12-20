@@ -131,4 +131,101 @@ mod tests {
             assert_eq!(table.len(), 1);
         }
     }
+
+    #[test]
+    fn test_graph_oid_table_split_chain_corrupt_file_and_default() {
+        let default_table = GraphOidTable::default();
+        assert!(!default_table.is_commitgraph());
+        assert!(default_table.is_empty());
+        assert_eq!(default_table.len(), 0);
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo_path = temp.path();
+        let run_cmd = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(repo_path)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_cmd(&["init", "-b", "main"]);
+        run_cmd(&["config", "user.name", "Graph Tester"]);
+        run_cmd(&["config", "user.email", "graph@example.com"]);
+        std::fs::write(repo_path.join("a.txt"), "one\n").unwrap();
+        run_cmd(&["add", "a.txt"]);
+        run_cmd(&["commit", "-m", "commit 1"]);
+        run_cmd(&["commit-graph", "write", "--reachable", "--split"]);
+
+        std::fs::write(repo_path.join("a.txt"), "two\n").unwrap();
+        run_cmd(&["add", "a.txt"]);
+        run_cmd(&["commit", "-m", "commit 2"]);
+        run_cmd(&["commit-graph", "write", "--reachable", "--split=no-merge"]);
+
+        let git_dir = repo_path.join(".git");
+        let chain_dir = git_dir.join("objects/info/commit-graphs");
+        assert!(chain_dir.exists(), "expected split commit-graphs directory");
+        assert!(
+            !git_dir.join("objects/info/commit-graph").exists(),
+            "split write should use commit-graphs chain rather than single commit-graph file"
+        );
+
+        let chain_table = GraphOidTable::open(&git_dir);
+        assert!(chain_table.is_commitgraph());
+        assert!(!chain_table.is_empty());
+        assert_eq!(chain_table.len(), 2);
+
+        // Corrupt single-file commit-graph must not panic; if no valid chain exists it degrades to empty.
+        std::fs::remove_dir_all(&chain_dir).unwrap();
+        std::fs::write(git_dir.join("objects/info/commit-graph"), b"NOT_A_CG_FILE").unwrap();
+        let corrupt_table = GraphOidTable::open(&git_dir);
+        assert!(!corrupt_table.is_commitgraph());
+        assert!(corrupt_table.is_empty());
+        assert_eq!(corrupt_table.len(), 0);
+    }
+
+    #[test]
+    fn test_graph_oid_table_open_with_hash_sha256() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_path = temp.path();
+        let Ok(init) = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "-b", "main", "--object-format=sha256"])
+            .current_dir(repo_path)
+            .output()
+        else {
+            return;
+        };
+        if !init.status.success() {
+            return;
+        }
+        let run = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(repo_path)
+                .status()
+                .expect("run git")
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        run(&["config", "user.name", "Graph Tester"]);
+        run(&["config", "user.email", "graph@example.com"]);
+        run(&["commit", "--allow-empty", "-m", "c1"]);
+        run(&["commit", "--allow-empty", "-m", "c2"]);
+        run(&["commit-graph", "write", "--reachable"]);
+
+        let git_dir = repo_path.join(".git");
+        let sha256_table = GraphOidTable::open_with_hash(&git_dir, gix::hash::Kind::Sha256);
+        assert!(sha256_table.is_commitgraph());
+        assert_eq!(sha256_table.len(), 2);
+    }
 }

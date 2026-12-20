@@ -541,4 +541,151 @@ mod tests {
             b"has\ttab file.txt"
         );
     }
+
+    #[test]
+    fn test_format_patch_deleted_copied_renamed_func_context_and_binary_sides() {
+        // 1. Deleted file emits deleted file mode and /dev/null on +++ side.
+        let deleted = FileDiff {
+            path: "gone.txt".to_string(),
+            status: FileChangeStatus::Deleted,
+            old_id: Some(oid(4)),
+            new_id: None,
+            old_mode: Some(0o100_644),
+            new_mode: None,
+            is_binary: false,
+            deletions: 1,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_len: 1,
+                new_start: 1,
+                new_len: 0,
+                func_context: Some(String::new()),
+                lines: vec![HunkLine {
+                    kind: DiffLineKind::Remove,
+                    content: "bye".to_string(),
+                    no_newline_at_eof: false,
+                }],
+                raw_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let del_out = format_patch(&base_diff(vec![deleted]), IndexAbbrev::Chars(7));
+        assert!(del_out.contains("deleted file mode 100644\n"), "{del_out}");
+        assert!(
+            del_out.contains("--- a/gone.txt\n+++ /dev/null\n"),
+            "{del_out}"
+        );
+        assert!(del_out.contains("@@ -1 +0,0 @@\n"), "{del_out}");
+
+        // 2. Copied file with mode change and non-empty func_context.
+        let copied = FileDiff {
+            path: "dst copy.rs".to_string(),
+            status: FileChangeStatus::Copied {
+                source_path: "src orig.rs".to_string(),
+                similarity_pct: 92,
+            },
+            old_id: Some(oid(5)),
+            new_id: Some(oid(6)),
+            old_mode: Some(0o100_644),
+            new_mode: Some(0o100_755),
+            is_binary: false,
+            additions: 1,
+            hunks: vec![DiffHunk {
+                old_start: 10,
+                old_len: 1,
+                new_start: 10,
+                new_len: 2,
+                func_context: Some("fn helper()".to_string()),
+                lines: vec![
+                    HunkLine {
+                        kind: DiffLineKind::Context,
+                        content: "let a = 1;".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "let b = 2;".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                ],
+                raw_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let copy_out = format_patch(&base_diff(vec![copied]), IndexAbbrev::Chars(7));
+        assert!(
+            copy_out.contains("old mode 100644\nnew mode 100755\n"),
+            "{copy_out}"
+        );
+        assert!(copy_out.contains("similarity index 92%\n"), "{copy_out}");
+        assert!(
+            copy_out.contains("copy from src orig.rs\ncopy to dst copy.rs\n"),
+            "{copy_out}"
+        );
+        // Unquoted paths containing spaces get a trailing tab disambiguator on ---/+++ headers.
+        assert!(
+            copy_out.contains("--- a/src orig.rs\t\n+++ b/dst copy.rs\t\n"),
+            "{copy_out}"
+        );
+        assert!(
+            copy_out.contains("@@ -10 +10,2 @@ fn helper()\n"),
+            "{copy_out}"
+        );
+
+        // 3. Renamed file emits rename from/to.
+        let renamed = FileDiff {
+            path: "new.rs".to_string(),
+            status: FileChangeStatus::Renamed {
+                source_path: "old.rs".to_string(),
+                similarity_pct: 100,
+            },
+            old_id: Some(oid(7)),
+            new_id: Some(oid(7)),
+            old_mode: Some(0o100_644),
+            new_mode: Some(0o100_644),
+            ..Default::default()
+        };
+        let ren_out = format_patch(&base_diff(vec![renamed]), IndexAbbrev::Full);
+        assert!(
+            ren_out.contains("similarity index 100%\nrename from old.rs\nrename to new.rs\n"),
+            "{ren_out}"
+        );
+        assert!(!ren_out.contains("\nindex "), "{ren_out}");
+
+        // 4. Added binary file renders /dev/null on old side without tab disambiguation.
+        let bin_add = FileDiff {
+            path: "my img.bin".to_string(),
+            status: FileChangeStatus::Added,
+            old_id: None,
+            new_id: Some(oid(8)),
+            new_mode: Some(0o100_644),
+            is_binary: true,
+            ..Default::default()
+        };
+        let bin_out = format_patch(&base_diff(vec![bin_add]), IndexAbbrev::Chars(7));
+        assert!(
+            bin_out.contains("Binary files /dev/null and b/my img.bin differ\n"),
+            "{bin_out}"
+        );
+    }
+
+    #[test]
+    fn test_quote_and_unquote_all_c_escape_sequences() {
+        let raw = b"a\\b\"c\nd\te\rf\x07\x08\x0c\x0b\x7f\xc3\xa9";
+        let quoted = quote_path_bytes(raw);
+        assert_eq!(quoted, r#""a\\b\"c\nd\te\rf\007\010\014\013\177\303\251""#);
+        assert_eq!(unquote_c_path_bytes(quoted.as_bytes(), false), raw);
+
+        // Verify named C escapes (\a, \b, \f, \v), short 1-digit octal, unknown escape, and CR strip.
+        let escapes = br#""a/\a\b\f\v\7x\q"	"#;
+        assert_eq!(
+            unquote_c_path_bytes(escapes, true),
+            vec![0x07, 0x08, 0x0c, 0x0b, 0x07, b'x', b'q']
+        );
+        assert_eq!(unquote_c_path_bytes(b"b/plain.txt\r", true), b"plain.txt");
+        assert_eq!(
+            unquote_c_path_bytes(b"b/plain.txt\r", false),
+            b"b/plain.txt"
+        );
+    }
 }

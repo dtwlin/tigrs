@@ -423,4 +423,157 @@ mod tests {
         assert_eq!(legacy[0].time_secs, 1_600_000_000);
         assert_eq!(legacy[0].committer_name, "Bob");
     }
+
+    #[test]
+    fn test_parse_for_each_ref_output_kinds_sanitization_and_malformed_lines() {
+        let oid_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let oid_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let oid_c = "cccccccccccccccccccccccccccccccccccccccc";
+        let oid_d = "dddddddddddddddddddddddddddddddddddddddd";
+        let stdout = format!(
+            concat!(
+                "refs/heads/main\0{oid_a}\01700000010 +0200\0Alice \x1b[31mDev\x1b[0m\0feat: init\x1b[2J\n",
+                "refs/remotes/origin/main\0{oid_b}\01700000020 -0500\0Bob\0remote tip\n",
+                "refs/tags/v1.0\0{oid_c}\0not_a_timestamp\0Carol\0release v1.0\n",
+                "refs/stash\0{oid_d}\01700000040 +0000\0Dave\0WIP on main\n",
+                "refs/notes/commits\0{oid_a}\01700000050 +0000\0Note\0ignored namespace\n",
+                "refs/heads/bad_oid\0not-a-hex-oid\01700000060 +0000\0Eve\0skip\n",
+                "malformed_too_few_fields\0{oid_a}\01700000070\n"
+            ),
+            oid_a = oid_a,
+            oid_b = oid_b,
+            oid_c = oid_c,
+            oid_d = oid_d,
+        );
+
+        let refs = parse_for_each_ref_output(&stdout);
+        assert_eq!(refs.len(), 4);
+
+        assert_eq!(refs[0].kind, RefKind::LocalBranch);
+        assert_eq!(refs[0].name, "main");
+        assert_eq!(refs[0].full_name, "refs/heads/main");
+        assert_eq!(refs[0].author_name, "Alice Dev");
+        assert_eq!(refs[0].summary, "feat: init");
+        assert_eq!(refs[0].author_time_secs, 1_700_000_010);
+
+        assert_eq!(refs[1].kind, RefKind::RemoteBranch);
+        assert_eq!(refs[1].name, "origin/main");
+        assert_eq!(refs[1].author_time_secs, 1_700_000_020);
+
+        assert_eq!(refs[2].kind, RefKind::Tag);
+        assert_eq!(refs[2].name, "v1.0");
+        assert_eq!(refs[2].author_time_secs, 0);
+
+        assert_eq!(refs[3].kind, RefKind::Stash);
+        assert_eq!(refs[3].name, "stash");
+        assert_eq!(refs[3].author_time_secs, 1_700_000_040);
+    }
+
+    #[test]
+    fn test_parse_stash_list_output_ordering_sanitization_and_malformed() {
+        let oid1 = "1111111111111111111111111111111111111111";
+        let oid2 = "2222222222222222222222222222222222222222";
+        let stdout = format!(
+            "{oid1}\01700000100\0WIP on main: \x1b[33mfirst\x1b[0m\n\
+             invalid_oid\01700000050\0ignored\n\
+             {oid2}\0bad_ts\0On main: second\n\
+             missing_fields\0only_two\n"
+        );
+        let stashes = parse_stash_list_output(&stdout);
+        assert_eq!(stashes.len(), 2);
+        assert_eq!(stashes[0].index, 0);
+        assert_eq!(stashes[0].commit_id.to_hex().to_string(), oid1);
+        assert_eq!(stashes[0].time_secs, 1_700_000_100);
+        assert_eq!(stashes[0].summary, "WIP on main: first");
+        assert_eq!(stashes[1].commit_id.to_hex().to_string(), oid2);
+        assert_eq!(stashes[1].time_secs, 0);
+        assert_eq!(stashes[1].summary, "On main: second");
+    }
+
+    #[test]
+    fn test_parse_reflog_cli_output_chaining_200_cap_fallbacks_and_sha256() {
+        // 201 entries: output must cap at 200 and use entry 200 as `entries[199].old_id`.
+        let mut out = String::new();
+        for i in 0..201u32 {
+            use std::fmt::Write as _;
+            let hex = format!("{:040x}", i + 1);
+            // Non-numeric selector falls back to %ct; empty %gn falls back to %an.
+            let _ = writeln!(
+                out,
+                "{hex}\0HEAD@{{invalid-{i}}}\0{}\0\0Author\x1b[31m{i}\x1b[0m\0msg {i}",
+                1_700_000_000 + i64::from(i)
+            );
+        }
+        let entries = parse_reflog_cli_output(&out, gix::hash::Kind::Sha1);
+        assert_eq!(entries.len(), 200);
+        assert_eq!(entries[0].index, 0);
+        assert_eq!(entries[0].old_id, entries[1].new_id);
+        assert_eq!(entries[0].committer_name, "Author0");
+        assert_eq!(entries[0].time_secs, 1_700_000_000);
+        // 200th entry must chain its old_id from the 201st raw line (not null OID).
+        assert_eq!(
+            entries[199].old_id,
+            ObjectId::from_hex(format!("{:040x}", 201u32).as_bytes()).unwrap()
+        );
+
+        // SHA-256 single entry gets a 64-hex-char SHA-256 null old_id.
+        let sha256_oid = "a".repeat(64);
+        let out_sha256 =
+            format!("{sha256_oid}\0HEAD@{{1700000999}}\01600000000\0Alice\0Bob\0commit: s256\n");
+        let sha256_entries = parse_reflog_cli_output(&out_sha256, gix::hash::Kind::Sha256);
+        assert_eq!(sha256_entries.len(), 1);
+        assert_eq!(
+            sha256_entries[0].old_id,
+            ObjectId::null(gix::hash::Kind::Sha256)
+        );
+        assert_eq!(sha256_entries[0].time_secs, 1_700_000_999);
+    }
+
+    #[test]
+    fn test_read_reflog_rejects_dash_prefix_and_handles_missing_ref() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .status()
+                .expect("run git")
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Reflog Tester"]);
+        run(&["config", "user.email", "reflog@example.com"]);
+        run(&["commit", "--allow-empty", "-m", "init"]);
+
+        let repo = gix::open(path).unwrap();
+        let err = read_reflog(&repo, path, false, "--all")
+            .expect_err("leading dash ref_name must fail closed");
+        assert!(matches!(err, TigError::Security(_)), "got: {err:?}");
+
+        // Nonexistent ref returns Ok(empty) cleanly on both Tier-1 and Tier-2 paths.
+        assert!(
+            read_reflog(&repo, path, false, "refs/heads/does_not_exist")
+                .expect("tier1 missing ref")
+                .is_empty()
+        );
+        assert!(
+            read_reflog(&repo, path, true, "refs/heads/does_not_exist")
+                .expect("tier2 missing ref")
+                .is_empty()
+        );
+
+        // HEAD reflog works and agrees across Tier-1 and Tier-2.
+        let head_t1 = read_reflog(&repo, path, false, "HEAD").expect("HEAD tier1");
+        let head_t2 = read_reflog(&repo, path, true, "HEAD").expect("HEAD tier2");
+        assert_eq!(head_t1.len(), 1);
+        assert_eq!(head_t2.len(), 1);
+        assert_eq!(head_t1[0].new_id, head_t2[0].new_id);
+        assert_eq!(head_t1[0].old_id, ObjectId::null(gix::hash::Kind::Sha1));
+        assert_eq!(head_t2[0].old_id, ObjectId::null(gix::hash::Kind::Sha1));
+    }
 }

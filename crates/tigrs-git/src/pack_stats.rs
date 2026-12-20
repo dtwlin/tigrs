@@ -382,4 +382,150 @@ mod tests {
         assert!(status.success(), "mkfifo failed");
         assert_eq!(estimate_single_pack_commits(&fifo_idx, 20), None);
     }
+
+    #[test]
+    fn test_estimate_contiguous_commits_edge_cases_and_regions() {
+        // Empty pack.
+        assert_eq!(estimate_contiguous_commits(0, |_| Some(false)), Some(0));
+
+        // Small pack exact scan (<= 256).
+        assert_eq!(
+            estimate_contiguous_commits(100, |p| Some((10..35).contains(&p))),
+            Some(25)
+        );
+        assert_eq!(estimate_contiguous_commits(10, |_| None), None);
+
+        // Large pack (> 256) with zero commits, front region, middle region, tail region, and all commits.
+        assert_eq!(estimate_contiguous_commits(1000, |_| Some(false)), Some(0));
+        assert_eq!(estimate_contiguous_commits(1000, |p| Some(p < 7)), Some(7));
+        assert_eq!(
+            estimate_contiguous_commits(1000, |p| Some((312..689).contains(&p))),
+            Some(377)
+        );
+        assert_eq!(
+            estimate_contiguous_commits(1000, |p| Some(p >= 940)),
+            Some(60)
+        );
+        assert_eq!(
+            estimate_contiguous_commits(1000, |_| Some(true)),
+            Some(1000)
+        );
+        assert_eq!(estimate_contiguous_commits(1000, |_| None), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_synthetic_pack_idx_rev_large_offsets_deltas_and_corrupt_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let pack_dir = dir.path().join("objects/pack");
+        std::fs::create_dir_all(&pack_dir).unwrap();
+
+        // Missing pack directory and non-pack files return None cleanly.
+        assert_eq!(
+            estimate_pack_commit_count(&dir.path().join("nope"), 20),
+            None
+        );
+        std::fs::write(pack_dir.join("notes.txt"), b"ignore").unwrap();
+        std::fs::write(pack_dir.join("other.idx"), b"ignore").unwrap();
+        assert_eq!(estimate_pack_commit_count(dir.path(), 20), None);
+
+        // Invalid hash lengths fail closed.
+        let idx_path = pack_dir.join("pack-synth.idx");
+        let pack_path = pack_dir.join("pack-synth.pack");
+        let rev_path = pack_dir.join("pack-synth.rev");
+        std::fs::write(&pack_path, b"PACK").unwrap();
+        std::fs::write(&idx_path, b"\xfftOc\x00\x00\x00\x02").unwrap();
+        assert_eq!(estimate_single_pack_commits(&idx_path, 0), None);
+        assert_eq!(estimate_single_pack_commits(&idx_path, 33), None);
+
+        // Corrupt magic / bad version / non-monotonic fanout return None.
+        let mut bad_magic = vec![0u8; 1040];
+        bad_magic[0..4].copy_from_slice(b"BAD!");
+        std::fs::write(&idx_path, &bad_magic).unwrap();
+        assert_eq!(estimate_single_pack_commits(&idx_path, 20), None);
+
+        let mut bad_ver = vec![0u8; 1040];
+        bad_ver[0..4].copy_from_slice(&[0xff, 0x74, 0x4f, 0x63]);
+        bad_ver[4..8].copy_from_slice(&3u32.to_be_bytes());
+        std::fs::write(&idx_path, &bad_ver).unwrap();
+        assert_eq!(estimate_single_pack_commits(&idx_path, 20), None);
+
+        let mut non_mono = vec![0u8; 1040];
+        non_mono[0..4].copy_from_slice(&[0xff, 0x74, 0x4f, 0x63]);
+        non_mono[4..8].copy_from_slice(&2u32.to_be_bytes());
+        non_mono[8..12].copy_from_slice(&5u32.to_be_bytes()); // fanout[0] = 5 > fanout[1] = 0
+        std::fs::write(&idx_path, &non_mono).unwrap();
+        assert_eq!(estimate_single_pack_commits(&idx_path, 20), None);
+
+        // Empty pack (n == 0) returns Some(0) for single pack and None for total (0 commits).
+        let mut empty_idx = vec![0u8; 1032];
+        empty_idx[0..4].copy_from_slice(&[0xff, 0x74, 0x4f, 0x63]);
+        empty_idx[4..8].copy_from_slice(&2u32.to_be_bytes());
+        std::fs::write(&idx_path, &empty_idx).unwrap();
+        assert_eq!(estimate_single_pack_commits(&idx_path, 20), Some(0));
+        assert_eq!(estimate_pack_commit_count(dir.path(), 20), None);
+
+        // Build a synthetic pack with 5 objects in pack-offset order:
+        //   0: offset 12  -> OBJ_COMMIT (oid 0x10..)
+        //   1: offset 20  -> OBJ_OFS_DELTA referencing offset 12 (rel = 8) (oid 0x20..) [commit]
+        //   2: offset 28  -> OBJ_REF_DELTA referencing oid 0x10.. (oid 0x30..)          [commit]
+        //   3: offset 60  -> OBJ_BLOB (oid 0x40..)                                      [non-commit]
+        //   4: offset 68  -> OBJ_REF_DELTA referencing missing oid 0xff.. (oid 0x50..)  [non-commit]
+        // Store object 0's offset via the 64-bit large offset table (`ofs8_base`)!
+        let mut pack = vec![0u8; 128];
+        pack[0..4].copy_from_slice(b"PACK");
+        pack[12] = 0x10; // type 1 = OBJ_COMMIT
+        pack[20] = 0x60; // type 6 = OBJ_OFS_DELTA
+        pack[21] = 8; // rel = 8 -> 20 - 8 = 12 (OBJ_COMMIT)
+        pack[28] = 0x70; // type 7 = OBJ_REF_DELTA
+        pack[29..49].copy_from_slice(&[0x10u8; 20]); // base oid 0x10..
+        pack[60] = 0x30; // type 3 = OBJ_BLOB
+        pack[68] = 0x70; // type 7 = OBJ_REF_DELTA with missing base
+        pack[69..89].copy_from_slice(&[0xffu8; 20]);
+        std::fs::write(&pack_path, &pack).unwrap();
+
+        let oids: [[u8; 20]; 5] = [
+            [0x10u8; 20],
+            [0x20u8; 20],
+            [0x30u8; 20],
+            [0x40u8; 20],
+            [0x50u8; 20],
+        ];
+        let mut idx = Vec::new();
+        idx.extend_from_slice(&[0xff, 0x74, 0x4f, 0x63]);
+        idx.extend_from_slice(&2u32.to_be_bytes());
+        for b in 0u8..=255 {
+            let count = oids.iter().filter(|oid| oid[0] <= b).count() as u32;
+            idx.extend_from_slice(&count.to_be_bytes());
+        }
+        for oid in &oids {
+            idx.extend_from_slice(oid);
+        }
+        idx.extend_from_slice(&vec![0u8; oids.len() * 4]); // CRC32s
+        // ofs4: object 0 uses 64-bit table slot 0 (`0x8000_0000`), rest use direct 32-bit offsets.
+        for ofs in [0x8000_0000u32, 20, 28, 60, 68] {
+            idx.extend_from_slice(&ofs.to_be_bytes());
+        }
+        // ofs8 slot 0 = 12u64
+        idx.extend_from_slice(&12u64.to_be_bytes());
+        std::fs::write(&idx_path, &idx).unwrap();
+
+        // Method B (no .rev file): resolves ofs8 + OFS_DELTA + REF_DELTA + missing REF_DELTA = 3 commits.
+        assert_eq!(estimate_pack_commit_count(dir.path(), 20), Some(3));
+
+        // Corrupt .rev falls back cleanly to Method B.
+        std::fs::write(&rev_path, b"BADREVHEADER012345678901234567890123456789").unwrap();
+        assert_eq!(estimate_pack_commit_count(dir.path(), 20), Some(3));
+
+        // Valid Method A (.rev RIDX v1) produces the exact same count of 3 commits.
+        let mut rev = Vec::new();
+        rev.extend_from_slice(b"RIDX");
+        rev.extend_from_slice(&1u32.to_be_bytes());
+        rev.extend_from_slice(&1u32.to_be_bytes());
+        for idx_pos in 0u32..5 {
+            rev.extend_from_slice(&idx_pos.to_be_bytes());
+        }
+        std::fs::write(&rev_path, &rev).unwrap();
+        assert_eq!(estimate_pack_commit_count(dir.path(), 20), Some(3));
+    }
 }

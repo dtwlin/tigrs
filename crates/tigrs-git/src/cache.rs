@@ -70,6 +70,28 @@ impl<'a> Borrow<dyn TreeKey + 'a> for TreeCacheKey {
     }
 }
 
+/// Rebuilds `old` into a fresh `CLruCache` with capacity `new_cap` while preserving exact
+/// LRU order (most-recently-used at front, least-recently-used at back).
+///
+/// Works around a `clru 0.6.3` bug where `CLruCache::resize(new_cap)` panics in
+/// `rebuild_lookup()` whenever `new_cap >= old.capacity()` on a cache that has ever had an
+/// entry popped or evicted (leaving holes below `len` in its internal `FixedSizeList`).
+fn rebuild_clru_with_capacity<K: Hash + Eq, V>(
+    mut old: CLruCache<K, V>,
+    new_cap: NonZeroUsize,
+) -> CLruCache<K, V> {
+    while old.len() > new_cap.get() {
+        let _ = old.pop_back();
+    }
+    let mut rebuilt = CLruCache::new(new_cap);
+    // `pop_back` yields entries from least-recently-used to most-recently-used;
+    // inserting in that order places the most-recently-used entry at the front.
+    while let Some((k, v)) = old.pop_back() {
+        rebuilt.put(k, v);
+    }
+    rebuilt
+}
+
 /// Bounded LRU cache enforcing both an entry-count ceiling and a cumulative byte budget.
 #[derive(Debug)]
 struct ByteBudgetedLru<K: Hash + Eq, V> {
@@ -129,7 +151,7 @@ impl<K: Hash + Eq, V: Clone> ByteBudgetedLru<K, V> {
             self.used_bytes = 0;
             return;
         };
-        if let Some(ref mut lru) = self.lru {
+        if let Some(mut lru) = self.lru.take() {
             while !lru.is_empty() && (lru.len() > capacity || self.used_bytes > self.max_bytes) {
                 if let Some((_, (_, evicted_bytes))) = lru.pop_back() {
                     self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
@@ -137,7 +159,7 @@ impl<K: Hash + Eq, V: Clone> ByteBudgetedLru<K, V> {
                     break;
                 }
             }
-            lru.resize(non_zero_cap);
+            self.lru = Some(rebuild_clru_with_capacity(lru, non_zero_cap));
         } else {
             self.lru = Some(CLruCache::new(non_zero_cap));
             self.used_bytes = 0;
@@ -401,7 +423,7 @@ impl SharedBlobCache {
             self.used_bytes = 0;
             return;
         };
-        if let Some(ref mut blobs) = self.blobs {
+        if let Some(mut blobs) = self.blobs.take() {
             while blobs.len() > capacity {
                 if let Some((_, (_, evicted_bytes, _))) = blobs.pop_back() {
                     self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
@@ -409,11 +431,11 @@ impl SharedBlobCache {
                     break;
                 }
             }
-            blobs.resize(cap);
+            self.blobs = Some(rebuild_clru_with_capacity(blobs, cap));
         } else {
             self.blobs = Some(CLruCache::new(cap));
         }
-        if let Some(ref mut raw) = self.raw_lines {
+        if let Some(mut raw) = self.raw_lines.take() {
             while raw.len() > capacity {
                 if let Some((_, (_, evicted_bytes, _))) = raw.pop_back() {
                     self.used_bytes = self.used_bytes.saturating_sub(evicted_bytes);
@@ -421,16 +443,15 @@ impl SharedBlobCache {
                     break;
                 }
             }
-            raw.resize(cap);
+            self.raw_lines = Some(rebuild_clru_with_capacity(raw, cap));
         } else {
             self.raw_lines = Some(CLruCache::new(cap));
         }
         if let Some(oid_cap) = NonZeroUsize::new(capacity.saturating_mul(4)) {
-            if let Some(ref mut map) = self.commit_blob_oids {
-                map.resize(oid_cap);
-            } else {
-                self.commit_blob_oids = Some(CLruCache::new(oid_cap));
-            }
+            self.commit_blob_oids = Some(match self.commit_blob_oids.take() {
+                Some(map) => rebuild_clru_with_capacity(map, oid_cap),
+                None => CLruCache::new(oid_cap),
+            });
         }
         self.evict_for_bytes(0);
     }
@@ -926,5 +947,165 @@ mod tests {
             store.get_blob(&oid(1)).is_some(),
             "inserting a placeholder binary blob must not spuriously evict cached text blobs"
         );
+    }
+
+    #[test]
+    fn test_byte_budgeted_lru_eviction_oversized_update_and_reconfigure() {
+        let mut lru: ByteBudgetedLru<u32, &'static str> = ByteBudgetedLru::new(10, 100);
+        lru.put(1, "a", 40);
+        lru.put(2, "b", 40);
+        assert_eq!(lru.used_bytes, 80);
+
+        // Oversized entry (> max_bytes) is rejected without evicting existing keys.
+        lru.put(3, "huge", 150);
+        assert_eq!(lru.get(&1), Some("a"));
+        assert_eq!(lru.get(&2), Some("b"));
+        assert_eq!(lru.get(&3), None);
+        assert_eq!(lru.used_bytes, 80);
+
+        // Updating an existing key with an oversized entry removes the old entry cleanly.
+        lru.put(2, "too_big", 150);
+        assert_eq!(lru.get(&2), None);
+        assert_eq!(lru.used_bytes, 40);
+
+        // Re-insert keys 2 and 3; inserting 4 (40 bytes) must evict LRU key 1 to stay <= 100 bytes.
+        lru.put(2, "b2", 30);
+        lru.put(3, "c", 30);
+        assert_eq!(lru.used_bytes, 100);
+        let _ = lru.get(&1); // touch 1 so 2 becomes LRU
+        lru.put(4, "d", 40);
+        assert_eq!(lru.get(&2), None);
+        assert_eq!(lru.get(&1), Some("a"));
+        assert_eq!(lru.get(&4), Some("d"));
+        assert!(lru.used_bytes <= 100);
+
+        // Shrinking max_bytes via reconfigure evicts tail entries to meet the new byte cap,
+        // and growing/equal-capacity reconfigure after evictions preserves LRU order without panicking.
+        lru.reconfigure(10, 50);
+        assert!(lru.used_bytes <= 50);
+        assert_eq!(lru.get(&4), Some("d"));
+
+        // Grow capacity on a fragmented cache (regression for clru 0.6.3 `resize` panic).
+        lru.reconfigure(20, 200);
+        assert_eq!(lru.get(&4), Some("d"));
+        lru.put(10, "older", 20);
+        lru.put(11, "newer", 20);
+        // Reconfigure again at equal capacity after an update/pop hole to verify LRU order persists.
+        lru.put(10, "older_v2", 20);
+        lru.reconfigure(20, 200);
+        assert_eq!(lru.get(&4), Some("d"));
+        assert_eq!(lru.get(&11), Some("newer"));
+        assert_eq!(lru.get(&10), Some("older_v2"));
+        // Verify LRU order survived reconfigure: shrinking to capacity 2 keeps 10 and 11, evicting 4.
+        lru.reconfigure(2, 200);
+        assert_eq!(lru.get(&4), None);
+        assert_eq!(lru.get(&11), Some("newer"));
+        assert_eq!(lru.get(&10), Some("older_v2"));
+
+        // Reconfigure to capacity 0 disables cache; re-enabling starts fresh.
+        lru.reconfigure(0, 100);
+        assert_eq!(lru.used_bytes, 0);
+        assert_eq!(lru.get(&4), None);
+        lru.put(5, "ignored", 10);
+        assert_eq!(lru.get(&5), None);
+
+        lru.reconfigure(4, 100);
+        lru.put(5, "active", 10);
+        assert_eq!(lru.get(&5), Some("active"));
+        assert_eq!(lru.used_bytes, 10);
+    }
+
+    #[test]
+    fn test_shared_blob_cache_cross_domain_recency_and_reconfigure() {
+        let mut store = SharedBlobCache::new(4, 1200);
+        let b1 = blob(&"a".repeat(200));
+        let b1_bytes = approx_blob_bytes(&b1); // ~537 bytes
+        store.put_blob(oid(1), b1, b1_bytes);
+
+        let r1: Arc<[Arc<str>]> = Arc::from([Arc::from("b".repeat(200))]);
+        let r1_bytes = approx_raw_lines_bytes(&r1); // ~296 bytes
+        store.put_raw_lines(oid(2), r1, r1_bytes);
+        assert!(store.used_bytes <= 1200);
+
+        // Touch b1 so r1 becomes older across the shared tick clock.
+        assert!(store.get_blob(&oid(1)).is_some());
+
+        // Inserting another ~537-byte blob exceeds 1200 bytes and must evict older r1, keeping b1.
+        let b2 = blob(&"c".repeat(200));
+        let b2_bytes = approx_blob_bytes(&b2);
+        store.put_blob(oid(3), b2, b2_bytes);
+        assert!(store.get_blob(&oid(1)).is_some());
+        assert!(store.get_raw_lines(&oid(2)).is_none());
+        assert!(store.get_blob(&oid(3)).is_some());
+
+        // Commit-blob-OID map works and survives grow/shrink reconfigure on fragmented caches.
+        store.put_commit_blob_oid(oid(10), "src/lib.rs", oid(1));
+        assert_eq!(
+            store.get_commit_blob_oid(&oid(10), "src/lib.rs"),
+            Some(oid(1))
+        );
+
+        // Growing after eviction must not panic (clru 0.6.3 `resize` regression).
+        store.reconfigure(8, 2400);
+        assert!(store.get_blob(&oid(1)).is_some());
+        assert!(store.get_blob(&oid(3)).is_some());
+
+        store.reconfigure(1, 600);
+        assert!(store.used_bytes <= 600);
+        assert!(store.get_blob(&oid(3)).is_some());
+
+        store.reconfigure(0, 0);
+        assert_eq!(store.used_bytes, 0);
+        assert!(store.get_blob(&oid(3)).is_none());
+        assert!(store.get_commit_blob_oid(&oid(10), "src/lib.rs").is_none());
+
+        store.reconfigure(4, 1024);
+        store.put_commit_blob_oid(oid(10), "src/lib.rs", oid(9));
+        assert_eq!(
+            store.get_commit_blob_oid(&oid(10), "src/lib.rs"),
+            Some(oid(9))
+        );
+    }
+
+    #[test]
+    fn test_git_lru_cache_profiles_reconfigure_blame_and_purge_worktree() {
+        let cache = GitLruCache::default(); // Lean: blame disabled (capacity 0)
+        let blame = Arc::new(BlameResult {
+            commit_id: oid(1),
+            path: "a.rs".to_string(),
+            is_binary: false,
+            lines: Vec::new(),
+        });
+
+        cache.insert_blame(oid(1), "a.rs", Arc::clone(&blame));
+        assert!(
+            cache.get_blame(&oid(1), "a.rs").is_none(),
+            "Lean profile disables blame cache"
+        );
+
+        // Switching to Balanced enables blame caching.
+        cache.reconfigure(MemoryProfile::Balanced);
+        cache.insert_blame(oid(1), "a.rs", Arc::clone(&blame));
+        assert!(cache.get_blame(&oid(1), "a.rs").is_some());
+
+        cache.insert_raw_blob_lines(oid(2), Arc::from([Arc::from("line 1")]));
+        cache.insert_commit_blob_oid(oid(1), "a.rs", oid(2));
+        assert_eq!(cache.get_raw_blob_lines(&oid(2)).unwrap().len(), 1);
+        assert_eq!(cache.get_commit_blob_oid(&oid(1), "a.rs"), Some(oid(2)));
+
+        // purge_worktree preserves content-addressed entries.
+        cache.purge_worktree();
+        assert!(cache.get_blame(&oid(1), "a.rs").is_some());
+        assert!(cache.get_raw_blob_lines(&oid(2)).is_some());
+
+        // Switching back to Lean drops blame cache while preserving blob/raw_lines.
+        cache.reconfigure(MemoryProfile::Lean);
+        assert!(cache.get_blame(&oid(1), "a.rs").is_none());
+        assert!(cache.get_raw_blob_lines(&oid(2)).is_some());
+
+        // clear() wipes all domains.
+        cache.clear();
+        assert!(cache.get_raw_blob_lines(&oid(2)).is_none());
+        assert!(cache.get_commit_blob_oid(&oid(1), "a.rs").is_none());
     }
 }

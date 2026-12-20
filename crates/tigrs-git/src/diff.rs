@@ -2914,4 +2914,185 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         assert_eq!(diff.files.len(), 1);
         assert_eq!(diff.files[0].path, "release.txt");
     }
+
+    #[test]
+    fn test_synthetic_diff_kind_file_diff_raw_paths_hunk_raw_lines_and_message_parsing() {
+        // 1. All 8 SyntheticDiffKind variants: `is_worktree_backed` and `canonical_title`.
+        let cases = [
+            (SyntheticDiffKind::StagedSection, false, "Staged changes"),
+            (SyntheticDiffKind::UnstagedSection, true, "Unstaged changes"),
+            (
+                SyntheticDiffKind::UntrackedSection,
+                true,
+                "Untracked changes",
+            ),
+            (SyntheticDiffKind::UnmergedSection, true, "Unmerged paths"),
+            (
+                SyntheticDiffKind::StagedFile("a.rs".into()),
+                false,
+                "Changes to be committed: a.rs",
+            ),
+            (
+                SyntheticDiffKind::UnstagedFile("b.rs".into()),
+                true,
+                "Changes not staged for commit: b.rs",
+            ),
+            (
+                SyntheticDiffKind::UntrackedFile("c.rs".into()),
+                true,
+                "Untracked file: c.rs",
+            ),
+            (
+                SyntheticDiffKind::UnmergedFile("d.rs".into()),
+                true,
+                "Unmerged path: d.rs",
+            ),
+        ];
+        for (kind, expected_wt, expected_title) in cases {
+            assert_eq!(kind.is_worktree_backed(), expected_wt, "{kind:?}");
+            assert_eq!(kind.canonical_title(), expected_title, "{kind:?}");
+        }
+
+        // 2. `FileDiff::raw_path_bytes` and `raw_old_path_bytes`.
+        let renamed_raw = FileDiff {
+            path: "dst.txt".into(),
+            raw_path: Some(b"dst\xff.txt".to_vec().into_boxed_slice()),
+            raw_old_path: Some(b"src\xff.txt".to_vec().into_boxed_slice()),
+            status: FileChangeStatus::Renamed {
+                source_path: "src.txt".into(),
+                similarity_pct: 95,
+            },
+            ..Default::default()
+        };
+        assert_eq!(renamed_raw.raw_path_bytes(), b"dst\xff.txt");
+        assert_eq!(renamed_raw.raw_old_path_bytes(), b"src\xff.txt");
+
+        let copied_clean = FileDiff {
+            path: "copy.txt".into(),
+            status: FileChangeStatus::Copied {
+                source_path: "orig.txt".into(),
+                similarity_pct: 90,
+            },
+            ..Default::default()
+        };
+        assert_eq!(copied_clean.raw_old_path_bytes(), b"orig.txt");
+
+        // 3. `DiffHunk::record_raw_line` & `raw_line_bytes` (clean, dirty, and out-of-bounds).
+        let mut hunk = DiffHunk {
+            lines: vec![
+                HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "clean".into(),
+                    no_newline_at_eof: false,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "dirty".into(),
+                    no_newline_at_eof: false,
+                },
+            ],
+            ..Default::default()
+        };
+        hunk.record_raw_line(0, "clean", b"clean");
+        hunk.record_raw_line(1, "dirty", b"dirty\x1b[31m");
+        assert_eq!(hunk.raw_lines.len(), 1);
+        assert_eq!(hunk.raw_line_bytes(0), b"clean");
+        assert_eq!(hunk.raw_line_bytes(1), b"dirty\x1b[31m");
+        assert_eq!(hunk.raw_line_bytes(99), b"");
+
+        // 4. `parse_commit_title_and_body`: empty, whitespace-only, CRLF, trailing blank lines.
+        assert_eq!(parse_commit_title_and_body(b""), (Arc::from(""), None));
+        assert_eq!(
+            parse_commit_title_and_body(b"\r\n\n   \n"),
+            (Arc::from(""), None)
+        );
+        assert_eq!(
+            parse_commit_title_and_body(b"\r\nsubject\r\n\r\nbody line\r\n"),
+            (Arc::from("subject"), Some("body line".to_string()))
+        );
+        assert_eq!(
+            parse_commit_title_and_body(b"subject only\n\n   \n"),
+            (Arc::from("subject only"), None)
+        );
+
+        // 5. `whole_file_hunk_bounded` enforces line & byte limits cleanly.
+        let mut rem_l = 2usize;
+        let mut rem_b = 1024usize;
+        let (hunks, count) =
+            whole_file_hunk_bounded(b"l1\nl2\nl3\nl4\n", true, &mut rem_l, &mut rem_b);
+        assert_eq!(count, 2);
+        assert_eq!(rem_l, 0);
+        assert_eq!(hunks[0].new_len, 2);
+        assert!(!hunks[0].lines[1].no_newline_at_eof);
+
+        let mut rem_lines2 = 10usize;
+        let mut rem_bytes2 = 5usize;
+        let (hunks2, count2) =
+            whole_file_hunk_bounded(b"1234567890\n", false, &mut rem_lines2, &mut rem_bytes2);
+        assert_eq!(count2, 0);
+        assert!(hunks2.is_empty());
+        assert_eq!(rem_bytes2, 0);
+    }
+
+    #[test]
+    fn test_compute_commit_diff_on_bare_repository_and_memoized_func_context() {
+        let work = tempfile::TempDir::new().unwrap();
+        let bare = tempfile::TempDir::new().unwrap();
+        let run = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(work.path(), &["init", "-b", "main"]);
+        run(work.path(), &["config", "user.name", "Bare Diff Tester"]);
+        run(work.path(), &["config", "user.email", "bare@example.com"]);
+        let mut content_v1 = String::from("fn shared_header() {\n");
+        for i in 1..=30 {
+            use std::fmt::Write as _;
+            let _ = writeln!(content_v1, "    let x_{i} = {i};");
+        }
+        content_v1.push_str("}\n");
+        fs::write(work.path().join("code.rs"), &content_v1).unwrap();
+        run(work.path(), &["add", "code.rs"]);
+        run(work.path(), &["commit", "-m", "v1"]);
+
+        // Two far-apart edits inside the same function exercise memoized backward scan in `find_func_context`.
+        let content_v2 = content_v1
+            .replace("let x_5 = 5;", "let x_5 = 500;")
+            .replace("let x_25 = 25;", "let x_25 = 2500;");
+        fs::write(work.path().join("code.rs"), &content_v2).unwrap();
+        run(work.path(), &["add", "code.rs"]);
+        run(work.path(), &["commit", "-m", "v2"]);
+
+        run(
+            bare.path(),
+            &["clone", "--bare", work.path().to_str().unwrap(), "."],
+        );
+        let (bare_repo, info) = crate::discovery::discover_repository(Some(bare.path())).unwrap();
+        assert!(info.is_bare);
+        let head = bare_repo.head_id().unwrap().detach();
+        let diff = compute_commit_diff(&bare_repo, head).expect("bare repo commit diff");
+        assert_eq!(diff.files.len(), 1);
+        assert_eq!(diff.files[0].hunks.len(), 2);
+        assert_eq!(
+            diff.files[0].hunks[0].func_context.as_deref(),
+            Some("fn shared_header() {")
+        );
+        assert_eq!(
+            diff.files[0].hunks[1].func_context.as_deref(),
+            Some("fn shared_header() {")
+        );
+    }
 }

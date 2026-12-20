@@ -4095,4 +4095,298 @@ mode 100644,100644,100644..100644
         assert_eq!(fd_grp.new_mode, Some(0o100_644));
         assert_eq!(fd_usr.new_mode, Some(0o100_755));
     }
+
+    #[test]
+    fn test_parse_unified_diff_copy_combined_placeholder_folding_and_b_path_variants() {
+        // 1. `parse_diff_git_b_path`: quoted a/ + unquoted b/, unquoted a/ + quoted b/, embedded " b/".
+        assert_eq!(
+            parse_diff_git_b_path(br#""a/caf\303\251.txt" b/plain.txt"#).as_deref(),
+            Some(&b"plain.txt"[..])
+        );
+        assert_eq!(
+            parse_diff_git_b_path(br#"a/plain.txt "b/caf\303\251.txt""#).as_deref(),
+            Some("caf\u{00e9}.txt".as_bytes())
+        );
+        assert_eq!(
+            parse_diff_git_b_path(br#""a/old\"quote" "b/new\"quote""#).as_deref(),
+            Some(&b"new\"quote"[..])
+        );
+        assert_eq!(
+            parse_diff_git_b_path(b"a/dir b/file.txt b/dir b/file.txt").as_deref(),
+            Some(&b"dir b/file.txt"[..])
+        );
+        assert_eq!(parse_diff_git_b_path(br#""a/unclosed"#), None);
+
+        // 2. Copy header, mode headers, empty context lines, CR-only lines, and `+++ /dev/null`.
+        let copy_and_del = concat!(
+            "diff --git a/src.txt b/dst.txt\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "similarity index 88%\n",
+            "copy from src.txt\n",
+            "copy to dst.txt\n",
+            "index 1111111111111111111111111111111111111111..2222222222222222222222222222222222222222\n",
+            "--- a/src.txt\n",
+            "+++ b/dst.txt\n",
+            "@@ -1,3 +1,4 @@ fn demo()\n",
+            " keep\n",
+            "\n",
+            "\r\n",
+            "+added\n",
+            "\\ No newline at end of file\n",
+            "diff --git a/deleted.txt b/deleted.txt\n",
+            "deleted file mode 100644\n",
+            "--- a/deleted.txt\n",
+            "+++ /dev/null\n",
+            "@@ -1 +0,0 @@\n",
+            "-bye\n",
+        );
+        let parsed = parse_unified_diff(copy_and_del, "fallback.txt", &FileChangeStatus::Modified);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].path, "dst.txt");
+        assert_eq!(parsed[0].old_mode, Some(0o100_644));
+        assert_eq!(parsed[0].new_mode, Some(0o100_755));
+        assert_eq!(
+            parsed[0].status,
+            FileChangeStatus::Copied {
+                source_path: "src.txt".to_string(),
+                similarity_pct: 88
+            }
+        );
+        assert_eq!(
+            parsed[0].hunks[0].func_context.as_deref(),
+            Some("fn demo()")
+        );
+        assert_eq!(parsed[0].hunks[0].lines.len(), 4);
+        assert_eq!(parsed[0].hunks[0].lines[1].kind, DiffLineKind::Context);
+        assert_eq!(parsed[0].hunks[0].lines[1].content, "");
+        assert_eq!(parsed[0].hunks[0].lines[2].content, "\r");
+        assert!(parsed[0].hunks[0].lines[3].no_newline_at_eof);
+        assert_eq!(parsed[1].path, "deleted.txt");
+        assert_eq!(parsed[1].status, FileChangeStatus::Deleted);
+
+        // 3. `* Unmerged path <p>` followed by `diff --git a/<p> b/<p>` folds into 1 file when
+        //    `include_combined == true`, and skips both when `include_combined == false` while
+        //    preserving subsequent ordinary diffs!
+        let combined_and_ordinary = concat!(
+            "* Unmerged path conflict.txt\n",
+            "diff --git a/conflict.txt b/conflict.txt\n",
+            "--- a/conflict.txt\n",
+            "+++ b/conflict.txt\n",
+            "@@ -1 +1 @@\n",
+            "-ours\n",
+            "+edited\n",
+            "diff --combined multi.txt\n",
+            "mode 100644,100755..100755\n",
+            "@@@ -1,2 -1,2 +1,3 @@@ fn merge()\n",
+            "  shared\n",
+            " \n",
+            "++added_both\n",
+            "diff --git a/clean_unstaged.txt b/clean_unstaged.txt\n",
+            "--- a/clean_unstaged.txt\n",
+            "+++ b/clean_unstaged.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+
+        let with_combined = parse_unified_diff_bytes_inner(
+            combined_and_ordinary.as_bytes(),
+            b"",
+            &FileChangeStatus::Modified,
+            true,
+        );
+        assert_eq!(with_combined.len(), 3);
+        assert_eq!(with_combined[0].path, "conflict.txt");
+        assert_eq!(with_combined[0].hunks.len(), 1);
+        assert_eq!(with_combined[1].path, "multi.txt");
+        assert_eq!(with_combined[1].old_mode, Some(0o100_644));
+        assert_eq!(with_combined[1].new_mode, Some(0o100_755));
+        assert_eq!(
+            with_combined[1].hunks[0].func_context.as_deref(),
+            Some("fn merge()")
+        );
+        assert_eq!(with_combined[1].additions, 1);
+        assert_eq!(with_combined[2].path, "clean_unstaged.txt");
+
+        let without_combined = parse_unified_diff_bytes_inner(
+            combined_and_ordinary.as_bytes(),
+            b"",
+            &FileChangeStatus::Modified,
+            false,
+        );
+        assert_eq!(without_combined.len(), 1);
+        assert_eq!(without_combined[0].path, "clean_unstaged.txt");
+    }
+
+    #[test]
+    fn test_cli_candidates_within_similarity_budget_and_cancellable_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Status Tester"]);
+        run(&["config", "user.email", "status@example.com"]);
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        std::fs::write(root.join("a.txt"), "hello world\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        let blob_oid = run(&["rev-parse", "HEAD:a.txt"]);
+        let tree_oid = run(&["rev-parse", "HEAD^{tree}"]);
+        let tok = CancellationToken::none();
+
+        // Empty candidates -> false.
+        assert!(!cli_candidates_within_similarity_budget(root, &[], &[], &tok).unwrap());
+
+        // Over item cap (> 256) -> false.
+        let too_many: Vec<String> =
+            vec![blob_oid.clone(); crate::diff::MAX_SIMILARITY_RENAME_ITEMS + 1];
+        assert!(!cli_candidates_within_similarity_budget(root, &too_many, &[], &tok).unwrap());
+
+        // Valid worktree file + valid blob OID (including duplicates) -> true.
+        assert!(
+            cli_candidates_within_similarity_budget(
+                root,
+                &[blob_oid.clone(), blob_oid.clone()],
+                &[b"a.txt".to_vec()],
+                &tok
+            )
+            .unwrap()
+        );
+
+        // Worktree path that is a directory, missing, or traversal -> false.
+        assert!(
+            !cli_candidates_within_similarity_budget(root, &[], &[b"subdir".to_vec()], &tok)
+                .unwrap()
+        );
+        assert!(
+            !cli_candidates_within_similarity_budget(root, &[], &[b"missing.txt".to_vec()], &tok)
+                .unwrap()
+        );
+        assert!(
+            !cli_candidates_within_similarity_budget(root, &[], &[b"../esc".to_vec()], &tok)
+                .unwrap()
+        );
+
+        // Non-blob OID (tree) -> false.
+        assert!(!cli_candidates_within_similarity_budget(root, &[tree_oid], &[], &tok).unwrap());
+
+        // `run_command_cancellable`: pre-cancelled fails immediately with TigError::Cancelled.
+        let (src, cancel_tok) = CancellationToken::new();
+        src.cancel();
+        let mut cmd = Command::new("git");
+        cmd.arg("--version");
+        assert!(matches!(
+            run_command_cancellable(&mut cmd, &cancel_tok),
+            Err(TigError::Cancelled)
+        ));
+
+        // Active cancellable token succeeds for normal fast command (exercises non-never-cancelled loop).
+        let (_src2, live_tok) = CancellationToken::new();
+        let mut ok_cmd = Command::new("git");
+        ok_cmd.arg("--version");
+        let out = run_command_cancellable(&mut ok_cmd, &live_tok).expect("git --version");
+        assert!(out.status.success());
+
+        // Mid-execution cancellation kills child process cleanly with TigError::Cancelled.
+        #[cfg(unix)]
+        {
+            let (kill_src, kill_tok) = CancellationToken::new();
+            let killer = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                kill_src.cancel();
+            });
+            let mut slow_cmd = Command::new("sleep");
+            slow_cmd.arg("30");
+            let res = run_command_cancellable(&mut slow_cmd, &kill_tok);
+            killer.join().unwrap();
+            assert!(
+                matches!(res, Err(TigError::Cancelled)),
+                "expected Cancelled, got: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_scan_status_gix_intent_to_add_deleted_and_staged_rename_item_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Status Tester"]);
+        run(&["config", "user.email", "status@example.com"]);
+        std::fs::write(root.join("keep.txt"), "line1\nline2\nline3\nline4\n").unwrap();
+        std::fs::write(root.join("drop.txt"), "will be deleted\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+
+        // Staged rename with minor edit + unstaged deletion + intent-to-add (`git add -N`).
+        run(&["mv", "keep.txt", "moved.txt"]);
+        std::fs::write(root.join("moved.txt"), "line1\nLINE2\nline3\nline4\n").unwrap();
+        run(&["add", "moved.txt"]);
+        std::fs::remove_file(root.join("drop.txt")).unwrap();
+        std::fs::write(root.join("intent.txt"), "intent content\n").unwrap();
+        run(&["add", "-N", "intent.txt"]);
+
+        let (repo, _info) = crate::discovery::discover_repository(Some(root)).unwrap();
+        let (staged, unstaged, _untracked, _unmerged) =
+            scan_status_gix(&repo, &CancellationToken::none()).expect("scan_status_gix");
+
+        let renamed = staged
+            .iter()
+            .find(|i| i.path == "moved.txt")
+            .expect("staged rename");
+        assert_eq!(renamed.status_code, 'R');
+        assert_eq!(renamed.old_path.as_deref(), Some("keep.txt"));
+
+        assert!(
+            unstaged
+                .iter()
+                .any(|i| i.path == "drop.txt" && i.status_code == 'D'),
+            "expected unstaged deletion: {unstaged:?}"
+        );
+        assert!(
+            unstaged
+                .iter()
+                .any(|i| i.path == "intent.txt" && i.status_code == 'A'),
+            "expected intent-to-add in unstaged: {unstaged:?}"
+        );
+
+        // Staged rename item diff uses `-M` with both old_path and new_path.
+        let ren_diff = compute_status_item_diff(root, renamed).expect("rename item diff");
+        assert_eq!(ren_diff.files.len(), 1);
+        assert!(matches!(
+            ren_diff.files[0].status,
+            FileChangeStatus::Renamed { .. }
+        ));
+    }
 }

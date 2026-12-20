@@ -1452,4 +1452,64 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_discovery_from_file_dot_git_bare_core_worktree_symlink_loop_and_reopen_mismatch() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo_root = temp.path().join("repo");
+        std::fs::create_dir_all(repo_root.join("sub/nested")).unwrap();
+        let _ = gix::init(&repo_root).expect("init repo");
+        let file_path = repo_root.join("sub/nested/hello.txt");
+        std::fs::write(&file_path, "hello\n").unwrap();
+
+        // 1. Discovering from a file path uses its parent dir and computes `prefix`.
+        let (_repo, info_file) = discover_repository(Some(&file_path)).expect("discover from file");
+        assert_eq!(info_file.prefix, std::path::PathBuf::from("sub/nested"));
+
+        // 2. Discovering directly from `.git` passes bidirectional worktree anchor check with empty prefix.
+        let (_repo_gd, info_gd) =
+            discover_repository(Some(&repo_root.join(".git"))).expect("discover from .git");
+        assert_eq!(info_gd.prefix, std::path::PathBuf::new());
+        assert_eq!(
+            info_gd.work_dir.as_deref(),
+            Some(repo_root.canonicalize().unwrap().as_path())
+        );
+
+        // 3. `reopen_worktree_repository` returns None when `expected_git_dir` does not match.
+        let wrong_git_dir = temp.path().join("wrong_git");
+        std::fs::create_dir_all(&wrong_git_dir).unwrap();
+        assert!(reopen_worktree_repository(&repo_root, &wrong_git_dir, None).is_none());
+
+        // 4. Bare repository specifying `core.worktree` fails closed with Security error.
+        let bare_root = temp.path().join("bare.git");
+        let _ = gix::init_bare(&bare_root).expect("init bare");
+        let bare_cfg = bare_root.join("config");
+        let existing = std::fs::read_to_string(&bare_cfg).unwrap_or_default();
+        std::fs::write(
+            &bare_cfg,
+            format!("{existing}\n[core]\n\tworktree = /tmp\n"),
+        )
+        .unwrap();
+        let bare_err = discover_repository(Some(&bare_root))
+            .expect_err("bare repo with core.worktree must fail closed");
+        assert!(
+            matches!(bare_err, TigError::Security(_)),
+            "got: {bare_err:?}"
+        );
+
+        // 5. `resolve_path_even_if_missing` fails closed on symlink loops (> 40 hops).
+        #[cfg(unix)]
+        {
+            let loop_a = temp.path().join("loop_a");
+            let loop_b = temp.path().join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            let loop_err =
+                resolve_path_even_if_missing(&loop_a).expect_err("symlink loop must fail closed");
+            assert!(
+                matches!(loop_err, TigError::Security(_)),
+                "got: {loop_err:?}"
+            );
+        }
+    }
 }

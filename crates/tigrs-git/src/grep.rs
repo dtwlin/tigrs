@@ -321,4 +321,171 @@ mod tests {
         assert_eq!(res3.len(), 1);
         assert!(res3[0].content.len() <= MAX_GREP_LINE_BYTES);
     }
+
+    #[test]
+    fn test_parse_git_grep_output_edge_cases_and_match_cap() {
+        // Malformed NUL records (missing second NUL, invalid line num, empty path) and missing trailing newline.
+        let nul_edge = concat!(
+            "\x001\0empty path skipped\n",
+            "bad_num.rs\x00notanumber\0skip me\n",
+            "ok.rs\x003\0last without newline"
+        );
+        let res = parse_git_grep_output(nul_edge);
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].path, "ok.rs");
+        assert_eq!(res[0].line_num, 3);
+        assert_eq!(res[0].content, "last without newline");
+
+        // Truncated NUL record missing second NUL terminates loop cleanly without panicking.
+        let truncated = "a.rs\x001\0good\ndangling_only_one_nul\x0042";
+        let res_trunc = parse_git_grep_output(truncated);
+        assert_eq!(res_trunc.len(), 1);
+        assert_eq!(res_trunc[0].path, "a.rs");
+
+        // Colon-delimited edge cases: colons in content, malformed lines, empty path.
+        let colon_edge = concat!(
+            "no_colon_line\n",
+            "only_one:colon\n",
+            ":5:empty_path\n",
+            "bad.rs:abc:non_numeric\n",
+            "src/cfg.rs:12:key:value:extra\r\n"
+        );
+        let res_colon = parse_git_grep_output(colon_edge);
+        assert_eq!(res_colon.len(), 1);
+        assert_eq!(res_colon[0].path, "src/cfg.rs");
+        assert_eq!(res_colon[0].line_num, 12);
+        assert_eq!(res_colon[0].content, "key:value:extra");
+
+        // Cap enforcement at MAX_GREP_MATCHES for both NUL and colon formats.
+        let mut many_nul = String::with_capacity((MAX_GREP_MATCHES + 5) * 10);
+        let mut many_colon = String::with_capacity((MAX_GREP_MATCHES + 5) * 10);
+        for i in 1..=(MAX_GREP_MATCHES + 5) {
+            use std::fmt::Write as _;
+            let _ = writeln!(many_nul, "a.rs\x00{i}\0x");
+            let _ = writeln!(many_colon, "a.rs:{i}:x");
+        }
+        assert_eq!(parse_git_grep_output(&many_nul).len(), MAX_GREP_MATCHES);
+        assert_eq!(parse_git_grep_output(&many_colon).len(), MAX_GREP_MATCHES);
+    }
+
+    #[test]
+    fn test_parse_git_grep_output_bytes_nul_and_colon_dedup_and_bounds() {
+        // NUL format: duplicate paths collapse in `unique_raw_paths`, CRLF stripped, oversized bounded.
+        let mut nul_bytes = Vec::new();
+        nul_bytes.extend_from_slice(b"src/a.rs\x001\0first line\r\n");
+        nul_bytes.extend_from_slice(b"src/a.rs\x002\0second line\n");
+        nul_bytes.extend_from_slice(b"\x003\0empty path\n");
+        nul_bytes.extend_from_slice(b"src/b.rs\0nan\0bad line\n");
+        nul_bytes.extend_from_slice(b"src/b.rs\09\0");
+        nul_bytes.extend_from_slice(&vec![b'z'; MAX_GREP_LINE_BYTES + 128]);
+        nul_bytes.extend_from_slice(b"\n");
+        nul_bytes.extend_from_slice(b"trailing_no_nul");
+
+        let (matches, unique_paths) = parse_git_grep_output_bytes(&nul_bytes);
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0].content, "first line");
+        assert_eq!(matches[1].content, "second line");
+        assert_eq!(matches[2].path, "src/b.rs");
+        assert_eq!(matches[2].line_num, 9);
+        assert_eq!(matches[2].content.len(), MAX_GREP_LINE_BYTES);
+        assert_eq!(unique_paths, vec![&b"src/a.rs"[..], &b"src/b.rs"[..]]);
+
+        // Colon-delimited fallback in byte parser (no NUL bytes present).
+        let mut colon_bytes = Vec::new();
+        colon_bytes.extend_from_slice(b"skip_no_colon\n");
+        colon_bytes.extend_from_slice(b"only:one\n");
+        colon_bytes.extend_from_slice(b":4:empty_path\n");
+        colon_bytes.extend_from_slice(b"src/c.rs:bad:line\n");
+        colon_bytes.extend_from_slice(b"src/c.rs:10:val:with:colons\r\n");
+        colon_bytes.extend_from_slice(b"src/c.rs:11:");
+        colon_bytes.extend_from_slice(&vec![b'q'; MAX_GREP_LINE_BYTES + 64]);
+        colon_bytes.push(b'\n');
+
+        let (c_matches, c_paths) = parse_git_grep_output_bytes(&colon_bytes);
+        assert_eq!(c_matches.len(), 2);
+        assert_eq!(c_matches[0].path, "src/c.rs");
+        assert_eq!(c_matches[0].line_num, 10);
+        assert_eq!(c_matches[0].content, "val:with:colons");
+        assert_eq!(c_matches[1].line_num, 11);
+        assert_eq!(c_matches[1].content.len(), MAX_GREP_LINE_BYTES);
+        assert_eq!(c_paths, vec![&b"src/c.rs"[..]]);
+    }
+
+    #[test]
+    fn test_run_git_grep_matches_no_match_binary_dash_pattern_invalid_regex_and_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Grep Tester"]);
+        run(&["config", "user.email", "grep@example.com"]);
+
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(
+            root.join("root.txt"),
+            "alpha NEEDLE\n-dash-pattern here\n\x1b[31mNEEDLE_ANSI\x1b[0m\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("sub/inner.txt"), "inside sub NEEDLE\n").unwrap();
+        std::fs::write(root.join("binary.dat"), b"NEEDLE\x00binary_payload\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+
+        // 1. Standard grep finds text matches, skips binary (-I), and strips ANSI sequences.
+        let matches = run_git_grep("NEEDLE", Some(root)).expect("run_git_grep");
+        assert_eq!(matches.len(), 3);
+        assert!(
+            matches.iter().all(|m| m.path != "binary.dat"),
+            "binary files must be skipped by -I: {matches:?}"
+        );
+        let ansi_match = matches
+            .iter()
+            .find(|m| m.path == "root.txt" && m.line_num == 3)
+            .expect("line 3 match");
+        assert_eq!(ansi_match.content, "NEEDLE_ANSI");
+
+        // 2. Exit code 1 (no matches) returns Ok(empty) rather than an error.
+        let empty = run_git_grep("DEFINITELY_ABSENT_TOKEN_XYZ", Some(root))
+            .expect("no-match must succeed with empty vec");
+        assert!(empty.is_empty());
+
+        // 3. Pattern starting with '-' is safely passed after `-e`.
+        let dash = run_git_grep("-dash-pattern", Some(root)).expect("dash-prefixed pattern");
+        assert_eq!(dash.len(), 1);
+        assert_eq!(dash[0].path, "root.txt");
+        assert_eq!(dash[0].line_num, 2);
+
+        // 4. Invalid regex pattern fails with TigError::Git (exit code != 0 and != 1).
+        let err = run_git_grep("[unclosed_bracket", Some(root))
+            .expect_err("invalid regex must return error");
+        assert!(matches!(err, TigError::Git(_)), "got: {err:?}");
+
+        // 5. Prefix scoping limits results to `sub` while preserving repo-root-relative paths.
+        let scoped = run_git_grep_in_prefix("NEEDLE", Some(root), Some(Path::new("sub")))
+            .expect("prefix grep");
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].path, "sub/inner.txt");
+        assert_eq!(scoped[0].line_num, 1);
+
+        // 6. Empty prefix behaves identically to repo-wide grep.
+        let empty_pfx =
+            run_git_grep_in_prefix("NEEDLE", Some(root), Some(Path::new(""))).expect("empty pfx");
+        assert_eq!(empty_pfx.len(), 3);
+    }
 }

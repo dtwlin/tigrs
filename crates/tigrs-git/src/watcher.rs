@@ -900,4 +900,47 @@ mod tests {
             "heartbeat fallback must detect per-worktree git_dir/reftable changes, got: {events:?}"
         );
     }
+
+    #[test]
+    fn test_should_ignore_git_relative_path_handles_git_dir_common_dir_and_scratch_files() {
+        let git_dir = Path::new("/tmp/logs/worktrees/wt1");
+        let common_dir = Path::new("/tmp/logs/main/.git");
+
+        // Transient lockfiles and root scratch files under git_dir / common_dir are ignored.
+        for ignored in [
+            git_dir.join("index.lock"),
+            git_dir.join("COMMIT_EDITMSG"),
+            git_dir.join("FETCH_HEAD"),
+            git_dir.join("ORIG_HEAD"),
+            git_dir.join("AUTO_MERGE"),
+            git_dir.join("gc.pid"),
+            git_dir.join("gc.log"),
+            git_dir.join("fsmonitor--daemon.ipc"),
+            git_dir.join("logs/HEAD"),
+            common_dir.join("packed-refs.LOCK"),
+            common_dir.join("logs/refs/heads/main"),
+        ] {
+            assert!(
+                RepoChangeEvent::should_ignore_git_relative_path(&ignored, git_dir, common_dir),
+                "expected ignored: {}",
+                ignored.display()
+            );
+        }
+
+        // Core watched paths (even under an ancestor named `logs/`) and branches reusing scratch names are NOT ignored.
+        for kept in [
+            git_dir.join("HEAD"),
+            git_dir.join("index"),
+            git_dir.join("MERGE_HEAD"),
+            common_dir.join("refs/heads/main"),
+            common_dir.join("refs/heads/FETCH_HEAD"),
+            common_dir.join("refs/heads/COMMIT_EDITMSG"),
+        ] {
+            assert!(
+                !RepoChangeEvent::should_ignore_git_relative_path(&kept, git_dir, common_dir),
+                "expected NOT ignored: {}",
+                kept.display()
+            );
+        }
+    }
 }

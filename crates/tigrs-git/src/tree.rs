@@ -869,4 +869,133 @@ mod tests {
         assert_eq!(blob.lines.len(), 1);
         assert!(blob.lines[0].contains("50 MB display limit"));
     }
+
+    #[test]
+    fn test_read_blob_and_raw_lines_object_kinds_and_cancellation() {
+        let (_dir, repo, commit_oid) = create_test_repo();
+
+        // Reading a commit OID via read_blob synthesizes a Subproject commit line.
+        let sub_blob = read_blob(&repo, commit_oid, "vendor/sub").expect("read commit as blob");
+        assert!(!sub_blob.is_binary);
+        assert_eq!(sub_blob.size, 0);
+        assert_eq!(
+            sub_blob.lines,
+            vec![format!("Subproject commit {commit_oid}")]
+        );
+
+        // Reading a tree OID via read_blob fails with a descriptive non-blob error.
+        let root_tree_oid = repo
+            .find_commit(commit_oid)
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        let tree_err =
+            read_blob(&repo, root_tree_oid, "src").expect_err("read_blob on tree must return Err");
+        assert!(
+            tree_err.to_string().contains("not a blob"),
+            "unexpected error: {tree_err}"
+        );
+
+        // read_blob_raw_lines returns empty for non-blobs, binary blobs, and missing OIDs,
+        // and returns sanitized lines for normal text blobs.
+        assert!(read_blob_raw_lines(&repo, commit_oid).unwrap().is_empty());
+        assert!(
+            read_blob_raw_lines(&repo, root_tree_oid)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_blob_raw_lines(&repo, ObjectId::null(gix::hash::Kind::Sha1))
+                .unwrap()
+                .is_empty()
+        );
+        let root = read_tree_at_path(&repo, commit_oid, "").unwrap();
+        let readme_oid = root
+            .entries
+            .iter()
+            .find(|e| e.name == "README.md")
+            .unwrap()
+            .oid;
+        let bin_oid = root
+            .entries
+            .iter()
+            .find(|e| e.name == "binary.bin")
+            .unwrap()
+            .oid;
+        let readme_lines = read_blob_raw_lines(&repo, readme_oid).unwrap();
+        assert_eq!(
+            readme_lines.as_ref(),
+            &[Arc::from("# Hello"), Arc::from("World")]
+        );
+        assert!(read_blob_raw_lines(&repo, bin_oid).unwrap().is_empty());
+
+        // Pre-cancelled token aborts read_tree_at_path_cancellable immediately.
+        let (src, token) = tigrs_core::CancellationToken::new();
+        src.cancel();
+        let err = read_tree_at_path_cancellable(&repo, commit_oid, "", &token)
+            .expect_err("cancelled read_tree must fail");
+        assert!(matches!(err, TigError::Cancelled), "got: {err:?}");
+    }
+
+    #[test]
+    fn test_read_worktree_blob_and_raw_lines_text_binary_symlink_dir_and_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("subdir")).unwrap();
+        fs::write(
+            root.join("note.txt"),
+            "hello\x1b[31m!\x1b[0m\nsecond line\n",
+        )
+        .unwrap();
+        fs::write(root.join("bin.dat"), b"abc\0def").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("note.txt", root.join("link_note")).unwrap();
+
+        // Regular text file.
+        let text = read_worktree_blob(root, "note.txt").expect("read_worktree_blob text");
+        assert!(!text.is_binary);
+        assert_eq!(text.path, "note.txt");
+        assert_eq!(text.lines, vec!["hello!", "second line"]);
+
+        // Binary file.
+        let bin = read_worktree_blob(root, "bin.dat").expect("read_worktree_blob binary");
+        assert!(bin.is_binary);
+        assert!(bin.lines.is_empty());
+
+        // Symlink returns its link target text rather than dereferencing blindly.
+        #[cfg(unix)]
+        {
+            let link = read_worktree_blob(root, "link_note").expect("read_worktree_blob symlink");
+            assert!(!link.is_binary);
+            assert_eq!(link.lines, vec!["note.txt"]);
+        }
+
+        // Directory and missing file return Err; traversal returns Security error.
+        assert!(read_worktree_blob(root, "subdir").is_err());
+        assert!(read_worktree_blob(root, "missing.txt").is_err());
+        assert!(matches!(
+            read_worktree_blob(root, "../outside.txt"),
+            Err(TigError::Security(_))
+        ));
+
+        // read_worktree_raw_lines: text returns sanitized lines; binary/dir/missing return empty;
+        // traversal returns Security error.
+        let raw_lines = read_worktree_raw_lines(root, "note.txt").expect("raw lines text");
+        assert_eq!(
+            raw_lines.as_ref(),
+            &[Arc::from("hello!"), Arc::from("second line")]
+        );
+        assert!(read_worktree_raw_lines(root, "bin.dat").unwrap().is_empty());
+        assert!(read_worktree_raw_lines(root, "subdir").unwrap().is_empty());
+        assert!(
+            read_worktree_raw_lines(root, "missing.txt")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(matches!(
+            read_worktree_raw_lines(root, "../outside.txt"),
+            Err(TigError::Security(_))
+        ));
+    }
 }

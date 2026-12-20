@@ -4485,4 +4485,306 @@ mod tests {
         assert!(head_opt.is_some());
         assert!(eng.cached_head.read().is_some());
     }
+
+    #[test]
+    fn test_resolve_parent_blame_path_follows_rename_and_rejects_bad_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Blame Path Tester"]);
+        run(&["config", "user.email", "bp@example.com"]);
+        std::fs::write(root.join("stay.txt"), "unchanged\n").unwrap();
+        std::fs::write(root.join("before.txt"), "line1\nline2\nline3\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+
+        run(&["mv", "before.txt", "after.txt"]);
+        std::fs::write(root.join("fresh.txt"), "brand new\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "rename before -> after"]);
+
+        let eng = GitEngine::open(Some(root)).unwrap();
+        let head = eng.head_commit_id().unwrap();
+        let parent = eng.resolve_commit("HEAD~1").unwrap();
+
+        // File still present in parent returns clean path directly.
+        assert_eq!(
+            eng.resolve_parent_blame_path(parent, head, "./stay.txt"),
+            "stay.txt"
+        );
+        // Renamed file absent at new path in parent resolves to its pre-rename source path.
+        assert_eq!(
+            eng.resolve_parent_blame_path(parent, head, "after.txt"),
+            "before.txt"
+        );
+        // Brand-new file not in parent and not a rename keeps original path cleanly.
+        assert_eq!(
+            eng.resolve_parent_blame_path(parent, head, "fresh.txt"),
+            "fresh.txt"
+        );
+        // Unsafe traversal path falls back without panicking.
+        assert_eq!(
+            eng.resolve_parent_blame_path(parent, head, "../outside.txt"),
+            "../outside.txt"
+        );
+    }
+
+    #[test]
+    fn test_default_remote_head_ref_name_and_upstream_refspec_variants() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Unborn repo with no remotes.
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Remote Tester"]);
+        run(&["config", "user.email", "remote@example.com"]);
+        let eng_unborn = GitEngine::open(Some(root)).unwrap();
+        assert_eq!(eng_unborn.head_ref_name().as_deref(), Some("main"));
+        assert_eq!(eng_unborn.default_remote(), None);
+        assert_eq!(eng_unborn.head_and_upstream_merge_base(), (None, None));
+
+        // 2. Custom remote without `origin` falls back to first remote with `url`.
+        run(&["remote", "add", "upstream", "https://example.com/up.git"]);
+        let eng_up = GitEngine::open(Some(root)).unwrap();
+        assert_eq!(eng_up.default_remote().as_deref(), Some("upstream"));
+
+        // 3. Adding `origin` makes `origin` win when `branch.main.remote` is unset.
+        run(&["remote", "add", "origin", "https://example.com/orig.git"]);
+        let eng_orig = GitEngine::open(Some(root)).unwrap();
+        assert_eq!(eng_orig.default_remote().as_deref(), Some("origin"));
+
+        // Commit 1 and Commit 2 to test upstream tracking resolution.
+        std::fs::write(root.join("f.txt"), "v1\n").unwrap();
+        run(&["add", "f.txt"]);
+        run(&["commit", "-m", "c1"]);
+        let c1 = GitEngine::open(Some(root))
+            .unwrap()
+            .head_commit_id()
+            .unwrap();
+        std::fs::write(root.join("f.txt"), "v2\n").unwrap();
+        run(&["add", "f.txt"]);
+        run(&["commit", "-m", "c2"]);
+        let c2 = GitEngine::open(Some(root))
+            .unwrap()
+            .head_commit_id()
+            .unwrap();
+
+        // 4. Local upstream (`remote = .`, short `merge = base` without `refs/heads/` prefix).
+        run(&["branch", "base", &c1.to_string()]);
+        run(&["config", "branch.main.remote", "."]);
+        run(&["config", "branch.main.merge", "base"]);
+        let eng_local = GitEngine::open(Some(root)).unwrap();
+        assert_eq!(eng_local.default_remote().as_deref(), Some("."));
+        assert_eq!(
+            eng_local.head_and_upstream_merge_base(),
+            (Some(c2), Some(c1))
+        );
+
+        // 5. Custom fetch refspecs: negative refspec skipped, exact refspec matched!
+        run(&[
+            "update-ref",
+            "refs/remotes/upstream/tracked-main",
+            &c2.to_string(),
+        ]);
+        run(&["config", "branch.main.remote", "upstream"]);
+        run(&["config", "branch.main.merge", "refs/heads/main"]);
+        run(&["config", "--unset-all", "remote.upstream.fetch"]);
+        run(&[
+            "config",
+            "--add",
+            "remote.upstream.fetch",
+            "^refs/heads/main",
+        ]);
+        run(&[
+            "config",
+            "--add",
+            "remote.upstream.fetch",
+            "+refs/heads/main:refs/remotes/upstream/tracked-main",
+        ]);
+        let eng_exact = GitEngine::open(Some(root)).unwrap();
+        assert_eq!(eng_exact.default_remote().as_deref(), Some("upstream"));
+        assert_eq!(
+            eng_exact.head_and_upstream_merge_base(),
+            (Some(c2), Some(c2))
+        );
+
+        // 6. Fallback when no fetch refspec matches uses `refs/remotes/<remote>/<branch>`.
+        run(&["update-ref", "refs/remotes/upstream/main", &c1.to_string()]);
+        run(&["config", "--unset-all", "remote.upstream.fetch"]);
+        run(&[
+            "config",
+            "--add",
+            "remote.upstream.fetch",
+            "+refs/heads/other/*:refs/remotes/upstream/other/*",
+        ]);
+        let eng_fb = GitEngine::open(Some(root)).unwrap();
+        assert_eq!(eng_fb.head_and_upstream_merge_base(), (Some(c2), Some(c1)));
+
+        // 7. Detached HEAD returns full commit OID in `head_ref_name`, falls back to `origin`
+        //    in `default_remote`, and returns `(Some(head), None)` for upstream merge-base.
+        run(&["checkout", "--detach", "HEAD"]);
+        let eng_det = GitEngine::open(Some(root)).unwrap();
+        assert_eq!(eng_det.head_ref_name(), Some(c2.to_string()));
+        assert_eq!(eng_det.default_remote().as_deref(), Some("origin"));
+        assert_eq!(eng_det.head_and_upstream_merge_base(), (Some(c2), None));
+    }
+
+    #[test]
+    fn test_resolve_cli_path_memory_profile_reconfigure_blob_cache_and_generated_status_flags() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Engine Tester"]);
+        run(&["config", "user.email", "engine@example.com"]);
+        std::fs::create_dir_all(root.join("pkg/sub")).unwrap();
+        std::fs::write(
+            root.join(".gitattributes"),
+            "*.gen linguist-generated=true\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("pkg/sub/a.txt"), "same content\n").unwrap();
+        std::fs::write(root.join("pkg/b.txt"), "same content\n").unwrap();
+        std::fs::write(root.join("out.gen"), "v1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "initial"]);
+
+        // Open from nested subdirectory `pkg/sub` to test `resolve_cli_path`.
+        let mut eng = GitEngine::open_with_profile(
+            Some(&root.join("pkg/sub")),
+            tigrs_core::MemoryProfile::Lean,
+        )
+        .expect("open in subdir");
+        assert_eq!(eng.resolve_cli_path("").unwrap(), "");
+        assert_eq!(eng.resolve_cli_path("a.txt").unwrap(), "pkg/sub/a.txt");
+        assert_eq!(eng.resolve_cli_path("../b.txt").unwrap(), "pkg/b.txt");
+        assert_eq!(eng.resolve_cli_path("../..").unwrap(), "");
+        assert!(matches!(
+            eng.resolve_cli_path("../../.."),
+            Err(TigError::Security(_))
+        ));
+        assert!(matches!(
+            eng.resolve_cli_path("/etc/passwd"),
+            Err(TigError::Security(_))
+        ));
+        assert!(matches!(
+            eng.resolve_cli_path("bad\0path"),
+            Err(TigError::Security(_))
+        ));
+        for magic in [":(top)a.txt", ":/a.txt", ":!a.txt", ":^a.txt"] {
+            assert!(
+                matches!(eng.resolve_cli_path(magic), Err(TigError::Security(_))),
+                "magic {magic} must be rejected"
+            );
+        }
+        assert!(matches!(
+            eng.resolve_cli_path("../../.git/config"),
+            Err(TigError::Security(_))
+        ));
+
+        // Cache hit on same blob OID at same path returns identical Arc; different path updates `.path`.
+        let head = eng.head_commit_id().unwrap();
+        let b_a1 = eng.read_blob_at_commit_path(head, "pkg/sub/a.txt").unwrap();
+        let b_a2 = eng.read_blob_at_commit_path(head, "pkg/sub/a.txt").unwrap();
+        assert!(Arc::ptr_eq(&b_a1, &b_a2));
+        let b_b = eng.read_blob_at_commit_path(head, "pkg/b.txt").unwrap();
+        assert_eq!(b_b.oid, b_a1.oid);
+        assert_eq!(b_b.path, "pkg/b.txt");
+        assert!(
+            eng.read_blob_at_commit_path(head, "no/such/file.txt")
+                .is_err()
+        );
+
+        // MemoryProfile switching at runtime (including growing from Lean -> Balanced -> Greedy
+        // after cache eviction/update without hitting clru 0.6.3 resize panic!).
+        assert_eq!(eng.memory_profile(), tigrs_core::MemoryProfile::Lean);
+        let _ = eng.blame_file(head, "pkg/sub/a.txt").unwrap();
+        assert!(
+            eng.get_cached_blame(head, "pkg/sub/a.txt").is_none(),
+            "Lean disables blame caching"
+        );
+        eng.set_memory_profile(tigrs_core::MemoryProfile::Lean); // no-op same profile
+        eng.set_memory_profile(tigrs_core::MemoryProfile::Balanced);
+        assert_eq!(eng.memory_profile(), tigrs_core::MemoryProfile::Balanced);
+        let _ = eng.blame_file(head, "pkg/sub/a.txt").unwrap();
+        assert!(eng.get_cached_blame(head, "pkg/sub/a.txt").is_some());
+        eng.set_memory_profile(tigrs_core::MemoryProfile::Greedy);
+        assert_eq!(eng.memory_profile(), tigrs_core::MemoryProfile::Greedy);
+        assert!(eng.get_cached_blame(head, "pkg/sub/a.txt").is_some());
+
+        // `populate_status_generated_flags` marks `linguist-generated=true` files on status diffs.
+        std::fs::write(root.join("out.gen"), "v2\n").unwrap();
+        let report = eng.load_status(&CancellationToken::none()).unwrap();
+        let gen_item = report
+            .unstaged
+            .iter()
+            .find(|i| i.path == "out.gen")
+            .expect("unstaged out.gen");
+        let item_diff = eng.compute_status_item_diff(gen_item).unwrap();
+        assert_eq!(item_diff.files.len(), 1);
+        assert!(item_diff.files[0].is_generated);
+        let sec_diff = eng
+            .compute_status_section_diff(crate::StatusSection::Unstaged, &report.unstaged)
+            .unwrap();
+        assert!(
+            sec_diff
+                .files
+                .iter()
+                .any(|f| f.path == "out.gen" && f.is_generated)
+        );
+
+        // `fast_commit_count_estimate`: None on loose-only repo, Some(1) after repack.
+        assert_eq!(eng.fast_commit_count_estimate(), None);
+        run(&["repack", "-ad"]);
+        assert_eq!(eng.fast_commit_count_estimate(), Some(1));
+    }
 }

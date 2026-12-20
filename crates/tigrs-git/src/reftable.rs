@@ -260,5 +260,45 @@ mod tests {
         let state = resolve_head_state_via_cli(tmp.path()).expect("unborn HEAD must resolve");
         assert_eq!(state.commit, None);
         assert_eq!(state.branch, "main");
+        assert!(!state.is_detached);
+    }
+
+    #[test]
+    fn test_resolve_rev_via_cli_dash_rejection_tree_blob_peels_and_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path(), &["-b", "main"]);
+        std::fs::write(tmp.path().join("hello.txt"), "hello world\n").unwrap();
+        for args in [vec!["add", "hello.txt"], vec!["commit", "-m", "add hello"]] {
+            let ok = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(&args)
+                .current_dir(tmp.path())
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?} failed");
+        }
+
+        // Dash-prefixed revspec fails closed with Security error.
+        let dash_err = resolve_rev_via_cli(tmp.path(), "--all")
+            .expect_err("leading dash revspec must be rejected");
+        assert!(
+            matches!(dash_err, TigError::Security(_)),
+            "got: {dash_err:?}"
+        );
+
+        // Direct commit, tree peel (`HEAD^{tree}`), and blob lookup (`HEAD:hello.txt`) all resolve.
+        let head_oid = resolve_rev_via_cli(tmp.path(), "HEAD").expect("HEAD");
+        let tree_oid = resolve_rev_via_cli(tmp.path(), "HEAD^{tree}").expect("HEAD^{tree}");
+        let blob_oid = resolve_rev_via_cli(tmp.path(), "HEAD:hello.txt").expect("HEAD:hello.txt");
+        assert_ne!(head_oid, tree_oid);
+        assert_ne!(tree_oid, blob_oid);
+
+        // Nonexistent revision returns TigError::Git.
+        let missing = resolve_rev_via_cli(tmp.path(), "no_such_ref_12345")
+            .expect_err("missing rev must fail");
+        assert!(matches!(missing, TigError::Git(_)), "got: {missing:?}");
     }
 }

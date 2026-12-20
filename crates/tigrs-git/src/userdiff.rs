@@ -649,4 +649,116 @@ mod tests {
             "non-matching body lines must not match an empty trailing alternative"
         );
     }
+
+    #[test]
+    fn test_translate_pattern_and_multibyte_truncation_and_empty_patterns() {
+        // Empty patterns or invalid regex return None.
+        assert!(FuncMatcher::from_patterns(&[], false).is_none());
+        assert!(FuncMatcher::from_patterns(&["[unclosed"], false).is_none());
+
+        // Escapes inside bracket classes: `&`, `~`, negated leading `]`, literal `\<` inside class.
+        assert_eq!(translate_pattern(r"[^]a&~]"), r"[^\]a\&\~]");
+        assert_eq!(translate_pattern(r"[\<x]"), r"[\<x]");
+        let re = Regex::new(&translate_pattern(r"[a&~]+")).expect("compiles");
+        assert!(re.is_match(b"&&~~"));
+
+        // Truncating at FUNC_CONTEXT_MAX (80) mid-UTF-8 char backs up cleanly without U+FFFD.
+        let m = FuncMatcher::default_matcher();
+        // 79 ASCII bytes + 3-byte '€' = 82 bytes; 80th byte lands inside '€'.
+        let line = format!("{}€tail", "a".repeat(79));
+        let got = m.find(line.as_bytes()).expect("matches");
+        assert_eq!(got, "a".repeat(79));
+        assert!(!got.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn test_driver_resolver_linguist_generated_caching_bare_and_custom_driver_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        gix::init(root).expect("init repo");
+        std::fs::write(
+            root.join(".gitattributes"),
+            concat!(
+                "*.pb.go linguist-generated\n",
+                "*.gen.rs linguist-generated=true\n",
+                "*.GEN2 linguist-generated=TRUE\n",
+                "*.one linguist-generated=1\n",
+                "*.no linguist-generated=false\n",
+                "*.unset -linguist-generated\n",
+                "*.rs diff=rust\n",
+                "*.unk diff=no_such_driver\n",
+            ),
+        )
+        .expect("write .gitattributes");
+
+        let repo = gix::open(root).expect("open repo");
+        let mut resolver = DriverResolver::try_new(&repo).expect("try_new");
+
+        assert!(resolver.is_linguist_generated("api/foo.pb.go"));
+        assert!(resolver.is_linguist_generated("src/out.gen.rs"));
+        assert!(resolver.is_linguist_generated("file.GEN2"));
+        assert!(resolver.is_linguist_generated("file.one"));
+        assert!(!resolver.is_linguist_generated("file.no"));
+        assert!(!resolver.is_linguist_generated("file.unset"));
+        assert!(!resolver.is_linguist_generated("src/normal.rs"));
+
+        // Repeated lookups reuse cached Rc<FuncMatcher> for both known and unknown drivers.
+        let m1 = resolver.matcher_for("src/a.rs");
+        let m2 = resolver.matcher_for("src/b.rs");
+        assert!(std::rc::Rc::ptr_eq(&m1, &m2));
+        let u1 = resolver.matcher_for("a.unk");
+        let u2 = resolver.matcher_for("b.unk");
+        assert!(std::rc::Rc::ptr_eq(&u1, &u2));
+
+        // Bare repo uses IdMapping-only attribute stack cleanly without error.
+        let bare_dir = tempfile::tempdir().expect("bare tempdir");
+        gix::init_bare(bare_dir.path()).expect("init bare");
+        let bare_repo = gix::open(bare_dir.path()).expect("open bare");
+        let mut bare_resolver = DriverResolver::try_new(&bare_repo).expect("bare try_new");
+        assert!(!bare_resolver.is_linguist_generated("anything.rs"));
+        assert_eq!(
+            bare_resolver
+                .matcher_for("anything.rs")
+                .find(b"fn top()")
+                .as_deref(),
+            Some("fn top()")
+        );
+
+        // Custom driver compilation cap (MAX_CUSTOM_DRIVERS = 64): 65th distinct custom driver
+        // falls back to builtin/default rather than compiling unbounded custom regexes.
+        let cap_dir = tempfile::tempdir().expect("cap tempdir");
+        gix::init(cap_dir.path()).expect("init cap repo");
+        let mut attrs = String::new();
+        let mut cfg = std::fs::read_to_string(cap_dir.path().join(".git/config")).unwrap();
+        for i in 0..66 {
+            use std::fmt::Write as _;
+            let _ = writeln!(attrs, "*.d{i} diff=drv{i}");
+            let _ = writeln!(cfg, "[diff \"drv{i}\"]\n\txfuncname = \"^CUSTOM_ONLY_{i}\"");
+        }
+        std::fs::write(cap_dir.path().join(".gitattributes"), &attrs).unwrap();
+        std::fs::write(cap_dir.path().join(".git/config"), &cfg).unwrap();
+
+        let cap_repo = gix::open(cap_dir.path()).unwrap();
+        let mut cap_resolver = DriverResolver::new(&cap_repo);
+        // First 64 custom drivers compile and match only their custom pattern (rejecting default).
+        assert_eq!(cap_resolver.matcher_for("f.d0").find(b"int main()"), None);
+        assert_eq!(
+            cap_resolver
+                .matcher_for("f.d0")
+                .find(b"CUSTOM_ONLY_0 hit")
+                .as_deref(),
+            Some("CUSTOM_ONLY_0")
+        );
+        for i in 1..64 {
+            let _ = cap_resolver.matcher_for(&format!("f.d{i}"));
+        }
+        // 65th custom driver exceeds MAX_CUSTOM_DRIVERS and falls back to default matcher.
+        assert_eq!(
+            cap_resolver
+                .matcher_for("f.d64")
+                .find(b"int main()")
+                .as_deref(),
+            Some("int main()")
+        );
+    }
 }

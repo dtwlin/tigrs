@@ -2702,4 +2702,352 @@ mod tests {
         let ls_unstaged = String::from_utf8(git_in(&path, &["ls-files", "-s", "sub"])).unwrap();
         assert!(ls_unstaged.contains(&old_oid), "got: {ls_unstaged}");
     }
+
+    #[test]
+    fn test_infer_status_from_modes_and_with_mode_patch_synthesizers() {
+        use crate::diff::HunkLine;
+
+        let add_hunk = DiffHunk {
+            old_start: 0,
+            old_len: 0,
+            new_start: 1,
+            new_len: 2,
+            func_context: None,
+            lines: vec![
+                HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "first".to_string(),
+                    no_newline_at_eof: false,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "second".to_string(),
+                    no_newline_at_eof: true,
+                },
+            ],
+            raw_lines: Vec::new(),
+        };
+        assert_eq!(
+            infer_status_from_modes(&add_hunk, None, Some(0o100_755)),
+            FileChangeStatus::Added
+        );
+        assert_eq!(
+            infer_status_from_modes(&add_hunk, None, None),
+            FileChangeStatus::Added
+        );
+
+        let del_hunk = DiffHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 0,
+            new_len: 0,
+            func_context: None,
+            lines: vec![HunkLine {
+                kind: DiffLineKind::Remove,
+                content: "gone".to_string(),
+                no_newline_at_eof: false,
+            }],
+            raw_lines: Vec::new(),
+        };
+        assert_eq!(
+            infer_status_from_modes(&del_hunk, Some(0o100_644), None),
+            FileChangeStatus::Deleted
+        );
+        assert_eq!(
+            infer_status_from_modes(&del_hunk, None, None),
+            FileChangeStatus::Deleted
+        );
+
+        let mod_hunk = DiffHunk {
+            old_start: 1,
+            old_len: 2,
+            new_start: 1,
+            new_len: 2,
+            func_context: None,
+            lines: vec![
+                HunkLine {
+                    kind: DiffLineKind::Context,
+                    content: "ctx".to_string(),
+                    no_newline_at_eof: false,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Remove,
+                    content: "old".to_string(),
+                    no_newline_at_eof: true,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "new".to_string(),
+                    no_newline_at_eof: true,
+                },
+            ],
+            raw_lines: Vec::new(),
+        };
+        assert_eq!(
+            infer_status_from_modes(&mod_hunk, Some(0o100_644), Some(0o100_644)),
+            FileChangeStatus::Modified
+        );
+        assert_eq!(
+            infer_status_from_modes(&mod_hunk, None, None),
+            FileChangeStatus::Modified
+        );
+
+        // `synthesize_hunk_patch_bytes_with_mode` emits new file mode / deleted file mode.
+        let add_patch = String::from_utf8(synthesize_hunk_patch_bytes_with_mode(
+            b"run.sh",
+            &add_hunk,
+            None,
+            Some(0o100_755),
+        ))
+        .unwrap();
+        assert!(add_patch.contains("new file mode 100755\n"), "{add_patch}");
+        assert!(
+            add_patch.contains("--- /dev/null\n+++ b/run.sh\n"),
+            "{add_patch}"
+        );
+
+        let del_patch = String::from_utf8(synthesize_hunk_patch_bytes_with_mode(
+            b"old.txt",
+            &del_hunk,
+            Some(0o100_644),
+            None,
+        ))
+        .unwrap();
+        assert!(
+            del_patch.contains("deleted file mode 100644\n"),
+            "{del_patch}"
+        );
+        assert!(
+            del_patch.contains("--- a/old.txt\n+++ /dev/null\n"),
+            "{del_patch}"
+        );
+
+        // `synthesize_lines_patch_directed_bytes_with_mode`: context-only / OOB returns None.
+        assert!(
+            synthesize_lines_patch_directed_bytes_with_mode(
+                b"f.txt",
+                &mod_hunk,
+                &[0, 99],
+                false,
+                Some(0o100_644),
+                Some(0o100_644),
+            )
+            .is_none()
+        );
+
+        // Selecting only the addition on a no-newline-at-EOF change splits the surviving
+        // unselected removal cleanly so `\ No newline at end of file` stays syntactically valid.
+        let fwd_add_only = String::from_utf8(
+            synthesize_lines_patch_directed_bytes_with_mode(
+                b"f.txt",
+                &mod_hunk,
+                &[2],
+                false,
+                Some(0o100_644),
+                Some(0o100_644),
+            )
+            .expect("valid forward line patch"),
+        )
+        .unwrap();
+        assert!(
+            fwd_add_only.contains(
+                "-old\n\\ No newline at end of file\n+old\n+new\n\\ No newline at end of file\n"
+            ),
+            "{fwd_add_only}"
+        );
+
+        // Reverse unstaging only the removal while unselected addition survives as context:
+        // `-old` is followed by ` new` (the true final line of both sides), so the EOF marker
+        // attaches only to ` new`.
+        let rev_rm_only = String::from_utf8(
+            synthesize_lines_patch_directed_bytes_with_mode(
+                b"f.txt",
+                &mod_hunk,
+                &[1],
+                true,
+                Some(0o100_644),
+                Some(0o100_644),
+            )
+            .expect("valid reverse line patch"),
+        )
+        .unwrap();
+        assert!(
+            rev_rm_only.contains(" ctx\n-old\n new\n\\ No newline at end of file\n"),
+            "{rev_rm_only}"
+        );
+
+        // Selecting only the last removal in a 2-remove / 1-add hunk in reverse mode makes the
+        // unselected addition (` new`, no_nl=true) last on the new side (`is_last_new && !is_last_old`),
+        // splitting it into `-new` / `+new\n\ No newline at end of file`.
+        let two_rm_one_add = DiffHunk {
+            old_start: 1,
+            old_len: 2,
+            new_start: 1,
+            new_len: 1,
+            func_context: None,
+            lines: vec![
+                HunkLine {
+                    kind: DiffLineKind::Remove,
+                    content: "old1".to_string(),
+                    no_newline_at_eof: false,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Remove,
+                    content: "old2".to_string(),
+                    no_newline_at_eof: false,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "kept_add".to_string(),
+                    no_newline_at_eof: true,
+                },
+            ],
+            raw_lines: Vec::new(),
+        };
+        let split_new_eof = String::from_utf8(
+            synthesize_lines_patch_directed_bytes_with_mode(
+                b"f.txt",
+                &two_rm_one_add,
+                &[1],
+                true,
+                Some(0o100_644),
+                Some(0o100_644),
+            )
+            .expect("split new eof patch"),
+        )
+        .unwrap();
+        assert!(
+            split_new_eof.contains("-kept_add\n+kept_add\n\\ No newline at end of file\n-old2\n"),
+            "{split_new_eof}"
+        );
+
+        // Selecting only line 1 of an added file emits `new file mode` and `--- /dev/null`.
+        let partial_add = String::from_utf8(
+            synthesize_lines_patch_directed_bytes_with_mode(
+                b"new.sh",
+                &add_hunk,
+                &[0],
+                false,
+                None,
+                Some(0o100_755),
+            )
+            .expect("valid partial add patch"),
+        )
+        .unwrap();
+        assert!(
+            partial_add.contains("new file mode 100755\n"),
+            "{partial_add}"
+        );
+        assert!(
+            partial_add.contains("@@ -0,0 +1 @@\n+first\n"),
+            "{partial_add}"
+        );
+    }
+
+    #[test]
+    fn test_reject_nested_git_dir_unborn_unstage_submodule_unborn_and_discard_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Unborn branch: stage then unstage via `git rm --cached` fallback #3.
+        run(root, &["init", "-b", "main"]);
+        run(root, &["config", "user.name", "Stage Tester"]);
+        run(root, &["config", "user.email", "stage@example.com"]);
+        std::fs::write(root.join("first.txt"), "hello\n").unwrap();
+        stage_file(root, "first.txt", None).expect("stage on unborn");
+        unstage_file(root, "first.txt", None).expect("unstage on unborn via rm --cached");
+        let staged_out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["ls-files", "--cached"])
+            .current_dir(root)
+            .output()
+            .unwrap();
+        assert!(
+            staged_out.stdout.is_empty(),
+            "index must be empty after unborn unstage"
+        );
+
+        // 2. Commit initial file, then test `discard_file_changes` error on missing path.
+        stage_file(root, "first.txt", None).unwrap();
+        run(root, &["commit", "-m", "initial"]);
+        let discard_err = discard_file_changes(root, "never_tracked.txt", None)
+            .expect_err("discarding untracked/missing path must fail");
+        assert!(
+            matches!(discard_err, TigError::Git(_)),
+            "got: {discard_err:?}"
+        );
+
+        // 3. `stage_file` on a directory containing a nested `.git` repo fails closed.
+        let nested_parent = root.join("container");
+        let nested_repo = nested_parent.join("inner_repo");
+        std::fs::create_dir_all(&nested_repo).unwrap();
+        run(&nested_repo, &["init", "-b", "main"]);
+        assert!(is_checked_out_submodule_os(
+            root,
+            std::ffi::OsStr::new("container/inner_repo")
+        ));
+        assert!(!is_checked_out_submodule_os(
+            root,
+            std::ffi::OsStr::new("first.txt")
+        ));
+        assert!(!is_checked_out_submodule_os(
+            root,
+            std::ffi::OsStr::new("../escape")
+        ));
+
+        let nested_err = stage_file(root, "container", None)
+            .expect_err("staging dir containing nested .git must be rejected");
+        assert!(
+            matches!(nested_err, TigError::Security(_)),
+            "got: {nested_err:?}"
+        );
+
+        // 4. Staging a checked-out nested repo with unborn HEAD returns a clear error.
+        let unborn_sub_err = stage_file(root, "container/inner_repo", None)
+            .expect_err("staging unborn submodule must fail");
+        assert!(
+            unborn_sub_err.to_string().contains("unborn HEAD"),
+            "got: {unborn_sub_err:?}"
+        );
+
+        // 5. `reject_directory_containing_nested_git` rejects directories deeper than 32 levels.
+        let mut deep = root.join("deep_tree");
+        for i in 0..34 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let deep_err =
+            reject_directory_containing_nested_git(&root.join("deep_tree"), Path::new("deep_tree"))
+                .expect_err("directory deeper than MAX_SCAN_DEPTH must fail closed");
+        assert!(
+            matches!(deep_err, TigError::Security(_)),
+            "got: {deep_err:?}"
+        );
+
+        // 6. `apply_patch` string wrapper applies cleanly and rejects invalid patch text.
+        assert!(apply_patch(root, "not a valid patch\n", false, true).is_err());
+
+        // 7. `stage_file` with missing `old_path` succeeds via single-path retry fallback.
+        std::fs::write(root.join("first.txt"), "updated\n").unwrap();
+        stage_file(root, "first.txt", Some("nonexistent_old_path.txt"))
+            .expect("stage_file retries with just path when old_path fails");
+    }
 }

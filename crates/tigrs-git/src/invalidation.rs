@@ -396,4 +396,65 @@ mod tests {
             "purge_caches must refresh cached repository state from disk"
         );
     }
+
+    #[test]
+    fn test_purge_caches_on_bare_and_separate_git_dir_repos_without_promoted_excludes() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        // 1. Bare repository reload path.
+        let bare_dir = temp.path().join("bare.git");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        run(&bare_dir, &["init", "--bare"]);
+        run(&bare_dir, &["config", "core.abbrev", "8"]);
+        let (mut bare_repo, _) = crate::discovery::discover_repository(Some(&bare_dir)).unwrap();
+        assert!(bare_repo.is_bare());
+        run(&bare_dir, &["config", "core.abbrev", "11"]);
+        let inv_bare = CacheInvalidator::new();
+        assert_eq!(inv_bare.purge_caches(&mut bare_repo).unwrap(), 2);
+        assert!(bare_repo.is_bare());
+        assert_eq!(bare_repo.config_snapshot().integer("core.abbrev"), Some(11));
+
+        // 2. `--separate-git-dir` repository with standalone `CacheInvalidator::new()`
+        //    (promoted_excludes == None) must reopen to preserve `workdir()`.
+        let sep_wt = temp.path().join("sep_wt");
+        let sep_git = temp.path().join("sep_git");
+        std::fs::create_dir_all(&sep_wt).unwrap();
+        run(
+            &sep_wt,
+            &[
+                "init",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                sep_git.to_str().unwrap(),
+            ],
+        );
+        run(&sep_wt, &["config", "core.abbrev", "9"]);
+        let (mut sep_repo, _) = crate::discovery::discover_repository(Some(&sep_wt)).unwrap();
+        assert!(sep_repo.workdir().is_some());
+        run(&sep_wt, &["config", "core.abbrev", "14"]);
+        let inv_sep = CacheInvalidator::new();
+        assert_eq!(inv_sep.purge_caches(&mut sep_repo).unwrap(), 2);
+        assert!(
+            sep_repo.workdir().is_some(),
+            "separate-git-dir workdir must be preserved after purge_caches"
+        );
+        assert_eq!(sep_repo.config_snapshot().integer("core.abbrev"), Some(14));
+    }
 }

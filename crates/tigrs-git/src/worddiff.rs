@@ -347,4 +347,46 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_char_span_len_and_is_empty() {
+        let non_empty = CharSpan { start: 3, end: 8 };
+        assert_eq!(non_empty.len(), 5);
+        assert!(!non_empty.is_empty());
+
+        let zero = CharSpan { start: 4, end: 4 };
+        assert_eq!(zero.len(), 0);
+        assert!(zero.is_empty());
+
+        let inverted = CharSpan { start: 7, end: 2 };
+        assert_eq!(inverted.len(), 0);
+        assert!(inverted.is_empty());
+    }
+
+    #[test]
+    fn test_exact_max_len_boundary_pure_deletion_and_asymmetric_rewrite() {
+        // Exact MAX_WORD_DIFF_LINE_CHARS is still eligible for diffing.
+        let prefix = "a ".repeat(MAX_WORD_DIFF_LINE_CHARS / 2 - 2);
+        let old_exact = format!("{prefix}foo!");
+        let new_exact = format!("{prefix}bar!");
+        assert_eq!(old_exact.chars().count(), MAX_WORD_DIFF_LINE_CHARS);
+        assert_eq!(new_exact.chars().count(), MAX_WORD_DIFF_LINE_CHARS);
+        let wd = word_diff(&old_exact, &new_exact).expect("exact limit must diff");
+        assert_eq!(spans(&old_exact, &wd.old), vec!["foo"]);
+        assert_eq!(spans(&new_exact, &wd.new), vec!["bar"]);
+
+        // Pure deletion leaves the new side with no highlighted spans.
+        let del = word_diff("pub async fn run()", "fn run()").expect("pure deletion");
+        assert!(del.new.is_empty(), "unexpected new spans: {:?}", del.new);
+        assert_eq!(spans("pub async fn run()", &del.old), vec!["pub async "]);
+
+        // Asymmetric rewrite: short old line is <=70% changed (common prefix kept) while new
+        // line adds a long suffix (>70% changed). Because BOTH sides must exceed 70% to suppress,
+        // this must still return Some.
+        let short_old = "let x = 1;";
+        let long_new = "let x = 1; // plus a very long explanatory comment appended here";
+        let asym = word_diff(short_old, long_new).expect("asymmetric rewrite must still highlight");
+        assert!(asym.old.is_empty());
+        assert!(!asym.new.is_empty());
+    }
 }

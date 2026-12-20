@@ -3108,4 +3108,259 @@ mod tests {
             0
         );
     }
+
+    #[test]
+    fn test_metadata_and_topo_sort_edge_cases_including_cycles_and_negative_timestamps() {
+        // Negative timestamp, leading spaces, and non-digit termination.
+        assert_eq!(parse_ascii_i64(b"   -12345 +0000"), -12_345);
+        assert_eq!(parse_ascii_i64(b"1700000000 -0700"), 1_700_000_000);
+        assert_eq!(parse_ascii_i64(b"abc"), 0);
+
+        // `author` at byte 0 (no preceding `tree`), leading CRLF before summary, non-ASCII summary.
+        let raw_first =
+            b"author Alice <a@example.com> 1700000100 +0000\n\n\r\n\r\nhello \xc3\xa9\r\nbody";
+        let (author, ts, summary) = extract_commit_metadata_fast(raw_first, None);
+        assert_eq!(author, b"Alice");
+        assert_eq!(ts, 1_700_000_100);
+        assert_eq!(&*summary, "hello é");
+        assert_eq!(extract_author_time_fast(raw_first), 1_700_000_100);
+        assert_eq!(extract_committer_time_fast(raw_first), 0);
+
+        // Missing author header falls back to `<unknown>` and time_hint.
+        let raw_no_author = b"tree 1111111111111111111111111111111111111111\n\nsubject only";
+        let (author2, ts2, summary2) = extract_commit_metadata_fast(raw_no_author, Some(999));
+        assert_eq!(author2, b"<unknown>");
+        assert_eq!(ts2, 999);
+        assert_eq!(&*summary2, "subject only");
+
+        // `sort_nodes_by_topo` and `sort_nodes_by_time_topo`: empty, single, diamond, and cycle fallback.
+        let tok = CancellationToken::none();
+        let id1 = ObjectId::from_bytes_or_panic(&[1u8; 20]);
+        let id2 = ObjectId::from_bytes_or_panic(&[2u8; 20]);
+        let id3 = ObjectId::from_bytes_or_panic(&[3u8; 20]);
+
+        assert!(sort_nodes_by_topo(vec![], &tok).unwrap().is_empty());
+        assert_eq!(
+            sort_nodes_by_topo(vec![(id1, ParentIds::new())], &tok)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Artificial cycle id1 <-> id2 plus root id3 must still emit all 3 nodes without hanging.
+        let cycle_topo = sort_nodes_by_topo(
+            vec![
+                (id1, smallvec::smallvec![id2]),
+                (id2, smallvec::smallvec![id1]),
+                (id3, ParentIds::new()),
+            ],
+            &tok,
+        )
+        .unwrap();
+        assert_eq!(cycle_topo.len(), 3);
+
+        let cycle_time = sort_nodes_by_time_topo(
+            vec![
+                (id1, smallvec::smallvec![id2], 200),
+                (id2, smallvec::smallvec![id1], 100),
+                (id3, ParentIds::new(), 300),
+            ],
+            &tok,
+        )
+        .unwrap();
+        assert_eq!(cycle_time.len(), 3);
+        // Pop order is reversed, so highest-priority non-cyclic node id3 pops first (at back).
+        assert_eq!(cycle_time.last().unwrap().0, id3);
+
+        // Pre-cancelled token aborts topo sorts.
+        let (src, ctok) = CancellationToken::new();
+        src.cancel();
+        assert!(matches!(
+            sort_nodes_by_topo(
+                vec![(id1, smallvec::smallvec![id2]), (id2, ParentIds::new())],
+                &ctok
+            ),
+            Err(TigError::Cancelled)
+        ));
+        assert!(matches!(
+            sort_nodes_by_time_topo(
+                vec![
+                    (id1, smallvec::smallvec![id2], 200),
+                    (id2, ParentIds::new(), 100)
+                ],
+                &ctok
+            ),
+            Err(TigError::Cancelled)
+        ));
+    }
+
+    #[test]
+    fn test_revwalk_count_pathspecs_clock_skew_exclusions_and_deep_ancestor_resolution() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Revwalk Tester"]);
+        run(&["config", "user.email", "revwalk@example.com"]);
+
+        // Build 540 linear commits via fast-import:
+        // Commit 1 touches `target.rs` (ts=1700000001).
+        // Commits 2..=539 touch `noise.txt` (crossing the 512-commit BATCH_TARGET inside `resolve_single_ancestor`).
+        // Commit 540 touches `target.rs` (ts=1700000600).
+        // Also create a clock-skewed branch `excluded_br` whose commit has an OLDER timestamp
+        // than its parent so `collect_pruned_pathspec_commits` exercises clock-skew re-push!
+        let mut fi = String::with_capacity(128 * 1024);
+        let _ = write!(
+            fi,
+            "blob\nmark :1\ndata 3\nv1\n\ncommit refs/heads/main\nmark :2\n\
+             author T <t@example.com> 1700000001 +0000\ncommitter T <t@example.com> 1700000001 +0000\n\
+             data 8\ntarget 1\nM 100644 :1 target.rs\n"
+        );
+        let mut prev = 2usize;
+        let mut next = 3usize;
+        for i in 2..=539usize {
+            let bm = next;
+            let cm = next + 1;
+            next += 2;
+            let body = format!("noise {i}\n");
+            let msg = format!("noise {i}");
+            let ts = 1_700_000_000 + i;
+            let _ = write!(
+                fi,
+                "blob\nmark :{bm}\ndata {}\n{}\ncommit refs/heads/main\nmark :{cm}\n\
+                 author T <t@example.com> {ts} +0000\ncommitter T <t@example.com> {ts} +0000\n\
+                 data {}\n{}\nfrom :{prev}\nM 100644 :{bm} noise.txt\n",
+                body.len(),
+                body,
+                msg.len(),
+                msg
+            );
+            prev = cm;
+        }
+        // Excluded branch tip with intentionally older committer timestamp (clock skew) pointing at commit 2.
+        let excl_mark = next;
+        next += 1;
+        let _ = write!(
+            fi,
+            "commit refs/heads/excluded_br\nmark :{excl_mark}\n\
+             author T <t@example.com> 1699999000 +0000\ncommitter T <t@example.com> 1699999000 +0000\n\
+             data 12\nexcluded tip\nfrom :2\n"
+        );
+        let final_blob = next;
+        let final_commit = next + 1;
+        let _ = write!(
+            fi,
+            "blob\nmark :{final_blob}\ndata 3\nv2\n\ncommit refs/heads/main\nmark :{final_commit}\n\
+             author T <t@example.com> 1700000600 +0000\ncommitter T <t@example.com> 1700000600 +0000\n\
+             data 8\ntarget 2\nfrom :{prev}\nM 100644 :{final_blob} target.rs\n"
+        );
+
+        let mut child = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["fast-import", "--quiet"])
+            .current_dir(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn fast-import");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(fi.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let head = ObjectId::from_hex(run(&["rev-parse", "main"]).as_bytes()).unwrap();
+        let excl = ObjectId::from_hex(run(&["rev-parse", "excluded_br"]).as_bytes()).unwrap();
+        let repo = gix::open(path).unwrap();
+
+        // 1. Streaming pathspec walk across >512 skipped commits must rewrite target 2's parent to target 1.
+        let spec = RevwalkSpec {
+            included: vec![head],
+            excluded: Vec::new(),
+            pathspecs: vec!["target.rs".to_string()],
+            display_title: "target.rs".to_string(),
+            order: CommitOrder::Default,
+        };
+        let commits: Vec<CommitSummary> =
+            stream_commit_chunks_with_spec(&repo, spec.clone(), 10, CancellationToken::none())
+                .unwrap()
+                .flat_map(|b| b.unwrap())
+                .collect();
+        assert_eq!(commits.len(), 2);
+        assert_eq!(commits[0].summary.as_ref(), "target 2");
+        assert_eq!(commits[1].summary.as_ref(), "target 1");
+        assert_eq!(commits[0].parents.as_slice(), &[commits[1].id]);
+
+        // 2. Direct `count_commits_for_spec` with pathspecs uses safe in-process repo discovery.
+        assert_eq!(count_commits_for_spec(path, &spec).unwrap(), 2);
+
+        // 3. Pathspec walk with clock-skewed exclusion excludes `target 1` across ALL order modes.
+        for order in [
+            CommitOrder::Default,
+            CommitOrder::Date,
+            CommitOrder::AuthorDate,
+            CommitOrder::Topo,
+            CommitOrder::Reverse,
+        ] {
+            let excl_spec = RevwalkSpec {
+                included: vec![head],
+                excluded: vec![excl],
+                pathspecs: vec!["target.rs".to_string()],
+                display_title: "excl".to_string(),
+                order,
+            };
+            let res: Vec<CommitSummary> =
+                stream_commit_chunks_with_spec(&repo, excl_spec, 10, CancellationToken::none())
+                    .unwrap()
+                    .flat_map(|b| b.unwrap())
+                    .collect();
+            assert_eq!(res.len(), 1, "order={order:?}");
+            assert_eq!(res[0].summary.as_ref(), "target 2");
+            assert!(
+                res[0].parents.is_empty(),
+                "excluded ancestor must be pruned"
+            );
+        }
+
+        // 4. Reverse and AuthorDate cancellation aborts promptly.
+        for order in [CommitOrder::Reverse, CommitOrder::AuthorDate] {
+            let (src, ctok) = CancellationToken::new();
+            src.cancel();
+            let mut it = stream_commit_chunks_with_spec(
+                &repo,
+                RevwalkSpec {
+                    included: vec![head],
+                    order,
+                    ..Default::default()
+                },
+                10,
+                ctok,
+            )
+            .unwrap();
+            assert!(matches!(it.next(), Some(Err(TigError::Cancelled))));
+        }
+    }
 }

@@ -2282,4 +2282,165 @@ filename current_file.txt\n\
             assert_eq!(res.lines[1].content, "line from root2");
         }
     }
+
+    #[test]
+    fn test_scan_loose_object_buckets_and_preflight_edge_cases() {
+        // Empty obj_dirs or nonexistent dir conservatively enables all 256 buckets.
+        assert_eq!(scan_loose_object_buckets(&[]), [true; 256]);
+        assert_eq!(
+            scan_loose_object_buckets(&[std::path::PathBuf::from("/nonexistent/obj/dir")]),
+            [true; 256]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("pack")).unwrap();
+        std::fs::create_dir(dir.path().join("info")).unwrap();
+        assert_eq!(
+            scan_loose_object_buckets(&[dir.path().to_path_buf()]),
+            [false; 256]
+        );
+        std::fs::create_dir(dir.path().join("ab")).unwrap();
+        std::fs::create_dir(dir.path().join("0f")).unwrap();
+        let buckets = scan_loose_object_buckets(&[dir.path().to_path_buf()]);
+        assert!(buckets[0xab]);
+        assert!(buckets[0x0f]);
+        assert!(!buckets[0x00]);
+        assert!(!buckets[0xff]);
+
+        // Preflight on nested binary path, non-tree intermediate component, and missing path.
+        let (repo_dir, repo, head_oid) = create_test_repo_with_history();
+        let run = |args: &[&str]| {
+            let ok = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(repo_dir.path())
+                .status()
+                .expect("git")
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        std::fs::create_dir_all(repo_dir.path().join("deep/sub")).unwrap();
+        std::fs::write(repo_dir.path().join("deep/sub/data.bin"), b"bin\0payload").unwrap();
+        run(&["add", "deep/sub/data.bin"]);
+        run(&["commit", "-m", "add nested binary"]);
+        let new_head_out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo_dir.path())
+            .output()
+            .unwrap();
+        let new_head = ObjectId::from_hex(
+            String::from_utf8(new_head_out.stdout)
+                .unwrap()
+                .trim()
+                .as_bytes(),
+        )
+        .unwrap();
+        let fresh_repo = gix::open(repo_dir.path()).unwrap();
+        let all_buckets = [true; 256];
+        let bin_hit = preflight_blame_target_binary(
+            &fresh_repo,
+            &[],
+            &all_buckets,
+            new_head,
+            "deep/sub/data.bin",
+        )
+        .expect("preflight binary")
+        .expect("nested binary must trigger preflight");
+        assert!(bin_hit.is_binary);
+        assert!(bin_hit.lines.is_empty());
+
+        // Intermediate path component is a regular blob (`hello.txt/child`) -> Ok(None).
+        assert!(
+            preflight_blame_target_binary(&repo, &[], &all_buckets, head_oid, "hello.txt/child")
+                .unwrap()
+                .is_none()
+        );
+        // Nonexistent file -> Ok(None).
+        assert!(
+            preflight_blame_target_binary(&repo, &[], &all_buckets, head_oid, "missing/file.txt")
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_compute_blame_annotated_tag_peeling_cancellation_and_cli_worktree_mode() {
+        let (dir, _repo, head_oid) = create_test_repo_with_history();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["tag", "-a", "v1.0", "-m", "annotated release tag"]);
+        let tag_oid = ObjectId::from_hex(run(&["rev-parse", "v1.0"]).as_bytes()).unwrap();
+        assert_ne!(tag_oid, head_oid);
+
+        let repo = gix::open(path).unwrap();
+        // Annotated tag OID peels cleanly to commit in Tier-1 `compute_blame`.
+        let blamed = compute_blame(&repo, Some(path), tag_oid, "hello.txt")
+            .expect("blame on annotated tag OID");
+        assert_eq!(blamed.commit_id, head_oid);
+        assert_eq!(blamed.lines.len(), 3);
+
+        // Pre-cancelled token aborts both `compute_blame_cancellable` and `compute_blame_via_cli_cancellable`.
+        let (src, ctok) = tigrs_core::CancellationToken::new();
+        src.cancel();
+        assert!(matches!(
+            compute_blame_cancellable(&repo, Some(path), head_oid, "hello.txt", &ctok),
+            Err(TigError::Cancelled)
+        ));
+        assert!(matches!(
+            compute_blame_via_cli_cancellable(Some(path), Some(head_oid), "hello.txt", &ctok),
+            Err(TigError::Cancelled)
+        ));
+
+        // Tier-2 CLI blame with `commit_oid = None` blames live working-tree file.
+        let wt_blame =
+            compute_blame_via_cli(Some(path), None, "hello.txt").expect("worktree CLI blame");
+        assert_eq!(wt_blame.lines.len(), 3);
+
+        // Tier-2 CLI blame on missing file returns TigError::Git.
+        let missing_err = compute_blame_via_cli(Some(path), Some(head_oid), "no_such_file.txt")
+            .expect_err("missing file must fail");
+        assert!(
+            matches!(missing_err, TigError::Git(_)),
+            "got: {missing_err:?}"
+        );
+
+        // `parse_line_porcelain_blame` unquotes C-quoted `filename "..."` and handles CR + boundary.
+        let sha = "1111111111111111111111111111111111111111";
+        let porcelain = format!(
+            "^{sha} 1 1 1\n\
+             author Alice\n\
+             author-time 1700000000\n\
+             summary initial\n\
+             previous not_a_valid_sha old.txt\n\
+             filename \"caf\\303\\251.txt\"\r\n\
+             \thello line\n"
+        );
+        let parsed = parse_line_porcelain_blame(
+            porcelain.as_bytes(),
+            ObjectId::null(gix::hash::Kind::Sha1),
+            "café.txt",
+        )
+        .unwrap();
+        assert_eq!(parsed.lines.len(), 1);
+        assert_eq!(parsed.lines[0].source_path.as_deref(), Some("café.txt"));
+        assert_eq!(parsed.lines[0].parent_commit_id, None);
+        assert_eq!(parsed.lines[0].content, "hello line");
+    }
 }
