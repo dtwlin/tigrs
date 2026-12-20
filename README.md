@@ -196,4 +196,4 @@ See [`SECURITY.md`](SECURITY.md) for the full threat model and vulnerability rep
 ---
 
 <a id="license"></a>
-[Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Architecture](AGENT.md) · Licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) ([Third-Party Attributions](THIRD_PARTY.md))
+[Contributing](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Architecture](AGENT.md) · Licensed under [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT) ([Third-Party Attributions](THIRD_PARTY.md)) · Assisted by [Google Antigravity](https://antigravity.google)
