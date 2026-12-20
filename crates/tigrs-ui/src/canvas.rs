@@ -2627,4 +2627,148 @@ mod tests {
         assert_eq!(cell_z.ch, 'Z');
         assert!(!cell_z.attrs.contains(CellAttrs::DIM));
     }
+
+    #[test]
+    fn test_color_parse_all_variants_and_invalid_inputs() {
+        assert_eq!(Color::parse(""), None);
+        assert_eq!(Color::parse("  default  "), None);
+        assert_eq!(Color::parse("black"), Some(Color::Black));
+        assert_eq!(Color::parse("red"), Some(Color::Red));
+        assert_eq!(Color::parse("green"), Some(Color::Green));
+        assert_eq!(Color::parse("yellow"), Some(Color::Yellow));
+        assert_eq!(Color::parse("blue"), Some(Color::Blue));
+        assert_eq!(Color::parse("magenta"), Some(Color::Magenta));
+        assert_eq!(Color::parse("cyan"), Some(Color::Cyan));
+        assert_eq!(Color::parse("white"), Some(Color::White));
+        assert_eq!(Color::parse("gray"), Some(Color::BrightBlack));
+        assert_eq!(Color::parse("bright-black"), Some(Color::BrightBlack));
+        assert_eq!(Color::parse("brightred"), Some(Color::BrightRed));
+        assert_eq!(Color::parse("bright-green"), Some(Color::BrightGreen));
+        assert_eq!(Color::parse("bright-yellow"), Some(Color::BrightYellow));
+        assert_eq!(Color::parse("bright-blue"), Some(Color::BrightBlue));
+        assert_eq!(Color::parse("bright-magenta"), Some(Color::BrightMagenta));
+        assert_eq!(Color::parse("bright-cyan"), Some(Color::BrightCyan));
+        assert_eq!(Color::parse("bright-white"), Some(Color::BrightWhite));
+        assert_eq!(Color::parse("color196"), Some(Color::Ansi256(196)));
+        assert_eq!(Color::parse("42"), Some(Color::Ansi256(42)));
+        assert_eq!(Color::parse("#1a2b3c"), Some(Color::Rgb(0x1a, 0x2b, 0x3c)));
+        assert_eq!(Color::parse("0x010203"), Some(Color::Rgb(1, 2, 3)));
+        assert_eq!(Color::parse("#12345"), None);
+        assert_eq!(Color::parse("#zzzzzz"), None);
+        assert_eq!(Color::parse("color999"), None);
+        assert_eq!(Color::parse("not-a-color"), None);
+    }
+
+    #[test]
+    fn test_style_builders_grid_from_and_render_context_inactive_nocolor() {
+        let st = Style::default()
+            .with_fg(Some(Color::Cyan))
+            .with_bg(Some(Color::Black))
+            .with_attrs(CellAttrs::BOLD | CellAttrs::ITALIC);
+        assert_eq!(st.fg, Some(Color::Cyan));
+        assert_eq!(st.bg, Some(Color::Black));
+        assert!(st.attrs.contains(CellAttrs::BOLD | CellAttrs::ITALIC));
+
+        let mut empty_grid = ScreenGrid::new(0, 0);
+        assert!(empty_grid.cells.is_empty());
+        assert!(empty_grid.row(0).is_none());
+        assert!(empty_grid.row_mut(0).is_none());
+        let empty_table = GraphemeTable::new();
+        assert!(empty_table.is_empty());
+
+        let mut g = ScreenGrid::new(3, 2);
+        g.fill_style(st);
+        assert_eq!(g.cell(2, 1).unwrap().fg, Some(Color::Cyan));
+
+        let rows = vec![vec![Cell::new('A', st), Cell::new('B', st)]];
+        let g_from_slice = ScreenGrid::from(rows.as_slice());
+        assert_eq!(g_from_slice.cell(1, 0).unwrap().ch, 'B');
+        let g_from_vec = ScreenGrid::from(rows);
+        assert_eq!(g_from_vec.cell(0, 0).unwrap().ch, 'A');
+    }
+
+    #[test]
+    fn test_put_str_tabs_highlighted_sgr_scroll_boundary_and_escape_skipping() {
+        let mut grid = ScreenGrid::new(12, 4);
+        let mut table = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            // Row 0: put_str_max_checked with tab, disallowed BiDi/control chars, wide clip, and bounds checks
+            assert_eq!(
+                canvas.put_str_max_checked(0, 0, "", 10, Style::default()),
+                (0, false)
+            );
+            assert_eq!(
+                canvas.put_str_max_checked(0, 99, "hi", 10, Style::default()),
+                (0, true)
+            );
+            let (cols, trunc) =
+                canvas.put_str_max_checked(0, 0, "a\t\u{202E}b\x07中中中中中", 8, Style::default());
+            assert_eq!(cols, 7); // 'a' (1) + ' ' (1) + 'b' (1) + '中' (2) + '中' (2) = 7, next '中' doesn't fit in 8
+            assert!(trunc);
+
+            // Row 1: put_str_tabs with col_offset straddling a wide char ("中" cols 0..2, offset 1 -> placeholder ' ')
+            let w_tabs = canvas.put_str_tabs(0, 1, "中\tx\u{202E}y", 4, 1, 10, Style::default());
+            assert_eq!(w_tabs, 5); // placeholder ' ' (1) + 2 tab spaces to col 4 + 'x' + 'y'
+
+            // Row 2: put_highlighted_str with spans, tab, BiDi, wide straddle, and Monochrome fallback
+            let spans = vec![crate::highlight::SyntaxSpan {
+                start: 0,
+                end: 2,
+                fg: Color::Green,
+                bold: true,
+                italic: true,
+            }];
+            let w_hl = canvas.put_highlighted_str(
+                0,
+                2,
+                "中\t\u{202E}ok",
+                &spans,
+                1,
+                4,
+                Style::default(),
+                crate::ColorProfile::TrueColor,
+                10,
+            );
+            assert_eq!(w_hl, 5);
+
+            // Row 3: put_sgr_str with OSC (BEL and ST), DCS (ST), ISO-2022 nF, non-SGR CSI, wide straddle, and tabs
+            let sgr_input = "\x1b]0;title\x07\x1b]2;st\x1b\\\x1bPdcs\x1b\\\x1b(B\x1b[2J\x1b[1;31m中\t\x1b[m\u{202E}Z";
+            let w_sgr = canvas.put_sgr_str(0, 3, sgr_input, 1, 4, Style::default(), 10);
+            assert_eq!(w_sgr, 4); // placeholder ' ' + 2 tab spaces + 'Z'
+        }
+        assert_eq!(grid.cell(0, 1).unwrap().ch, ' ');
+        assert_eq!(grid.cell(3, 1).unwrap().ch, 'x');
+        assert_eq!(grid.cell(4, 1).unwrap().ch, 'y');
+
+        assert_eq!(grid.cell(0, 2).unwrap().fg, Some(Color::Green));
+        assert!(
+            grid.cell(0, 2)
+                .unwrap()
+                .attrs
+                .contains(CellAttrs::BOLD | CellAttrs::ITALIC)
+        );
+        assert_eq!(grid.cell(3, 2).unwrap().ch, 'o');
+        assert_eq!(grid.cell(4, 2).unwrap().ch, 'k');
+
+        assert_eq!(grid.cell(0, 3).unwrap().fg, Some(Color::Red));
+        assert_eq!(grid.cell(3, 3).unwrap().ch, 'Z');
+        assert_eq!(grid.cell(3, 3).unwrap().fg, None);
+    }
+
+    #[test]
+    fn test_truncate_graphemes_head_and_tail_wide_and_combining() {
+        assert_eq!(truncate_graphemes_to_width("hello", 3), "hel");
+        assert_eq!(truncate_graphemes_to_width("中a界", 3), "中a");
+        assert_eq!(truncate_graphemes_to_width("中界", 1), "");
+        assert_eq!(truncate_graphemes_tail_to_width("hello", 3), "llo");
+        assert_eq!(truncate_graphemes_tail_to_width("中a界", 3), "a界");
+        assert_eq!(truncate_graphemes_tail_to_width("中界", 1), "");
+        // Combining mark attached to 'e' stays intact inside width 1
+        assert_eq!(truncate_graphemes_to_width("e\u{0301}x", 1), "e\u{0301}");
+        assert_eq!(
+            truncate_graphemes_tail_to_width("xe\u{0301}", 1),
+            "e\u{0301}"
+        );
+    }
 }

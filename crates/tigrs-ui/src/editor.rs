@@ -617,5 +617,15 @@ mod tests {
             inv.command_line
                 .contains("+120 'crates/tigrs-ui/src/app.rs'")
         );
+
+        // EditRefusal::message returns clear English diagnostics for every refusal variant
+        for refusal in [
+            EditRefusal::NothingToEdit,
+            EditRefusal::Deleted,
+            EditRefusal::NotAFile,
+            EditRefusal::Unreadable("missing.rs".to_string()),
+        ] {
+            assert!(!refusal.message().is_empty());
+        }
     }
 }

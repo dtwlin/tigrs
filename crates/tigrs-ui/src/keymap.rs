@@ -2542,4 +2542,136 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_first_key_for_action_in_scopes_priority_and_override_respect() {
+        use crate::options::OptionId;
+
+        let mut engine = KeymapEngine::default_tig();
+        // Diff binds `F` to DiffPresentation while Generic binds `F` to FileName;
+        // checking [Diff, Generic] for FileName must skip Diff and find Generic's `F`.
+        let found = engine.first_key_for_action_in_scopes(
+            &[KeymapScope::Diff, KeymapScope::Generic],
+            &Action::ToggleOption(OptionId::FileName),
+        );
+        assert_eq!(found, Some(KeySequence::single(Key::from_char('F'))));
+
+        // Masking `F` to Action::None in Diff must stop Diff from claiming DiffPresentation via `F`
+        engine.bind(
+            KeymapScope::Diff,
+            KeySequence::single(Key::from_char('F')),
+            Action::None,
+        );
+        assert_eq!(
+            engine.first_key_for_action_in_scopes(
+                &[KeymapScope::Diff],
+                &Action::ToggleOption(OptionId::DiffPresentation),
+            ),
+            None
+        );
+
+        // Binding an alternate key in Diff resolves via table fallback scan
+        engine.bind(
+            KeymapScope::Diff,
+            KeySequence::single(Key::from_char('Z')),
+            Action::ToggleOption(OptionId::DiffPresentation),
+        );
+        assert_eq!(
+            engine.first_key_for_action_in_scopes(
+                &[KeymapScope::Diff],
+                &Action::ToggleOption(OptionId::DiffPresentation),
+            ),
+            Some(KeySequence::single(Key::from_char('Z')))
+        );
+    }
+
+    #[test]
+    fn test_key_display_parse_errors_and_scope_action_names() {
+        assert_eq!(Key::parse(""), Err(ParseKeyError::Empty));
+        assert_eq!(KeySequence::parse("   "), Err(ParseKeyError::Empty));
+        assert!(matches!(
+            Key::parse("<NoSuchKey>"),
+            Err(ParseKeyError::UnknownKeyName(_))
+        ));
+        assert_eq!(
+            Key::parse("<Shift-Delete>").unwrap(),
+            Key::new(KeyCode::Delete, KeyModifiers::SHIFT)
+        );
+
+        // Display round-trip across special KeyCode variants (unmodified and modified)
+        for (code, name) in [
+            (KeyCode::Backspace, "Backspace"),
+            (KeyCode::Enter, "Enter"),
+            (KeyCode::Left, "Left"),
+            (KeyCode::Right, "Right"),
+            (KeyCode::Up, "Up"),
+            (KeyCode::Down, "Down"),
+            (KeyCode::Home, "Home"),
+            (KeyCode::End, "End"),
+            (KeyCode::PageUp, "PageUp"),
+            (KeyCode::PageDown, "PageDown"),
+            (KeyCode::Tab, "Tab"),
+            (KeyCode::BackTab, "BackTab"),
+            (KeyCode::Delete, "Delete"),
+            (KeyCode::Insert, "Insert"),
+            (KeyCode::Esc, "Esc"),
+            (KeyCode::F(12), "F12"),
+            (KeyCode::Null, "?"),
+        ] {
+            let plain = Key::new(code, KeyModifiers::NONE).to_string();
+            assert_eq!(
+                plain,
+                format!("<{name}>"),
+                "unexpected Display for {code:?}"
+            );
+            let with_ctrl = Key::new(code, KeyModifiers::CONTROL).to_string();
+            assert_eq!(
+                with_ctrl,
+                format!("<Ctrl-{name}>"),
+                "unexpected Ctrl Display for {code:?}"
+            );
+        }
+        assert_eq!(Key::from_char(' ').to_string(), "<Space>");
+        assert_eq!(Key::from_char('<').to_string(), "<Lt>");
+        assert_eq!(Key::from_char('#').to_string(), "<Hash>");
+        assert_eq!(
+            Key::new(KeyCode::Char('a'), KeyModifiers::ALT | KeyModifiers::SHIFT).to_string(),
+            "<Alt-A>"
+        );
+        assert_eq!(
+            Key::new(KeyCode::Delete, KeyModifiers::ALT | KeyModifiers::SHIFT).to_string(),
+            "<Alt-Shift-Delete>"
+        );
+
+        // All KeymapScope::as_str values are distinct non-empty lowercase strings
+        let scopes = [
+            KeymapScope::Generic,
+            KeymapScope::Main,
+            KeymapScope::Diff,
+            KeymapScope::Log,
+            KeymapScope::Status,
+            KeymapScope::Stage,
+            KeymapScope::Tree,
+            KeymapScope::Blob,
+            KeymapScope::Blame,
+            KeymapScope::Refs,
+            KeymapScope::Stash,
+            KeymapScope::Grep,
+            KeymapScope::Pager,
+            KeymapScope::Help,
+            KeymapScope::Reflog,
+        ];
+        for s in scopes {
+            assert!(!s.as_str().is_empty());
+        }
+
+        // Verify previously uncovered Action::name() mappings
+        assert_eq!(Action::ToggleFileFold.name(), "toggle-file-fold");
+        assert_eq!(Action::FoldAllFiles.name(), "fold-all");
+        assert_eq!(Action::UnfoldAllFiles.name(), "unfold-all");
+        assert_eq!(Action::ExpandHunkContext.name(), "expand-hunk-context");
+        assert_eq!(Action::ShrinkHunkContext.name(), "shrink-hunk-context");
+        assert_eq!(Action::Suspend.name(), "suspend");
+        assert_eq!(Action::None.name(), "none");
+    }
 }

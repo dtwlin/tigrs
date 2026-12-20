@@ -749,4 +749,67 @@ mod tests {
         assert_eq!(theme.custom_rules.len(), 1);
         assert_eq!(theme.custom_rules[0].prefix, "custom-prefix ");
     }
+
+    #[test]
+    fn test_style_from_spec_table_and_default_bg_slot_skipping() {
+        let table = tigrs_core::ColorSpec::Table {
+            fg: "bright-green".to_string(),
+            bg: "#112233".to_string(),
+            attributes: vec![
+                "bold".to_string(),
+                "italic".to_string(),
+                "bogus".to_string(),
+            ],
+        };
+        let parsed = style_from_spec(&table);
+        assert_eq!(parsed.fg, Some(Color::BrightGreen));
+        assert_eq!(parsed.bg, Some(Color::Rgb(0x11, 0x22, 0x33)));
+        assert!(parsed.attrs.contains(Attrs::BOLD));
+        assert!(parsed.attrs.contains(Attrs::ITALIC));
+
+        // "default" / "none" skips the fg slot so the next color populates bg; extra colors ignored
+        let bg_only = tigrs_core::ColorSpec::String("default blue red underline".to_string());
+        let parsed_bg = style_from_spec(&bg_only);
+        assert_eq!(parsed_bg.fg, None);
+        assert_eq!(parsed_bg.bg, Some(Color::Blue));
+        assert!(parsed_bg.attrs.contains(Attrs::UNDERLINE));
+    }
+
+    #[test]
+    fn test_moved_backgrounds_and_custom_stat_date_overrides() {
+        let caps_tc = TerminalCapabilities {
+            color_profile: ColorProfile::TrueColor,
+            ..Default::default()
+        };
+        let dark = DiffTheme::for_presentation(DiffPresentation::Fancy)
+            .for_capabilities(&caps_tc, DiffIndicator::Auto);
+        assert!(dark.moved_diff_bg(LineMarker::Add).is_some());
+        assert!(dark.moved_diff_bg(LineMarker::Del).is_some());
+        assert_eq!(dark.moved_diff_bg(LineMarker::Context), None);
+        assert!(dark.moved_emph_bg(LineMarker::Add).is_some());
+        assert!(dark.moved_emph_bg(LineMarker::Del).is_some());
+        assert_eq!(dark.moved_emph_bg(LineMarker::None), None);
+        assert_ne!(
+            dark.moved_diff_bg(LineMarker::Add),
+            dark.moved_diff_bg(LineMarker::Del)
+        );
+        assert_ne!(
+            dark.moved_diff_bg(LineMarker::Add),
+            dark.moved_emph_bg(LineMarker::Add)
+        );
+
+        let mut custom = indexmap::IndexMap::new();
+        custom.insert(
+            "diff-stat".to_string(),
+            tigrs_core::ColorSpec::String("yellow bold".to_string()),
+        );
+        custom.insert(
+            "date".to_string(),
+            tigrs_core::ColorSpec::String("magenta".to_string()),
+        );
+        let mut theme = dark;
+        theme.apply_custom_colors(&custom);
+        assert_eq!(theme.stat_file.fg, Some(Color::Yellow));
+        assert_eq!(theme.date.fg, Some(Color::Magenta));
+    }
 }

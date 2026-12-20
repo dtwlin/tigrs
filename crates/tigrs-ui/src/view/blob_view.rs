@@ -817,5 +817,12 @@ mod tests {
             !view.needs_followup_render(),
             "zero-body viewport must clear pending syntax follow-up work"
         );
+
+        // move_down_by / move_up_by movement bounds
+        view.scroll_top();
+        view.move_down_by(15, 20);
+        assert_eq!(view.cursor(), 15);
+        view.move_up_by(5, 20);
+        assert_eq!(view.cursor(), 10);
     }
 }

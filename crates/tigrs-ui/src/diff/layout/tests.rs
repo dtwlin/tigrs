@@ -501,3 +501,534 @@ fn test_build_unified_lines_advances_old_highlighter_across_context_lines() {
         "build_unified_lines must advance old_hl across context lines via highlight_context"
     );
 }
+
+#[test]
+fn test_expand_tabs_ansi_zero_tab_size_and_wide_chars() {
+    // No tab fast-path
+    assert_eq!(expand_tabs("plain", 4), "plain");
+    // tab_size == 0 defaults to 8
+    assert_eq!(expand_tabs("ab\tc", 0), "ab      c");
+    // ANSI CSI escape codes do not advance display column width
+    assert_eq!(
+        expand_tabs("\x1b[31mab\x1b[0m\tc", 4),
+        "\x1b[31mab\x1b[0m  c"
+    );
+    // Wide CJK char occupies 2 columns, so tab to multiple of 4 inserts 2 spaces
+    assert_eq!(expand_tabs("界\tx", 4), "界  x");
+}
+
+#[test]
+fn test_gitattributes_glob_and_generated_attribute_parsing() {
+    // Comments, blank lines, and non-matching patterns
+    assert!(!gitattributes_line_marks_generated("", "foo.lock"));
+    assert!(!gitattributes_line_marks_generated(
+        "# *.lock linguist-generated",
+        "foo.lock"
+    ));
+    assert!(!gitattributes_line_marks_generated(
+        "*.rs linguist-generated",
+        "foo.lock"
+    ));
+
+    // Positive forms: bare, =true, =1
+    assert!(gitattributes_line_marks_generated(
+        "*.lock linguist-generated",
+        "Cargo.lock"
+    ));
+    assert!(gitattributes_line_marks_generated(
+        "/vendor/** linguist-generated=true",
+        "vendor/sub/a.rs"
+    ));
+    assert!(gitattributes_line_marks_generated(
+        "gen/* linguist-generated=1",
+        "gen/out.rs"
+    ));
+    assert!(!gitattributes_line_marks_generated(
+        "gen/* linguist-generated=1",
+        "gen/nested/out.rs"
+    ));
+
+    // Negations override earlier positive tokens on the same line
+    assert!(!gitattributes_line_marks_generated(
+        "*.lock linguist-generated -linguist-generated",
+        "Cargo.lock"
+    ));
+    assert!(!gitattributes_line_marks_generated(
+        "*.lock linguist-generated=true !linguist-generated",
+        "Cargo.lock"
+    ));
+    assert!(!gitattributes_line_marks_generated(
+        "*.lock linguist-generated=true linguist-generated=false",
+        "Cargo.lock"
+    ));
+
+    // Exact path & basename matching
+    assert!(simple_gitattr_glob_matches("src/gen.rs", "src/gen.rs"));
+    assert!(simple_gitattr_glob_matches("gen.rs", "deep/dir/gen.rs"));
+    assert!(simple_gitattr_glob_matches("vendor/**", "vendor"));
+    assert!(!simple_gitattr_glob_matches("vendor/**", "vendor2/a.rs"));
+}
+
+#[test]
+fn test_build_diff_document_with_state_folding_and_scoped_gitattributes() {
+    use tigrs_git::{DiffSummaryStats, HunkLine};
+
+    let diff = CommitDiff {
+        is_shallow: false,
+        synthetic_kind: None,
+        commit_id: ObjectId::from_bytes_or_panic(&[0x11; 20]),
+        parent_ids: vec![],
+        author_name: Arc::from("Dev"),
+        author_email: Arc::from("dev@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Dev"),
+        committer_email: Arc::from("dev@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("Scoped gitattributes & explicit fold"),
+        body: None,
+        files: vec![
+            FileDiff {
+                path: "sub/.gitattributes".to_string(),
+                status: FileChangeStatus::Added,
+                hunks: vec![DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "*.pb.rs linguist-generated=1".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                    ..Default::default()
+                }],
+                additions: 1,
+                ..Default::default()
+            },
+            FileDiff {
+                path: "sub/api.pb.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 1,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "old".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "new".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                additions: 1,
+                deletions: 1,
+                ..Default::default()
+            },
+        ],
+        stats: DiffSummaryStats {
+            files_changed: 2,
+            insertions: 2,
+            deletions: 1,
+        },
+    };
+
+    let opts = ViewOptions {
+        diff_collapse_generated: true,
+        ..Default::default()
+    };
+    let defaults = default_folded_files(&diff, &opts);
+    assert!(
+        defaults.contains(&1) && !defaults.contains(&0),
+        "sub/.gitattributes must auto-fold sub/api.pb.rs only"
+    );
+
+    let caps = TerminalCapabilities::default();
+    let mut explicit_folds = BTreeSet::new();
+    explicit_folds.insert(0);
+    let doc = build_diff_document_with_state(
+        &diff,
+        &opts,
+        &caps,
+        None,
+        &explicit_folds,
+        &BTreeMap::new(),
+    );
+    // File 0 folded => its hunk add line is omitted; file 1 unfolded => its add line appears.
+    assert!(
+        !doc.rows.iter().any(|r| r
+            .left
+            .as_ref()
+            .is_some_and(|c| c.text.contains("linguist-generated"))),
+        "folded file 0 lines must be omitted"
+    );
+    assert!(
+        doc.rows
+            .iter()
+            .any(|r| r.left.as_ref().is_some_and(|c| c.text.as_ref() == "new")),
+        "unfolded file 1 lines must be rendered"
+    );
+}
+
+#[test]
+fn test_apply_ignore_space_filter_lookahead_and_modes() {
+    assert_eq!(
+        normalize_space_for_ignore("a  b ", IgnoreSpace::No),
+        "a  b "
+    );
+    assert_eq!(
+        normalize_space_for_ignore("a  b \t\r", IgnoreSpace::AtEol),
+        "a  b"
+    );
+    assert_eq!(
+        normalize_space_for_ignore("a\t  b  ", IgnoreSpace::Some),
+        "a b"
+    );
+    assert_eq!(
+        normalize_space_for_ignore(" a \t b\r", IgnoreSpace::All),
+        "ab"
+    );
+
+    let mk = |marker: LineMarker, s: &str, old: Option<u32>, new: Option<u32>| ExpandedLine {
+        marker,
+        content: Arc::from(s),
+        old_lineno: old,
+        new_lineno: new,
+        anchor: None,
+        no_newline_at_eof: false,
+    };
+
+    // Exercise all lookahead arms:
+    // 1. (Some(nd), Some(na)) with nd - d_idx <= na - a_idx (skip del first)
+    // 2. (Some(nd), Some(na)) with nd - d_idx > na - a_idx (skip add first)
+    // 3. (Some(nd), None)
+    // 4. (None, Some(na))
+    // 5. (None, None) unmatched pair + trailing dels/adds
+    let mut lines = vec![
+        mk(LineMarker::Del, "del_skip_1", Some(1), None),
+        mk(LineMarker::Del, "shared_a  ", Some(2), None),
+        mk(LineMarker::Del, "shared_b", Some(3), None),
+        mk(LineMarker::Del, "del_only_before_c", Some(4), None),
+        mk(LineMarker::Del, "shared_c", Some(5), None),
+        mk(LineMarker::Del, "unmatched_old", Some(6), None),
+        mk(LineMarker::Del, "trailing_del", Some(7), None),
+        mk(LineMarker::Add, "shared_a", None, Some(1)),
+        mk(LineMarker::Add, "add_skip_1", None, Some(2)),
+        mk(LineMarker::Add, "shared_b  ", None, Some(3)),
+        mk(LineMarker::Add, "shared_c\t", None, Some(4)),
+        mk(LineMarker::Add, "unmatched_new", None, Some(5)),
+    ];
+    apply_ignore_space_filter(&mut lines, IgnoreSpace::AtEol);
+
+    let summary: Vec<(LineMarker, &str)> = lines
+        .iter()
+        .map(|l| (l.marker, l.content.as_ref()))
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            (LineMarker::Del, "del_skip_1"),
+            (LineMarker::Context, "shared_a"),
+            (LineMarker::Add, "add_skip_1"),
+            (LineMarker::Context, "shared_b  "),
+            (LineMarker::Del, "del_only_before_c"),
+            (LineMarker::Context, "shared_c\t"),
+            (LineMarker::Del, "unmatched_old"),
+            (LineMarker::Del, "trailing_del"),
+            (LineMarker::Add, "unmatched_new"),
+        ]
+    );
+
+    // Also test (None, Some(na)) and trailing adds
+    let mut lines2 = vec![
+        mk(LineMarker::Del, "keep_me  ", Some(1), None),
+        mk(LineMarker::Add, "prefix_add", None, Some(1)),
+        mk(LineMarker::Add, "keep_me", None, Some(2)),
+        mk(LineMarker::Add, "trailing_add", None, Some(3)),
+    ];
+    apply_ignore_space_filter(&mut lines2, IgnoreSpace::AtEol);
+    let summary2: Vec<(LineMarker, &str)> = lines2
+        .iter()
+        .map(|l| (l.marker, l.content.as_ref()))
+        .collect();
+    assert_eq!(
+        summary2,
+        vec![
+            (LineMarker::Add, "prefix_add"),
+            (LineMarker::Context, "keep_me"),
+            (LineMarker::Add, "trailing_add"),
+        ]
+    );
+}
+
+#[test]
+fn test_moved_block_markers_in_unified_and_side_by_side_layouts() {
+    use tigrs_git::{DiffSummaryStats, HunkLine};
+
+    let moved_lines = [
+        "fn compute_checksum_value(input: &[u8]) -> u32 {",
+        "    let mut acc = 0u32;",
+        "    for &byte in input { acc = acc.wrapping_add(byte as u32); }",
+        "    acc",
+        "}",
+    ];
+    let diff = CommitDiff {
+        is_shallow: false,
+        synthetic_kind: None,
+        commit_id: ObjectId::from_bytes_or_panic(&[0x22; 20]),
+        parent_ids: vec![],
+        author_name: Arc::from("Dev"),
+        author_email: Arc::from("dev@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Dev"),
+        committer_email: Arc::from("dev@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("Move helper block between files"),
+        body: None,
+        files: vec![
+            FileDiff {
+                path: "src/old.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                deletions: moved_lines.len(),
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: moved_lines.len() as u32,
+                    new_start: 1,
+                    new_len: 0,
+                    lines: moved_lines
+                        .iter()
+                        .map(|s| HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: (*s).to_string(),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "src/new.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: moved_lines.len(),
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: moved_lines.len() as u32,
+                    lines: moved_lines
+                        .iter()
+                        .map(|s| HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: (*s).to_string(),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        stats: DiffSummaryStats {
+            files_changed: 2,
+            insertions: moved_lines.len(),
+            deletions: moved_lines.len(),
+        },
+    };
+
+    let caps = TerminalCapabilities::default();
+    let unified_doc = build_diff_document(&diff, &ViewOptions::default(), &caps, None);
+    let moved_unified_count = unified_doc
+        .rows
+        .iter()
+        .filter(|r| r.left.as_ref().is_some_and(|c| c.is_moved))
+        .count();
+    assert_eq!(moved_unified_count, moved_lines.len() * 2);
+
+    let sbs_opts = ViewOptions {
+        diff_layout: DiffLayout::SideBySide,
+        ..Default::default()
+    };
+    let sbs_doc = build_diff_document(&diff, &sbs_opts, &caps, None);
+    let moved_sbs_left = sbs_doc
+        .rows
+        .iter()
+        .filter(|r| r.left.as_ref().is_some_and(|c| c.is_moved))
+        .count();
+    let moved_sbs_right = sbs_doc
+        .rows
+        .iter()
+        .filter(|r| r.right.as_ref().is_some_and(|c| c.is_moved))
+        .count();
+    assert_eq!(moved_sbs_left, moved_lines.len());
+    assert_eq!(moved_sbs_right, moved_lines.len());
+}
+
+#[test]
+fn test_side_by_side_no_newline_at_eof_markers_all_positions() {
+    use tigrs_git::{DiffSummaryStats, HunkLine};
+
+    let diff = CommitDiff {
+        is_shallow: false,
+        synthetic_kind: None,
+        commit_id: ObjectId::from_bytes_or_panic(&[0x33; 20]),
+        parent_ids: vec![],
+        author_name: Arc::from("Dev"),
+        author_email: Arc::from("dev@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Dev"),
+        committer_email: Arc::from("dev@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("No newline markers in side-by-side"),
+        body: None,
+        files: vec![
+            // Context line without trailing newline
+            FileDiff {
+                path: "ctx.txt".to_string(),
+                status: FileChangeStatus::Modified,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 1,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![HunkLine {
+                        kind: DiffLineKind::Context,
+                        content: "context_eof".to_string(),
+                        no_newline_at_eof: true,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Paired modification where old had no newline and new has newline
+            FileDiff {
+                path: "paired.txt".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: 1,
+                deletions: 1,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 1,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![
+                        HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: "old_value".to_string(),
+                            no_newline_at_eof: true,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "old_value_fixed".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Pure delete without trailing newline
+            FileDiff {
+                path: "del.txt".to_string(),
+                status: FileChangeStatus::Deleted,
+                old_mode: Some(0o100_644),
+                deletions: 1,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 1,
+                    new_start: 0,
+                    new_len: 0,
+                    lines: vec![HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content: "gone".to_string(),
+                        no_newline_at_eof: true,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            // Pure add without trailing newline + TypeChanged header coverage
+            FileDiff {
+                path: "add.txt".to_string(),
+                status: FileChangeStatus::TypeChanged,
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o120_000),
+                old_id: Some(ObjectId::from_bytes_or_panic(&[0xaa; 20])),
+                new_id: Some(ObjectId::from_bytes_or_panic(&[0xbb; 20])),
+                additions: 1,
+                hunks: vec![DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "added_eof".to_string(),
+                        no_newline_at_eof: true,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        stats: DiffSummaryStats {
+            files_changed: 4,
+            insertions: 2,
+            deletions: 2,
+        },
+    };
+
+    let caps = TerminalCapabilities::default();
+    let sbs_opts = ViewOptions {
+        diff_layout: DiffLayout::SideBySide,
+        diff_presentation: crate::options::DiffPresentation::Fancy,
+        line_graphics: tigrs_core::LineGraphics::Ascii,
+        ..Default::default()
+    };
+    let doc = build_diff_document(&diff, &sbs_opts, &caps, None);
+    let eof_rows: Vec<(bool, bool)> = doc
+        .rows
+        .iter()
+        .filter(|r| {
+            r.row_type == DiffLineType::Delimiter
+                && (r
+                    .left
+                    .as_ref()
+                    .is_some_and(|c| c.text.contains("No newline"))
+                    || r.right
+                        .as_ref()
+                        .is_some_and(|c| c.text.contains("No newline")))
+        })
+        .map(|r| (r.left.is_some(), r.right.is_some()))
+        .collect();
+    // 1. context => (true, true), 2. paired old-only => (true, false),
+    // 3. pure del => (true, false), 4. pure add => (false, true)
+    assert_eq!(
+        eof_rows,
+        vec![(true, true), (true, false), (true, false), (false, true)]
+    );
+
+    // Also exercise format_real_file_header on Deleted and TypeChanged files
+    let del_hdr = format_real_file_header(&diff.files[2]);
+    assert!(del_hdr.lines().any(|l| l.starts_with("deleted file mode")));
+    assert!(del_hdr.lines().any(|l| l == "+++ /dev/null"));
+
+    let tc_hdr = format_real_file_header(&diff.files[3]);
+    assert!(tc_hdr.lines().any(|l| l == "old mode 100644"));
+    assert!(tc_hdr.lines().any(|l| l == "new mode 120000"));
+    assert!(
+        tc_hdr
+            .lines()
+            .any(|l| l.starts_with("index aaaaaaa..bbbbbbb"))
+    );
+
+    // Long enclosing symbol truncation without parens
+    let long_sym = "namespace_very_long_identifier_without_any_parentheses_at_all_12345";
+    assert_eq!(format_enclosing_symbol(long_sym).chars().count(), 48);
+}

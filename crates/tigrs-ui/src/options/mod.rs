@@ -1664,5 +1664,24 @@ mod tests {
             theme_opts.syntax_theme, "Solarized (light)",
             "resetting already-default ui_theme must not clobber custom syntax_theme"
         );
+
+        // compiled_subject_rules caching, DIM attr, empty rules, and startup_config_locale
+        let mut rule_opts = ViewOptions::default();
+        rule_opts.custom_subject_rules.clear();
+        assert!(rule_opts.compiled_subject_rules().is_empty());
+        rule_opts.custom_subject_rules.push(MainSubjectRuleConfig {
+            pattern: "^WIP:".to_string(),
+            fg: "gray".to_string(),
+            bold: false,
+            dim: true,
+            italic: false,
+            underline: false,
+        });
+        let first = rule_opts.compiled_subject_rules();
+        assert_eq!(first.len(), 1);
+        assert!(first[0].attrs.contains(crate::canvas::CellAttrs::DIM));
+        let cached = rule_opts.compiled_subject_rules();
+        assert!(Arc::ptr_eq(&first, &cached));
+        assert_eq!(rule_opts.startup_config_locale(), tigrs_core::Locale::En);
     }
 }

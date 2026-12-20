@@ -551,5 +551,43 @@ mod tests {
                 .len(),
             1
         );
+
+        // Empty pattern, regex empty matches, is_match_oid, and wrap=false forward/backward bounds
+        let empty = SearchPattern::new("", None);
+        assert!(empty.find_matches("anything").is_empty());
+        let re_pat = SearchPattern::new(r"foo\d+", None);
+        assert_eq!(re_pat.find_matches("foo1 bar foo22").len(), 2);
+
+        let oid =
+            tigrs_git::ObjectId::from_hex(b"abcdef1234567890abcdef1234567890abcdef12").unwrap();
+        assert!(SearchPattern::new("abcdef1", None).is_match_oid(&oid));
+        assert!(!SearchPattern::new("zzzzzz", None).is_match_oid(&oid));
+
+        let rows = ["hit", "miss", "miss"];
+        let p = SearchPattern::new("hit", None);
+        assert_eq!(
+            search_items_with_wrap(
+                rows.len(),
+                1,
+                SearchDirection::Forward,
+                &p,
+                false,
+                None,
+                |i, pat| pat.is_match(rows[i])
+            ),
+            SearchResult::NotFound
+        );
+        assert_eq!(
+            search_items_with_wrap(
+                rows.len(),
+                0,
+                SearchDirection::Backward,
+                &p,
+                false,
+                None,
+                |i, pat| pat.is_match(rows[i])
+            ),
+            SearchResult::NotFound
+        );
     }
 }

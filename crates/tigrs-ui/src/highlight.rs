@@ -827,5 +827,10 @@ mod tests {
             assert!(!spans[0].is_empty());
             assert!(!spans[2_499].is_empty());
         });
+
+        let fresh = LazySyntaxCache::new();
+        assert!(fresh.is_empty());
+        let mut inc = IncrementalHighlighter::new("src/lib.rs");
+        assert!(!inc.highlight_line_spans("fn hi() {}").is_empty());
     }
 }

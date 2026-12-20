@@ -286,4 +286,58 @@ mod tests {
         assert_eq!(doc.rows.len(), 1);
         assert_eq!(doc.rows[0].row_type, DiffLineType::DiffContext);
     }
+
+    #[test]
+    fn test_formatter_empty_command_nonzero_no_stderr_columns_clamp_and_monochrome() {
+        let diff = sample_diff();
+        let caps_tc = TerminalCapabilities::default();
+
+        // Empty/whitespace command fails before spawning
+        let err = run_external_formatter(&diff, "   ", 80, &caps_tc).unwrap_err();
+        assert!(err.to_string().contains("Empty formatter command"));
+
+        // Non-zero exit without stderr still reports status cleanly
+        let err = run_external_formatter(&diff, "exit 7", 80, &caps_tc).unwrap_err();
+        assert!(err.to_string().contains("Formatter exited with status"));
+
+        // COLUMNS is clamped to minimum 20
+        let doc = run_external_formatter(&diff, "printf '%s\\n' \"$COLUMNS\"", 5, &caps_tc)
+            .expect("echo COLUMNS succeeds");
+        assert_eq!(doc.rows[0].left.as_ref().unwrap().text.as_ref(), "20");
+
+        // Monochrome strips SGR colors and filter_sgr_only strips OSC title sequences
+        let caps_mono = TerminalCapabilities {
+            color_profile: crate::ColorProfile::Monochrome,
+            ..Default::default()
+        };
+        let doc_mono = run_external_formatter(
+            &diff,
+            "printf '\\033]0;evil-title\\007\\033[38;2;255;0;0mhello\\033[0m\\n'",
+            80,
+            &caps_mono,
+        )
+        .expect("monochrome formatter succeeds");
+        let text = doc_mono.rows[0].left.as_ref().unwrap().text.as_ref();
+        assert!(text.contains("hello"));
+        assert!(!text.contains("evil-title"));
+        assert!(!text.contains("38;2;"));
+    }
+
+    #[test]
+    fn test_formatter_exceeding_max_output_bytes_kills_child_and_errors() {
+        let diff = sample_diff();
+        let caps = TerminalCapabilities::default();
+        // Emit 33 MiB (> MAX_FORMATTER_BYTES = 32 MiB) so the streaming cap triggers immediately
+        let err = run_external_formatter(
+            &diff,
+            "dd if=/dev/zero bs=1048576 count=33 2>/dev/null",
+            80,
+            &caps,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("32 MiB cap"),
+            "expected 32 MiB cap error, got: {err}"
+        );
+    }
 }

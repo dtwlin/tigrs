@@ -440,5 +440,13 @@ mod tests {
             row1.starts_with("refs/heads/ma"),
             "ReflogView should render custom ref_name truncated to tag column: {row1:?}"
         );
+
+        let mut mctx = tigrs_core::macro_ctx::MacroContext::default();
+        crate::view::View::populate_macro_context(&view, &mut mctx);
+        assert!(
+            mctx.text
+                .as_deref()
+                .is_some_and(|t| t.contains("checkout transition"))
+        );
     }
 }

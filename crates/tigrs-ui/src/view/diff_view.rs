@@ -3945,4 +3945,220 @@ mod tests {
             assert_eq!(new_ctx.text.as_deref(), Some("brand_new_line"));
         }
     }
+
+    #[test]
+    fn test_diff_view_fold_all_enter_dispatch_wrap_paging_popover_and_external_formatter() {
+        use tigrs_git::{
+            DiffHunk, DiffLineKind, DiffSummaryStats, FileChangeStatus, FileDiff, HunkLine,
+        };
+
+        let oid_a = ObjectId::from_bytes_or_panic(&[0x11; 20]);
+        let oid_b = ObjectId::from_bytes_or_panic(&[0x22; 20]);
+        let long_line = "let wrapped_segment_value = ".to_string() + &"abcdefghij".repeat(12);
+        let diff = CommitDiff {
+            is_shallow: false,
+            synthetic_kind: None,
+            commit_id: oid_a,
+            parent_ids: vec![],
+            author_name: Arc::from("Dev"),
+            author_email: Arc::from("dev@example.com"),
+            author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Dev"),
+            committer_email: Arc::from("dev@example.com"),
+            committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("DiffView comprehensive test"),
+            body: None,
+            files: vec![
+                FileDiff {
+                    path: "src/renamed.rs".to_string(),
+                    status: FileChangeStatus::Renamed {
+                        source_path: "src/old.rs".to_string(),
+                        similarity_pct: 92,
+                    },
+                    old_id: Some(oid_a),
+                    new_id: Some(oid_b),
+                    old_mode: Some(0o100_644),
+                    new_mode: Some(0o100_755),
+                    additions: 2,
+                    deletions: 1,
+                    hunks: vec![DiffHunk {
+                        old_start: 1,
+                        old_len: 2,
+                        new_start: 1,
+                        new_len: 3,
+                        lines: vec![
+                            HunkLine {
+                                kind: DiffLineKind::Context,
+                                content: long_line.clone(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Remove,
+                                content: long_line.clone(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Add,
+                                content: format!("{long_line} // edited"),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Add,
+                                content: format!("{long_line} // extra"),
+                                no_newline_at_eof: false,
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                FileDiff {
+                    path: "src/copied.rs".to_string(),
+                    status: FileChangeStatus::Copied {
+                        source_path: "src/base.rs".to_string(),
+                        similarity_pct: 100,
+                    },
+                    old_mode: None,
+                    new_mode: Some(0o100_644),
+                    ..Default::default()
+                },
+                FileDiff {
+                    path: "src/deleted.rs".to_string(),
+                    status: FileChangeStatus::Deleted,
+                    old_mode: Some(0o100_644),
+                    new_mode: None,
+                    ..Default::default()
+                },
+                FileDiff {
+                    path: "src/typechanged.link".to_string(),
+                    status: FileChangeStatus::TypeChanged,
+                    old_mode: Some(0o100_644),
+                    new_mode: Some(0o120_000),
+                    ..Default::default()
+                },
+            ],
+            stats: DiffSummaryStats {
+                files_changed: 4,
+                insertions: 2,
+                deletions: 1,
+            },
+        };
+
+        let mut opts = ViewOptions {
+            wrap_lines: true,
+            line_graphics: tigrs_core::LineGraphics::Ascii,
+            ..Default::default()
+        };
+        let mut view = DiffView::new_with_options(diff.clone(), &opts, None);
+
+        // 1. fold_all_files folds every file and returns a non-empty toast
+        let folded_msg = view.fold_all_files(&opts, None, 10);
+        assert!(folded_msg.contains('4'), "got: {folded_msg}");
+        assert!(view.is_file_folded(0));
+        assert!(view.is_file_folded(3));
+
+        // 2. handle_enter on StatFile unfolds that file and jumps to its header
+        let stat_row = view
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.row_type == DiffLineType::StatFile)
+            .expect("stat row");
+        view.set_cursor(stat_row, 10);
+        let jump_msg = view.handle_enter(&opts, None, 10).expect("stat jump toast");
+        assert!(jump_msg.contains("src/renamed.rs"), "got: {jump_msg}");
+        assert!(!view.is_file_folded(0));
+
+        // 3. handle_enter on FileHeader toggles fold back on and off
+        let hdr_row = view.document().file_indices[0];
+        view.set_cursor(hdr_row, 10);
+        assert!(view.handle_enter(&opts, None, 10).is_some());
+        assert!(view.is_file_folded(0));
+        assert!(view.handle_enter(&opts, None, 10).is_some());
+        assert!(!view.is_file_folded(0));
+
+        // 4. handle_enter on HunkHeader expands hunk context by +10, shrink resets it
+        let hunk_row = view
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.row_type == DiffLineType::HunkHeader)
+            .expect("hunk header");
+        view.set_cursor(hunk_row, 10);
+        let exp_msg = view.handle_enter(&opts, None, 10).expect("expand toast");
+        assert!(exp_msg.contains("10"), "got: {exp_msg}");
+        let shrink_msg = view
+            .shrink_current_hunk_context(10, &opts, None, 10)
+            .expect("shrink toast");
+        assert!(!shrink_msg.is_empty());
+
+        // 5. Render wrapped diff into narrow canvas to populate last_wrap_layout, then exercise
+        //    wrap_page_step_down / wrap_page_step_up / last_visible_wrap_row / scroll_line_up
+        let mut buf = Vec::new();
+        view.render_with_options(&mut buf, 40, 10, &opts).unwrap();
+        view.page_down(8);
+        let after_down = view.nav.cursor();
+        assert!(after_down > 0);
+        view.page_up(8);
+        assert!(view.nav.cursor() < after_down);
+        let last_row = view.document().len().saturating_sub(1);
+        view.set_cursor(last_row, 8);
+        view.scroll_line_up(2, 8);
+        view.scroll_line_down(1, 8);
+
+        // 6. Popover rendering across Renamed, Copied, Deleted, TypeChanged (UTF-8 and ASCII)
+        view.unfold_all_files(&opts, None, 10);
+        view.toggle_file_details();
+        for f_idx in 0..4 {
+            let row = view.document().file_indices[f_idx];
+            view.set_cursor(row, 12);
+            buf.clear();
+            opts.line_graphics = if f_idx % 2 == 0 {
+                tigrs_core::LineGraphics::Ascii
+            } else {
+                tigrs_core::LineGraphics::Utf8
+            };
+            view.render_with_options(&mut buf, 60, 12, &opts).unwrap();
+            let s = String::from_utf8_lossy(&buf);
+            assert!(
+                s.contains(&diff.files[f_idx].path),
+                "popover for file {f_idx} should show path"
+            );
+        }
+
+        // 7. new_cancellable_with_caps_and_source: cancelled token returns None, external formatter returns is_external_formatter=true
+        let (src, tok) = tigrs_core::CancellationToken::new();
+        src.cancel();
+        let caps = crate::term_cap::TerminalCapabilities::default();
+        assert!(
+            DiffView::new_cancellable_with_caps_and_source(
+                diff.clone(),
+                None,
+                &opts,
+                Some(&caps),
+                DiffBlobSource::default(),
+                &tok,
+            )
+            .is_none()
+        );
+
+        let (_src2, tok2) = tigrs_core::CancellationToken::new();
+        let mut ext_opts = ViewOptions {
+            diff_formatter: "printf 'formatted-line\\n'".to_string(),
+            read_only: false,
+            ..Default::default()
+        };
+        let ext_view = DiffView::new_cancellable_with_caps_and_source(
+            diff,
+            None,
+            &ext_opts,
+            Some(&caps),
+            DiffBlobSource::default(),
+            &tok2,
+        )
+        .expect("external formatter view");
+        assert!(ext_view.is_external_formatter());
+        ext_opts.read_only = true;
+        assert_eq!(ext_view.diff().files.len(), 4);
+    }
 }

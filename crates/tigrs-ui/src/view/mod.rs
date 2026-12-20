@@ -225,4 +225,41 @@ mod tests {
         assert!(row1.starts_with("No entries available."));
         assert_eq!(grid.row(2).unwrap()[0].ch, ' ');
     }
+
+    #[test]
+    fn test_view_trait_default_search_and_macro_methods() {
+        struct StubView {
+            nav: cursor::ViewportCursor,
+        }
+        impl View for StubView {
+            fn kind(&self) -> crate::app::layout::ViewKind {
+                crate::app::layout::ViewKind::Help
+            }
+            fn nav(&self) -> &cursor::ViewportCursor {
+                &self.nav
+            }
+            fn nav_mut(&mut self) -> &mut cursor::ViewportCursor {
+                &mut self.nav
+            }
+            fn line_count(&self) -> usize {
+                3
+            }
+            fn render(&self, _canvas: &mut Canvas<'_>, _ctx: &RenderContext<'_>) {}
+        }
+
+        let mut v = StubView {
+            nav: cursor::ViewportCursor::new(),
+        };
+        let pat = crate::search::SearchPattern::new("abc", Some(true));
+        assert!(!v.matches_search(0, &pat, tigrs_core::Locale::En));
+        assert!(v.has_content());
+        assert_eq!(v.selected_commit_id(), None);
+        assert_eq!(v.selected_file_target(), None);
+        assert!(!v.needs_followup_render());
+        let mut mctx = tigrs_core::macro_ctx::MacroContext::default();
+        v.populate_macro_context(&mut mctx);
+        assert_eq!(mctx.file, None);
+        v.nav_mut().move_down(3, 10);
+        assert_eq!(v.nav().cursor(), 1);
+    }
 }

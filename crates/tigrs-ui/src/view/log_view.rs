@@ -1532,4 +1532,55 @@ mod tests {
         );
         assert!(view.cursor() >= block_start && view.cursor() < view.commit_indices()[26]);
     }
+
+    #[test]
+    fn test_log_view_branch_name_row_text_empty_placeholder_and_committer_rendering() {
+        let mut empty = LogView::new("main");
+        empty.set_branch_name("release/v2");
+        assert_eq!(empty.row_text(0), None);
+        let mut buf = Vec::new();
+        empty.render(&mut buf, 0, 0).unwrap();
+        let mut term = crate::headless::HeadlessTerminal::new(60, 6);
+        empty.render(&mut term, 60, 6).unwrap();
+        assert!(term.line_text(0).contains("release/v2"));
+
+        let mut view = LogView::new("main");
+        let mut diff = sample_commit_diff();
+        diff.committer_name = Arc::from("Release Bot");
+        diff.committer_email = Arc::from("bot@example.com");
+        view.append_commit_diff(&diff, None);
+        assert!(view.row_text(0).is_some());
+
+        let opts = crate::options::ViewOptions {
+            committer: true,
+            ..Default::default()
+        };
+        let caps = crate::term_cap::TerminalCapabilities::default();
+        let palette = opts.ui_palette();
+        let diff_theme = opts.diff_theme(&caps);
+        let ctx = RenderContext {
+            options: &opts,
+            palette: &palette,
+            diff_theme: &diff_theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut grid = crate::canvas::ScreenGrid::new(80, 12);
+        let mut table = crate::canvas::GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            view.render_to_canvas(&mut canvas, &ctx);
+        }
+        let all: String = (0..12)
+            .map(|y| {
+                grid.row(y)
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("Committer:"));
+    }
 }

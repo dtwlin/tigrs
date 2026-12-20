@@ -2125,4 +2125,121 @@ mod tests {
         assert_eq!(OptionMenuState::drawer_max_rows(usize::MAX), 24);
         assert_eq!(OptionMenuState::drawer_max_rows(0), 6);
     }
+
+    #[test]
+    fn test_option_menu_tabs_paging_search_and_render_panel_to_canvas() {
+        // Default and OptionCategory labels
+        let mut menu = OptionMenuState::default();
+        assert_eq!(menu.category, None);
+        for cat in [
+            OptionCategory::Appearance,
+            OptionCategory::Diff,
+            OptionCategory::History,
+            OptionCategory::Files,
+        ] {
+            assert!(!cat.label().is_empty());
+        }
+
+        // Cycle category tabs forward and backward across all 5 tabs (All + 4 categories)
+        let mut forward = Vec::new();
+        for _ in 0..5 {
+            menu.next_category_tab();
+            forward.push(menu.category);
+        }
+        assert_eq!(
+            forward,
+            vec![
+                Some(OptionCategory::Appearance),
+                Some(OptionCategory::Diff),
+                Some(OptionCategory::History),
+                Some(OptionCategory::Files),
+                None,
+            ]
+        );
+        let mut backward = Vec::new();
+        for _ in 0..5 {
+            menu.prev_category_tab();
+            backward.push(menu.category);
+        }
+        assert_eq!(
+            backward,
+            vec![
+                Some(OptionCategory::Files),
+                Some(OptionCategory::History),
+                Some(OptionCategory::Diff),
+                Some(OptionCategory::Appearance),
+                None,
+            ]
+        );
+
+        // Paging methods: page_down, page_up, page_down_viewport, page_up_viewport
+        menu.set_viewport_rows(5);
+        menu.first();
+        assert_eq!(menu.selected, 0);
+        menu.page_down(4);
+        assert_eq!(menu.selected, 4);
+        menu.page_up(2);
+        assert_eq!(menu.selected, 2);
+        menu.page_down_viewport();
+        let after_pgdn = menu.selected;
+        assert!(after_pgdn > 2);
+        menu.page_up_viewport();
+        assert!(menu.selected < after_pgdn);
+
+        // Search matching "diff-context" exercises DiffContext branch in item_match_tier_for_locale
+        menu.filter_query = "diff-context".to_string();
+        menu.sync_selection_to_visible();
+        assert!(matches!(
+            menu.current_item().action,
+            MenuAction::DiffContext(_)
+        ));
+        assert_eq!(menu.current_prev_action(), MenuAction::DiffContext(-1));
+        assert_eq!(
+            menu.current_reset_action(),
+            Some(MenuAction::ResetDiffContext)
+        );
+        // Description-only tier match returns Some(false)
+        menu.filter_query = "surrounding".to_string();
+        assert!(!menu.visible_indices().is_empty());
+
+        // Empty filter match does not panic on paging/navigation
+        menu.filter_query = "zzzz_no_option_matches_this".to_string();
+        menu.sync_selection_to_visible();
+        menu.page_up(3);
+        menu.page_down(3);
+        menu.page_up_viewport();
+        menu.page_down_viewport();
+        menu.prev();
+        menu.next();
+
+        // Direct render_panel_to_canvas in both full-drawer and tiny-fallback modes
+        menu.filter_query.clear();
+        menu.sync_selection_to_visible();
+        let opts = ViewOptions::default();
+        let saved = ViewOptions {
+            line_number: !opts.line_number,
+            ..Default::default()
+        };
+
+        let mut grid = crate::canvas::ScreenGrid::new(80, 14);
+        let mut table = crate::canvas::GraphemeTable::new();
+        {
+            let mut canvas = crate::canvas::Canvas::new(&mut grid, &mut table);
+            menu.render_panel_to_canvas(&mut canvas, 0, &opts, &saved, 14);
+        }
+        let header: String = (0..80).map(|x| grid.cell(x, 0).unwrap().ch).collect();
+        assert!(
+            header.contains("Options"),
+            "drawer title should render onto canvas: {header:?}"
+        );
+
+        // Tiny fallback path (width < MIN_DRAWER_WIDTH) renders 1-line bar without panic
+        let mut tiny_grid = crate::canvas::ScreenGrid::new(20, 3);
+        let mut tiny_table = crate::canvas::GraphemeTable::new();
+        {
+            let mut tiny_canvas = crate::canvas::Canvas::new(&mut tiny_grid, &mut tiny_table);
+            menu.render_panel_to_canvas(&mut tiny_canvas, 0, &opts, &saved, 3);
+        }
+        assert_eq!(menu.panel_height(20, 3), 1);
+    }
 }

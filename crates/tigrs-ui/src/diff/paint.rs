@@ -1932,4 +1932,129 @@ mod tests {
         let narrow_key = WrapLayoutKey::from_context(true, 30, &options, &theme);
         assert!(wrapped_row_height_with_key(&doc.rows[1], narrow_key, 4) > 1);
     }
+
+    #[test]
+    fn test_paint_moved_blocks_and_custom_emphasis_color_overrides() {
+        let mut options = ViewOptions {
+            ui_theme: tigrs_core::UiThemeId::CatppuccinMocha,
+            word_diff: true,
+            syntax_highlighting: true,
+            side_by_side_min_width: 60,
+            ..Default::default()
+        };
+        options.colors.insert(
+            "diff-add-emphasis".to_string(),
+            tigrs_core::ColorSpec::String("yellow blue bold".to_string()),
+        );
+        options.colors.insert(
+            "diff_del_emphasis".to_string(),
+            tigrs_core::ColorSpec::String("cyan magenta".to_string()),
+        );
+        assert!(has_custom_emphasis_color(&options, true));
+        assert!(has_custom_emphasis_color(&options, false));
+
+        let mut moved_del = RowCell::new(LineMarker::Del, "let old_val = 1;", Some(1));
+        moved_del.is_moved = true;
+        moved_del.emphasis = vec![(4, 11)];
+        let mut moved_add = RowCell::new(LineMarker::Add, "let new_val = 1;", Some(1));
+        moved_add.is_moved = true;
+        moved_add.emphasis = vec![(4, 11)];
+
+        // Unified painting of moved rows (cursor on row 0, unselected on row 1)
+        let udoc = DiffDocument::new(
+            vec![
+                RowPair::unified(moved_del.clone(), None, DiffLineType::DiffDel),
+                RowPair::unified(moved_add.clone(), None, DiffLineType::DiffAdd),
+            ],
+            vec![],
+            vec![],
+            vec![None, None],
+            vec![None, None],
+        );
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut grid = ScreenGrid::new(60, 5);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(
+                &mut canvas,
+                &udoc,
+                &ctx,
+                &DiffViewport {
+                    width: 60,
+                    height: 5,
+                    scroll_offset: 0,
+                    col_offset: 0,
+                    cursor: 0,
+                    is_external_formatter: false,
+                },
+            );
+        }
+        // Unselected moved add row (screen y = 2) uses moved_diff_bg on non-emphasized cells
+        let row2 = grid.row(2).unwrap();
+        let pos_let = row2.iter().position(|c| c.ch == 'l').expect("find 'l'");
+        assert_eq!(row2[pos_let].bg, theme.moved_diff_bg(LineMarker::Add));
+
+        // Side-by-side painting of moved paired cells with custom emphasis colors
+        options.diff_layout = crate::options::DiffLayout::SideBySide;
+        let sbs_ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let sdoc = DiffDocument::new(
+            vec![RowPair::paired(
+                Some(moved_del),
+                Some(moved_add),
+                None,
+                DiffLineType::DiffAdd,
+            )],
+            vec![],
+            vec![],
+            vec![None],
+            vec![None],
+        )
+        .with_side_by_side(true);
+        let mut sgrid = ScreenGrid::new(80, 4);
+        let mut sgraphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut sgrid, &mut sgraphemes);
+            paint_diff(
+                &mut canvas,
+                &sdoc,
+                &sbs_ctx,
+                &DiffViewport {
+                    width: 80,
+                    height: 4,
+                    scroll_offset: 0,
+                    col_offset: 0,
+                    cursor: 99,
+                    is_external_formatter: false,
+                },
+            );
+        }
+        let srow = sgrid.row(1).unwrap();
+        let left_l = srow[..39]
+            .iter()
+            .position(|c| c.ch == 'l')
+            .expect("left 'l'");
+        let right_l = 40
+            + srow[40..]
+                .iter()
+                .position(|c| c.ch == 'l')
+                .expect("right 'l'");
+        assert_eq!(srow[left_l].bg, theme.moved_diff_bg(LineMarker::Del));
+        assert_eq!(srow[right_l].bg, theme.moved_diff_bg(LineMarker::Add));
+    }
 }

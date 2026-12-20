@@ -1052,4 +1052,71 @@ mod tests {
             Color::Ansi256(_)
         ));
     }
+
+    #[test]
+    fn test_headless_default_resize_set_cursor_wide_repair_and_split_utf8() {
+        let mut term = HeadlessTerminal::default();
+        assert_eq!((term.width(), term.height()), (0, 0));
+        assert_eq!(term.line_text(0), "");
+
+        term.resize_and_clear(6, 3);
+        assert_eq!((term.width(), term.height()), (6, 3));
+
+        // Clamped set_cursor and wide char overwrite repair:
+        // Write "中界" at cols 0..4, then overwrite col 1 (second half of '中') with 'X',
+        // which must clear orphaned col 0 (' ') and col 2 when a wide char spans cols 1..3.
+        term.set_cursor(0, 0);
+        write!(term, "中界").unwrap();
+        term.set_cursor(1, 0);
+        write!(term, "漢").unwrap();
+        assert_eq!(term.cell(0, 0).unwrap().ch, ' ');
+        assert_eq!(term.cell(1, 0).unwrap().ch, '漢');
+        assert_eq!(term.cell(2, 0).unwrap().ch, '\0');
+        assert_eq!(term.cell(3, 0).unwrap().ch, ' ');
+
+        // Wide char at last column cannot fit -> padded with space
+        term.set_cursor(5, 0);
+        write!(term, "中").unwrap();
+        assert_eq!(term.cell(5, 0).unwrap().ch, ' ');
+
+        // Overwrite first half of wide char with narrow char -> clears continuation cell
+        term.set_cursor(1, 0);
+        write!(term, "a").unwrap();
+        assert_eq!(term.cell(1, 0).unwrap().ch, 'a');
+        assert_eq!(term.cell(2, 0).unwrap().ch, ' ');
+
+        // Split multi-byte UTF-8 across write() calls + invalid UTF-8 recovery + grapheme interning
+        term.set_cursor(0, 1);
+        let bytes = "é".as_bytes();
+        assert_eq!(term.write(&bytes[..1]).unwrap(), 1);
+        assert_eq!(term.write(&bytes[1..]).unwrap(), 1);
+        assert_eq!(term.cell(0, 1).unwrap().ch, 'é');
+
+        // Split 3-byte UTF-8 delivered 1 byte at a time
+        let cjk = "中".as_bytes();
+        assert_eq!(term.write(&cjk[..1]).unwrap(), 1);
+        assert_eq!(term.write(&cjk[1..2]).unwrap(), 1);
+        assert_eq!(term.write(&cjk[2..]).unwrap(), 1);
+        assert_eq!(term.cell(1, 1).unwrap().ch, '中');
+
+        // Invalid UTF-8 prefix followed by ASCII emits replacement char + ASCII
+        term.set_cursor(0, 2);
+        assert_eq!(term.write(&[0xE2, 0x82]).unwrap(), 2);
+        assert_eq!(term.write(b"Z").unwrap(), 1);
+        assert_eq!(term.cell(0, 2).unwrap().ch, char::REPLACEMENT_CHARACTER);
+        assert_eq!(term.cell(1, 2).unwrap().ch, 'Z');
+
+        // Combining mark attaches to preceding cell and exposes interned grapheme
+        term.set_cursor(3, 2);
+        write!(term, "e\u{0301}").unwrap();
+        let gid = term.cell(3, 2).unwrap().grapheme_id;
+        assert_eq!(term.grapheme(gid), Some("e\u{0301}"));
+        assert_eq!(term.cell_text(3, 2).as_deref(), Some("e\u{0301}"));
+
+        // OSC with ST terminator, backspace, tab, and empty write
+        assert_eq!(term.write(b"").unwrap(), 0);
+        write!(term, "\x1b]0;hi\x1b\\\r\t\x08").unwrap();
+        assert_eq!(term.cursor().0, 5); // clamped to width 6 then backspaced once
+        term.flush().unwrap();
+    }
 }

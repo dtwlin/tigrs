@@ -234,8 +234,16 @@ impl DiffDocumentCache {
                 break;
             }
         }
+        // Rebuild the cache instead of calling `CLruCache::resize`: in `clru 0.6.3`,
+        // `resize(new_cap)` panics when `new_cap >= old_cap` if any prior pop/eviction
+        // left free-list holes below `len`. Draining via `pop_back` (LRU -> MRU) and
+        // re-inserting preserves the exact recency order without extra allocation.
         if let Some(nz) = NonZeroUsize::new(cap) {
-            self.lru.resize(nz);
+            let mut rebuilt = CLruCache::new(nz);
+            while let Some((k, v)) = self.lru.pop_back() {
+                rebuilt.put(k, v);
+            }
+            self.lru = rebuilt;
         }
     }
 
@@ -411,5 +419,127 @@ mod tests {
 
         cache.clear();
         assert!(cache.is_empty());
+    }
+
+    #[test]
+    fn test_diff_document_cache_reconfigure_after_eviction_preserves_lru_without_panic() {
+        // Regression test for clru 0.6.3 CLruCache::resize panic when holes exist
+        // in FixedSizeList after pop/eviction and capacity grows (or stays >= old_cap).
+        let mut cache = DiffDocumentCache::with_profile(MemoryProfile::Balanced);
+        let key = DiffRenderKey::from_options(&ViewOptions::default(), ColorProfile::TrueColor);
+        let small_doc = Arc::new(DiffDocument::default());
+        let oids: Vec<ObjectId> = (1u8..=40)
+            .map(|b| ObjectId::from_bytes_or_panic(&[b; 20]))
+            .collect();
+
+        for &oid in &oids[..20] {
+            cache.insert(oid, key.clone(), Arc::clone(&small_doc), false);
+        }
+        // Shrink to Lean (evicts older entries via pop_back, leaving holes in FixedSizeList),
+        // then grow back to Greedy.
+        cache.reconfigure(MemoryProfile::Lean);
+        let lean_len = cache.len();
+        assert!(lean_len > 0);
+        // Most recent entries must survive downsizing.
+        assert!(cache.get(oids[19], &key).is_some());
+
+        cache.reconfigure(MemoryProfile::Greedy);
+        assert_eq!(cache.len(), lean_len);
+        assert!(cache.get(oids[19], &key).is_some());
+
+        // Also test hole created by replacing an existing key with an oversized entry
+        // (pop without subsequent put) followed by reconfigure at same/larger capacity.
+        let mut cache2 = DiffDocumentCache::with_profile(MemoryProfile::Lean);
+        cache2.insert(oids[0], key.clone(), Arc::clone(&small_doc), false);
+        cache2.insert(oids[1], key.clone(), Arc::clone(&small_doc), true);
+        cache2.insert(oids[2], key.clone(), Arc::clone(&small_doc), false);
+        let mut oversized_blobs = CachedBlobMap::new();
+        let big_line: Arc<str> = Arc::from("x".repeat(cache2.max_bytes + 1024));
+        oversized_blobs.insert(
+            BlobCacheKey::Oid(oids[0]),
+            Arc::from(vec![big_line].into_boxed_slice()),
+        );
+        // Replacing oids[0] with an entry exceeding max_bytes pops oids[0] without re-inserting.
+        cache2.insert_with_blobs(
+            oids[0],
+            key.clone(),
+            Arc::clone(&small_doc),
+            false,
+            Arc::new(oversized_blobs),
+        );
+        assert!(cache2.get(oids[0], &key).is_none());
+        assert_eq!(cache2.len(), 2);
+
+        cache2.reconfigure(MemoryProfile::Greedy);
+        assert_eq!(cache2.len(), 2);
+        assert!(cache2.get(oids[1], &key).unwrap().1);
+        assert!(!cache2.get(oids[2], &key).unwrap().1);
+
+        // Verify LRU ordering survived the rebuild: insert enough entries to evict 1 item
+        // from a capacity-2 cache rebuilt via reconfigure? Verify via byte-budget eviction instead.
+        let mut cache3 = DiffDocumentCache::new(4);
+        cache3.max_bytes = 2000;
+        let mut blobs_a = CachedBlobMap::new();
+        blobs_a.insert(
+            BlobCacheKey::WorktreePath("a.rs".to_string()),
+            Arc::from(vec![Arc::from("a".repeat(600))].into_boxed_slice()),
+        );
+        cache3.insert_with_blobs(
+            oids[0],
+            key.clone(),
+            Arc::clone(&small_doc),
+            false,
+            Arc::new(blobs_a),
+        );
+        let mut blobs_b = CachedBlobMap::new();
+        blobs_b.insert(
+            BlobCacheKey::WorktreePath("b.rs".to_string()),
+            Arc::from(vec![Arc::from("b".repeat(600))].into_boxed_slice()),
+        );
+        cache3.insert_with_blobs(
+            oids[1],
+            key.clone(),
+            Arc::clone(&small_doc),
+            true,
+            Arc::new(blobs_b),
+        );
+        // Touch oids[0] so oids[1] is LRU
+        let (_, _, loaded_blobs) = cache3
+            .get_with_blobs(oids[0], &key)
+            .expect("oids[0] cached");
+        assert!(loaded_blobs.contains_key(&BlobCacheKey::WorktreePath("a.rs".to_string())));
+        // Inserting a third ~940-byte entry exceeds 2000-byte budget and evicts LRU (oids[1]).
+        let mut blobs_c = CachedBlobMap::new();
+        blobs_c.insert(
+            BlobCacheKey::WorktreePath("c.rs".to_string()),
+            Arc::from(vec![Arc::from("c".repeat(600))].into_boxed_slice()),
+        );
+        cache3.insert_with_blobs(
+            oids[2],
+            key.clone(),
+            Arc::clone(&small_doc),
+            false,
+            Arc::new(blobs_c),
+        );
+        assert!(cache3.get(oids[0], &key).is_some());
+        assert!(cache3.get(oids[1], &key).is_none());
+        assert!(cache3.get(oids[2], &key).is_some());
+        assert!(cache3.used_bytes <= cache3.max_bytes);
+    }
+
+    #[test]
+    fn test_diff_render_key_read_only_clears_external_formatter() {
+        let mut opts = ViewOptions {
+            diff_formatter: "delta".to_string(),
+            read_only: false,
+            ..Default::default()
+        };
+        let writable_key = DiffRenderKey::from_options(&opts, ColorProfile::TrueColor);
+        assert_eq!(writable_key.diff_formatter, "delta");
+
+        opts.read_only = true;
+        let readonly_key = DiffRenderKey::from_options(&opts, ColorProfile::TrueColor);
+        assert!(readonly_key.diff_formatter.is_empty());
+        assert_ne!(writable_key, readonly_key);
     }
 }

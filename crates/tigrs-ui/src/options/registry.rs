@@ -2040,4 +2040,105 @@ mod tests {
             .is_err()
         );
     }
+
+    #[test]
+    fn test_set_by_name_toggle_by_name_and_language_error_and_success_paths() {
+        let mut opts = ViewOptions::default();
+
+        // toggle_by_name_with_effect across special non-descriptor names
+        let (msg, eff) = opts.toggle_by_name_with_effect("update-mode").unwrap();
+        assert!(msg.contains("read-only") || msg.contains("update"));
+        assert_eq!(eff, OptionEffect::None);
+        let (_, eff) = opts.toggle_by_name_with_effect("memory-profile").unwrap();
+        assert_eq!(eff, OptionEffect::RefreshDiff);
+        let (_, eff) = opts.toggle_by_name_with_effect("ignore-case").unwrap();
+        assert_eq!(eff, OptionEffect::None);
+        let (_, eff) = opts.toggle_by_name_with_effect("wrap-search").unwrap();
+        assert_eq!(eff, OptionEffect::None);
+        let (_, eff) = opts
+            .toggle_by_name_with_effect("editor-line-number")
+            .unwrap();
+        assert_eq!(eff, OptionEffect::None);
+        let (_, eff) = opts.toggle_by_name_with_effect("diff-context").unwrap();
+        assert_eq!(eff, OptionEffect::RefreshDiff);
+        assert!(opts.toggle_by_name("no-such-option").is_err());
+
+        // set_by_name valid & invalid values for all non-descriptor special branches
+        assert!(opts.set_by_name("update-mode", "yes").is_ok());
+        assert!(!opts.read_only);
+        assert!(opts.set_by_name("update-mode", "invalid").is_err());
+
+        assert!(opts.set_by_name("memory-profile", "lean").is_ok());
+        assert_eq!(opts.memory_profile, MemoryProfile::Lean);
+        assert!(opts.set_by_name("memory-profile", "turbo").is_err());
+
+        assert!(opts.set_by_name("ignore-case", "smart-case").is_ok());
+        assert!(opts.set_by_name("ignore-case", "bogus").is_err());
+
+        assert!(opts.set_by_name("wrap-search", "no").is_ok());
+        assert!(!opts.wrap_search);
+        assert!(opts.set_by_name("wrap-search", "maybe").is_err());
+
+        assert!(opts.set_by_name("editor-line-number", "no").is_ok());
+        assert!(!opts.editor_line_number);
+        assert!(opts.set_by_name("editor-line-number", "nope").is_err());
+
+        assert!(opts.set_by_name("split-view-height", "55%").is_ok());
+        assert!(opts.set_by_name("split-view-height", "0%").is_err());
+
+        assert!(opts.set_by_name("split-view-width", "40%").is_ok());
+        assert!(opts.set_by_name("split-view-width", "bad").is_err());
+
+        assert!(opts.set_by_name("horizontal-scroll", "25%").is_ok());
+        assert!(opts.set_by_name("horizontal-scroll", "bogus").is_err());
+
+        assert!(opts.set_by_name("history-size", "250").is_ok());
+        assert_eq!(opts.history_size, 250);
+        assert!(opts.set_by_name("history-size", "-5").is_err());
+
+        assert!(opts.set_by_name("side-by-side-min-width", "120").is_ok());
+        assert_eq!(opts.side_by_side_min_width, 120);
+        assert!(opts.set_by_name("side-by-side-min-width", "0").is_err());
+
+        assert!(opts.set_by_name("diff-context", "full").is_ok());
+        assert_eq!(opts.diff_context, ViewOptions::DIFF_CONTEXT_FULL);
+        assert!(opts.set_by_name("diff-context", "7").is_ok());
+        assert_eq!(opts.diff_context, 7);
+        assert!(opts.set_by_name("diff-context", "bogus").is_err());
+
+        assert!(opts.set_by_name("tab-size", "4").is_ok());
+        assert_eq!(opts.tab_size, 4);
+        assert!(opts.set_by_name("tab-size", "0").is_err());
+        assert!(opts.set_by_name("tab-size", "99").is_err());
+        assert!(opts.set_by_name("tab-size", "abc").is_err());
+
+        // "toggle" value routes through toggle_by_name_with_effect
+        assert!(opts.set_by_name("wrap-search", "toggle").is_ok());
+        assert!(opts.wrap_search);
+        assert!(opts.set_by_name("unknown-option", "1").is_err());
+
+        // set_language list ("?" / "list"), valid language, and invalid error
+        let (list_msg, eff) = opts.set_by_name("language", "?").unwrap();
+        assert_eq!(eff, OptionEffect::None);
+        assert!(list_msg.contains("en"));
+        assert!(opts.set_by_name("language", "list").is_ok());
+        assert!(opts.set_by_name("language", "ja").is_ok());
+        assert_eq!(opts.language, tigrs_core::Language::Ja);
+        assert!(opts.set_by_name("language", "klingon").is_err());
+        let _ = opts.prev_language();
+
+        // option_differs_from & display_value for ResetAll and DiffContext::Full
+        let baseline = ViewOptions::default();
+        assert!(opts.option_differs_from(&baseline, MenuAction::ResetAll));
+        assert!(
+            opts.option_display_value(MenuAction::ResetAll, tigrs_core::Locale::En)
+                .is_empty()
+        );
+        opts.diff_context = ViewOptions::DIFF_CONTEXT_FULL;
+        assert!(
+            !opts
+                .option_display_value(MenuAction::DiffContext(1), tigrs_core::Locale::En)
+                .is_empty()
+        );
+    }
 }

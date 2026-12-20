@@ -1157,4 +1157,39 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_blame_view_populate_macro_context_navigate_back_and_view_nav() {
+        use crate::view::View as _;
+
+        let res = dummy_blame_result();
+        let mut view = BlameView::from_result(res.clone());
+        assert_eq!(view.nav().cursor(), 0);
+        let total = view.line_count();
+        view.nav_mut().move_down(total, 10);
+        assert_eq!(view.nav().cursor(), 1);
+
+        let mut mctx = tigrs_core::macro_ctx::MacroContext::default();
+        view.populate_macro_context(&mut mctx);
+        assert_eq!(mctx.file.as_deref(), Some("test.rs"));
+        assert_eq!(mctx.lineno, Some(2));
+        assert!(mctx.text.is_some());
+
+        // navigate_back_to restores previous history entry cursor/scroll & result
+        let parent_oid = ObjectId::from_bytes_or_panic(&[0x55; 20]);
+        let mut prev_res = res;
+        prev_res.commit_id = parent_oid;
+        prev_res.path = "src/old.rs".to_string();
+        let prev = BlameHistoryEntry {
+            commit_oid: parent_oid,
+            path: "src/old.rs".to_string(),
+            cursor_line: 1,
+            scroll_offset: 0,
+        };
+        view.navigate_back_to(prev, prev_res, 10);
+        assert!(!view.is_loading());
+        assert_eq!(view.commit_oid(), parent_oid);
+        assert_eq!(view.path(), "src/old.rs");
+        assert_eq!(view.cursor(), 1);
+    }
 }

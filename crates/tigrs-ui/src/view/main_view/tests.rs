@@ -1452,3 +1452,101 @@ fn test_round22_custom_subject_rules_regex_attrs_and_reload_upstream_pending() {
     assert_ne!(view.highlight_meta(1).unwrap().flags & FLAG_UNPUSHED, 0);
     assert_eq!(view.highlight_meta(2).unwrap().flags & FLAG_UNPUSHED, 0);
 }
+
+#[test]
+fn test_main_view_ref_names_other_kind_author_colors_ascii_and_off_formats() {
+    use crate::options::{AuthorFormat, DateFormat, ViewOptions};
+    use tigrs_git::{RefEntry, RefKind};
+
+    let oid1 = ObjectId::from_bytes_or_panic(&[0x41; 20]);
+    let oid2 = ObjectId::from_bytes_or_panic(&[0x42; 20]);
+    let mut view = MainView::new("main".to_string());
+    view.set_ref_badges(&[
+        RefEntry {
+            name: "main".to_string(),
+            full_name: "refs/heads/main".to_string(),
+            kind: RefKind::LocalBranch,
+            commit_id: oid1,
+            summary: String::new(),
+            author_name: String::new(),
+            author_time_secs: 0,
+        },
+        RefEntry {
+            name: "origin/main".to_string(),
+            full_name: "refs/remotes/origin/main".to_string(),
+            kind: RefKind::RemoteBranch,
+            commit_id: oid1,
+            summary: String::new(),
+            author_name: String::new(),
+            author_time_secs: 0,
+        },
+        RefEntry {
+            name: "notes/commits".to_string(),
+            full_name: "refs/notes/commits".to_string(),
+            kind: RefKind::Other,
+            commit_id: oid2,
+            summary: String::new(),
+            author_name: String::new(),
+            author_time_secs: 0,
+        },
+    ]);
+    let ref_map = view.ref_names_by_commit();
+    assert!(ref_map.get(&oid1).unwrap().iter().any(|n| n == "main"));
+    assert!(
+        ref_map
+            .get(&oid1)
+            .unwrap()
+            .iter()
+            .any(|n| n == "origin/main")
+    );
+    assert!(
+        ref_map
+            .get(&oid2)
+            .unwrap()
+            .iter()
+            .any(|n| n == "notes/commits")
+    );
+
+    view.set_head_and_upstream(Some(oid1), Some(oid2));
+    view.append_commits(vec![
+        CommitSummary {
+            id: oid1,
+            parents: tigrs_git::ParentIds::from_slice(&[oid2]),
+            author_name: Arc::from("Alice Bot"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("feat: test custom author color and ascii"),
+        },
+        CommitSummary {
+            id: oid2,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Bob"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("chore: initial"),
+        },
+    ]);
+    view.set_finished();
+
+    let mut opts = ViewOptions {
+        date_format: DateFormat::Off,
+        author_format: AuthorFormat::Off,
+        line_graphics: tigrs_core::LineGraphics::Ascii,
+        main_push_status: true,
+        ..Default::default()
+    };
+    opts.author_colors
+        .insert("alice".to_string(), "yellow bold".to_string());
+    let mut term = crate::headless::HeadlessTerminal::new(100, 8);
+    view.render_with_options(&mut term, 100, 8, &opts).unwrap();
+    let row1 = term.line_text(1);
+    assert!(
+        row1.contains("feat: test custom author color"),
+        "row1: {row1:?}"
+    );
+
+    // Also render with AuthorFormat::Full so resolve_author_color custom override executes
+    opts.author_format = AuthorFormat::Full;
+    opts.main_author_color = tigrs_core::MainAuthorColor::Hash;
+    term.clear();
+    view.render_with_options(&mut term, 100, 8, &opts).unwrap();
+    assert!(term.line_text(1).contains("Alice Bot"));
+}

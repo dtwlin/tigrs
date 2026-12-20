@@ -675,5 +675,10 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("post-handover SIGWINCH must be delivered");
         assert_eq!(coordinator.take_pending(), vec![UiSignal::Resize]);
+
+        // record_exit_signal sets the global exit signal atomic without panicking
+        record_exit_signal(SIGTERM);
+        assert_eq!(take_last_exit_signal(), Some(SIGTERM));
+        assert_eq!(take_last_exit_signal(), None);
     }
 }

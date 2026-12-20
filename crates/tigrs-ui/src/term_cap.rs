@@ -1144,4 +1144,24 @@ mod tests {
         assert_eq!(transform_sgr(";1", ColorProfile::TrueColor), "0;1");
         assert_eq!(transform_sgr("38;2", ColorProfile::TrueColor), "");
     }
+
+    #[test]
+    fn test_transform_sgr_edge_cases_empty_shorthand_rgb_58_profiles_and_ansi16_passthrough() {
+        assert_eq!(transform_sgr("", ColorProfile::TrueColor), "0");
+        assert_eq!(transform_sgr("notanumber", ColorProfile::TrueColor), "");
+        // 4-part colon RGB shorthand (38:2:r:g:b) and unknown colon sequence dropped
+        assert_eq!(
+            transform_sgr("38:2:10:20:30;99:1:2", ColorProfile::TrueColor),
+            "38;2;10;20;30"
+        );
+        // Underline color 58 RGB -> Ansi256 downgraded, Ansi16 dropped
+        assert!(transform_sgr("58;2;255;0;0", ColorProfile::Ansi256).starts_with("58;5;"));
+        assert_eq!(
+            transform_sgr("58;2;255;0;0;58;5;10;59", ColorProfile::Ansi16),
+            ""
+        );
+        // Standard 16-color codes preserved on Ansi16, stripped on Monochrome
+        assert_eq!(transform_sgr("1;31;42", ColorProfile::Ansi16), "1;31;42");
+        assert_eq!(transform_sgr("1;31;42", ColorProfile::Monochrome), "1");
+    }
 }

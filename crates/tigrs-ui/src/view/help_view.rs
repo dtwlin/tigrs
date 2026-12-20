@@ -1674,5 +1674,21 @@ mod tests {
             format_compact_key(Key::new(KeyCode::Char(' '), KeyModifiers::CONTROL)),
             "<C-Space>"
         );
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::PageDown, KeyModifiers::NONE)),
+            "<PgDn>"
+        );
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::PageUp, KeyModifiers::NONE)),
+            "<PgUp>"
+        );
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::Backspace, KeyModifiers::NONE)),
+            "<Backspace>"
+        );
+
+        let mut hv = HelpView::new();
+        hv.set_cursor(10, 8);
+        assert_eq!(hv.cursor(), 10);
     }
 }

@@ -1201,4 +1201,52 @@ mod tests {
         assert_eq!(sel2.section, StatusSection::Unmerged);
         assert_eq!(sel2.path, "src/conflict.rs");
     }
+
+    #[test]
+    fn test_status_view_tracked_dirs_scroll_up_set_cursor_and_view_nav() {
+        use crate::view::View as _;
+
+        let report = StatusReport {
+            staged: (0..6)
+                .map(|i| StatusItem::new('M', StatusSection::Staged, format!("src/f{i}.rs"), None))
+                .collect(),
+            unstaged: vec![],
+            untracked: vec![
+                StatusItem::new('?', StatusSection::Untracked, "newdir/a.txt", None),
+                StatusItem::new('?', StatusSection::Untracked, "newdir/b.txt", None),
+                StatusItem::new('?', StatusSection::Untracked, "tracked/c.txt", None),
+            ],
+            unmerged: vec![],
+            branch: "main".to_string(),
+            head_commit: None,
+        };
+        let mut view = StatusView::new_with_options(report, true, false);
+        let mut tracked = std::collections::HashSet::new();
+        tracked.insert(b"tracked/".to_vec());
+        view.set_tracked_dirs(tracked);
+        // Untracked dir "newdir" collapses to "newdir/", while "tracked/c.txt" stays uncollapsed
+        let paths: Vec<&str> = view
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                StatusRow::Item(item) => Some(item.path.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(paths.contains(&"newdir/"), "paths: {paths:?}");
+        assert!(paths.contains(&"tracked/c.txt"), "paths: {paths:?}");
+
+        // View::nav / nav_mut and scroll_line_up clamping cursor into visible viewport
+        assert!(view.nav().cursor() < view.line_count());
+        view.set_cursor(view.line_count() - 1, 4);
+        assert!(view.cursor() > 4);
+        view.scroll_line_up(10, 4);
+        assert!(view.cursor() <= view.scroll_offset() + 3);
+        let _ = view.nav_mut();
+
+        // Empty status report set_cursor stays 0 safely
+        let mut empty = StatusView::new(StatusReport::default());
+        empty.set_cursor(5, 10);
+        assert_eq!(empty.cursor(), 0);
+    }
 }

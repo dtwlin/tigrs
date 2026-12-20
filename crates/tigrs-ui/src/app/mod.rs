@@ -60,6 +60,8 @@ pub mod ui_session;
 pub mod view_manager;
 
 #[cfg(test)]
+mod coverage_tests;
+#[cfg(test)]
 mod tests;
 
 pub use actions::*;

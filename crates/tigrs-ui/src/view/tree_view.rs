@@ -670,4 +670,81 @@ mod tests {
         assert!(!file_row.is_dir());
         assert_eq!(file_row.path(), Some("test.txt"));
     }
+
+    #[test]
+    fn test_tree_view_entry_kinds_rendering_macro_context_and_move_by() {
+        use crate::view::{SelectedFileTarget, View as _};
+
+        let oid = ObjectId::from_hex(b"1122334455667788990011223344556677889900").unwrap();
+        let listing = TreeListing {
+            commit_oid: oid,
+            path: "scripts".to_string(),
+            parent_path: Some(String::new()),
+            entries: vec![
+                TreeEntry {
+                    name: "run.sh".to_string(),
+                    path: "scripts/run.sh".to_string(),
+                    kind: TreeEntryKind::Executable,
+                    mode: 0o100_755,
+                    oid,
+                    size: Some(42),
+                },
+                TreeEntry {
+                    name: "link".to_string(),
+                    path: "scripts/link".to_string(),
+                    kind: TreeEntryKind::Link,
+                    mode: 0o120_000,
+                    oid,
+                    size: None,
+                },
+                TreeEntry {
+                    name: "sub".to_string(),
+                    path: "scripts/sub".to_string(),
+                    kind: TreeEntryKind::Commit,
+                    mode: 0o160_000,
+                    oid,
+                    size: None,
+                },
+                TreeEntry {
+                    name: "dir".to_string(),
+                    path: "scripts/dir".to_string(),
+                    kind: TreeEntryKind::Tree,
+                    mode: 0o040_000,
+                    oid,
+                    size: None,
+                },
+            ],
+        };
+        let mut view = TreeView::new(listing);
+        // Row 0 is ParentDir -> selected_file_target is NotAFile
+        assert_eq!(
+            view.selected_file_target(),
+            Some(SelectedFileTarget::NotAFile)
+        );
+
+        // Render with zero dimensions (no panic) and full dimensions covering all TreeEntryKind branches
+        let mut buf = Vec::new();
+        view.render(&mut buf, 0, 0).unwrap();
+        let mut term = crate::headless::HeadlessTerminal::new(80, 10);
+        view.render(&mut term, 80, 10).unwrap();
+        let screen = (0..10)
+            .map(|r| term.line_text(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("run.sh*"));
+        assert!(screen.contains("link@"));
+        assert!(screen.contains("sub"));
+        assert!(screen.contains("dir/"));
+
+        // move_down_by / move_up_by + populate_macro_context
+        view.move_down_by(2, 8);
+        assert_eq!(view.cursor(), 2);
+        let mut mctx = tigrs_core::macro_ctx::MacroContext::default();
+        view.populate_macro_context(&mut mctx);
+        assert_eq!(mctx.file.as_deref(), Some("scripts/link"));
+        assert_eq!(mctx.directory.as_deref(), Some("scripts"));
+
+        view.move_up_by(1, 8);
+        assert_eq!(view.cursor(), 1);
+    }
 }

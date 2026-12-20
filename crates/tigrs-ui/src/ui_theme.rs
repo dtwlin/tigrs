@@ -1336,4 +1336,78 @@ mod tests {
         // Luminance of Ansi256(232) must be very low (dark), not bright.
         assert!(UiPalette::relative_luminance(Color::Ansi256(232)) < 0.01);
     }
+
+    #[test]
+    fn test_palette_apply_custom_colors_resolve_row_fg_and_ansi_rgb_conversion() {
+        let mut p = UiPalette::for_theme(UiThemeId::CatppuccinMocha);
+        let mut custom = indexmap::IndexMap::new();
+        custom.insert(
+            "cursor".into(),
+            tigrs_core::ColorSpec::String("white blue bold".into()),
+        );
+        custom.insert(
+            "title-focus".into(),
+            tigrs_core::ColorSpec::String("yellow".into()),
+        );
+        custom.insert(
+            "title_blur".into(),
+            tigrs_core::ColorSpec::String("gray".into()),
+        );
+        custom.insert(
+            "status".into(),
+            tigrs_core::ColorSpec::String("cyan".into()),
+        );
+        custom.insert(
+            "gutter".into(),
+            tigrs_core::ColorSpec::String("bright-black".into()),
+        );
+        custom.insert("date".into(), tigrs_core::ColorSpec::String("green".into()));
+        custom.insert(
+            "author".into(),
+            tigrs_core::ColorSpec::String("magenta".into()),
+        );
+        custom.insert("commit".into(), tigrs_core::ColorSpec::String("red".into()));
+        custom.insert(
+            "diff-add".into(),
+            tigrs_core::ColorSpec::String("bright-green".into()),
+        );
+        custom.insert(
+            "diff_del".into(),
+            tigrs_core::ColorSpec::String("bright-red".into()),
+        );
+        custom.insert(
+            "diff-header".into(),
+            tigrs_core::ColorSpec::String("bright-blue".into()),
+        );
+        custom.insert(
+            "hunk-header".into(),
+            tigrs_core::ColorSpec::String("bright-cyan".into()),
+        );
+        p.apply_custom_colors(&custom);
+
+        assert_eq!(p.cursor_row.fg, Some(Color::White));
+        assert_eq!(p.cursor_row.bg, Some(Color::Blue));
+        assert_eq!(p.title_bar_active.fg, Some(Color::Yellow));
+        assert_eq!(p.title_bar_inactive.fg, Some(Color::BrightBlack));
+        assert_eq!(p.status_bar.fg, Some(Color::Cyan));
+        assert_eq!(p.muted_style.fg, Some(Color::BrightBlack));
+        assert_eq!(p.date_fg, Color::Green);
+        assert_eq!(p.author_fg, Color::Magenta);
+        assert_eq!(p.commit_id_fg, Color::Red);
+        assert_eq!(p.diff_add.fg, Some(Color::BrightGreen));
+        assert_eq!(p.diff_del.fg, Some(Color::BrightRed));
+        assert_eq!(p.diff_header.fg, Some(Color::BrightBlue));
+        assert_eq!(p.diff_hunk_header.fg, Some(Color::BrightCyan));
+
+        // Low-contrast fg on selected cursor row falls back to cursor_row.fg
+        assert_eq!(p.resolve_row_fg(Color::Blue, true), Color::White);
+        assert_eq!(p.resolve_row_fg(Color::Blue, false), Color::Blue);
+
+        // Exercise all 16 ANSI colors + 256-color cube + grayscale ramp through luminance/contrast
+        for idx in 0u8..=255 {
+            let lum = UiPalette::relative_luminance(Color::Ansi256(idx));
+            assert!((0.0..=1.0).contains(&lum));
+        }
+        assert!(UiPalette::contrast_ratio(Color::Black, Color::BrightWhite) > 20.0);
+    }
 }

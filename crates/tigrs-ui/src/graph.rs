@@ -839,4 +839,63 @@ mod tests {
         assert_eq!(row_join_right.glyph_at(0), GraphGlyph::Commit);
         assert_eq!(row_join_right.glyph_at(1), GraphGlyph::CrossOver);
     }
+
+    #[test]
+    fn test_graph_multi_lane_join_left_right_overflow_and_canvas_truncation() {
+        let oid = |n: u8| ObjectId::from_bytes_or_panic(&[n; 20]);
+        let mut builder = GraphRowBuilder::new();
+
+        // Fill 4 lanes via octopus merge, then test intermediate crossing/horizontal connectors
+        // when lane 3 joins left into lane 0 across active lane 1 and empty lane 2.
+        let p0 = oid(1);
+        let p1 = oid(2);
+        let p2 = oid(3);
+        let p3 = oid(4);
+        let merge_row = builder.process_commit(oid(10), &[p0, p1, p2, p3]);
+        assert_eq!(merge_row.glyph_at(0), GraphGlyph::MergeFork);
+        assert_eq!(merge_row.glyph_at(1), GraphGlyph::MultiMerge);
+        assert_eq!(merge_row.glyph_at(2), GraphGlyph::MultiMerge);
+        assert_eq!(merge_row.glyph_at(3), GraphGlyph::BranchMerge);
+
+        // Retire lane 2 (root commit) so lane 2 becomes None while lanes 0, 1, 3 stay active
+        let _ = builder.process_commit(p2, &[]);
+        // Now commit p3 in lane 3 joins left into p0 in lane 0 (lane 1 active -> CrossOver, lane 2 empty -> Horizontal)
+        let join_left = builder.process_commit(p3, &[p0]);
+        assert_eq!(join_left.glyph_at(1), GraphGlyph::CrossOver);
+        assert_eq!(join_left.glyph_at(2), GraphGlyph::Horizontal);
+        assert_eq!(join_left.glyph_at(3), GraphGlyph::Join);
+
+        // Now allocate a new commit into empty lane 2 via reuse of None slot, then join right across lane 1
+        let c_lane0 = oid(20);
+        builder.active_lanes = vec![Some(c_lane0), Some(p1), None, Some(p0)];
+        let join_right = builder.process_commit(c_lane0, &[p0]);
+        assert_eq!(join_right.glyph_at(1), GraphGlyph::CrossOver);
+        assert_eq!(join_right.glyph_at(2), GraphGlyph::Horizontal);
+        assert_eq!(join_right.glyph_at(3), GraphGlyph::CrossOver);
+
+        // Lane overflow (> MAX_GRAPH_LANES = 16) clamps safely to MAX_GRAPH_LANES - 1
+        let mut overflow = GraphRowBuilder::new();
+        for n in 1u8..=20 {
+            let row = overflow.process_commit(oid(n), &[oid(n + 100)]);
+            assert!((row.lane_idx as usize) < MAX_GRAPH_LANES);
+        }
+
+        // render_to_canvas with narrow max_cols clips cleanly without panic
+        let mut grid = crate::canvas::ScreenGrid::new(3, 1);
+        let mut table = crate::canvas::GraphemeTable::new();
+        let mut canvas = crate::canvas::Canvas::new(&mut grid, &mut table);
+        let palette = crate::ui_theme::UiPalette::for_theme(tigrs_core::UiThemeId::Default);
+        let w = merge_row.render_to_canvas(
+            &mut canvas,
+            0,
+            0,
+            LineGraphics::Utf8,
+            &palette,
+            crate::canvas::Style::default(),
+            true,
+            false,
+            3,
+        );
+        assert!(w <= 3);
+    }
 }

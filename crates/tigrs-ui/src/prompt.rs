@@ -1592,4 +1592,251 @@ mod tests {
             ParsedCommand::Toggle("line-number".to_string())
         );
     }
+
+    #[test]
+    fn test_confirm_state_modal_accessors_option_menu_keys_and_command_parse() {
+        let cmd = RunCommand {
+            flags: RunFlags::CONFIRM,
+            command: "echo ok".to_string(),
+        };
+        let mut confirm_modal = ModalState::confirm(
+            "Run dangerous\x07 op? [y/N]".to_string(),
+            "echo ok".to_string(),
+            std::sync::Arc::new(cmd),
+        );
+        // Accessor None/Some checks
+        assert!(confirm_modal.as_prompt().is_none());
+        assert!(confirm_modal.as_prompt_mut().is_none());
+        assert!(confirm_modal.as_option_menu().is_none());
+        assert!(confirm_modal.as_option_menu_mut().is_none());
+        assert!(confirm_modal.as_confirm().is_some());
+
+        // ConfirmState::render_line pads wide and truncates narrow, stripping control chars
+        let (wide, cx) = confirm_modal.render_line(40);
+        assert_eq!(wide.len(), 40);
+        assert!(!wide.contains('\x07'));
+        assert!(cx > 0 && cx < 40);
+        let (narrow, ncx) = confirm_modal.render_line(6);
+        assert_eq!(narrow, "Run da");
+        assert_eq!(ncx, 0);
+
+        // Confirm keys: Enter, Esc, n, Ctrl-C all confirm false
+        let mut hist = HistoryManager::new(10);
+        for k in [
+            key(KeyCode::Enter),
+            key(KeyCode::Esc),
+            key(KeyCode::Char('n')),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            assert_eq!(
+                confirm_modal.handle_key(&k, &mut hist),
+                PromptResult::Confirm(false)
+            );
+        }
+
+        // Prompt modal accessors & render_line
+        let mut prompt_modal = ModalState::prompt(PromptKind::Command);
+        assert!(prompt_modal.as_prompt_mut().is_some());
+        assert!(prompt_modal.as_option_menu().is_none());
+        assert!(prompt_modal.as_confirm().is_none());
+        let (p_line, _) = prompt_modal.render_line(20);
+        assert!(p_line.starts_with(':'));
+
+        // OptionMenu modal: Browse, Search, ConfirmResetAll key matrix
+        let mut menu_modal = ModalState::option_menu();
+        assert!(menu_modal.as_prompt_mut().is_none());
+        assert!(menu_modal.as_confirm().is_none());
+
+        // Enter Search mode, type filter, Ctrl-U clear, Backspace exits Search on empty
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Char('/')), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Char('x')), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            menu_modal.handle_key(
+                &KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+                &mut hist
+            ),
+            PromptResult::None
+        );
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Backspace), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            menu_modal.as_option_menu().unwrap().mode,
+            crate::options::OptionMenuMode::Browse
+        );
+
+        // Search + Up/Down/Enter/Esc paths
+        menu_modal.handle_key(&key(KeyCode::Char('/')), &mut hist);
+        menu_modal.handle_key(&key(KeyCode::Down), &mut hist);
+        menu_modal.handle_key(&key(KeyCode::Char('/')), &mut hist);
+        menu_modal.handle_key(&key(KeyCode::Up), &mut hist);
+        menu_modal.handle_key(&key(KeyCode::Char('/')), &mut hist);
+        menu_modal.handle_key(&key(KeyCode::Char('a')), &mut hist);
+        menu_modal.handle_key(&key(KeyCode::Enter), &mut hist);
+        // Esc in Browse with active filter clears filter rather than cancelling modal
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Esc), &mut hist),
+            PromptResult::None
+        );
+        assert!(menu_modal.as_option_menu().unwrap().filter_query.is_empty());
+
+        // Paging, Home/End, Tab/BackTab, Ctrl-U/Ctrl-D, Ctrl-S, `r`, `R` confirm-reset-all
+        for k in [
+            key(KeyCode::Tab),
+            key(KeyCode::BackTab),
+            key(KeyCode::PageDown),
+            key(KeyCode::PageUp),
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+            key(KeyCode::End),
+            key(KeyCode::Home),
+            KeyEvent::new(KeyCode::Char('z'), KeyModifiers::ALT),
+        ] {
+            assert_eq!(menu_modal.handle_key(&k, &mut hist), PromptResult::None);
+        }
+        assert_eq!(
+            menu_modal.handle_key(
+                &KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL),
+                &mut hist
+            ),
+            PromptResult::SaveConfig {
+                path: None,
+                minimal: true
+            }
+        );
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Char('p')), &mut hist),
+            PromptResult::SaveConfig {
+                path: None,
+                minimal: true
+            }
+        );
+        assert!(matches!(
+            menu_modal.handle_key(&key(KeyCode::Char('r')), &mut hist),
+            PromptResult::OptionChanged(_)
+        ));
+
+        // ConfirmResetAll mode: n, Esc, Ctrl-C cancel; y emits ResetAll
+        menu_modal.handle_key(&key(KeyCode::Char('R')), &mut hist);
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Char('n')), &mut hist),
+            PromptResult::None
+        );
+        menu_modal.handle_key(&key(KeyCode::Char('R')), &mut hist);
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Esc), &mut hist),
+            PromptResult::None
+        );
+        menu_modal.handle_key(&key(KeyCode::Char('R')), &mut hist);
+        assert_eq!(
+            menu_modal.handle_key(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut hist
+            ),
+            PromptResult::None
+        );
+        menu_modal.handle_key(&key(KeyCode::Char('R')), &mut hist);
+        assert_eq!(
+            menu_modal.handle_key(&key(KeyCode::Char('y')), &mut hist),
+            PromptResult::OptionChanged(MenuAction::ResetAll)
+        );
+        assert_eq!(
+            menu_modal.handle_key(
+                &KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+                &mut hist
+            ),
+            PromptResult::Cancel
+        );
+
+        // ParsedCommand::parse additional shorthands & save/source/set variants
+        assert_eq!(ParsedCommand::parse("   "), ParsedCommand::Empty);
+        assert_eq!(
+            ParsedCommand::parse("goto 42"),
+            ParsedCommand::LineNumber(42)
+        );
+        assert_eq!(
+            ParsedCommand::parse("echo hello world"),
+            ParsedCommand::Echo("hello world".to_string())
+        );
+        assert_eq!(
+            ParsedCommand::parse("version"),
+            ParsedCommand::Builtin(crate::keymap::Action::ShowVersion)
+        );
+        assert_eq!(
+            ParsedCommand::parse("ro"),
+            ParsedCommand::Set {
+                variable: "read-only".to_string(),
+                value: "true".to_string()
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("rw"),
+            ParsedCommand::Set {
+                variable: "read-only".to_string(),
+                value: "false".to_string()
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("wconfig! '/tmp/out.toml'"),
+            ParsedCommand::SaveConfig {
+                path: Some("/tmp/out.toml".to_string()),
+                minimal: false
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("source \"my.toml\""),
+            ParsedCommand::SourceConfig("my.toml".to_string())
+        );
+        assert_eq!(
+            ParsedCommand::parse("set nonu"),
+            ParsedCommand::Set {
+                variable: "line-number".to_string(),
+                value: "no".to_string()
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("set nu!"),
+            ParsedCommand::Toggle("line-number".to_string())
+        );
+        assert_eq!(
+            ParsedCommand::parse("set ro!"),
+            ParsedCommand::Toggle("read-only".to_string())
+        );
+        assert_eq!(
+            ParsedCommand::parse("set wrap"),
+            ParsedCommand::Set {
+                variable: "wrap-lines".to_string(),
+                value: "yes".to_string()
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("set nowrap"),
+            ParsedCommand::Set {
+                variable: "wrap-lines".to_string(),
+                value: "no".to_string()
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("set wrap!"),
+            ParsedCommand::Toggle("wrap-lines".to_string())
+        );
+        assert_eq!(
+            ParsedCommand::parse("set syntax-theme Nord"),
+            ParsedCommand::Set {
+                variable: "syntax-theme".to_string(),
+                value: "Nord".to_string()
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("set mouse"),
+            ParsedCommand::Toggle("mouse".to_string())
+        );
+    }
 }
