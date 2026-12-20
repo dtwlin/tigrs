@@ -8,12 +8,53 @@
 
 use crossbeam_channel::{Receiver, Sender, bounded};
 use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGTERM, SIGTSTP, SIGWINCH};
-use signal_hook::iterator::{Handle, Signals};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
+use signal_hook::iterator::backend::{Handle, SignalDelivery};
+use signal_hook::iterator::exfiltrator::SignalOnly;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::net::UnixStream;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use tigrs_core::error::{Result, TigError};
+
+/// Safety ceiling for waiting on `tigrs-sig` to complete a full `pending()` drain
+/// during [`SignalCoordinator::end_handover`]. Under normal operation the self-pipe
+/// wakeup completes in microseconds; a multi-second ceiling avoids premature timeouts
+/// on heavily loaded CI runners without risking an indefinite hang.
+const HANDOVER_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Synchronization state shared between [`SignalCoordinator::end_handover`] and `tigrs-sig`.
+struct BarrierState {
+    completed: u64,
+    closed: bool,
+}
+
+/// Ensures any waiter blocked in [`SignalCoordinator::end_handover`] wakes immediately
+/// if `tigrs-sig` exits or unwinds.
+struct CloseBarrierOnExit(Arc<(Mutex<BarrierState>, Condvar)>);
+
+impl Drop for CloseBarrierOnExit {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.0;
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.closed = true;
+        cvar.notify_all();
+    }
+}
+
+/// Blocks until at least one wakeup byte arrives on the signal self-pipe (or `EINTR`
+/// interrupts the `read`), returning `false` on EOF or fatal I/O error.
+fn wait_for_pipe_byte(read: &mut UnixStream) -> bool {
+    let mut buf = [0u8; 1];
+    match read.read(&mut buf) {
+        Ok(n) => n > 0,
+        Err(err) if err.kind() == ErrorKind::Interrupted => true,
+        Err(_) => false,
+    }
+}
 
 const FLAG_RESIZE: u8 = 1 << 0;
 const FLAG_SUSPEND: u8 = 1 << 1;
@@ -64,20 +105,40 @@ pub struct SignalCoordinator {
     /// process group; causes `tigrs-sig` to discard interactive handover signals
     /// (`SIGINT`, `SIGTSTP`, `SIGCONT`, `SIGWINCH`) before they reach `pending_flags`.
     handover_active: Arc<AtomicBool>,
-    /// Barrier counter incremented by `tigrs-sig` on every observed `SIGWINCH`, allowing
-    /// [`Self::end_handover`] to synchronize deterministically with the signal-hook self-pipe.
-    winch_barrier: Arc<(Mutex<u64>, Condvar)>,
+    /// Monotonic barrier epoch requested by [`Self::end_handover`]; `tigrs-sig` advances
+    /// [`Self::sync_done`] only after completing a full `0..128` `SignalDelivery::pending()`
+    /// scan observed at or after this epoch.
+    sync_req: Arc<AtomicU64>,
+    /// Completed barrier epoch and exit flag notified by `tigrs-sig`.
+    sync_done: Arc<(Mutex<BarrierState>, Condvar)>,
+    /// Non-blocking clone of the self-pipe write end used by [`Self::end_handover`] to
+    /// wake `tigrs-sig` deterministically without injecting synthetic OS signals.
+    wake_pipe: UnixStream,
 }
 
 impl SignalCoordinator {
     /// Starts the signal coordinator thread listening for POSIX lifecycle signals.
     pub fn new() -> Result<Self> {
-        let mut signals = Signals::new([SIGWINCH, SIGTSTP, SIGCONT, SIGHUP, SIGINT, SIGTERM])
-            .map_err(|err| {
-                TigError::Terminal(format!("Failed to register signal handlers: {err}"))
-            })?;
+        let (read, write) = UnixStream::pair().map_err(|err| {
+            TigError::Terminal(format!("Failed to create signal self-pipe: {err}"))
+        })?;
+        let wake_pipe = write.try_clone().map_err(|err| {
+            TigError::Terminal(format!("Failed to clone signal wakeup pipe: {err}"))
+        })?;
+        wake_pipe.set_nonblocking(true).map_err(|err| {
+            TigError::Terminal(format!(
+                "Failed to configure non-blocking signal wakeup pipe: {err}"
+            ))
+        })?;
+        let mut delivery = SignalDelivery::with_pipe(
+            read,
+            write,
+            SignalOnly,
+            [SIGWINCH, SIGTSTP, SIGCONT, SIGHUP, SIGINT, SIGTERM],
+        )
+        .map_err(|err| TigError::Terminal(format!("Failed to register signal handlers: {err}")))?;
 
-        let handle = signals.handle();
+        let handle = delivery.handle();
         let (wakeup_tx, wakeup_rx) = bounded::<()>(1);
         let thread_sender = wakeup_tx.clone();
         let pending_flags = Arc::new(AtomicU8::new(0));
@@ -88,70 +149,105 @@ impl SignalCoordinator {
         let quit_clone = Arc::clone(&last_quit_signo);
         let handover_active = Arc::new(AtomicBool::new(false));
         let handover_clone = Arc::clone(&handover_active);
-        let winch_barrier = Arc::new((Mutex::new(0u64), Condvar::new()));
-        let winch_clone = Arc::clone(&winch_barrier);
+        let sync_req = Arc::new(AtomicU64::new(0));
+        let sync_req_clone = Arc::clone(&sync_req);
+        let sync_done = Arc::new((
+            Mutex::new(BarrierState {
+                completed: 0,
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let sync_done_clone = Arc::clone(&sync_done);
 
         let thread = std::thread::Builder::new()
             .name("tigrs-sig".to_string())
             .spawn(move || {
-                for signal in &mut signals {
-                    if signal == SIGWINCH {
-                        let (lock, cvar) = &*winch_clone;
-                        let mut seq = lock
+                let _exit_guard = CloseBarrierOnExit(Arc::clone(&sync_done_clone));
+                let mut completed = 0u64;
+
+                loop {
+                    if delivery.handle().is_closed() {
+                        break;
+                    }
+
+                    // Only block on the self-pipe when no barrier epoch is pending.
+                    // If `end_handover()` bumped `sync_req` while the previous `pending()`
+                    // pass flushed its wake byte, we immediately run a fresh full scan.
+                    if sync_req_clone.load(Ordering::SeqCst) == completed {
+                        if !wait_for_pipe_byte(delivery.get_read_mut()) {
+                            break;
+                        }
+                        if delivery.handle().is_closed() {
+                            break;
+                        }
+                    }
+
+                    // Snapshot the barrier epoch BEFORE scanning `delivery.pending()`.
+                    // Every signal whose handler stored into `PendingSignals` prior to this
+                    // epoch increment is guaranteed to be visited in this full `0..128` pass.
+                    let epoch = sync_req_clone.load(Ordering::SeqCst);
+                    for signal in delivery.pending() {
+                        let in_handover = handover_clone.load(Ordering::SeqCst);
+                        let bit = match signal {
+                            SIGWINCH => {
+                                if in_handover {
+                                    continue;
+                                }
+                                FLAG_RESIZE
+                            }
+                            SIGTSTP => {
+                                if in_handover {
+                                    continue;
+                                }
+                                FLAG_SUSPEND
+                            }
+                            SIGCONT => {
+                                if in_handover {
+                                    continue;
+                                }
+                                FLAG_RESUME
+                            }
+                            SIGHUP | SIGTERM => {
+                                term_clone.store(signal, Ordering::SeqCst);
+                                quit_clone.store(signal, Ordering::SeqCst);
+                                FLAG_QUIT
+                            }
+                            SIGINT => {
+                                if in_handover {
+                                    continue;
+                                }
+                                let _ = quit_clone.compare_exchange(
+                                    0,
+                                    signal,
+                                    Ordering::SeqCst,
+                                    Ordering::SeqCst,
+                                );
+                                FLAG_QUIT
+                            }
+                            _ => continue,
+                        };
+
+                        // Coalesce signals into O(1) bitflags and send a single bounded(1) wakeup.
+                        // Distinct signal classes (e.g. SIGTERM arriving during a SIGWINCH burst)
+                        // can never overwrite or drop each other.
+                        // Never `break` on `FLAG_QUIT`: during an interactive child handover
+                        // (`$EDITOR`, `:!cmd`), Ctrl-C sends SIGINT to the shared foreground process
+                        // group; breaking here would disconnect `wakeup_rx` after `drain()` and cause
+                        // `select!` in the main loop to spin at 100% CPU.
+                        flags_clone.fetch_or(bit, Ordering::SeqCst);
+                        let _ = thread_sender.try_send(());
+                    }
+
+                    if epoch > completed {
+                        completed = epoch;
+                        let (lock, cvar) = &*sync_done_clone;
+                        let mut state = lock
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        *seq = seq.wrapping_add(1);
+                        state.completed = completed;
                         cvar.notify_all();
                     }
-                    let in_handover = handover_clone.load(Ordering::SeqCst);
-                    let bit = match signal {
-                        SIGWINCH => {
-                            if in_handover {
-                                continue;
-                            }
-                            FLAG_RESIZE
-                        }
-                        SIGTSTP => {
-                            if in_handover {
-                                continue;
-                            }
-                            FLAG_SUSPEND
-                        }
-                        SIGCONT => {
-                            if in_handover {
-                                continue;
-                            }
-                            FLAG_RESUME
-                        }
-                        SIGHUP | SIGTERM => {
-                            term_clone.store(signal, Ordering::SeqCst);
-                            quit_clone.store(signal, Ordering::SeqCst);
-                            FLAG_QUIT
-                        }
-                        SIGINT => {
-                            if in_handover {
-                                continue;
-                            }
-                            let _ = quit_clone.compare_exchange(
-                                0,
-                                signal,
-                                Ordering::SeqCst,
-                                Ordering::SeqCst,
-                            );
-                            FLAG_QUIT
-                        }
-                        _ => continue,
-                    };
-
-                    // Coalesce signals into O(1) bitflags and send a single bounded(1) wakeup.
-                    // Distinct signal classes (e.g. SIGTERM arriving during a SIGWINCH burst)
-                    // can never overwrite or drop each other.
-                    // Never `break` on `FLAG_QUIT`: during an interactive child handover
-                    // (`$EDITOR`, `:!cmd`), Ctrl-C sends SIGINT to the shared foreground process
-                    // group; breaking here would disconnect `wakeup_rx` after `drain()` and cause
-                    // `select!` in the main loop to spin at 100% CPU.
-                    flags_clone.fetch_or(bit, Ordering::SeqCst);
-                    let _ = thread_sender.try_send(());
                 }
             })
             .map_err(|err| TigError::Terminal(format!("Failed to spawn signal thread: {err}")))?;
@@ -165,7 +261,9 @@ impl SignalCoordinator {
             terminated_signo,
             last_quit_signo,
             handover_active,
-            winch_barrier,
+            sync_req,
+            sync_done,
+            wake_pipe,
         })
     }
 
@@ -211,39 +309,35 @@ impl SignalCoordinator {
         self.handover_active.store(true, Ordering::SeqCst);
     }
 
-    /// Synchronizes with `tigrs-sig` so any `SIGINT`/`SIGTSTP` still sitting in `signal-hook`'s
-    /// self-pipe from the just-exited child handover is consumed while suppression is active,
-    /// then re-enables normal signal delivery and drains any residual flags.
+    /// Synchronizes with `tigrs-sig` so any `SIGINT`/`SIGTSTP`/`SIGCONT`/`SIGWINCH` still
+    /// sitting in `signal-hook`'s `PendingSignals` slots from the just-exited child handover
+    /// is drained while suppression is active, then re-enables normal signal delivery and
+    /// drains any residual flags.
     pub fn end_handover(&self) {
         if self.handover_active.load(Ordering::SeqCst) {
-            let (lock, cvar) = &*self.winch_barrier;
-            let before = *lock
+            let target = self.sync_req.fetch_add(1, Ordering::SeqCst) + 1;
+            // Wake `tigrs-sig` directly over the self-pipe (non-blocking; `WouldBlock` means
+            // unread wakeup bytes are already buffered for `tigrs-sig`).
+            let _ = (&self.wake_pipe).write(&[1u8]);
+
+            let (lock, cvar) = &*self.sync_done;
+            let deadline = Instant::now() + HANDOVER_BARRIER_TIMEOUT;
+            let mut state = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // `SIGWINCH` (28) has a higher signal number than `SIGINT` (2) / `SIGCONT` (18) /
-            // `SIGTSTP` (20) and is appended after already-queued self-pipe entries; waiting for
-            // `tigrs-sig` to process it guarantees prior handover signals were already discarded.
-            let _ = rustix::process::kill_process(
-                rustix::process::getpid(),
-                rustix::process::Signal::WINCH,
-            );
-            let deadline = Instant::now() + Duration::from_millis(50);
-            let mut guard = lock
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            while *guard == before {
+            while state.completed < target && !state.closed {
                 let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                     break;
                 };
                 let (next, res) = cvar
-                    .wait_timeout(guard, rem)
+                    .wait_timeout(state, rem)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                guard = next;
+                state = next;
                 if res.timed_out() {
                     break;
                 }
             }
-            drop(guard);
+            drop(state);
             self.handover_active.store(false, Ordering::SeqCst);
         }
         self.drain();
@@ -438,12 +532,16 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let coordinator = SignalCoordinator::new().expect("create signal coordinator");
-        let pid = rustix::process::getpid();
+
+        // Use `signal_hook::low_level::raise` (POSIX thread-directed `raise(3)`) so the
+        // signal handler executes synchronously on this thread *during* the handover window
+        // rather than being scheduled asynchronously onto a descheduled sibling test thread
+        // by process-directed `kill(getpid(), ...)`.
 
         // 1. SIGINT raised during handover is deterministically swallowed by the
         //    `begin_handover` -> `end_handover` barrier and never leaks as `UiSignal::Quit`.
         coordinator.begin_handover();
-        rustix::process::kill_process(pid, rustix::process::Signal::INT).expect("raise SIGINT");
+        signal_hook::low_level::raise(SIGINT).expect("raise SIGINT");
         coordinator.end_handover();
         // Give the signal thread a brief window to ensure no delayed delivery leaks after barrier.
         assert!(
@@ -458,10 +556,124 @@ mod tests {
 
         // 2. SIGTERM raised during handover IS preserved and re-queued after `end_handover()`.
         coordinator.begin_handover();
-        rustix::process::kill_process(pid, rustix::process::Signal::TERM).expect("raise SIGTERM");
+        signal_hook::low_level::raise(SIGTERM).expect("raise SIGTERM");
         coordinator.end_handover();
         assert_eq!(coordinator.exit_signal(), Some(SIGTERM));
         assert!(coordinator.receiver().try_recv().is_ok());
         assert_eq!(coordinator.take_pending(), vec![UiSignal::Quit]);
+    }
+
+    #[test]
+    fn test_handover_barrier_stress_repeated_signals_under_cpu_load() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coordinator = SignalCoordinator::new().expect("create signal coordinator");
+
+        // Spin background worker threads to mimic heavily loaded 2-vCPU CI runners
+        // where `tigrs-sig` competes for CPU slices and `PendingSignals` scans overlap.
+        let stop = Arc::new(AtomicBool::new(false));
+        let spinners: Vec<_> = (0..4)
+            .map(|_| {
+                let stop_flag = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    let mut acc = 0u64;
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        acc = acc.wrapping_add(1);
+                        if acc.is_multiple_of(1024) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    std::hint::black_box(acc);
+                })
+            })
+            .collect();
+
+        for iter in 0..50 {
+            coordinator.begin_handover();
+            // Raise SIGWINCH before SIGINT (plus SIGTSTP/SIGCONT) to regress-test against
+            // the old SIGWINCH-coalescing and mid-scan PendingSignals races.
+            signal_hook::low_level::raise(SIGWINCH).expect("raise SIGWINCH");
+            signal_hook::low_level::raise(SIGINT).expect("raise SIGINT");
+            signal_hook::low_level::raise(SIGTSTP).expect("raise SIGTSTP");
+            signal_hook::low_level::raise(SIGCONT).expect("raise SIGCONT");
+            coordinator.end_handover();
+
+            assert!(
+                coordinator.receiver().try_recv().is_err(),
+                "handover signal leaked immediately after end_handover on iteration {iter}"
+            );
+            assert!(
+                coordinator.take_pending().is_empty(),
+                "pending flags leaked after end_handover on iteration {iter}"
+            );
+            assert_eq!(
+                coordinator.exit_signal(),
+                None,
+                "exit_signal leaked after end_handover on iteration {iter}"
+            );
+        }
+
+        // Brief settle check after the entire burst to ensure no delayed leakage.
+        assert!(
+            coordinator
+                .receiver()
+                .recv_timeout(std::time::Duration::from_millis(50))
+                .is_err(),
+            "delayed signal leaked into wakeup_rx after stress burst"
+        );
+        assert!(coordinator.take_pending().is_empty());
+        assert_eq!(coordinator.exit_signal(), None);
+
+        stop.store(true, Ordering::Relaxed);
+        for handle in spinners {
+            let _ = handle.join();
+        }
+    }
+
+    #[test]
+    fn test_handover_barrier_preserves_sigterm_alongside_suppressed_sigint() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coordinator = SignalCoordinator::new().expect("create signal coordinator");
+
+        coordinator.begin_handover();
+        signal_hook::low_level::raise(SIGWINCH).expect("raise SIGWINCH");
+        signal_hook::low_level::raise(SIGINT).expect("raise SIGINT");
+        signal_hook::low_level::raise(SIGTERM).expect("raise SIGTERM");
+        coordinator.end_handover();
+
+        assert_eq!(coordinator.exit_signal(), Some(SIGTERM));
+        assert!(coordinator.receiver().try_recv().is_ok());
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Quit]);
+    }
+
+    #[test]
+    fn test_handover_barrier_no_spurious_resize_and_restores_normal_delivery() {
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coordinator = SignalCoordinator::new().expect("create signal coordinator");
+
+        // An empty handover barrier must not inject synthetic SIGWINCH / Resize events.
+        coordinator.begin_handover();
+        coordinator.end_handover();
+        assert!(
+            coordinator
+                .receiver()
+                .recv_timeout(std::time::Duration::from_millis(30))
+                .is_err(),
+            "empty handover must not inject spurious wakeup events"
+        );
+        assert!(coordinator.take_pending().is_empty());
+
+        // Normal signal delivery must resume immediately after `end_handover()`.
+        signal_hook::low_level::raise(SIGWINCH).expect("raise post-handover SIGWINCH");
+        coordinator
+            .receiver()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("post-handover SIGWINCH must be delivered");
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Resize]);
     }
 }
