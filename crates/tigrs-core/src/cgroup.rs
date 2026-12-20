@@ -698,4 +698,240 @@ mod tests {
         assert_eq!(u.limit_bytes, Some(8_589_934_592));
         assert_eq!(u.pressure_level(), MemoryPressureLevel::Critical);
     }
+
+    #[test]
+    fn test_cgroup_v2_inactive_file_adjustment_and_saturation() {
+        assert_eq!(
+            parse_cgroup_inactive_file_bytes("anon 100\ninactive_file 4096\nactive_file 2048\n"),
+            4096
+        );
+        assert_eq!(
+            parse_cgroup_inactive_file_bytes("inactive_file not_a_number\n"),
+            0
+        );
+        assert_eq!(parse_cgroup_inactive_file_bytes("anon 500\n"), 0);
+
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let leaf = tmp.join("app.slice");
+        fs::create_dir_all(&leaf).unwrap();
+
+        // Raw memory.current is 950/1000 (95%), but 500 bytes are reclaimable inactive_file -> 45% Normal!
+        fs::write(leaf.join("memory.current"), "950\n").unwrap();
+        fs::write(leaf.join("memory.max"), "1000\n").unwrap();
+        fs::write(leaf.join("memory.stat"), "anon 450\ninactive_file 500\n").unwrap();
+
+        let missing_meminfo = tmp.join("no_meminfo");
+        let usage = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("app.slice")),
+            None,
+            &missing_meminfo,
+        )
+        .unwrap();
+        assert_eq!(usage.current_bytes, 450);
+        assert_eq!(usage.limit_bytes, Some(1000));
+        assert_eq!(usage.pressure_level(), MemoryPressureLevel::Normal);
+
+        // inactive_file exceeding memory.current must saturate to 0 (never underflow).
+        fs::write(leaf.join("memory.stat"), "inactive_file 5000\n").unwrap();
+        let sat = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("app.slice")),
+            None,
+            &missing_meminfo,
+        )
+        .unwrap();
+        assert_eq!(sat.current_bytes, 0);
+        assert_eq!(sat.limit_bytes, Some(1000));
+        assert_eq!(sat.pressure_level(), MemoryPressureLevel::Normal);
+    }
+
+    #[test]
+    fn test_cgroup_pressure_thresholds_and_select_higher_pressure() {
+        // Exact integer percentage boundaries: 74% Normal, 75% High, 89% High, 90% Critical, >100% Critical
+        assert_eq!(
+            (MemoryUsage {
+                current_bytes: 74,
+                limit_bytes: Some(100),
+            })
+            .pressure_level(),
+            MemoryPressureLevel::Normal
+        );
+        assert_eq!(
+            (MemoryUsage {
+                current_bytes: 75,
+                limit_bytes: Some(100),
+            })
+            .pressure_level(),
+            MemoryPressureLevel::High
+        );
+        assert_eq!(
+            (MemoryUsage {
+                current_bytes: 89,
+                limit_bytes: Some(100),
+            })
+            .pressure_level(),
+            MemoryPressureLevel::High
+        );
+        assert_eq!(
+            (MemoryUsage {
+                current_bytes: 90,
+                limit_bytes: Some(100),
+            })
+            .pressure_level(),
+            MemoryPressureLevel::Critical
+        );
+        assert_eq!(
+            (MemoryUsage {
+                current_bytes: u64::MAX,
+                limit_bytes: Some(u64::MAX),
+            })
+            .pressure_level(),
+            MemoryPressureLevel::Critical
+        );
+
+        // Cross-multiplication selects the higher ratio without u64 overflow
+        assert_eq!(select_higher_pressure((3, 4), None), (3, 4));
+        assert_eq!(select_higher_pressure((9, 10), Some((1, 2))), (9, 10));
+        assert_eq!(select_higher_pressure((1, 2), Some((9, 10))), (9, 10));
+        assert_eq!(
+            select_higher_pressure((u64::MAX - 1, u64::MAX), Some((u64::MAX / 2, u64::MAX))),
+            (u64::MAX - 1, u64::MAX)
+        );
+
+        // Multi-level cgroup v2 hierarchy: leaf higher ratio vs ancestor higher ratio
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let ancestor = tmp.join("user.slice");
+        let leaf = ancestor.join("leaf.scope");
+        fs::create_dir_all(&leaf).unwrap();
+        let missing_meminfo = tmp.join("no_meminfo");
+
+        // Leaf at 92% (920/1000), ancestor at 50% (5000/10000) -> picks leaf
+        fs::write(leaf.join("memory.current"), "920\n").unwrap();
+        fs::write(leaf.join("memory.max"), "1000\n").unwrap();
+        fs::write(ancestor.join("memory.current"), "5000\n").unwrap();
+        fs::write(ancestor.join("memory.max"), "10000\n").unwrap();
+        let picked_leaf = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("user.slice/leaf.scope")),
+            None,
+            &missing_meminfo,
+        )
+        .unwrap();
+        assert_eq!(picked_leaf.current_bytes, 920);
+        assert_eq!(picked_leaf.limit_bytes, Some(1000));
+
+        // Flip: leaf at 50% (500/1000), ancestor at 92% (9200/10000) -> picks ancestor
+        fs::write(leaf.join("memory.current"), "500\n").unwrap();
+        fs::write(ancestor.join("memory.current"), "9200\n").unwrap();
+        let picked_ancestor = read_cgroup_memory_usage_from(
+            tmp,
+            Some(Path::new("user.slice/leaf.scope")),
+            None,
+            &missing_meminfo,
+        )
+        .unwrap();
+        assert_eq!(picked_ancestor.current_bytes, 9200);
+        assert_eq!(picked_ancestor.limit_bytes, Some(10000));
+    }
+
+    #[test]
+    fn test_cgroup_v1_ancestor_fallback_and_meminfo_saturation() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+
+        // 1. Multi-controller v1 line & duplicate entries (first match wins)
+        let proc_content =
+            "3:cpu,memory,blkio:/first/mem\n4:memory:/second/mem\n0::/first/v2\n0::/second/v2\n";
+        assert_eq!(
+            parse_cgroup_proc_content(proc_content),
+            CgroupPaths {
+                v2: Some(PathBuf::from("first/v2")),
+                v1_memory: Some(PathBuf::from("first/mem")),
+            }
+        );
+
+        // 2. Non-existent base directory falls directly through to /proc/meminfo;
+        //    MemAvailable > MemTotal saturates current_bytes to 0.
+        let meminfo = tmp.join("meminfo");
+        fs::write(&meminfo, "MemTotal: 1000 kB\nMemAvailable: 1500 kB\n").unwrap();
+        let sat = read_cgroup_memory_usage_from(&tmp.join("does_not_exist"), None, None, &meminfo)
+            .unwrap();
+        assert_eq!(sat.current_bytes, 0);
+        assert_eq!(sat.limit_bytes, Some(1000 * 1024));
+
+        // Missing MemTotal returns None
+        let partial_meminfo = tmp.join("partial_meminfo");
+        fs::write(&partial_meminfo, "MemAvailable: 500 kB\n").unwrap();
+        assert!(read_proc_meminfo_from(&partial_meminfo).is_none());
+
+        // 3. Cgroup v1 unlimited sentinel with missing meminfo returns limit_bytes: None
+        let v1_leaf = tmp.join("memory/group/leaf");
+        fs::create_dir_all(&v1_leaf).unwrap();
+        fs::write(v1_leaf.join("memory.usage_in_bytes"), "4096\n").unwrap();
+        fs::write(
+            v1_leaf.join("memory.limit_in_bytes"),
+            format!("{CGROUP_V1_UNLIMITED_THRESHOLD}\n"),
+        )
+        .unwrap();
+        let missing_meminfo = tmp.join("missing_meminfo");
+        let v1_unlim = read_cgroup_memory_usage_from(
+            tmp,
+            None,
+            Some(Path::new("group/leaf")),
+            &missing_meminfo,
+        )
+        .unwrap();
+        assert_eq!(v1_unlim.current_bytes, 4096);
+        assert_eq!(v1_unlim.limit_bytes, None);
+
+        // 4. Cgroup v1 ancestor with real limit overrides unlimited leaf
+        let v1_parent = tmp.join("memory/group");
+        fs::write(v1_parent.join("memory.usage_in_bytes"), "8000\n").unwrap();
+        fs::write(v1_parent.join("memory.limit_in_bytes"), "10000\n").unwrap();
+        let v1_bounded = read_cgroup_memory_usage_from(
+            tmp,
+            None,
+            Some(Path::new("group/leaf")),
+            &missing_meminfo,
+        )
+        .unwrap();
+        assert_eq!(v1_bounded.current_bytes, 8000);
+        assert_eq!(v1_bounded.limit_bytes, Some(10000));
+        assert_eq!(v1_bounded.pressure_level(), MemoryPressureLevel::High);
+
+        // 5. v2_rel_path = None reads directly from base, handles "max" in memory.current,
+        //    and falls back to leaf_current when ancestor has memory.max without memory.current.
+        let v2_dir = tempfile::tempdir().unwrap();
+        let v2_base = v2_dir.path();
+        fs::write(v2_base.join("memory.current"), "max\n").unwrap();
+        fs::write(v2_base.join("memory.max"), "1000\n").unwrap();
+        assert!(read_cgroup_memory_usage_from(v2_base, None, None, &missing_meminfo).is_none());
+
+        let v2_leaf = v2_base.join("child.scope");
+        fs::create_dir(&v2_leaf).unwrap();
+        fs::write(v2_leaf.join("memory.current"), "800\n").unwrap();
+        fs::write(v2_leaf.join("memory.max"), "max\n").unwrap();
+        let inherited = read_cgroup_memory_usage_from(
+            v2_base,
+            Some(Path::new("child.scope")),
+            None,
+            &missing_meminfo,
+        )
+        .unwrap();
+        assert_eq!(inherited.current_bytes, 800);
+        assert_eq!(inherited.limit_bytes, Some(1000));
+
+        // v1 with "max" in memory.usage_in_bytes returns None when meminfo is missing
+        let v1_only = tempfile::tempdir().unwrap();
+        let v1_mem = v1_only.path().join("memory");
+        fs::create_dir(&v1_mem).unwrap();
+        fs::write(v1_mem.join("memory.usage_in_bytes"), "max\n").unwrap();
+        fs::write(v1_mem.join("memory.limit_in_bytes"), "1000\n").unwrap();
+        assert!(
+            read_cgroup_memory_usage_from(v1_only.path(), None, None, &missing_meminfo).is_none()
+        );
+    }
 }

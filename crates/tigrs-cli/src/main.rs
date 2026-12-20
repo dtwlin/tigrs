@@ -16,7 +16,7 @@ use crate::args::{CliArgs, CliCommand};
 use clap::Parser;
 use crossbeam_channel::{SendTimeoutError, bounded};
 use gix::ObjectId;
-use rustix::termios::isatty;
+use rustix::termios::{isatty, tcgetwinsize};
 use std::io::BufRead;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -52,6 +52,27 @@ const SEND_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Maximum time to wait for a cancelled background commit-count task to reap
 /// its `git rev-list --count` child process group before `std::process::exit`.
 const COUNT_TASK_JOIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Number of chrome rows reserved by the view header and status bar (`VIEW_CHROME_ROWS` in `tigrs-ui`).
+const INITIAL_VIEW_CHROME_ROWS: usize = 2;
+
+/// Fallback visible content rows when stdout is not a terminal (80x24 minus header & status bar).
+const DEFAULT_INITIAL_VISIBLE_HEIGHT: usize = 24 - INITIAL_VIEW_CHROME_ROWS;
+
+/// Computes visible content rows for a startup `+N` line jump from a queried terminal height.
+fn visible_height_for_rows(rows: Option<u16>) -> usize {
+    match rows.filter(|&r| r > 0) {
+        Some(r) => (r as usize).saturating_sub(INITIAL_VIEW_CHROME_ROWS).max(1),
+        None => DEFAULT_INITIAL_VISIBLE_HEIGHT,
+    }
+}
+
+/// Queries stdout's current terminal row count so startup `+N` line jumps place the cursor
+/// inside the visible content viewport rather than off-screen on <=24-row terminals.
+fn initial_visible_height() -> usize {
+    let rows = tcgetwinsize(std::io::stdout()).ok().map(|ws| ws.ws_row);
+    visible_height_for_rows(rows)
+}
 
 /// RAII guard that marks a background task done and notifies any waiter on drop.
 struct NotifyOnDrop(Arc<(Mutex<bool>, Condvar)>);
@@ -751,7 +772,7 @@ fn prepare_log_launch(
         }
     }
     if let Some(line_no) = initial_line {
-        log_view.set_cursor(line_no.saturating_sub(1), 24);
+        log_view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
     }
 
     Ok(PreparedLaunch {
@@ -803,7 +824,7 @@ fn prepare_repository_launch_with_locale(
                 tracked_dirs,
             );
             if let Some(line_no) = *initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Status(view),
@@ -842,7 +863,7 @@ fn prepare_repository_launch_with_locale(
             let listing = engine.read_tree(commit_id, &path_target)?;
             let mut view = TreeView::new(listing);
             if let Some(line_no) = initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Tree(view),
@@ -862,7 +883,7 @@ fn prepare_repository_launch_with_locale(
             let opts = build_view_options(config, active_locale);
             let mut view = BlobView::new_with_options(commit_id, blob, &opts);
             if let Some(line_no) = initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Blob(view),
@@ -882,7 +903,7 @@ fn prepare_repository_launch_with_locale(
             let opts = build_view_options(config, active_locale);
             let mut view = BlameView::from_blob_with_options(commit_id, &blob, &opts);
             if let Some(line_no) = initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Blame(view),
@@ -895,7 +916,7 @@ fn prepare_repository_launch_with_locale(
             let refs = engine.list_refs()?;
             let mut view = RefsView::new(refs);
             if let Some(line_no) = *initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Refs(view),
@@ -908,7 +929,7 @@ fn prepare_repository_launch_with_locale(
             let stashes = engine.list_stashes()?;
             let mut view = StashView::new(stashes);
             if let Some(line_no) = *initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Stash(view),
@@ -927,7 +948,7 @@ fn prepare_repository_launch_with_locale(
             let entries = engine.read_reflog(target_ref)?;
             let mut view = ReflogView::new(target_ref.to_string(), entries);
             if let Some(line_no) = initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Reflog(view),
@@ -952,7 +973,7 @@ fn prepare_repository_launch_with_locale(
             let mut view = GrepView::new(pattern, matches)
                 .with_scope_to_prefix(!engine.info().prefix.as_os_str().is_empty());
             if let Some(line_no) = initial_line {
-                view.set_cursor(line_no.saturating_sub(1), 24);
+                view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Grep(view),
@@ -1209,7 +1230,7 @@ fn run_piped_mode(args: &CliArgs) -> i32 {
 
     let mut view = PagerView::new("stdin".to_string(), lines);
     if let Some(PipedModeArgs::JumpTo(line_no)) = piped_mode_args(args) {
-        view.set_cursor(line_no.saturating_sub(1), 24);
+        view.set_cursor(line_no.saturating_sub(1), initial_visible_height());
     }
     let (cancel_src, _token) = CancellationToken::new();
 
@@ -2560,5 +2581,453 @@ only/path/and/line.rs:99
         };
         let lines = read_piped_lines(&mut reader, 10, 12);
         assert_eq!(lines, vec!["first line", "0123456789AB", "third"]);
+    }
+
+    #[test]
+    fn test_cli_arg_helpers_split_colon_plus_line_and_extractors() {
+        // split_rev_colon_path with braces, nested braces, empty rev, empty path, and extra closing braces
+        assert_eq!(
+            split_rev_colon_path("HEAD:README.md"),
+            Some(("HEAD", "README.md"))
+        );
+        assert_eq!(
+            split_rev_colon_path("HEAD@{2026-01-01 12:00:00}:src/main.rs"),
+            Some(("HEAD@{2026-01-01 12:00:00}", "src/main.rs"))
+        );
+        assert_eq!(
+            split_rev_colon_path("stash@{0}:path/to/file.rs"),
+            Some(("stash@{0}", "path/to/file.rs"))
+        );
+        assert_eq!(
+            split_rev_colon_path("a{b{c:d}e:f}:tail"),
+            Some(("a{b{c:d}e:f}", "tail"))
+        );
+        assert_eq!(split_rev_colon_path("a}:path"), Some(("a}", "path")));
+        assert_eq!(split_rev_colon_path("HEAD:"), Some(("HEAD", "")));
+        assert_eq!(split_rev_colon_path(":path"), None);
+        assert_eq!(split_rev_colon_path("HEAD@{12:34}"), None);
+        assert_eq!(split_rev_colon_path("no_colon"), None);
+
+        // parse_plus_line_token edge cases
+        assert_eq!(parse_plus_line_token("+0"), Some(0));
+        assert_eq!(parse_plus_line_token("+42"), Some(42));
+        assert_eq!(parse_plus_line_token("+"), None);
+        assert_eq!(parse_plus_line_token("+abc"), None);
+        assert_eq!(parse_plus_line_token("+-1"), None);
+        assert_eq!(parse_plus_line_token("42"), None);
+        assert_eq!(
+            parse_plus_line_token("+999999999999999999999999999999"),
+            None
+        );
+
+        // combine_rev_args_and_pathspecs keeps post-`--` `+N` literal and avoids duplicate `--`
+        let (combined, jump) = combine_rev_args_and_pathspecs(
+            &["+5".to_string(), "--".to_string(), "+10".to_string()],
+            &["extra.rs".to_string()],
+            "main",
+        )
+        .unwrap();
+        assert_eq!(jump, Some(5));
+        assert_eq!(combined, vec!["--", "+10", "extra.rs"]);
+        assert_eq!(combined.iter().filter(|a| *a == "--").count(), 1);
+
+        // extract_single_optional_arg rejects target + literal conflict and duplicate +N
+        let conflict =
+            extract_single_optional_arg(&["HEAD".to_string()], Some("+10"), "show").unwrap_err();
+        assert!(matches!(conflict, TigError::Argument(_)));
+        let dup_plus =
+            extract_single_optional_arg(&["+1".to_string(), "+2".to_string()], None, "reflog")
+                .unwrap_err();
+        assert!(matches!(dup_plus, TigError::Argument(_)));
+        assert_eq!(
+            extract_single_optional_arg(&["+7".to_string()], Some("+20"), "show").unwrap(),
+            (Some("+20".to_string()), Some(7))
+        );
+        assert_eq!(
+            extract_single_optional_arg(&["--".to_string(), "+20".to_string()], None, "grep")
+                .unwrap(),
+            (Some("+20".to_string()), None)
+        );
+
+        // visible_height_for_rows subtracts header+status chrome and handles 0/tiny/None heights
+        assert_eq!(visible_height_for_rows(None), 22);
+        assert_eq!(visible_height_for_rows(Some(0)), 22);
+        assert_eq!(visible_height_for_rows(Some(1)), 1);
+        assert_eq!(visible_height_for_rows(Some(2)), 1);
+        assert_eq!(visible_height_for_rows(Some(3)), 1);
+        assert_eq!(visible_height_for_rows(Some(24)), 22);
+        assert_eq!(visible_height_for_rows(Some(50)), 48);
+    }
+
+    #[test]
+    fn test_read_piped_lines_limits_sgr_filtering_and_persistent_errors() {
+        struct ErrAfterFirst {
+            sent_first: bool,
+        }
+        impl std::io::Read for ErrAfterFirst {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let data = self.fill_buf()?;
+                let n = data.len().min(buf.len());
+                buf[..n].copy_from_slice(&data[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+        impl std::io::BufRead for ErrAfterFirst {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                if self.sent_first {
+                    Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "eof"))
+                } else {
+                    Ok(b"ok_line\n")
+                }
+            }
+            fn consume(&mut self, amt: usize) {
+                if amt > 0 {
+                    self.sent_first = true;
+                }
+            }
+        }
+
+        struct AlwaysWouldBlock;
+        impl std::io::Read for AlwaysWouldBlock {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
+        }
+        impl std::io::BufRead for AlwaysWouldBlock {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+            }
+            fn consume(&mut self, _amt: usize) {}
+        }
+
+        // 1. max_lines = 0 and max_lines cap stop cleanly; SGR preserved while OSC/CSI stripped
+        let sgr_payload = b"\x1b[31mred\x1b]0;evil\x07\x1b[2J\x1b[0m\r\r\nclean\n";
+        let mut sgr_cursor = std::io::Cursor::new(&sgr_payload[..]);
+        assert_eq!(
+            read_piped_lines(&mut sgr_cursor, 5, 64),
+            vec!["\x1b[31mred\x1b[0m", "clean"]
+        );
+
+        let payload = b"line1\r\r\nexact6\n123456\n789012\n";
+        let mut cursor_zero = std::io::Cursor::new(&payload[..]);
+        assert!(read_piped_lines(&mut cursor_zero, 0, 6).is_empty());
+
+        let mut cursor = std::io::Cursor::new(&payload[..]);
+        let lines = read_piped_lines(&mut cursor, 3, 6);
+        assert_eq!(lines, vec!["line1", "exact6", "123456"]);
+
+        // Exact max_line_bytes boundary without trailing newline
+        let mut exact_eof = std::io::Cursor::new(b"123456");
+        assert_eq!(read_piped_lines(&mut exact_eof, 5, 6), vec!["123456"]);
+
+        // 2. Non-retryable error (BrokenPipe / Other) returns lines read so far without looping
+        let mut err_reader = ErrAfterFirst { sent_first: false };
+        assert_eq!(read_piped_lines(&mut err_reader, 10, 32), vec!["ok_line"]);
+
+        // 3. Persistent WouldBlock exhausts retry budget cleanly without hanging
+        let mut wb_reader = AlwaysWouldBlock;
+        assert!(read_piped_lines(&mut wb_reader, 5, 16).is_empty());
+
+        // 4. check_piped_tty_preconditions skips open_dev_tty when stdin is already a TTY
+        let mut called = false;
+        assert!(
+            check_piped_tty_preconditions(true, true, Some("xterm-256color"), || {
+                called = true;
+                Err(std::io::Error::other("must not be called"))
+            })
+            .is_ok()
+        );
+        assert!(!called);
+
+        // 5. should_use_piped_mode with multiple bare tokens, --read-only, and --lang
+        let two_plus = CliArgs::try_parse_cli_from(["tigrs", "+1", "+2"]).unwrap();
+        assert!(!should_use_piped_mode(false, &two_plus));
+        let dir_plus = CliArgs::try_parse_cli_from(["tigrs", "-C", "/tmp", "+5"]).unwrap();
+        assert!(!should_use_piped_mode(false, &dir_plus));
+        let ro_piped = CliArgs::try_parse_cli_from(["tigrs", "--read-only"]).unwrap();
+        assert!(should_use_piped_mode(false, &ro_piped));
+        let lang_piped = CliArgs::try_parse_cli_from(["tigrs", "--lang", "fr"]).unwrap();
+        assert!(should_use_piped_mode(false, &lang_piped));
+    }
+
+    #[test]
+    fn test_cli_config_error_sanitization_and_utility_runners() {
+        // Programmatic conflict between read_only and update_mode
+        let mut conflicting = CliArgs::try_parse_cli_from(["tigrs"]).unwrap();
+        conflicting.read_only = true;
+        conflicting.update_mode = true;
+        let err = load_cli_config_with_env(&conflicting, |_| None)
+            .err()
+            .expect("conflicting read_only + update_mode must error");
+        assert!(matches!(err, TigError::Argument(_)));
+
+        // Control chars in invalid --lang and invalid TIGRS_LANG are sanitized
+        let bad_lang = CliArgs::try_parse_cli_from(["tigrs", "--lang", "bad\x1b[31m\x07"]).unwrap();
+        let lang_err = parse_cli_lang_override(&bad_lang).unwrap_err();
+        let lang_msg = lang_err.to_string();
+        assert!(!lang_msg.contains('\x1b') && !lang_msg.contains('\x07'));
+
+        let default_args = CliArgs::try_parse_cli_from(["tigrs"]).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("cfg.toml");
+        std::fs::write(&cfg_path, "").unwrap();
+        let cfg_args =
+            CliArgs::try_parse_cli_from(["tigrs", "-c", cfg_path.to_str().unwrap()]).unwrap();
+        let loaded = load_cli_config_with_env(&cfg_args, |k| {
+            if k == "TIGRS_LANG" {
+                Some("bad\x1b[2J\x07".to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap();
+        assert_eq!(loaded.startup_warnings.len(), 1);
+        assert!(
+            !loaded.startup_warnings[0].contains('\x1b')
+                && !loaded.startup_warnings[0].contains('\x07')
+        );
+
+        // run_piped_mode fails cleanly (exit 1) when --config or --lang is invalid
+        let bad_piped_cfg =
+            CliArgs::try_parse_cli_from(["tigrs", "-c", "/nonexistent/tigrs_cfg.toml"]).unwrap();
+        assert_eq!(run_piped_mode(&bad_piped_cfg), 1);
+        assert_eq!(run_piped_mode(&bad_lang), 1);
+
+        // run_version and all 5 shells in run_completions return 0
+        assert_eq!(run_version(), 0);
+        for sh in ["bash", "zsh", "fish", "elvish", "powershell"] {
+            assert_eq!(run_completions(sh), 0, "completions failed for {sh}");
+        }
+        let _ = default_args;
+    }
+
+    #[test]
+    fn test_prepare_repository_launch_all_views_jumps_empty_repo_and_error_paths() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let rp = dir.path();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tigrs Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tigrs Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .current_dir(rp)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        run(&["init", "-b", "main"]);
+        let cfg = tigrs_core::Config::default();
+
+        // 1. Fresh empty repo (no commits yet): `main` and `log` both prepare cleanly with 0 commits
+        let empty_engine = GitEngine::open(Some(rp)).unwrap();
+        let empty_main = prepare_repository_launch(
+            &CliArgs::try_parse_cli_from(["tigrs"]).unwrap(),
+            &cfg,
+            &empty_engine,
+        )
+        .expect("main on unborn repo must succeed");
+        assert!(matches!(empty_main.initial_view, InitialView::Main { .. }));
+        if let Some(handle) = empty_main.walk_handle {
+            handle.walk_cancel_src.cancel();
+            let _ = handle.worker.join();
+        }
+        let empty_log = prepare_repository_launch(
+            &CliArgs::try_parse_cli_from(["tigrs", "log"]).unwrap(),
+            &cfg,
+            &empty_engine,
+        )
+        .expect("log on unborn repo must succeed");
+        match empty_log.initial_view {
+            InitialView::Log(lv) => assert_eq!(lv.commit_indices().len(), 0),
+            _ => panic!("expected LogView"),
+        }
+
+        // 2. Seed commits, tag, branch, stash, untracked file, and subdirectory
+        std::fs::create_dir_all(rp.join("sub")).unwrap();
+        std::fs::write(rp.join("README.md"), "line1\nline2\nline3\nline4\nline5\n").unwrap();
+        std::fs::write(rp.join("sub/file.txt"), "sub1\nsub2\nsub3\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "commit 1"]);
+        run(&["tag", "v0.1"]);
+
+        for i in 2..=8 {
+            std::fs::write(
+                rp.join("README.md"),
+                format!("line1\nline2\nline3\nrev {i}\n"),
+            )
+            .unwrap();
+            run(&["add", "README.md"]);
+            run(&["commit", "-m", &format!("commit {i}")]);
+        }
+        run(&["branch", "topic"]);
+        std::fs::write(rp.join("README.md"), "stash edit\n").unwrap();
+        run(&["stash", "push", "-m", "saved wip"]);
+        std::fs::write(rp.join("untracked_one.txt"), "u1\n").unwrap();
+        std::fs::write(rp.join("untracked_two.txt"), "u2\n").unwrap();
+
+        let eng = GitEngine::open(Some(rp)).unwrap();
+
+        // Status with +line jump and show_untracked = false
+        let status_jump = CliArgs::try_parse_cli_from(["tigrs", "status", "+2"]).unwrap();
+        let mut cfg_no_untracked = cfg.clone();
+        cfg_no_untracked.view.show_untracked = false;
+        assert!(matches!(
+            prepare_repository_launch(&status_jump, &cfg_no_untracked, &eng)
+                .unwrap()
+                .initial_view,
+            InitialView::Status(_)
+        ));
+
+        // Refs, Stash, Reflog (default + explicit ref + jump)
+        for argv in [
+            vec!["tigrs", "refs", "+2"],
+            vec!["tigrs", "stash", "+1"],
+            vec!["tigrs", "reflog", "+2"],
+            vec!["tigrs", "reflog", "main"],
+        ] {
+            let parsed = CliArgs::try_parse_cli_from(&argv).unwrap();
+            let prep = prepare_repository_launch(&parsed, &cfg, &eng)
+                .unwrap_or_else(|e| panic!("launch failed for {argv:?}: {e}"));
+            assert!(matches!(
+                prep.initial_view,
+                InitialView::Refs(_) | InitialView::Stash(_) | InitialView::Reflog(_)
+            ));
+        }
+
+        // Tree with `HEAD:` (empty path after colon) and subdirectory `HEAD:./` / `HEAD:.`
+        let tree_empty_colon = CliArgs::try_parse_cli_from(["tigrs", "tree", "HEAD:"]).unwrap();
+        match prepare_repository_launch(&tree_empty_colon, &cfg, &eng)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Tree(tv) => assert_eq!(tv.current_path(), ""),
+            _ => panic!("expected TreeView"),
+        }
+
+        let eng_sub = GitEngine::open(Some(&rp.join("sub"))).unwrap();
+        let tree_sub_dot = CliArgs::try_parse_cli_from(["tigrs", "tree", "HEAD:."]).unwrap();
+        match prepare_repository_launch(&tree_sub_dot, &cfg, &eng_sub)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Tree(tv) => assert_eq!(tv.current_path(), "sub"),
+            _ => panic!("expected TreeView"),
+        }
+
+        // Blob and Blame with +N line jump
+        let blob_jump =
+            CliArgs::try_parse_cli_from(["tigrs", "blob", "+3", "HEAD", "README.md"]).unwrap();
+        assert!(matches!(
+            prepare_repository_launch(&blob_jump, &cfg, &eng)
+                .unwrap()
+                .initial_view,
+            InitialView::Blob(_)
+        ));
+        let blame_jump =
+            CliArgs::try_parse_cli_from(["tigrs", "blame", "+3", "HEAD:README.md"]).unwrap();
+        assert!(matches!(
+            prepare_repository_launch(&blame_jump, &cfg, &eng)
+                .unwrap()
+                .initial_view,
+            InitialView::Blame(_)
+        ));
+
+        // Log with +N jump past initial 5 commits triggers sync expansion beyond INITIAL_SYNC_COMMITS
+        let log_deep_jump = CliArgs::try_parse_cli_from(["tigrs", "log", "+200"]).unwrap();
+        match prepare_repository_launch(&log_deep_jump, &cfg, &eng)
+            .unwrap()
+            .initial_view
+        {
+            InitialView::Log(lv) => {
+                assert_eq!(lv.commit_indices().len(), 8);
+                // All 8 commits have < 200 lines total so sync expansion hydrates past INITIAL_SYNC_COMMITS (5)
+                assert!(lv.placeholder_commit_ids().is_empty());
+            }
+            _ => panic!("expected LogView"),
+        }
+
+        // Extra arguments with literal `--` path are rejected cleanly on blob, blame, and tree
+        for argv in [
+            vec!["tigrs", "blob", "HEAD", "extra", "--", "README.md"],
+            vec!["tigrs", "blame", "HEAD", "extra", "--", "README.md"],
+            vec!["tigrs", "tree", "HEAD", "extra", "--", "sub"],
+            vec!["tigrs", "blob", "HEAD", "README.md", "extra"],
+            vec!["tigrs", "blame", "HEAD", "README.md", "extra"],
+        ] {
+            let parsed = CliArgs::try_parse_cli_from(&argv).unwrap();
+            let err = prepare_repository_launch(&parsed, &cfg, &eng)
+                .err()
+                .unwrap_or_else(|| panic!("expected error for {argv:?}"));
+            assert!(
+                matches!(err, TigError::Argument(_)),
+                "expected Argument error for {argv:?}, got {err:?}"
+            );
+        }
+
+        // Literal `--` paths with explicit rev / default rev on blob and tree, plus default `show` and `tree +line`
+        for argv in [
+            vec!["tigrs", "blob", "HEAD", "--", "README.md"],
+            vec!["tigrs", "tree", "--", "sub"],
+            vec!["tigrs", "tree", "HEAD", "--", "sub"],
+            vec!["tigrs", "tree", "+2", "HEAD"],
+            vec!["tigrs", "show"],
+        ] {
+            let parsed = CliArgs::try_parse_cli_from(&argv).unwrap();
+            let prep = prepare_repository_launch(&parsed, &cfg, &eng)
+                .unwrap_or_else(|e| panic!("launch failed for {argv:?}: {e}"));
+            assert!(matches!(
+                prep.initial_view,
+                InitialView::Blob(_) | InitialView::Tree(_) | InitialView::Diff(_)
+            ));
+        }
+
+        // Main launch with `+line` jump streams commits, populates total_commits, and handles early rx drop
+        let main_jump = CliArgs::try_parse_cli_from(["tigrs", "main", "+2"]).unwrap();
+        let prep_main = prepare_repository_launch(&main_jump, &cfg, &eng).unwrap();
+        let total_handle = match prep_main.initial_view {
+            InitialView::Main {
+                view, commit_rx, ..
+            } => {
+                let total_h = view.total_commits_handle();
+                let mut seen = 0usize;
+                while let Ok(batch) = commit_rx.recv_timeout(Duration::from_secs(5)) {
+                    seen += batch.len();
+                }
+                assert_eq!(seen, 8);
+                total_h
+            }
+            _ => panic!("expected MainView"),
+        };
+        if let Some(handle) = prep_main.walk_handle {
+            let _ = handle.worker.join();
+            let (lock, cvar) = &*handle.count_done;
+            let done = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(done, Duration::from_secs(5), |finished| !*finished);
+            assert!(handle.walk_error.lock().unwrap().is_none());
+        }
+        assert_eq!(total_handle.load(std::sync::atomic::Ordering::Relaxed), 8);
+
+        // Bare `+2` launch (BareRevArgs) with immediate drop of commit_rx stops worker cleanly
+        let bare_jump = CliArgs::try_parse_cli_from(["tigrs", "+2"]).unwrap();
+        let prep_bare = prepare_repository_launch(&bare_jump, &cfg, &eng).unwrap();
+        drop(prep_bare.initial_view);
+        if let Some(handle) = prep_bare.walk_handle {
+            handle.walk_cancel_src.cancel();
+            let _ = handle.worker.join();
+            let (lock, cvar) = &*handle.count_done;
+            let done = lock.lock().unwrap();
+            let _ = cvar.wait_timeout_while(done, Duration::from_secs(5), |finished| !*finished);
+        }
     }
 }

@@ -1255,4 +1255,92 @@ mod tests {
             "escaped `\\'` inside `$(...)` must not open an unclosed quote"
         );
     }
+
+    #[test]
+    fn test_quote_unicode_control_rejection_paren_depth_and_case_recovery() {
+        // DEL (0x7F), C1 (U+009B), and BiDi overrides (U+202E, U+2066) are rejected by verify_shell_safety
+        for bad in [
+            "echo hi\x7f",
+            "echo hi\u{009B}2J",
+            "echo \u{202E}evil",
+            "echo \u{2066}iso\u{2069}",
+        ] {
+            let err = verify_shell_safety(bad).unwrap_err();
+            assert!(
+                matches!(err, TigError::Command(_)),
+                "expected error for {bad:?}"
+            );
+        }
+
+        // Excessive parenthesized subshell depth inside $(...) fails closed
+        let deep_parens = format!("echo $({}echo hi{})", "(".repeat(70), ")".repeat(70));
+        assert!(verify_shell_safety(&deep_parens).is_err());
+
+        // `find_matching_close_paren` handles balanced nested parens and rejects unclosed ones
+        assert_eq!(
+            find_matching_close_paren("prompt (opt (1)): ) rest"),
+            Some(18)
+        );
+        assert_eq!(find_matching_close_paren("unclosed (nested)"), None);
+
+        // Closed `case ... esac` inside `$(...)` decrements case_depth back to 0 so a following macro succeeds
+        let ctx = MacroContext {
+            branch: Some("safe$(id)".to_string()),
+            ..Default::default()
+        };
+        let after_case = ctx
+            .expand(
+                "printf '%s' \"$(case a in a) printf x;; esac; printf '%s' %(branch))\"",
+                |_| None,
+            )
+            .expect("macro after closed case..esac must succeed");
+        assert!(verify_shell_safety(&after_case).is_ok());
+        let out = std::process::Command::new("sh")
+            .args(["-c", &after_case])
+            .output()
+            .expect("sh execution");
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "xsafe$(id)");
+
+        // Odd vs even trailing backslashes before a macro inside double quotes and unquoted
+        for (tmpl, expected_out) in [
+            ("printf '%s' \"a\\%(branch)\"", "a\\safe$(id)"),
+            ("printf '%s' \"a\\\\%(branch)\"", "a\\safe$(id)"),
+            ("printf '%s' a\\%(branch)", "a\\safe$(id)"),
+        ] {
+            let expanded = ctx.expand(tmpl, |_| None).expect("expand trailing bs");
+            assert!(
+                verify_shell_safety(&expanded).is_ok(),
+                "verify_shell_safety rejected {expanded}"
+            );
+            let res = std::process::Command::new("sh")
+                .args(["-c", &expanded])
+                .output()
+                .expect("sh execution");
+            assert!(res.status.success(), "sh failed for {expanded}");
+            assert_eq!(String::from_utf8_lossy(&res.stdout), expected_out);
+        }
+
+        // Backtick backslash-reduction keeps non-special escapes (`\a`) and honors `\"` in double-quoted backticks
+        assert!(verify_shell_safety(r#"echo "`printf '%s' \"ok\"`""#).is_ok());
+        assert!(verify_shell_safety(r"echo `printf '%s' \a`").is_ok());
+
+        // Macro expansion after unescaped `"` inside double-quoted backtick fails closed
+        let dq_bt_err = ctx
+            .expand("echo \"`foo \" %(branch)", |_| None)
+            .unwrap_err();
+        assert!(
+            dq_bt_err
+                .to_string()
+                .contains("Unescaped double quote inside double-quoted backtick"),
+            "{dq_bt_err}"
+        );
+
+        // Lexer edge transitions: `$` followed by `)` / `}`, root subshell `( ... )`,
+        // and `$'` followed by `$(` inside double quotes.
+        assert!(verify_shell_safety("echo $(echo $)").is_ok());
+        assert!(verify_shell_safety("echo ${X:-$}").is_ok());
+        assert!(verify_shell_safety("(echo hi)").is_ok());
+        assert!(verify_shell_safety("echo \"$'$(id)\"").is_err());
+    }
 }

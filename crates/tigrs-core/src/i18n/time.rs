@@ -481,4 +481,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_format_relative_date_into_clears_dirty_buffer_and_handles_extreme_timestamps() {
+        let mut buf = String::from("stale_previous_contents");
+        let now = 10_000_000;
+        format_relative_date_into(&mut buf, now - 45, now, Locale::En);
+        assert_eq!(buf, "45s ago");
+
+        // Extreme i64::MIN / i64::MAX must never overflow or panic
+        format_relative_date_into(&mut buf, i64::MAX, i64::MIN, Locale::En);
+        assert_eq!(buf, "in the future");
+        format_relative_date_into(&mut buf, i64::MIN, i64::MAX, Locale::En);
+        assert!(buf.ends_with("y ago"), "got {buf:?}");
+
+        // Singular (1mo) vs plural (2mo) across locales that inflect months
+        assert_eq!(
+            format_relative_date_localized(now - 86400 * 30, now, Locale::Es),
+            "hace 1 mes"
+        );
+        assert_eq!(
+            format_relative_date_localized(now - 86400 * 60, now, Locale::Es),
+            "hace 2 meses"
+        );
+        assert_eq!(
+            format_relative_date_localized(now - 86400 * 30, now, Locale::PtBr),
+            "há 1 mês"
+        );
+        assert_eq!(
+            format_relative_date_localized(now - 86400 * 60, now, Locale::PtBr),
+            "há 2 meses"
+        );
+    }
 }

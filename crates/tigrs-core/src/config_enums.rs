@@ -987,4 +987,228 @@ diff_ctx_full = "full"
         let ctx_err = toml::from_str::<WrapCtx>("c = -1").unwrap_err();
         assert!(ctx_err.to_string().contains("expected one of"), "{ctx_err}");
     }
+
+    #[test]
+    fn test_all_config_enums_prev_display_and_roundtrip() {
+        macro_rules! check_cycle_and_display {
+            ($ty:ty) => {
+                for &v in <$ty>::ALL {
+                    assert_eq!(v.to_string(), v.as_str());
+                    assert_eq!(v.next().prev(), v);
+                    assert_eq!(v.prev().next(), v);
+                }
+                assert_eq!(
+                    <$ty>::ALL[0].prev(),
+                    *<$ty>::ALL.last().unwrap(),
+                    concat!(stringify!($ty), ": prev() from first must wrap to last")
+                );
+            };
+        }
+
+        check_cycle_and_display!(LineGraphics);
+        check_cycle_and_display!(CommitOrder);
+        check_cycle_and_display!(DiffPresentation);
+        check_cycle_and_display!(DiffHintsMode);
+        check_cycle_and_display!(DiffLayout);
+        check_cycle_and_display!(DiffIndicator);
+        check_cycle_and_display!(WordDiffPairing);
+        check_cycle_and_display!(IgnoreSpace);
+        check_cycle_and_display!(DateFormat);
+        check_cycle_and_display!(AuthorFormat);
+        check_cycle_and_display!(GraphDisplay);
+        check_cycle_and_display!(IgnoreCaseMode);
+        check_cycle_and_display!(VerticalSplitMode);
+        check_cycle_and_display!(UiThemeId);
+        check_cycle_and_display!(MemoryProfile);
+        check_cycle_and_display!(MainAuthorColor);
+        check_cycle_and_display!(MainSpotlight);
+    }
+
+    #[test]
+    fn test_ui_theme_id_metadata_helpers() {
+        assert_eq!(UiThemeId::ALL.len(), 14);
+        for (idx, &theme) in UiThemeId::ALL.iter().enumerate() {
+            assert_eq!(theme.position(), idx + 1, "position mismatch for {theme:?}");
+            assert!(
+                !theme.paired_syntax_theme().is_empty(),
+                "paired_syntax_theme must be non-empty for {theme:?}"
+            );
+            let family = theme.family_label();
+            assert!(
+                matches!(family, "Adaptive" | "Dark" | "Light" | "High-Contrast"),
+                "unexpected family {family:?} for {theme:?}"
+            );
+            if family == "Light" {
+                assert!(
+                    theme.is_light(),
+                    "{theme:?} in Light family must be is_light()"
+                );
+            } else if family == "Dark" || family == "Adaptive" {
+                assert!(
+                    !theme.is_light(),
+                    "{theme:?} in {family} family must not be is_light()"
+                );
+            }
+        }
+        assert!(UiThemeId::HighContrastLight.is_light());
+        assert!(!UiThemeId::HighContrastDark.is_light());
+        assert_eq!(UiThemeId::Default.paired_syntax_theme(), "Dracula");
+        assert_eq!(UiThemeId::Nord.paired_syntax_theme(), "Nord");
+        assert_eq!(UiThemeId::GithubLight.paired_syntax_theme(), "GitHub");
+        assert_eq!(
+            UiThemeId::HighContrastDark.paired_syntax_theme(),
+            "DarkNeon"
+        );
+    }
+
+    #[test]
+    fn test_scalar_config_display_boundaries_and_serde_rejections() {
+        #[derive(Debug, Deserialize)]
+        struct WrapH {
+            #[allow(dead_code)]
+            h: HorizontalScrollStep,
+        }
+        #[derive(Debug, Deserialize)]
+        struct WrapCtx {
+            #[allow(dead_code)]
+            c: DiffContextLines,
+        }
+        #[derive(Debug, Deserialize)]
+        struct WrapLayout {
+            #[allow(dead_code)]
+            l: DiffLayout,
+        }
+
+        // Display -> FromStr roundtrips and boundary values
+        for s in [
+            SplitSize::Percent(1),
+            SplitSize::Percent(100),
+            SplitSize::Cells(1),
+            SplitSize::Cells(u16::MAX),
+        ] {
+            assert_eq!(s.to_string().parse::<SplitSize>().unwrap(), s);
+        }
+        assert_eq!(SplitSize::default(), SplitSize::Percent(50));
+        assert_eq!(
+            " 50 % ".parse::<SplitSize>().unwrap(),
+            SplitSize::Percent(50)
+        );
+
+        for h in [
+            HorizontalScrollStep::Percent(1),
+            HorizontalScrollStep::Percent(100),
+            HorizontalScrollStep::Columns(1),
+            HorizontalScrollStep::Columns(u16::MAX),
+        ] {
+            assert_eq!(h.to_string().parse::<HorizontalScrollStep>().unwrap(), h);
+        }
+        assert_eq!(
+            HorizontalScrollStep::default(),
+            HorizontalScrollStep::Percent(50)
+        );
+        assert!("101%".parse::<HorizontalScrollStep>().is_err());
+        assert!("0".parse::<HorizontalScrollStep>().is_err());
+        assert!("abc".parse::<HorizontalScrollStep>().is_err());
+
+        for c in [
+            DiffContextLines::Lines(0),
+            DiffContextLines::Lines(u32::MAX),
+            DiffContextLines::Full,
+        ] {
+            assert_eq!(c.to_string().parse::<DiffContextLines>().unwrap(), c);
+        }
+        assert_eq!(
+            "FULL".parse::<DiffContextLines>().unwrap(),
+            DiffContextLines::Full
+        );
+        assert_eq!(DiffContextLines::default(), DiffContextLines::Lines(3));
+
+        for bad_h in ["h = 0", "h = -5", "h = 70000", "h = true"] {
+            assert!(
+                toml::from_str::<WrapH>(bad_h).is_err(),
+                "expected error for {bad_h}"
+            );
+        }
+        // DiffContextLines overflows u32 on i64::MAX
+        assert!(toml::from_str::<WrapCtx>(&format!("c = {}", u64::from(u32::MAX) + 1)).is_err());
+        assert!(toml::from_str::<WrapCtx>("c = true").is_err());
+
+        // Enums without bool/int aliases reject TOML bools and integers
+        assert!(toml::from_str::<WrapLayout>("l = true").is_err());
+        assert!(toml::from_str::<WrapLayout>("l = false").is_err());
+        assert!(toml::from_str::<WrapLayout>("l = 1").is_err());
+    }
+
+    #[test]
+    fn test_serde_visit_u64_expecting_and_serialize_all_variants() {
+        use serde::de::value::{Error as DeValError, U64Deserializer, UnitDeserializer};
+
+        #[derive(Serialize, Deserialize, Debug, PartialEq, Eq)]
+        struct PercentAndCols {
+            split_pct: SplitSize,
+            split_cells: SplitSize,
+            h_pct: HorizontalScrollStep,
+            h_cols: HorizontalScrollStep,
+        }
+
+        let u64_de = U64Deserializer::<DeValError>::new;
+        let unit_de = UnitDeserializer::<DeValError>::new;
+
+        // Exercise visit_u64 (which TOML's i64 integers never reach) for SplitSize,
+        // HorizontalScrollStep, DiffContextLines, and config_enum! types.
+        assert_eq!(
+            SplitSize::deserialize(u64_de(42)).unwrap(),
+            SplitSize::Cells(42)
+        );
+        assert!(SplitSize::deserialize(u64_de(0)).is_err());
+        assert!(SplitSize::deserialize(u64_de(u64::MAX)).is_err());
+        assert!(SplitSize::deserialize(unit_de()).is_err());
+
+        assert_eq!(
+            HorizontalScrollStep::deserialize(u64_de(8)).unwrap(),
+            HorizontalScrollStep::Columns(8)
+        );
+        assert!(HorizontalScrollStep::deserialize(u64_de(0)).is_err());
+        assert!(HorizontalScrollStep::deserialize(u64_de(u64::MAX)).is_err());
+        assert!(HorizontalScrollStep::deserialize(unit_de()).is_err());
+
+        assert_eq!(
+            DiffContextLines::deserialize(u64_de(0)).unwrap(),
+            DiffContextLines::Lines(0)
+        );
+        assert_eq!(
+            DiffContextLines::deserialize(u64_de(u64::from(u32::MAX))).unwrap(),
+            DiffContextLines::Lines(u32::MAX)
+        );
+        assert!(DiffContextLines::deserialize(u64_de(u64::MAX)).is_err());
+        assert!(DiffContextLines::deserialize(unit_de()).is_err());
+
+        // config_enum! visit_u64 and expecting()
+        assert_eq!(
+            DiffIndicator::deserialize(u64_de(1)).unwrap(),
+            DiffIndicator::Yes
+        );
+        assert_eq!(
+            DiffIndicator::deserialize(u64_de(0)).unwrap(),
+            DiffIndicator::No
+        );
+        assert!(DiffIndicator::deserialize(u64_de(99)).is_err());
+        let unit_err = DiffIndicator::deserialize(unit_de()).unwrap_err();
+        assert!(unit_err.to_string().contains("one of:"), "{unit_err}");
+
+        // Serialize both Percent and Cells/Columns variants
+        let sample = PercentAndCols {
+            split_pct: SplitSize::Percent(60),
+            split_cells: SplitSize::Cells(25),
+            h_pct: HorizontalScrollStep::Percent(33),
+            h_cols: HorizontalScrollStep::Columns(12),
+        };
+        let encoded = toml::to_string(&sample).unwrap();
+        assert!(encoded.contains("split_pct = \"60%\""), "{encoded}");
+        assert!(encoded.contains("split_cells = 25"), "{encoded}");
+        assert!(encoded.contains("h_pct = \"33%\""), "{encoded}");
+        assert!(encoded.contains("h_cols = 12"), "{encoded}");
+        let decoded: PercentAndCols = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded, sample);
+    }
 }

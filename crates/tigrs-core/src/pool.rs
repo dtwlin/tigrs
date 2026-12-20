@@ -348,4 +348,105 @@ mod tests {
         let val = pool.install(|| "compute_ok");
         assert_eq!(val, "compute_ok");
     }
+
+    #[test]
+    fn test_compute_pool_zero_threads_clamps_to_one_and_panic_payload_variants() {
+        let pool = ComputePool::new(0).expect("0 threads must clamp to 1");
+        assert_eq!(pool.num_threads(), 1);
+
+        // 1. Owned String panic payload (format!)
+        pool.spawn(|| {
+            let code = 503;
+            panic!("owned error {code}\r\nnext");
+        });
+        pool.panic_receiver()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("owned panic wakeup");
+        assert_eq!(
+            pool.take_last_panic().as_deref(),
+            Some("owned error 503 next")
+        );
+
+        // 2. Non-string panic payload falls back to default message
+        pool.spawn(|| {
+            std::panic::panic_any(42usize);
+        });
+        pool.panic_receiver()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("non-string panic wakeup");
+        assert_eq!(
+            pool.take_last_panic().as_deref(),
+            Some("unknown background worker panic")
+        );
+
+        // 3. Control/whitespace-only panic payload sanitizes to empty -> falls back to default message
+        pool.spawn(|| {
+            panic!("\x1b[2J \t\r\n");
+        });
+        pool.panic_receiver()
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("control-only panic wakeup");
+        assert_eq!(
+            pool.take_last_panic().as_deref(),
+            Some("unknown background worker panic")
+        );
+
+        // 4. Pool remains healthy after catching multiple panics
+        assert_eq!(pool.install(|| 7 * 6), 42);
+    }
+
+    #[test]
+    #[cfg(not(feature = "loom"))]
+    fn test_send_or_yield_disconnected_cancelled_and_external_thread_timeout_paths() {
+        // Immediate disconnect returns false
+        let (tx_disc, rx_disc) = crossbeam_channel::bounded::<usize>(1);
+        drop(rx_disc);
+        assert!(!send_or_yield(&tx_disc, 1, &CancellationToken::none()));
+
+        // Full channel with already-cancelled token returns false immediately
+        let (tx_full, _rx_full) = crossbeam_channel::bounded::<usize>(1);
+        tx_full.send(1).unwrap();
+        let (src, tok) = CancellationToken::new();
+        src.cancel();
+        assert!(!send_or_yield(&tx_full, 2, &tok));
+
+        // Non-rayon thread hits `rayon::yield_now() == None` -> `send_timeout`, then observes disconnect
+        let (tx_wait, rx_wait) = crossbeam_channel::bounded::<usize>(1);
+        tx_wait.send(10).unwrap();
+        let (started_tx, started_rx) = crossbeam_channel::bounded::<()>(1);
+        let sender = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            send_or_yield(&tx_wait, 20, &CancellationToken::none())
+        });
+        started_rx.recv().unwrap();
+        drop(rx_wait);
+        assert!(!sender.join().unwrap());
+
+        // Non-rayon thread hits `send_timeout` and succeeds once receiver drains
+        let (tx_ok, rx_ok) = crossbeam_channel::bounded::<usize>(1);
+        tx_ok.send(100).unwrap();
+        let (ready_tx, ready_rx) = crossbeam_channel::bounded::<()>(1);
+        let sender_ok = std::thread::spawn(move || {
+            ready_tx.send(()).unwrap();
+            send_or_yield(&tx_ok, 200, &CancellationToken::none())
+        });
+        ready_rx.recv().unwrap();
+        assert_eq!(rx_ok.recv().unwrap(), 100);
+        assert_eq!(rx_ok.recv().unwrap(), 200);
+        assert!(sender_ok.join().unwrap());
+
+        // Non-rayon thread hits `send_timeout` Timeout and aborts once cancelled mid-wait
+        let (tx_cancel, _rx_cancel) = crossbeam_channel::bounded::<usize>(1);
+        tx_cancel.send(1).unwrap();
+        let (src2, tok2) = CancellationToken::new();
+        let (go_tx, go_rx) = crossbeam_channel::bounded::<()>(1);
+        let sender_cancel = std::thread::spawn(move || {
+            go_tx.send(()).unwrap();
+            send_or_yield(&tx_cancel, 2, &tok2)
+        });
+        go_rx.recv().unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        src2.cancel();
+        assert!(!sender_cancel.join().unwrap());
+    }
 }

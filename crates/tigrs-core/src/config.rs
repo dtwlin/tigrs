@@ -1757,4 +1757,228 @@ commit_order = \"typo-order\"
             "minimal TOML must persist explicit non-paired syntax_theme: {minimal_explicit}"
         );
     }
+
+    #[test]
+    fn test_config_file_bounds_utf8_and_load_default_optional_behaviors() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Missing file in load_default_from_path returns clean default (no warnings, no load_failed_path)
+        let missing = dir.path().join("does_not_exist.toml");
+        let missing_cfg = Config::load_default_from_path(missing);
+        assert!(missing_cfg.load_failed_path.is_none());
+        assert!(missing_cfg.loaded_path.is_none());
+        assert!(missing_cfg.startup_warnings.is_empty());
+
+        // Invalid UTF-8 bytes fail load_from_file and trigger fallback+warning in load_default_from_path
+        let bad_utf8 = dir.path().join("bad_utf8.toml");
+        std::fs::write(&bad_utf8, [0xFF, 0xFE, 0xFD]).unwrap();
+        let err = Config::load_from_file(&bad_utf8).unwrap_err();
+        assert!(err.to_string().contains("invalid UTF-8"), "{err}");
+
+        let fallback_utf8 = Config::load_default_from_path(bad_utf8.clone());
+        assert_eq!(
+            fallback_utf8.load_failed_path.as_deref(),
+            Some(bad_utf8.as_path())
+        );
+        assert!(!fallback_utf8.startup_warnings.is_empty());
+
+        // Oversized config (> 4 MiB) is rejected before reading into memory
+        let huge = dir.path().join("huge.toml");
+        let f = std::fs::File::create(&huge).unwrap();
+        f.set_len(Config::MAX_CONFIG_FILE_BYTES + 1).unwrap();
+        drop(f);
+        let huge_err = Config::load_from_file(&huge).unwrap_err();
+        assert!(
+            huge_err.to_string().contains("exceeds 4 MiB limit"),
+            "{huge_err}"
+        );
+
+        // Directory path triggers read error fallback in load_default_from_path
+        let dir_fallback = Config::load_default_from_path(dir.path().to_path_buf());
+        assert_eq!(dir_fallback.load_failed_path.as_deref(), Some(dir.path()));
+        assert!(!dir_fallback.startup_warnings.is_empty());
+    }
+
+    #[test]
+    fn test_config_scalar_deserializers_table_defaults_and_merge_preservation() {
+        // file_name and file_size accept bool, int, float, or string via deserialize_string_or_scalar
+        let cfg_bool = Config::parse_toml("[view]\nfile_name = false\nfile_size = 0\n").unwrap();
+        assert_eq!(cfg_bool.view.file_name, "false");
+        assert_eq!(cfg_bool.view.file_size, "0");
+
+        let cfg_float =
+            Config::parse_toml("[view]\nfile_name = 1.5\nfile_size = \"units\"\n").unwrap();
+        assert_eq!(cfg_float.view.file_name, "1.5");
+        assert_eq!(cfg_float.view.file_size, "units");
+
+        // Table defaults for colors, case-insensitive [colors.AUTHORS], non-string filtering,
+        // and [[main.subject-rules]] style precedence + default fg
+        let raw_toml = r#"
+[keybindings]
+"generic.q" = "quit"
+"generic.bad" = 123
+
+[keybindings.main]
+"x" = "refresh"
+"bad_inner" = true
+
+[colors.AUTHORS]
+"Bob" = "cyan"
+"ignored_int" = 42
+
+[colors.partial]
+attributes = ["bold", 99, "italic"]
+
+[[main.subject-rules]]
+pattern = "^fix:"
+fg = "red"
+style = { fg = "blue", bold = true }
+
+[[main.subject-rules]]
+pattern = "^chore:"
+"#;
+        let cfg = Config::parse_toml(raw_toml).unwrap();
+        assert_eq!(
+            cfg.keybindings.get("generic.q").map(String::as_str),
+            Some("quit")
+        );
+        assert!(!cfg.keybindings.contains_key("generic.bad"));
+        assert_eq!(
+            cfg.keybindings.get("main.x").map(String::as_str),
+            Some("refresh")
+        );
+        assert!(!cfg.keybindings.contains_key("main.bad_inner"));
+        assert_eq!(
+            cfg.author_colors.get("Bob").map(String::as_str),
+            Some("cyan")
+        );
+        assert!(!cfg.author_colors.contains_key("ignored_int"));
+        assert_eq!(
+            cfg.colors.get("partial"),
+            Some(&ColorSpec::Table {
+                fg: "default".to_string(),
+                bg: "default".to_string(),
+                attributes: vec!["bold".to_string(), "italic".to_string()],
+            })
+        );
+        assert_eq!(cfg.main_subject_rules.len(), 2);
+        assert_eq!(cfg.main_subject_rules[0].fg, "blue");
+        assert!(cfg.main_subject_rules[0].bold);
+        assert_eq!(cfg.main_subject_rules[1].fg, "yellow");
+
+        // render_merged_toml preserves inline comments, custom tables, and handles performance reverts
+        let existing = "\
+# top comment
+[general]
+tab_size = 4 # keep inline comment
+
+[performance]
+memory_profile = \"lean\"
+
+[custom_user_section]
+flag = \"preserved\"
+";
+        let mut edited = Config::parse_toml(existing).unwrap();
+        edited.general.tab_size = 2;
+        edited.performance.memory_profile = MemoryProfile::Greedy; // revert to default
+        let (merged, count) = edited
+            .render_merged_toml(&Config::default(), Some(existing), true)
+            .unwrap();
+        assert_eq!(count, 1);
+        assert!(
+            merged.contains("tab_size = 2 # keep inline comment"),
+            "{merged}"
+        );
+        assert!(!merged.contains("memory_profile ="), "{merged}");
+        assert!(
+            merged.contains("[custom_user_section]\nflag = \"preserved\""),
+            "{merged}"
+        );
+
+        // Whitespace-only existing TOML emits the managed header
+        let (fresh, _) = edited
+            .render_merged_toml(&Config::default(), Some("   \n\t\n"), true)
+            .unwrap();
+        assert!(fresh.contains("# tigrs configuration"), "{fresh}");
+
+        // Non-table [performance] section fails cleanly instead of dropping edits
+        let perf_err = edited
+            .render_merged_toml(&Config::default(), Some("performance = 123\n"), true)
+            .unwrap_err();
+        assert!(
+            perf_err.to_string().contains("is not a table"),
+            "{perf_err}"
+        );
+    }
+
+    #[test]
+    fn test_same_config_target_nonexistent_paths_with_parent_symlink_and_dotdot() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_sub = dir.path().join("real_dir");
+        std::fs::create_dir_all(&real_sub).unwrap();
+
+        let non_exist_a = real_sub.join("future.toml");
+        let non_exist_dotdot = real_sub.join("..").join("real_dir").join("future.toml");
+        assert!(same_config_target(&non_exist_a, &non_exist_dotdot));
+        assert!(!same_config_target(
+            &non_exist_a,
+            &real_sub.join("other.toml")
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_dir = dir.path().join("link_dir");
+            std::os::unix::fs::symlink(&real_sub, &link_dir).unwrap();
+            assert!(same_config_target(
+                &non_exist_a,
+                &link_dir.join("future.toml")
+            ));
+
+            // Symlink loop in same_config_target returns false cleanly
+            let loop_a = dir.path().join("loop_a");
+            let loop_b = dir.path().join("loop_b");
+            std::os::unix::fs::symlink(&loop_b, &loop_a).unwrap();
+            std::os::unix::fs::symlink(&loop_a, &loop_b).unwrap();
+            assert!(!same_config_target(&loop_a, &non_exist_a));
+        }
+
+        // Exact equal path returns true; two distinct existing files return false
+        let existing_a = real_sub.join("a.toml");
+        let existing_b = real_sub.join("b.toml");
+        std::fs::write(&existing_a, "[general]\ntab_size = 2\n").unwrap();
+        std::fs::write(&existing_b, "[general]\ntab_size = 4\n").unwrap();
+        assert!(same_config_target(&existing_a, &existing_a));
+        assert!(!same_config_target(&existing_a, &existing_b));
+
+        // Valid config loaded via load_default_from_path sets loaded_path and parses cleanly
+        let ok_default = Config::load_default_from_path(existing_a.clone());
+        assert_eq!(
+            ok_default.loaded_path.as_deref(),
+            Some(existing_a.as_path())
+        );
+        assert!(ok_default.load_failed_path.is_none());
+        assert_eq!(ok_default.general.tab_size, 2);
+
+        // Fresh minimal render with modified option emits header + body
+        let (fresh_mod, fresh_cnt) = ok_default
+            .render_merged_toml(&Config::default(), None, true)
+            .unwrap();
+        assert_eq!(fresh_cnt, 1);
+        assert!(fresh_mod.starts_with("# tigrs configuration"));
+        assert!(fresh_mod.contains("tab_size = 2"));
+
+        // deserialize_string_or_scalar handles u64 and rejects arrays/tables with expecting()
+        {
+            use serde::de::value::{Error as DeValError, U64Deserializer};
+            assert_eq!(
+                deserialize_string_or_scalar(U64Deserializer::<DeValError>::new(99)).unwrap(),
+                "99"
+            );
+            assert!(Config::parse_toml("[view]\nfile_name = [1, 2]\n").is_err());
+        }
+
+        // toml_value_to_edit_value handles float and ignores non-scalar arrays
+        assert!(toml_value_to_edit_value(&toml::Value::Float(1.5)).is_some());
+        assert!(toml_value_to_edit_value(&toml::Value::Array(vec![])).is_none());
+    }
 }

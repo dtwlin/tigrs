@@ -663,4 +663,91 @@ mod tests {
         assert!(saved.contains("keep_me"));
         assert!(saved.contains("newly_persisted"));
     }
+
+    #[test]
+    fn test_history_set_max_entries_shrink_grow_and_disable_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let hist_path = dir.path().join("history");
+        fs::write(&hist_path, "persisted_1\npersisted_2\n").unwrap();
+
+        // Default capacity matches DEFAULT_HISTORY_SIZE
+        let default_hist = HistoryManager::default();
+        assert_eq!(default_hist.max_entries, DEFAULT_HISTORY_SIZE);
+        assert!(default_hist.is_empty());
+
+        let mut hist = HistoryManager::with_path(hist_path.clone(), 5);
+        hist.add("a");
+        hist.add("b");
+        hist.add("c");
+        hist.add("d");
+        assert_eq!(hist.prev("draft_val"), Some("d"));
+
+        // Growing max_entries keeps existing entries and active navigation cursor
+        hist.set_max_entries(10);
+        assert_eq!(hist.entries(), &["a", "b", "c", "d"]);
+        assert_eq!(hist.prev("d"), Some("c"));
+
+        // Shrinking max_entries trims oldest entries and resets navigation cursor/draft
+        hist.set_max_entries(2);
+        assert_eq!(hist.entries(), &["c", "d"]);
+        assert_eq!(hist.next(), None);
+
+        // Adding a consecutive duplicate while browsing resets navigation cursor & draft
+        assert_eq!(hist.prev("in_progress"), Some("d"));
+        hist.add("d");
+        assert_eq!(hist.entries(), &["c", "d"]);
+        assert_eq!(hist.next(), None);
+
+        // Setting max_entries to 0 clears memory, disables add/save, and preserves disk file
+        hist.set_max_entries(0);
+        assert!(hist.is_empty());
+        hist.add("ignored_when_disabled");
+        assert!(hist.is_empty());
+        hist.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(&hist_path).unwrap(),
+            "persisted_1\npersisted_2\n",
+            "save() with max_entries == 0 must not overwrite existing history file"
+        );
+
+        // load() with max_entries == 0 clears load_failed and entries even if path is a directory
+        let mut dir_hist = HistoryManager::with_path(dir.path().to_path_buf(), 5);
+        assert!(dir_hist.load().is_err());
+        assert!(dir_hist.load_failed);
+        dir_hist.set_max_entries(0);
+        dir_hist.load().unwrap();
+        assert!(!dir_hist.load_failed);
+        assert!(dir_hist.is_empty());
+    }
+
+    #[test]
+    fn test_history_default_path_whitespace_trimming_and_fallthrough() {
+        // Whitespace-only TIGRS_HISTORY falls through to trimmed XDG_DATA_HOME
+        assert_eq!(
+            HistoryManager::default_history_path_from(
+                Some("   \t  "),
+                Some("  /xdg/data  "),
+                Some("/home/user"),
+            ),
+            Some(PathBuf::from("/xdg/data/tigrs/history"))
+        );
+
+        // Whitespace-only XDG_DATA_HOME falls through to trimmed HOME
+        assert_eq!(
+            HistoryManager::default_history_path_from(None, Some("   "), Some("  /home/user  ")),
+            Some(PathBuf::from("/home/user/.local/share/tigrs/history"))
+        );
+
+        // Whitespace-only HOME returns None
+        assert_eq!(
+            HistoryManager::default_history_path_from(None, None, Some("   ")),
+            None
+        );
+
+        // Trimmed absolute TIGRS_HISTORY is accepted directly
+        assert_eq!(
+            HistoryManager::default_history_path_from(Some("  /var/hist  "), None, None),
+            Some(PathBuf::from("/var/hist"))
+        );
+    }
 }

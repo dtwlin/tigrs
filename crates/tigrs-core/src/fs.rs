@@ -435,4 +435,165 @@ mod tests {
             assert_eq!(updated_mode, 0o640);
         }
     }
+
+    #[test]
+    fn test_format_byte_limit_and_read_bounded_edge_cases() {
+        assert_eq!(format_byte_limit(0), "0 bytes");
+        assert_eq!(format_byte_limit(512), "512 bytes");
+        assert_eq!(format_byte_limit(1024 * 1024), "1 MiB");
+        assert_eq!(format_byte_limit(4 * 1024 * 1024), "4 MiB");
+        assert_eq!(format_byte_limit(1024 * 1024 + 1), "1048577 bytes");
+
+        let dir = tempfile::tempdir().unwrap();
+        // Missing file returns NotFound with kind_label
+        let missing_err =
+            read_bounded_file(&dir.path().join("missing.toml"), 1024, "config").unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+        assert!(missing_err.to_string().contains("config"));
+
+        // Empty file with max_bytes = 0 succeeds; 1-byte file with max_bytes = 0 fails
+        let empty_file = dir.path().join("empty.txt");
+        fs::write(&empty_file, b"").unwrap();
+        assert_eq!(read_bounded_file(&empty_file, 0, "test").unwrap(), b"");
+
+        let one_byte = dir.path().join("one.txt");
+        fs::write(&one_byte, b"x").unwrap();
+        let err = read_bounded_file(&one_byte, 0, "test").unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // Existing directory target rejected by atomic_write_private
+        let target_dir = dir.path().join("existing_dir");
+        fs::create_dir(&target_dir).unwrap();
+        let dir_write_err = atomic_write_private(&target_dir, b"x", "d", "test").unwrap_err();
+        assert_eq!(dir_write_err.kind(), io::ErrorKind::InvalidInput);
+        assert!(dir_write_err.to_string().contains("not a regular file"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_symlink_target_exact_hop_limit_and_dangling_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_target = dir.path().join("real.txt");
+        fs::write(&real_target, b"init").unwrap();
+
+        // Build a 40-hop symlink chain -> must succeed and resolve to `real.txt`
+        let mut prev = real_target.clone();
+        for i in 1..=MAX_SYMLINK_HOPS {
+            let link = dir.path().join(format!("hop_{i}"));
+            std::os::unix::fs::symlink(&prev, &link).unwrap();
+            prev = link;
+        }
+        assert_eq!(resolve_symlink_target(&prev).unwrap(), real_target);
+
+        // Adding a 41st hop exceeds MAX_SYMLINK_HOPS and fails with InvalidInput
+        let hop_41 = dir.path().join("hop_41");
+        std::os::unix::fs::symlink(&prev, &hop_41).unwrap();
+        let too_deep = resolve_symlink_target(&hop_41).unwrap_err();
+        assert_eq!(too_deep.kind(), io::ErrorKind::InvalidInput);
+        assert!(too_deep.to_string().contains("Too many levels"));
+
+        // Dangling symlink resolves to the non-existent target and atomic_write_private creates it
+        let dangling_target = dir.path().join("created_via_dangling.txt");
+        let dangling_link = dir.path().join("dangling_link");
+        std::os::unix::fs::symlink(&dangling_target, &dangling_link).unwrap();
+        assert_eq!(
+            resolve_symlink_target(&dangling_link).unwrap(),
+            dangling_target
+        );
+        atomic_write_private(&dangling_link, b"created!", "file", "test").unwrap();
+        assert!(
+            fs::symlink_metadata(&dangling_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&dangling_target).unwrap(), b"created!");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_atomic_write_private_non_utf8_filename_uses_default_name() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let non_utf8_path = dir
+            .path()
+            .join(OsString::from_vec(b"cfg_\xff_file.toml".to_vec()));
+        atomic_write_private(&non_utf8_path, b"non-utf8-ok", "fallback.toml", "config").unwrap();
+        assert_eq!(fs::read(&non_utf8_path).unwrap(), b"non-utf8-ok");
+    }
+
+    #[test]
+    fn test_fs_error_paths_blocked_parent_and_readonly_dir() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Parent component is a regular file -> resolve_symlink_target and atomic_write fail with ENOTDIR
+        let blocker = dir.path().join("blocker_file");
+        fs::write(&blocker, b"not a dir").unwrap();
+
+        let under_file = blocker.join("child.txt");
+        assert!(resolve_symlink_target(&under_file).is_err());
+        let stat_err =
+            atomic_write_private_resolved(&under_file, b"x", "child.txt", "config").unwrap_err();
+        assert!(
+            stat_err.to_string().contains("Failed to stat")
+                || stat_err.to_string().contains("Failed to create"),
+            "unexpected error: {stat_err}"
+        );
+
+        let deep_under_file = blocker.join("sub").join("child.txt");
+        let mkdir_err =
+            atomic_write_private_resolved(&deep_under_file, b"x", "child.txt", "config")
+                .unwrap_err();
+        assert!(
+            mkdir_err.to_string().contains("Failed to stat")
+                || mkdir_err.to_string().contains("Failed to create"),
+            "unexpected error: {mkdir_err}"
+        );
+
+        // 2. Read-only parent directory prevents creating temporary file
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreDirMode(PathBuf);
+            impl Drop for RestoreDirMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let ro_dir = dir.path().join("ro_dir");
+            fs::create_dir(&ro_dir).unwrap();
+            fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            let _restore = RestoreDirMode(ro_dir.clone());
+
+            // Guard against environments running as root (uid 0 bypasses 0555 DAC checks)
+            if tempfile::NamedTempFile::new_in(&ro_dir).is_err() {
+                let err = atomic_write_private(&ro_dir.join("out.txt"), b"hi", "out", "config")
+                    .unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+                assert!(err.to_string().contains("Failed to create temporary"));
+            }
+
+            // Absolute symlink target resolves cleanly through is_absolute() branch
+            let abs_target = dir.path().join("abs_target.txt");
+            let abs_link = dir.path().join("abs_link");
+            std::os::unix::fs::symlink(&abs_target, &abs_link).unwrap();
+            assert_eq!(resolve_symlink_target(&abs_link).unwrap(), abs_target);
+        }
+
+        // 3. On Linux, `/proc/self/status` reports st_size == 0 while streaming > 8 bytes,
+        //    exercising the post-read bounded cap in read_bounded_file.
+        #[cfg(target_os = "linux")]
+        {
+            let proc_status = Path::new("/proc/self/status");
+            if proc_status.is_file() {
+                let err = read_bounded_file(proc_status, 8, "proc").unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                assert!(err.to_string().contains("exceeds 8 bytes limit"), "{err}");
+            }
+        }
+    }
 }

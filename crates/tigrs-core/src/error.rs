@@ -97,6 +97,10 @@ mod tests {
             TigError::Security("symlink escape".to_string()).to_string(),
             "Security error: symlink escape"
         );
+        assert_eq!(
+            TigError::ReadOnly("staging disabled".to_string()).to_string(),
+            "Read-only mode: staging disabled (launch with --update-mode or run ':set read-only = false')"
+        );
     }
 
     #[test]

@@ -664,4 +664,118 @@ mod tests {
         assert!(matches!(filter_sgr_only(clean_sgr), Cow::Borrowed(_)));
         assert_eq!(strip_control_chars(clean_sgr), "─ │ — ↑ ©");
     }
+
+    #[test]
+    fn test_escape_sequence_families_dcs_apc_pm_sos_intermediates_and_unterminated() {
+        // DCS, APC, PM, SOS terminated by ST (\x1b\\)
+        assert_eq!(
+            strip_control_chars("a\x1bP+q544e\x1b\\b\x1b_Gi=1\x1b\\c\x1b^pm\x1b\\d\x1bXsos\x1b\\e"),
+            "abcde"
+        );
+        assert_eq!(
+            filter_sgr_only("\x1b[32ma\x1bP+q\x1b\\b\x1b_apc\x1b\\c\x1b[0m"),
+            "\x1b[32mabc\x1b[0m"
+        );
+
+        // Unterminated DCS/OSC/CSI swallow to end of buffer without panicking
+        assert_eq!(strip_control_chars("ok\x1bPunterminated"), "ok");
+        assert_eq!(strip_control_chars("ok\x1b]0;unterminated"), "ok");
+        assert_eq!(strip_control_chars("ok\x1b[31;1"), "ok");
+
+        // Intermediate-byte sequences (charset designation \x1b(B, \x1b)0, \x1b#8) and 2-byte escapes (\x1b=, \x1bM)
+        assert_eq!(
+            strip_control_chars("A\x1b(BB\x1b)0C\x1b#8D\x1b=E\x1bMF"),
+            "ABCDEF"
+        );
+        assert_eq!(strip_control_chars("tail\x1b("), "tail");
+
+        // CSI with intermediate byte (e.g. cursor shape `\x1b[2 q`) is stripped even by filter_sgr_only
+        assert_eq!(filter_sgr_only("hi\x1b[2 qthere"), "hithere");
+
+        // Modern SGR with colon subparameters (curly underline, ITU T.416 truecolor) is preserved
+        let colon_sgr = "\x1b[4:3m\x1b[38:2::255:0:0mwarn\x1b[0m";
+        assert!(matches!(filter_sgr_only(colon_sgr), Cow::Borrowed(_)));
+        assert_eq!(
+            truncate_visible_width(colon_sgr, 2),
+            "\x1b[4:3m\x1b[38:2::255:0:0mwa\x1b[0m"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_string_and_width_truncation_edge_cases() {
+        // Clean owned String must reuse its allocation untouched
+        let clean = String::from("src/main.rs — © 2026");
+        let orig_ptr = clean.as_ptr();
+        let reused = sanitize_string(clean);
+        assert_eq!(reused.as_ptr(), orig_ptr);
+        assert_eq!(reused, "src/main.rs — © 2026");
+
+        // Dirty owned String strips escape/control bytes
+        assert_eq!(
+            sanitize_string("bad\x1b[2J\u{202E}file".to_string()),
+            "badfile"
+        );
+
+        // pad_display_width: zero width, exact-fit zero-alloc, and wide CJK odd-width truncation + padding
+        assert!(matches!(pad_display_width("hello", 0), Cow::Borrowed("")));
+        assert!(matches!(
+            pad_display_width("hello", 5),
+            Cow::Borrowed("hello")
+        ));
+        let cjk_odd = pad_display_width("日本語", 5);
+        assert_eq!(cjk_odd, "日本 ");
+        assert_eq!(unicode_width::UnicodeWidthStr::width(&*cjk_odd), 5);
+
+        // truncate_display_width_ellipsis: zero width, exact fit, and CJK boundary
+        assert!(matches!(
+            truncate_display_width_ellipsis("abcdef", 0),
+            Cow::Borrowed("")
+        ));
+        assert!(matches!(
+            truncate_display_width_ellipsis("abc", 3),
+            Cow::Borrowed("abc")
+        ));
+        assert_eq!(
+            truncate_display_width_ellipsis("日本語テスト", 7),
+            "日本..."
+        );
+        assert_eq!(truncate_display_width_ellipsis("日本語テスト", 6), "日...");
+
+        // truncate_visible_width: max_width 0, no double reset after \x1b[0m/\x1b[m, CJK styled truncation
+        assert_eq!(truncate_visible_width("\x1b[31mhello\x1b[0m", 0), "");
+        assert_eq!(
+            truncate_visible_width("\x1b[31mhi\x1b[m world", 2),
+            "\x1b[31mhi\x1b[m"
+        );
+        assert_eq!(
+            truncate_visible_width("\x1b[31mhi\x1b[0m world", 2),
+            "\x1b[31mhi\x1b[0m"
+        );
+        assert_eq!(
+            truncate_visible_width("\x1b[31m日本語\x1b[0m", 3),
+            "\x1b[31m日\x1b[0m"
+        );
+        assert_eq!(
+            truncate_visible_width("\x1b[31m\x07\x7fok\x1b[2J!\x1b[0m", 3),
+            "\x1b[31mok!\x1b[0m"
+        );
+
+        // Exact C1/BiDi Unicode range boundaries and truncated UTF-8 lead bytes
+        let safe_neighbors = "\u{00A0}\u{2029}\u{202F}\u{2065}\u{206A}";
+        assert!(!has_control_or_dangerous_bytes(safe_neighbors.as_bytes()));
+        assert!(matches!(
+            strip_control_chars(safe_neighbors),
+            Cow::Borrowed(_)
+        ));
+        for dangerous in [
+            '\u{0080}', '\u{009F}', '\u{202A}', '\u{202E}', '\u{2066}', '\u{2069}',
+        ] {
+            let s = format!("x{dangerous}y");
+            assert!(has_control_or_dangerous_bytes(s.as_bytes()));
+            assert_eq!(strip_control_chars(&s), "xy");
+        }
+        assert!(!has_control_or_dangerous_bytes(&[0xC2]));
+        assert!(!has_control_or_dangerous_bytes(&[0xE2]));
+        assert!(!has_control_or_dangerous_bytes(&[0xE2, 0x80]));
+    }
 }

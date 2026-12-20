@@ -995,4 +995,84 @@ mod tests {
         assert_eq!(Language::Auto.resolve(Locale::ZhCn), Locale::ZhCn);
         assert_eq!(Language::Es.resolve(Locale::ZhCn), Locale::Es);
     }
+
+    #[test]
+    fn test_language_position_display_serde_and_env_edge_cases() {
+        // Position (1..=9), Display, and TOML serde roundtrip for every Language variant
+        #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+        struct LangWrap {
+            language: Language,
+        }
+        for (idx, &lang) in Language::ALL.iter().enumerate() {
+            assert_eq!(lang.position(), idx + 1);
+            assert_eq!(lang.to_string(), lang.as_str());
+            let encoded = toml::to_string(&LangWrap { language: lang }).unwrap();
+            let decoded: LangWrap = toml::from_str(&encoded).unwrap();
+            assert_eq!(decoded.language, lang);
+        }
+        // Non-string TOML values must be rejected by Language::deserialize
+        assert!(toml::from_str::<LangWrap>("language = 123\n").is_err());
+        assert!(toml::from_str::<LangWrap>("language = true\n").is_err());
+
+        // Additional VT console names explicitly guarded (`vt-61`, `vtnt`)
+        for vt_term in ["vt-61", "VT-61", "vtnt", "VTNT"] {
+            assert_eq!(
+                Locale::detect_from_env_with(env_map(&[
+                    ("LANG", "ja_JP.UTF-8"),
+                    ("TERM", vt_term),
+                ])),
+                Locale::En,
+                "TERM={vt_term} must block CJK"
+            );
+        }
+
+        // LC_MESSAGES overrides LANG when LC_ALL is unset; LC_CTYPE UTF-8 + LC_MESSAGES works without LANG
+        assert_eq!(
+            Locale::detect_from_env_with(env_map(&[
+                ("LC_MESSAGES", "de_DE.UTF-8"),
+                ("LANG", "fr_FR.UTF-8"),
+            ])),
+            Locale::De
+        );
+        assert_eq!(
+            Locale::detect_from_env_with(env_map(&[
+                ("LC_CTYPE", "en_US.UTF-8"),
+                ("LC_MESSAGES", "es_ES.UTF-8"),
+            ])),
+            Locale::Es
+        );
+
+        // Malformed LANGUAGE entry skipped in favor of next valid entry; POSIX halts LANGUAGE
+        assert_eq!(
+            Locale::detect_from_env_with(env_map(&[
+                ("LANG", "en_US.UTF-8"),
+                ("LANGUAGE", "en--US:fr_FR:de_DE"),
+            ])),
+            Locale::Fr
+        );
+        assert_eq!(
+            Locale::detect_from_env_with(env_map(&[
+                ("LANG", "zh_CN.UTF-8"),
+                ("LANGUAGE", "POSIX:fr_FR"),
+            ])),
+            Locale::En
+        );
+        // Malformed base POSIX tag falls back to En
+        assert_eq!(
+            Locale::detect_from_env_with(env_map(&[("LC_ALL", "en--US.UTF-8")])),
+            Locale::En
+        );
+
+        // Bare `zh`, BCP-47 `-u-` extension isolation, and `posix-foo` rejection
+        assert_eq!(Locale::from_posix_spec("zh"), Some(Locale::ZhCn));
+        assert_eq!(
+            Locale::from_posix_spec("zh-u-ca-chinese-tw"),
+            Some(Locale::ZhCn)
+        );
+        assert_eq!(Locale::from_posix_spec("posix-foo"), None);
+
+        // Host detect_from_env returns one of the supported locales without panicking
+        let host_loc = Locale::detect_from_env();
+        assert!(Locale::ALL.contains(&host_loc));
+    }
 }

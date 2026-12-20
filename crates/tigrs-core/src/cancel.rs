@@ -203,4 +203,32 @@ mod tests {
         assert!(token.is_cancelled());
         assert!(token2.is_cancelled());
     }
+
+    #[test]
+    fn test_cancelled_sole_token_is_not_never_cancelled_and_cloned_source_keeps_live() {
+        // Dropping a CANCELLED source must NOT make the sole remaining token report is_never_cancelled()
+        let (source, token) = CancellationToken::new();
+        source.cancel();
+        drop(source);
+        assert!(token.is_cancelled());
+        assert!(!token.is_never_cancelled());
+
+        // Cloning the source keeps is_never_cancelled() false until ALL sources are dropped
+        let (source_a, token_live) = CancellationToken::new();
+        let source_b = source_a.clone();
+        drop(source_a);
+        assert!(!token_live.is_never_cancelled());
+        drop(source_b);
+        assert!(token_live.is_never_cancelled());
+
+        // Resetting a cancelled source clears source.is_cancelled() and yields a live uncancelled token
+        let (mut reset_src, old_tok) = CancellationToken::new();
+        reset_src.cancel();
+        assert!(reset_src.is_cancelled());
+        let fresh_tok = reset_src.reset();
+        assert!(!reset_src.is_cancelled());
+        assert!(old_tok.is_cancelled());
+        assert!(!fresh_tok.is_cancelled());
+        assert!(!fresh_tok.is_never_cancelled());
+    }
 }

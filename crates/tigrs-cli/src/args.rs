@@ -1020,4 +1020,133 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn test_plus_line_parser_validation_and_subcommand_edge_cases() {
+        // Valid +N jumps on status, refs, stash
+        for (sub, line) in [("status", "+0"), ("refs", "+1"), ("stash", "+999")] {
+            let parsed = CliArgs::try_parse_cli_from(["tigrs", sub, line]).unwrap();
+            let expected = line[1..].parse::<usize>().unwrap();
+            match parsed.command {
+                Some(
+                    CliCommand::Status { line: l }
+                    | CliCommand::Refs { line: l }
+                    | CliCommand::Stash { line: l },
+                ) => assert_eq!(l, Some(expected)),
+                other => panic!("unexpected command for {sub} {line}: {other:?}"),
+            }
+        }
+
+        // Invalid +N tokens on status/refs/stash produce clear errors
+        for bad in [
+            "+",
+            "+abc",
+            "+-1",
+            "+1a",
+            "10",
+            "+999999999999999999999999999999",
+        ] {
+            let err = CliArgs::try_parse_cli_from(["tigrs", "status", bad]).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ValueValidation,
+                "expected ValueValidation for status {bad:?}, got {err}"
+            );
+        }
+
+        // Completions: default (no shell), conflict between -s and positional
+        let comp_default = CliArgs::try_parse_cli_from(["tigrs", "completions"]).unwrap();
+        assert_eq!(
+            comp_default.command,
+            Some(CliCommand::Completions {
+                shell: None,
+                positional_shell: None,
+            })
+        );
+        let comp_conflict =
+            CliArgs::try_parse_cli_from(["tigrs", "completions", "-s", "bash", "zsh"]).unwrap_err();
+        assert_eq!(
+            comp_conflict.kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        // normalize_top_level_double_dash edge cases:
+        // 1. Trailing bare `--` with nothing after leaves command as None
+        let bare_dd = CliArgs::try_parse_cli_from(["tigrs", "--"]).unwrap();
+        assert_eq!(bare_dd.command, None);
+
+        // 2. Top-level flags (`-c`, `--config`, `--directory`, `--read-only`, `--update-mode`,
+        //    `--debug-frame-stats`) before `-- <path>` or `-..HEAD`
+        let cfg_dd = CliArgs::try_parse_cli_from([
+            "tigrs",
+            "-c",
+            "/tmp/tigrs.toml",
+            "--read-only",
+            "--",
+            "src/lib.rs",
+        ])
+        .unwrap();
+        assert_eq!(cfg_dd.config, Some(PathBuf::from("/tmp/tigrs.toml")));
+        assert!(cfg_dd.read_only);
+        assert_eq!(
+            cfg_dd.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["src/lib.rs".to_string()],
+            })
+        );
+
+        let attached_eq_dd = CliArgs::try_parse_cli_from([
+            "tigrs",
+            "--directory=/tmp/repo",
+            "--config=/tmp/cfg.toml",
+            "--",
+            "file.txt",
+        ])
+        .unwrap();
+        assert_eq!(attached_eq_dd.directory, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(attached_eq_dd.config, Some(PathBuf::from("/tmp/cfg.toml")));
+        assert_eq!(
+            attached_eq_dd.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["file.txt".to_string()],
+            })
+        );
+
+        let dir_dash_range =
+            CliArgs::try_parse_cli_from(["tigrs", "-C", "/tmp/repo", "-..HEAD"]).unwrap();
+        assert_eq!(dir_dash_range.directory, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(
+            dir_dash_range.command,
+            Some(CliCommand::Main {
+                rev_args: vec!["-..HEAD".to_string()],
+                pathspecs: vec![],
+            })
+        );
+
+        // `-c -- status` and `--lang -- status` must not rewrite `--` into `main --`
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "-c", "--", "status"]).is_err());
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "--lang", "--", "status"]).is_err());
+
+        // Reflog and Tree with `+line` and `-- <literal>`
+        let reflog_lit =
+            CliArgs::try_parse_cli_from(["tigrs", "reflog", "+5", "--", "+10"]).unwrap();
+        assert_eq!(
+            reflog_lit.command,
+            Some(CliCommand::Reflog {
+                args: vec!["+5".to_string()],
+                literal_ref: Some("+10".to_string()),
+            })
+        );
+        let tree_lit =
+            CliArgs::try_parse_cli_from(["tigrs", "tree", "+3", "HEAD", "--", "+10"]).unwrap();
+        assert_eq!(
+            tree_lit.command,
+            Some(CliCommand::Tree {
+                args: vec!["+3".to_string(), "HEAD".to_string()],
+                literal_path: Some("+10".to_string()),
+            })
+        );
+    }
 }

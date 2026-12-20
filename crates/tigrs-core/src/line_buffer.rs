@@ -446,4 +446,78 @@ mod tests {
             lb.get(1)
         );
     }
+
+    #[test]
+    fn test_line_buffer_binary_boundary_newlines_lossy_utf8_and_iter_bounds() {
+        // NUL at byte 7999 -> binary; NUL at byte 8000 -> text (stripped by sanitizer)
+        let mut nul_at_7999 = vec![b'a'; 8000];
+        nul_at_7999[7999] = 0;
+        let (is_bin, bin_buf) = LineBuffer::from_raw_bytes(&nul_at_7999);
+        assert!(is_bin);
+        assert!(bin_buf.is_empty());
+
+        let mut nul_at_8000 = vec![b'a'; 8001];
+        nul_at_8000[8000] = 0;
+        let (is_bin_after, txt_buf) = LineBuffer::from_raw_bytes(&nul_at_8000);
+        assert!(!is_bin_after);
+        assert_eq!(txt_buf.len(), 1);
+        assert_eq!(txt_buf.get(0).unwrap().len(), 8000);
+
+        // Single/consecutive empty lines match across LF and CRLF
+        let (_, lf_one) = LineBuffer::from_raw_bytes(b"\n");
+        let (_, crlf_one) = LineBuffer::from_raw_bytes(b"\r\n");
+        assert_eq!(lf_one, crlf_one);
+        assert_eq!(lf_one, vec![""]);
+
+        let (_, lf_two) = LineBuffer::from_raw_bytes(b"a\n\n");
+        let (_, crlf_two) = LineBuffer::from_raw_bytes(b"a\r\n\r\n");
+        assert_eq!(lf_two, crlf_two);
+        assert_eq!(lf_two, vec!["a", ""]);
+
+        // Invalid UTF-8 bytes decode lossily without being flagged binary
+        let (is_bin_utf8, lossy) = LineBuffer::from_raw_bytes(b"ok \xff\xfe end\nfoo\rbar\n");
+        assert!(!is_bin_utf8);
+        assert_eq!(lossy, vec!["ok \u{FFFD}\u{FFFD} end", "foobar"]);
+
+        // Empty from_lines produces empty buffer
+        let empty = LineBuffer::from_lines(std::iter::empty::<&str>());
+        assert!(empty.is_empty());
+        assert_eq!(empty.len(), 0);
+
+        // PartialEq inequality checks
+        let buf = LineBuffer::from(["x", "y"]);
+        assert_ne!(buf, vec!["x"]);
+        assert_ne!(buf, vec!["x", "z"]);
+        assert_ne!(buf, vec!["x".to_string()]);
+        let slice_mismatch: &[&str] = &["x", "z"];
+        assert_ne!(buf, slice_mismatch);
+
+        // Iterator nth overflow/past-end and alternating front/back convergence
+        let mut iter = buf.iter();
+        assert_eq!(iter.nth(usize::MAX), None);
+        assert_eq!(iter.len(), 0);
+        assert_eq!(iter.next_back(), None);
+
+        let three = LineBuffer::from(["a", "b", "c"]);
+        let mut bi = three.iter();
+        assert_eq!(bi.next(), Some("a"));
+        assert_eq!(bi.next_back(), Some("c"));
+        assert_eq!(bi.next_back(), Some("b"));
+        assert_eq!(bi.next(), None);
+        assert_eq!(bi.next_back(), None);
+
+        // Non-char-boundary offsets in get() clamp safely without panicking
+        let manual = LineBuffer {
+            text: Arc::from("🦀\n"),
+            line_starts: Arc::from([1u32, 3u32]),
+        };
+        assert_eq!(manual.get(0), Some(""));
+    }
+
+    #[test]
+    #[should_panic(expected = "LineBuffer index out of bounds")]
+    fn test_line_buffer_index_out_of_bounds_panics() {
+        let buf = LineBuffer::from(["only_line"]);
+        let _ = &buf[1];
+    }
 }

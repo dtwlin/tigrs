@@ -406,13 +406,129 @@ mod tests {
 
         assert_eq!(ctx.get_var("nonexistent"), None);
         assert_eq!(ctx.get_var("commit"), Some("c1".to_string()));
+        assert_eq!(ctx.get_var("head"), Some("h1".to_string()));
+        assert_eq!(ctx.get_var("blob"), Some("b1".to_string()));
+        assert_eq!(ctx.get_var("branch"), Some("main".to_string()));
+        assert_eq!(ctx.get_var("remote"), Some("origin".to_string()));
+        assert_eq!(ctx.get_var("tag"), Some("v1.0".to_string()));
+        assert_eq!(ctx.get_var("refname"), Some("refs/heads/main".to_string()));
+        assert_eq!(ctx.get_var("stash"), Some("stash@{0}".to_string()));
+        assert_eq!(ctx.get_var("directory"), Some("crates/tigrs".to_string()));
+        assert_eq!(ctx.get_var("file"), Some("foo.rs".to_string()));
+        assert_eq!(ctx.get_var("file_old"), Some("bar.rs".to_string()));
+        assert_eq!(ctx.get_var("lineno"), Some("10".to_string()));
         assert_eq!(ctx.get_var("lineno_old"), Some("5".to_string()));
+        assert_eq!(ctx.get_var("text"), Some("hello world".to_string()));
+        assert_eq!(ctx.get_var("repo:git-dir"), Some(".git".to_string()));
         assert_eq!(
             ctx.get_var("repo:worktree"),
             Some("/path/to/repo".to_string())
         );
-        assert_eq!(ctx.get_var("lineno"), Some("10".to_string()));
-        assert_eq!(ctx.get_var("directory"), Some("crates/tigrs".to_string()));
+        assert_eq!(ctx.get_var("repo:prefix"), Some("crates/".to_string()));
+        assert_eq!(ctx.get_var("repo:cdup"), Some("../".to_string()));
+        assert_eq!(ctx.get_var("repo:head"), Some("main".to_string()));
+        assert_eq!(ctx.get_var("repo:remote"), Some("upstream".to_string()));
+    }
+
+    #[test]
+    fn test_macro_option_injection_sanitization_for_paths_and_refs() {
+        let mut ctx = MacroContext::new();
+        // Leading `-` or `+` in path tokens gets `./` prefix even after ANSI stripping.
+        ctx.file = Some("-rf".to_string());
+        ctx.file_old = Some("\x1b[31m+plus-file".to_string());
+        ctx.directory = Some("--dir".to_string());
+        ctx.repo_prefix = Some("\u{202E}-prefix/".to_string());
+
+        // Leading `-` or `+` in ref tokens is stripped even after ANSI/BiDi stripping.
+        ctx.head = Some("--upload-pack=evil".to_string());
+        ctx.branch = Some("\x1b[32m-+feature/x".to_string());
+        ctx.remote = Some("+origin".to_string());
+        ctx.tag = Some("---v1.0".to_string());
+        ctx.refname = Some("-refs/heads/main".to_string());
+        ctx.stash = Some("+stash@{0}".to_string());
+        ctx.repo_head = Some("--main".to_string());
+        ctx.repo_remote = Some("+-upstream".to_string());
+
+        assert_eq!(ctx.get_var("file").as_deref(), Some("./-rf"));
+        assert_eq!(ctx.get_var("file_old").as_deref(), Some("./+plus-file"));
+        assert_eq!(ctx.get_var("directory").as_deref(), Some("./--dir"));
+        assert_eq!(ctx.get_var("repo:prefix").as_deref(), Some("./-prefix/"));
+
+        assert_eq!(ctx.get_var("head").as_deref(), Some("upload-pack=evil"));
+        assert_eq!(ctx.get_var("branch").as_deref(), Some("feature/x"));
+        assert_eq!(ctx.get_var("remote").as_deref(), Some("origin"));
+        assert_eq!(ctx.get_var("tag").as_deref(), Some("v1.0"));
+        assert_eq!(ctx.get_var("refname").as_deref(), Some("refs/heads/main"));
+        assert_eq!(ctx.get_var("stash").as_deref(), Some("stash@{0}"));
+        assert_eq!(ctx.get_var("repo:head").as_deref(), Some("main"));
+        assert_eq!(ctx.get_var("repo:remote").as_deref(), Some("upstream"));
+
+        let cmd = ctx
+            .expand("git checkout %(branch) -- %(file)", |_| None)
+            .unwrap();
+        assert_eq!(cmd, "git checkout 'feature/x' -- './-rf'");
+    }
+
+    #[test]
+    fn test_macro_expand_unquoted_and_nested_prompt_parens() {
+        let mut ctx = MacroContext::new();
+        ctx.commit = Some("deadbeef".to_string());
+        ctx.lineno = Some(42);
+        ctx.file = Some("-weird.rs".to_string());
+        ctx.text = Some("fn main()".to_string());
+
+        // Basic unquoted expansion (no shell quotes added)
+        let internal = ctx
+            .expand_unquoted("goto %(lineno) %(commit) %(file)", |_| None)
+            .unwrap();
+        assert_eq!(internal, "goto 42 deadbeef ./-weird.rs");
+
+        // Nested parentheses inside prompt labels are balanced properly
+        let tmpl = "tag %(prompt Enter (optional) name: ) %(prompt)";
+        assert!(MacroContext::has_prompt_token(tmpl));
+        assert_eq!(
+            MacroContext::extract_prompt_labels(tmpl),
+            vec!["Enter (optional) name:", ""]
+        );
+
+        // Prompt values in expand_unquoted have control chars and BiDi overrides stripped
+        let mut seen_labels = Vec::new();
+        let unquoted = ctx
+            .expand_unquoted(tmpl, |label| {
+                seen_labels.push(label.to_string());
+                if label.is_empty() {
+                    Some("note\x07\u{202E}clean".to_string())
+                } else {
+                    Some("\x1b[31mv2.0\x1b[0m".to_string())
+                }
+            })
+            .unwrap();
+        assert_eq!(seen_labels, vec!["Enter (optional) name:", ""]);
+        assert_eq!(unquoted, "tag v2.0 noteclean");
+
+        // Prompt cancellation (both labeled and unlabeled) in expand_unquoted
+        let err_labeled = ctx
+            .expand_unquoted("echo %(prompt Msg: )", |_| None)
+            .unwrap_err();
+        assert!(err_labeled.to_string().contains("cancelled"));
+        let err_plain = ctx.expand_unquoted("echo %(prompt)", |_| None).unwrap_err();
+        assert!(err_plain.to_string().contains("cancelled"));
+
+        // Unknown macro in expand_unquoted
+        let err_unknown = ctx
+            .expand_unquoted("echo %(nonexistent)", |_| None)
+            .unwrap_err();
+        assert!(
+            err_unknown
+                .to_string()
+                .contains("Unknown or unavailable macro")
+        );
+
+        // Unclosed '%(' in expand_unquoted stays literal
+        let unclosed = ctx
+            .expand_unquoted("echo %(commit) %(unclosed", |_| None)
+            .unwrap();
+        assert_eq!(unclosed, "echo deadbeef %(unclosed");
     }
 
     #[test]

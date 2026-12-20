@@ -1165,3 +1165,139 @@ fn test_pty_piped_and_redirected_stdin_handover_rebinds_child_stdin_to_tty_and_a
         );
     }
 }
+
+#[test]
+fn test_pty_piped_mode_plus_line_jump_and_sigterm_exit_code() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+
+    // Part A: `tigrs +35` in piped pager mode jumps directly to line 35 of 40.
+    {
+        let Some(pty) = open_pty() else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fake_home = tempfile::tempdir().expect("temp home");
+        let input_path = dir.path().join("numbered.txt");
+        let mut body = String::new();
+        for i in 1..=40 {
+            use std::fmt::Write as _;
+            let _ = writeln!(body, "numbered_row_{i:02}");
+        }
+        std::fs::write(&input_path, body).expect("write numbered lines");
+
+        let mut cmd = Command::new("setsid");
+        isolate_tigrs_env(&mut cmd, fake_home.path());
+        let mut child = cmd
+            .arg("--wait")
+            .arg("--ctty")
+            .arg("sh")
+            .arg("-c")
+            .arg(format!(
+                "'{}' +35 < '{}'",
+                env!("CARGO_BIN_EXE_tigrs"),
+                input_path.display()
+            ))
+            .current_dir(dir.path())
+            .stdin(pty.slave.try_clone().expect("clone pts"))
+            .stdout(pty.slave.try_clone().expect("clone pts"))
+            .stderr(pty.slave.try_clone().expect("clone pts"))
+            .env("TERM", "xterm-256color")
+            .spawn()
+            .expect("spawn tigrs +35 piped");
+
+        drop(cmd);
+        drop(pty.slave);
+        let mut master = pty.master.try_clone().expect("clone pty master");
+        let screen = Screen::capture(pty.master);
+
+        if !screen.wait_for("numbered_row_35", 1, Duration::from_secs(10)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "piped `tigrs +35` did not render numbered_row_35; screen:\n{}",
+                tigrs_core::ansi::strip_control_chars(&screen.contents())
+            );
+        }
+
+        let raw = screen.contents();
+        let clean = tigrs_core::ansi::strip_control_chars(&raw);
+        assert!(
+            clean.contains("line 35 of 40"),
+            "piped `tigrs +35` should position cursor on line 35 of 40, got:\n{clean}"
+        );
+
+        master.write_all(b"Q").expect("send quit");
+        master.flush().expect("flush");
+        let status = wait_child_bounded(&mut child, &screen, "piped tigrs +35");
+        assert!(status.success(), "piped tigrs +35 exited: {status}");
+    }
+
+    // Part B: SIGTERM terminates cleanly, restores the alternate screen (`\x1b[?1049l`),
+    // and exits with POSIX signal code 128 + 15 = 143.
+    {
+        use rustix::process::{Pid, Signal, kill_process};
+
+        let Some(pty) = open_pty() else {
+            return;
+        };
+        let repo_dir = tempfile::tempdir().expect("temp repo");
+        let fake_home = tempfile::tempdir().expect("temp home");
+        init_comprehensive_repo(repo_dir.path());
+        let pid_file = fake_home.path().join("tigrs.pid");
+
+        let mut cmd = Command::new("setsid");
+        isolate_tigrs_env(&mut cmd, fake_home.path());
+        let mut child = cmd
+            .arg("--wait")
+            .arg("--ctty")
+            .arg("sh")
+            .arg("-c")
+            .arg(format!(
+                "printf '%s\\n' \"$$\" > '{}'; exec '{}' status",
+                pid_file.display(),
+                env!("CARGO_BIN_EXE_tigrs")
+            ))
+            .current_dir(repo_dir.path())
+            .stdin(pty.slave.try_clone().expect("clone pts"))
+            .stdout(pty.slave.try_clone().expect("clone pts"))
+            .stderr(pty.slave.try_clone().expect("clone pts"))
+            .env("TERM", "xterm-256color")
+            .spawn()
+            .expect("spawn tigrs for SIGTERM test");
+
+        drop(cmd);
+        drop(pty.slave);
+        let _master_keepalive = pty.master.try_clone().expect("clone pty master");
+        let screen = Screen::capture(pty.master);
+
+        if !screen.wait_for("hello.txt", 1, Duration::from_secs(10)) {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "tigrs status did not render before SIGTERM; screen:\n{}",
+                tigrs_core::ansi::strip_control_chars(&screen.contents())
+            );
+        }
+
+        let pid_raw: i32 = std::fs::read_to_string(&pid_file)
+            .expect("read pid file")
+            .trim()
+            .parse()
+            .expect("parse pid");
+        let target_pid = Pid::from_raw(pid_raw).expect("valid pid");
+        kill_process(target_pid, Signal::TERM).expect("send SIGTERM");
+
+        let status = wait_child_bounded(&mut child, &screen, "tigrs SIGTERM");
+        assert_eq!(
+            status.code(),
+            Some(128 + 15),
+            "SIGTERM must exit with 128 + SIGTERM (143), got: {status:?}"
+        );
+        assert!(
+            screen.wait_for("\x1b[?1049l", 1, Duration::from_secs(2)),
+            "SIGTERM exit must restore alternate screen (\\x1b[?1049l)"
+        );
+    }
+}
