@@ -4109,7 +4109,8 @@ mod tests {
         // 6. Popover rendering across Renamed, Copied, Deleted, TypeChanged (UTF-8 and ASCII)
         view.unfold_all_files(&opts, None, 10);
         view.toggle_file_details();
-        for f_idx in 0..4 {
+        assert_eq!(diff.files.len(), 4);
+        for (f_idx, file) in diff.files.iter().enumerate() {
             let row = view.document().file_indices[f_idx];
             view.set_cursor(row, 12);
             buf.clear();
@@ -4121,7 +4122,7 @@ mod tests {
             view.render_with_options(&mut buf, 60, 12, &opts).unwrap();
             let s = String::from_utf8_lossy(&buf);
             assert!(
-                s.contains(&diff.files[f_idx].path),
+                s.contains(&file.path),
                 "popover for file {f_idx} should show path"
             );
         }

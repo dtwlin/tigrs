@@ -146,3 +146,5 @@ cargo test --workspace --doc
 # 5. Run Loom concurrency model checking for cooperative cancellation
 cargo test -p tigrs-core --features loom --test loom_cancel
 ```
+
+> **CI Lint Toolchain Parity (Rust `1.100.0`):** `.github/workflows/ci.yml` pins the `check` job (`rustfmt`, `clippy -D warnings`, `rustdoc -D warnings`) to Rust `1.100.0` while `test` and `build-release` track `stable`. When developing on an older local compiler (e.g. `1.97.x`), avoid patterns flagged by Clippy `1.100.0`: prefer `.iter().enumerate()` over `0..N` slice-indexing loops (`needless_range_loop`), `.as_chunks::<N>().0` over constant `.chunks_exact(N)` (`chunks_exact_to_as_chunks`), and `.is_ok_and(...)` over `.ok().is_some_and(...)` (`manual_is_variant_and`).

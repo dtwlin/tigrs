@@ -16,9 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Pin the lint/format toolchain so new Clippy lints in future Rust releases do not
+      # break unrelated PRs under `-D warnings`; bump deliberately alongside toolchain updates.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: stable
+          toolchain: "1.100.0"
           components: rustfmt, clippy
       - name: Format Check
         run: cargo fmt --all -- --check
