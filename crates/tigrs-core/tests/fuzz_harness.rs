@@ -68,15 +68,327 @@ impl SimpleRng {
     }
 }
 
+/// Independent Bash 3.2 (`parse_matched_pair`) paren-balancing oracle for `$(...)`.
+///
+/// macOS ships Bash 3.2 as `/bin/sh`, whose `parse_matched_pair` scanner counts balanced
+/// `(` and `)` inside `$(...)` without understanding `case ... esac` pattern terminators.
+/// Any command accepted by `verify_shell_safety` MUST also balance cleanly under this
+/// strict Bash 3.2 model (no unbalanced `)` inside `$(...)` and no quote desynchronization).
+fn bash32_cmdsub_balanced(cmd: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Frame {
+        Root,
+        CmdSub(usize), // inner `(` count
+        Param,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Q {
+        Unquoted { word_start: bool, dollar: bool },
+        Single,
+        AnsiC,
+        Double { dollar: bool },
+        Backtick { dq: bool },
+        Comment,
+    }
+
+    let mut frames: Vec<(Frame, Q, bool)> = vec![(
+        Frame::Root,
+        Q::Unquoted {
+            word_start: true,
+            dollar: false,
+        },
+        false,
+    )];
+
+    for ch in cmd.chars() {
+        let Some((frame, q, escaped)) = frames.last_mut() else {
+            return false;
+        };
+
+        if *escaped {
+            *escaped = false;
+            match q {
+                Q::Unquoted { word_start, dollar } => {
+                    if ch != '\n' {
+                        *word_start = false;
+                        *dollar = false;
+                    }
+                }
+                Q::Double { dollar } => {
+                    if ch != '\n' {
+                        *dollar = false;
+                    }
+                }
+                Q::AnsiC | Q::Backtick { .. } | Q::Single | Q::Comment => {}
+            }
+            continue;
+        }
+
+        let cur_frame = *frame;
+        match *q {
+            Q::Comment => {
+                if ch == '\n' {
+                    *q = Q::Unquoted {
+                        word_start: true,
+                        dollar: false,
+                    };
+                }
+            }
+            Q::Single => {
+                if ch == '\'' {
+                    *q = Q::Unquoted {
+                        word_start: false,
+                        dollar: false,
+                    };
+                }
+            }
+            Q::AnsiC => match ch {
+                '\\' => *escaped = true,
+                '\'' => {
+                    *q = Q::Unquoted {
+                        word_start: false,
+                        dollar: false,
+                    };
+                }
+                _ => {}
+            },
+            Q::Backtick { dq } => match ch {
+                '\\' => *escaped = true,
+                '`' => {
+                    *q = if dq {
+                        Q::Double { dollar: false }
+                    } else {
+                        Q::Unquoted {
+                            word_start: false,
+                            dollar: false,
+                        }
+                    };
+                }
+                '"' if dq => return false,
+                _ => {}
+            },
+            Q::Double { dollar } => {
+                if dollar {
+                    match ch {
+                        '(' => {
+                            *q = Q::Double { dollar: false };
+                            frames.push((
+                                Frame::CmdSub(0),
+                                Q::Unquoted {
+                                    word_start: true,
+                                    dollar: false,
+                                },
+                                false,
+                            ));
+                            continue;
+                        }
+                        '{' => {
+                            *q = Q::Double { dollar: false };
+                            frames.push((
+                                Frame::Param,
+                                Q::Unquoted {
+                                    word_start: true,
+                                    dollar: false,
+                                },
+                                false,
+                            ));
+                            continue;
+                        }
+                        '\\' => {
+                            *escaped = true;
+                            continue;
+                        }
+                        '"' => {
+                            *q = Q::Unquoted {
+                                word_start: false,
+                                dollar: false,
+                            };
+                            continue;
+                        }
+                        '$' => continue,
+                        '`' => {
+                            *q = Q::Backtick { dq: true };
+                            continue;
+                        }
+                        _ => {
+                            *q = Q::Double { dollar: false };
+                            continue;
+                        }
+                    }
+                }
+                match ch {
+                    '\\' => *escaped = true,
+                    '"' => {
+                        *q = Q::Unquoted {
+                            word_start: false,
+                            dollar: false,
+                        };
+                    }
+                    '$' => *q = Q::Double { dollar: true },
+                    '`' => *q = Q::Backtick { dq: true },
+                    _ => {}
+                }
+            }
+            Q::Unquoted { dollar, .. } => {
+                if dollar {
+                    match ch {
+                        '(' => {
+                            *q = Q::Unquoted {
+                                word_start: false,
+                                dollar: false,
+                            };
+                            frames.push((
+                                Frame::CmdSub(0),
+                                Q::Unquoted {
+                                    word_start: true,
+                                    dollar: false,
+                                },
+                                false,
+                            ));
+                            continue;
+                        }
+                        '{' => {
+                            *q = Q::Unquoted {
+                                word_start: false,
+                                dollar: false,
+                            };
+                            frames.push((
+                                Frame::Param,
+                                Q::Unquoted {
+                                    word_start: true,
+                                    dollar: false,
+                                },
+                                false,
+                            ));
+                            continue;
+                        }
+                        '\'' => {
+                            *q = Q::AnsiC;
+                            continue;
+                        }
+                        '"' => {
+                            *q = Q::Double { dollar: false };
+                            continue;
+                        }
+                        '\\' => {
+                            *escaped = true;
+                            continue;
+                        }
+                        '$' => continue,
+                        '`' => {
+                            *q = Q::Backtick { dq: false };
+                            continue;
+                        }
+                        _ => {
+                            *q = Q::Unquoted {
+                                word_start: false,
+                                dollar: false,
+                            };
+                        }
+                    }
+                }
+
+                let cur_ws = matches!(
+                    *q,
+                    Q::Unquoted {
+                        word_start: true,
+                        ..
+                    }
+                );
+                if cur_frame == Frame::Param && ch == '}' {
+                    frames.pop();
+                    continue;
+                }
+                if ch == '#' && cur_ws && cur_frame != Frame::Param {
+                    *q = Q::Comment;
+                    continue;
+                }
+                match ch {
+                    '\\' => *escaped = true,
+                    '\'' => *q = Q::Single,
+                    '"' => *q = Q::Double { dollar: false },
+                    '$' => {
+                        *q = Q::Unquoted {
+                            word_start: false,
+                            dollar: true,
+                        };
+                    }
+                    '`' => *q = Q::Backtick { dq: false },
+                    '(' => {
+                        if let Frame::CmdSub(d) = frame {
+                            *d += 1;
+                        }
+                        *q = Q::Unquoted {
+                            word_start: true,
+                            dollar: false,
+                        };
+                    }
+                    ')' => {
+                        if let Frame::CmdSub(d) = frame {
+                            if *d > 0 {
+                                *d -= 1;
+                                *q = Q::Unquoted {
+                                    word_start: true,
+                                    dollar: false,
+                                };
+                            } else {
+                                frames.pop();
+                            }
+                        } else {
+                            *q = Q::Unquoted {
+                                word_start: true,
+                                dollar: false,
+                            };
+                        }
+                    }
+                    ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' => {
+                        *q = Q::Unquoted {
+                            word_start: true,
+                            dollar: false,
+                        };
+                    }
+                    _ => {
+                        *q = Q::Unquoted {
+                            word_start: false,
+                            dollar: false,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    frames.len() == 1 && !frames[0].2 && matches!(frames[0].1, Q::Unquoted { .. } | Q::Comment)
+}
+
 #[test]
 fn test_fuzz_shell_quoting_and_safety_invariant() {
     let mut rng = SimpleRng::new(0x1337_c0de);
 
+    // Targeted cross-shell parity check: unbalanced/nested `case` inside `$(...)` must never
+    // be accepted by `verify_shell_safety`.
+    for cmd in [
+        "printf '%s' \"$(case a in a) printf x;; esac; printf '%s' 'safe$(id)')\"",
+        "printf '%s' \"$( (case a in a) printf x;; esac) ; printf '%s' 'safe$(id)' )\"",
+        "echo \"$(case a in a) printf '\"';; esac)\" 'safe$(id)'",
+    ] {
+        assert!(
+            verify_shell_safety(cmd).is_err(),
+            "cross-shell ambiguous command must fail closed: {cmd}"
+        );
+    }
+
     for _ in 0..10_000 {
         let raw = rng.random_string(64);
 
-        // Invariant 1: verify_shell_safety never panics on arbitrary input
-        let _ = verify_shell_safety(&raw);
+        // Invariant 1: verify_shell_safety never panics on arbitrary input, and anything
+        // it accepts must also stay balanced under Bash 3.2's strict `parse_matched_pair` model.
+        if verify_shell_safety(&raw).is_ok() {
+            assert!(
+                bash32_cmdsub_balanced(&raw),
+                "verify_shell_safety accepted command that desynchronizes Bash 3.2: {raw:?}"
+            );
+        }
 
         // Invariant 2: ANY string quoted by shell_quote MUST pass verify_shell_safety!
         let quoted = shell_quote(&raw);
@@ -84,9 +396,14 @@ fn test_fuzz_shell_quoting_and_safety_invariant() {
             verify_shell_safety(&quoted).is_ok(),
             "shell_quote output failed verify_shell_safety: raw={raw:?}, quoted={quoted:?}"
         );
+        assert!(
+            bash32_cmdsub_balanced(&quoted),
+            "shell_quote output failed Bash 3.2 balance oracle: raw={raw:?}, quoted={quoted:?}"
+        );
 
         // Invariant 3: MacroContext::expand never panics on arbitrary templates, and
-        // structured valid templates expanded with arbitrary payloads ALWAYS pass verify_shell_safety.
+        // structured valid templates expanded with arbitrary payloads ALWAYS pass verify_shell_safety
+        // and the Bash 3.2 balance oracle.
         let ctx = MacroContext {
             commit: Some(raw.clone()),
             branch: Some(raw.clone()),
@@ -101,6 +418,7 @@ fn test_fuzz_shell_quoting_and_safety_invariant() {
             "echo \"$%(branch)(%(file))\"",
             "echo $(printf '%s' \"%(branch)\")",
             "echo $(printf '%s' '%(commit)')",
+            "case a in a) printf '%s' %(branch);; esac",
         ] {
             let expanded = ctx
                 .expand(tmpl, |_| None)
@@ -108,6 +426,10 @@ fn test_fuzz_shell_quoting_and_safety_invariant() {
             assert!(
                 verify_shell_safety(&expanded).is_ok(),
                 "expanded `{tmpl}` failed verify_shell_safety: raw={raw:?}, expanded={expanded:?}"
+            );
+            assert!(
+                bash32_cmdsub_balanced(&expanded),
+                "expanded `{tmpl}` failed Bash 3.2 balance oracle: raw={raw:?}, expanded={expanded:?}"
             );
         }
     }

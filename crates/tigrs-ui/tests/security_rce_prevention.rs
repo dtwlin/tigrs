@@ -791,6 +791,12 @@ fn test_backtick_macro_interpolation_blocks_command_substitution() {
         "printf '%s' $'a\\' %(branch) \\''",
         "# comment %(branch)",
         "echo \"$(case a in a) printf '%s' \"%(branch)\";; esac)\"",
+        "printf '%s' \"$(case a in a) printf x;; esac; printf '%s' %(branch))\"",
+        "echo \"$(case a in a) printf '\"';; esac)\" %(branch)",
+        "printf '%s' \"$( (case a in a) printf x;; esac) ; printf '%s' %(branch) )\"",
+        "echo \"$(if case a in a) true;; esac; then printf '%s' %(branch); fi)\"",
+        "echo \"$(f() case a in a) printf x;; esac; printf '%s' %(branch))\"",
+        "echo \"$(ca\\\nse a in a) printf x;; esac; printf '%s' %(branch))\"",
     ];
 
     for tpl in rejected_templates {

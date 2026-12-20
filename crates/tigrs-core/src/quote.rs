@@ -33,8 +33,6 @@ enum FrameKind {
     CommandSub {
         /// Number of open unquoted `(` subshells/groups inside this `$(...)`.
         paren_depth: usize,
-        /// Number of open `case ... esac` blocks inside this `$(...)`.
-        case_depth: usize,
     },
     /// `${...}` parameter expansion.
     ParamExpansion,
@@ -70,7 +68,7 @@ struct LexFrame {
     kind: FrameKind,
     quote: FrameQuote,
     escaped: bool,
-    /// Small buffer for tracking unquoted ASCII keywords (`case`, `esac`, `then`, `do`, `else`, `elif`, `{`, `!`, `time`).
+    /// Small buffer for tracking unquoted ASCII keywords (`case`, `if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`, `time`).
     word_buf: [u8; 5],
     word_len: usize,
     word_overflow: bool,
@@ -113,7 +111,11 @@ impl LexFrame {
         self.word_overflow = true;
     }
 
-    fn finish_word(&mut self, delimiter: char) -> bool {
+    /// Finalizes the current unquoted word at `delimiter`.
+    ///
+    /// Returns `(next_cmd_pos, saw_case_in_cmdsub)` where `saw_case_in_cmdsub` is `true`
+    /// when the reserved keyword `case` appeared in command position inside `$(...)`.
+    fn finish_word(&mut self, delimiter: char) -> (bool, bool) {
         let had_word = self.word_len > 0 || self.word_overflow;
         let word = if !self.word_overflow && self.word_len > 0 {
             Some(&self.word_buf[..self.word_len])
@@ -121,22 +123,13 @@ impl LexFrame {
             None
         };
 
-        if let FrameKind::CommandSub { case_depth, .. } = &mut self.kind {
-            if word == Some(b"case")
-                && self.word_started_at_cmd_pos
-                && matches!(delimiter, ' ' | '\t' | '\n')
-            {
-                *case_depth = case_depth.saturating_add(1);
-            } else if word == Some(b"esac") && *case_depth > 0 {
-                *case_depth -= 1;
-            }
-        }
+        let saw_case_in_cmdsub = matches!(self.kind, FrameKind::CommandSub { .. })
+            && word == Some(b"case")
+            && self.word_started_at_cmd_pos
+            && matches!(delimiter, ' ' | '\t' | '\n');
 
-        let in_case =
-            matches!(self.kind, FrameKind::CommandSub { case_depth, .. } if case_depth > 0);
         let next_cmd_pos = match delimiter {
-            ';' | '&' | '|' | '\n' | '(' => true,
-            ')' => in_case,
+            ';' | '&' | '|' | '\n' | '(' | ')' => true,
             ' ' | '\t' => {
                 if !had_word {
                     match self.quote {
@@ -146,7 +139,18 @@ impl LexFrame {
                 } else if self.word_started_at_cmd_pos {
                     matches!(
                         word,
-                        Some(b"then" | b"do" | b"else" | b"elif" | b"{" | b"!" | b"time")
+                        Some(
+                            b"if"
+                                | b"then"
+                                | b"elif"
+                                | b"else"
+                                | b"while"
+                                | b"until"
+                                | b"do"
+                                | b"{"
+                                | b"!"
+                                | b"time"
+                        )
                     )
                 } else {
                     false
@@ -158,7 +162,33 @@ impl LexFrame {
         self.word_len = 0;
         self.word_overflow = false;
         self.word_started_at_cmd_pos = next_cmd_pos;
-        next_cmd_pos
+        (next_cmd_pos, saw_case_in_cmdsub)
+    }
+}
+
+/// Sticky fault flags recorded during a [`ShellLexer`] scan.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LexerFlags(u8);
+
+impl LexerFlags {
+    const DEPTH_EXCEEDED: u8 = 1 << 0;
+    const UNESCAPED_DQ_IN_BACKTICK: u8 = 1 << 1;
+    const UNSAFE_DQ_SUBSHELL: u8 = 1 << 2;
+    /// Set when a `case` keyword in command position appears inside `$(...)`.
+    ///
+    /// Unbalanced `pat)` patterns inside `$(...)` are parsed incompatibly across POSIX shells:
+    /// macOS `/bin/sh` (Bash 3.2) terminates `$(...)` early at the first unbalanced `)`, whereas
+    /// `dash` and Bash 4+ keep `$(...)` open until `esac)`. Nested `(case ... esac)` inside
+    /// `$(...)` also desynchronizes paren depth from the enclosing subshell. Failing closed for
+    /// the remainder of the command eliminates cross-shell parser-differential RCEs.
+    const CASE_IN_CMDSUB: u8 = 1 << 3;
+
+    fn set(&mut self, bit: u8) {
+        self.0 |= bit;
+    }
+
+    const fn contains(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
     }
 }
 
@@ -171,9 +201,7 @@ pub(crate) struct ShellLexer {
     active_backtick: Option<String>,
     /// Completed backtick subshells extracted during scanning, for recursive verification.
     completed_backticks: Vec<(String, bool)>,
-    depth_exceeded: bool,
-    unescaped_dq_in_backtick: bool,
-    unsafe_dq_subshell: bool,
+    flags: LexerFlags,
 }
 
 impl ShellLexer {
@@ -183,9 +211,7 @@ impl ShellLexer {
             frames: vec![LexFrame::new(FrameKind::Root)],
             active_backtick: None,
             completed_backticks: Vec::new(),
-            depth_exceeded: false,
-            unescaped_dq_in_backtick: false,
-            unsafe_dq_subshell: false,
+            flags: LexerFlags::default(),
         }
     }
 
@@ -243,14 +269,20 @@ impl ShellLexer {
     /// Validates that the current lexer position is a safe POSIX context for macro interpolation
     /// and returns the corresponding [`MacroQuoteContext`].
     pub(crate) fn macro_context(&self) -> Result<MacroQuoteContext> {
-        if self.depth_exceeded {
+        if self.flags.contains(LexerFlags::DEPTH_EXCEEDED) {
             return Err(TigError::Command(format!(
                 "Command nesting depth exceeds maximum limit ({MAX_LEXER_DEPTH})"
             )));
         }
-        if self.unescaped_dq_in_backtick {
+        if self.flags.contains(LexerFlags::UNESCAPED_DQ_IN_BACKTICK) {
             return Err(TigError::Command(
                 "Unescaped double quote inside double-quoted backtick subshell".to_string(),
+            ));
+        }
+        if self.flags.contains(LexerFlags::CASE_IN_CMDSUB) {
+            return Err(TigError::Command(
+                "Macro expansion is not supported with shell 'case' statements inside command substitutions ($(...)); move 'case' outside $(...)"
+                    .to_string(),
             ));
         }
 
@@ -258,12 +290,6 @@ impl ShellLexer {
             if matches!(frame.kind, FrameKind::ParamExpansion) {
                 return Err(TigError::Command(
                     "Macro expansion is not supported inside parameter expansion (${...}); move the macro outside ${...}"
-                        .to_string(),
-                ));
-            }
-            if matches!(frame.kind, FrameKind::CommandSub { case_depth, .. } if case_depth > 0) {
-                return Err(TigError::Command(
-                    "Macro expansion is not supported inside shell 'case' statements within command substitutions"
                         .to_string(),
                 ));
             }
@@ -295,7 +321,7 @@ impl ShellLexer {
 
     fn push_frame(&mut self, kind: FrameKind) {
         if self.frames.len() >= MAX_LEXER_DEPTH {
-            self.depth_exceeded = true;
+            self.flags.set(LexerFlags::DEPTH_EXCEEDED);
             return;
         }
         self.frames.push(LexFrame::new(kind));
@@ -306,6 +332,11 @@ impl ShellLexer {
             self.top_mut().escaped = false;
             match self.top().quote {
                 FrameQuote::Unquoted { cmd_pos, .. } => {
+                    if ch == '\n' {
+                        // POSIX line continuation: `\<newline>` is deleted before tokenization,
+                        // preserving pending `$`, word_start, cmd_pos, and in-progress keywords.
+                        return;
+                    }
                     let frame = self.top_mut();
                     frame.quote = FrameQuote::Unquoted {
                         word_start: false,
@@ -315,9 +346,14 @@ impl ShellLexer {
                     frame.mark_non_keyword_word(cmd_pos);
                 }
                 FrameQuote::DoubleQuoted { .. } => {
+                    if ch == '\n' {
+                        // POSIX line continuation inside double quotes: `\<newline>` is deleted
+                        // before tokenization, preserving pending `$` and `prev_single_quote`.
+                        return;
+                    }
                     self.top_mut().quote = FrameQuote::DoubleQuoted {
                         dollar: false,
-                        prev_single_quote: false,
+                        prev_single_quote: ch == '\'',
                     };
                 }
                 FrameQuote::AnsiCQuoted => {}
@@ -401,7 +437,7 @@ impl ShellLexer {
                     };
                 }
                 '"' if double_quoted => {
-                    self.unescaped_dq_in_backtick = true;
+                    self.flags.set(LexerFlags::UNESCAPED_DQ_IN_BACKTICK);
                     let _ = self.active_backtick.take();
                     self.top_mut().quote = FrameQuote::Unquoted {
                         word_start: false,
@@ -423,16 +459,13 @@ impl ShellLexer {
                     match ch {
                         '(' => {
                             if prev_single_quote {
-                                self.unsafe_dq_subshell = true;
+                                self.flags.set(LexerFlags::UNSAFE_DQ_SUBSHELL);
                             }
                             self.top_mut().quote = FrameQuote::DoubleQuoted {
                                 dollar: false,
                                 prev_single_quote: false,
                             };
-                            self.push_frame(FrameKind::CommandSub {
-                                paren_depth: 0,
-                                case_depth: 0,
-                            });
+                            self.push_frame(FrameKind::CommandSub { paren_depth: 0 });
                             return;
                         }
                         '{' => {
@@ -444,12 +477,8 @@ impl ShellLexer {
                             return;
                         }
                         '\\' => {
-                            let frame = self.top_mut();
-                            frame.quote = FrameQuote::DoubleQuoted {
-                                dollar: false,
-                                prev_single_quote: false,
-                            };
-                            frame.escaped = true;
+                            // Preserve `dollar`/`prev_single_quote` in case `\n` follows (POSIX line continuation).
+                            self.top_mut().escaped = true;
                             return;
                         }
                         '"' => {
@@ -470,7 +499,7 @@ impl ShellLexer {
                         }
                         '`' => {
                             if prev_single_quote {
-                                self.unsafe_dq_subshell = true;
+                                self.flags.set(LexerFlags::UNSAFE_DQ_SUBSHELL);
                             }
                             self.top_mut().quote = FrameQuote::Backtick {
                                 double_quoted: true,
@@ -490,12 +519,8 @@ impl ShellLexer {
 
                 match ch {
                     '\\' => {
-                        let frame = self.top_mut();
-                        frame.escaped = true;
-                        frame.quote = FrameQuote::DoubleQuoted {
-                            dollar: false,
-                            prev_single_quote: false,
-                        };
+                        // Preserve `prev_single_quote` in case `\n` follows (POSIX line continuation).
+                        self.top_mut().escaped = true;
                     }
                     '"' => {
                         let frame = self.top_mut();
@@ -513,7 +538,7 @@ impl ShellLexer {
                     }
                     '`' => {
                         if prev_single_quote {
-                            self.unsafe_dq_subshell = true;
+                            self.flags.set(LexerFlags::UNSAFE_DQ_SUBSHELL);
                         }
                         self.top_mut().quote = FrameQuote::Backtick {
                             double_quoted: true,
@@ -549,10 +574,7 @@ impl ShellLexer {
                                 dollar: false,
                             };
                             frame.mark_non_keyword_word(cmd_pos);
-                            self.push_frame(FrameKind::CommandSub {
-                                paren_depth: 0,
-                                case_depth: 0,
-                            });
+                            self.push_frame(FrameKind::CommandSub { paren_depth: 0 });
                             return;
                         }
                         '{' => {
@@ -582,14 +604,8 @@ impl ShellLexer {
                             return;
                         }
                         '\\' => {
-                            let frame = self.top_mut();
-                            frame.mark_non_keyword_word(cmd_pos);
-                            frame.quote = FrameQuote::Unquoted {
-                                word_start: false,
-                                cmd_pos,
-                                dollar: false,
-                            };
-                            frame.escaped = true;
+                            // Preserve `dollar` in case `\n` follows (`$\<newline>(...)` line continuation).
+                            self.top_mut().escaped = true;
                             return;
                         }
                         '$' => {
@@ -646,14 +662,8 @@ impl ShellLexer {
 
                 match ch {
                     '\\' => {
-                        let frame = self.top_mut();
-                        frame.mark_non_keyword_word(cur_cmd_pos);
-                        frame.quote = FrameQuote::Unquoted {
-                            word_start: false,
-                            cmd_pos: cur_cmd_pos,
-                            dollar: false,
-                        };
-                        frame.escaped = true;
+                        // Preserve `word_buf`/`word_start`/`cmd_pos` in case `\n` follows (POSIX line continuation).
+                        self.top_mut().escaped = true;
                     }
                     '\'' => {
                         let frame = self.top_mut();
@@ -686,11 +696,13 @@ impl ShellLexer {
                         self.active_backtick = Some(String::new());
                     }
                     '(' => {
-                        let next_cmd_pos = self.top_mut().finish_word('(');
-                        if let FrameKind::CommandSub { paren_depth, .. } = &mut self.top_mut().kind
-                        {
+                        let (next_cmd_pos, saw_case) = self.top_mut().finish_word('(');
+                        if saw_case {
+                            self.flags.set(LexerFlags::CASE_IN_CMDSUB);
+                        }
+                        if let FrameKind::CommandSub { paren_depth } = &mut self.top_mut().kind {
                             if *paren_depth >= MAX_LEXER_DEPTH {
-                                self.depth_exceeded = true;
+                                self.flags.set(LexerFlags::DEPTH_EXCEEDED);
                             } else {
                                 *paren_depth += 1;
                             }
@@ -702,16 +714,14 @@ impl ShellLexer {
                         };
                     }
                     ')' => {
-                        let next_cmd_pos = self.top_mut().finish_word(')');
-                        if let FrameKind::CommandSub {
-                            paren_depth,
-                            case_depth,
-                        } = self.top().kind
-                        {
+                        let (next_cmd_pos, saw_case) = self.top_mut().finish_word(')');
+                        if saw_case {
+                            self.flags.set(LexerFlags::CASE_IN_CMDSUB);
+                        }
+                        if let FrameKind::CommandSub { paren_depth } = self.top().kind {
                             if paren_depth > 0 {
-                                if let FrameKind::CommandSub {
-                                    paren_depth: pd, ..
-                                } = &mut self.top_mut().kind
+                                if let FrameKind::CommandSub { paren_depth: pd } =
+                                    &mut self.top_mut().kind
                                 {
                                     *pd -= 1;
                                 }
@@ -720,15 +730,8 @@ impl ShellLexer {
                                     cmd_pos: next_cmd_pos,
                                     dollar: false,
                                 };
-                            } else if case_depth == 0 {
-                                self.frames.pop();
                             } else {
-                                // Case pattern terminator `pat)` inside `case ... esac`.
-                                self.top_mut().quote = FrameQuote::Unquoted {
-                                    word_start: true,
-                                    cmd_pos: true,
-                                    dollar: false,
-                                };
+                                self.frames.pop();
                             }
                         } else {
                             self.top_mut().quote = FrameQuote::Unquoted {
@@ -739,7 +742,10 @@ impl ShellLexer {
                         }
                     }
                     ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' => {
-                        let next_cmd_pos = self.top_mut().finish_word(ch);
+                        let (next_cmd_pos, saw_case) = self.top_mut().finish_word(ch);
+                        if saw_case {
+                            self.flags.set(LexerFlags::CASE_IN_CMDSUB);
+                        }
                         self.top_mut().quote = FrameQuote::Unquoted {
                             word_start: true,
                             cmd_pos: next_cmd_pos,
@@ -909,19 +915,25 @@ fn verify_shell_safety_depth(cmd: &str, depth: usize) -> Result<()> {
         lexer.step(ch);
     }
 
-    if lexer.depth_exceeded {
+    if lexer.flags.contains(LexerFlags::DEPTH_EXCEEDED) {
         return Err(TigError::Command(format!(
             "Command nesting depth exceeds maximum limit ({MAX_LEXER_DEPTH})"
         )));
     }
-    if lexer.unescaped_dq_in_backtick {
+    if lexer.flags.contains(LexerFlags::UNESCAPED_DQ_IN_BACKTICK) {
         return Err(TigError::Command(
             "Unescaped double quote inside double-quoted backtick subshell".to_string(),
         ));
     }
-    if lexer.unsafe_dq_subshell {
+    if lexer.flags.contains(LexerFlags::UNSAFE_DQ_SUBSHELL) {
         return Err(TigError::Command(
             "Subshell contains unsafe double-quoted command substitution".to_string(),
+        ));
+    }
+    if lexer.flags.contains(LexerFlags::CASE_IN_CMDSUB) {
+        return Err(TigError::Command(
+            "Shell 'case' statements inside command substitutions ($(...)) are not portable across POSIX shells; move 'case' outside $(...)"
+                .to_string(),
         ));
     }
 
@@ -1067,9 +1079,20 @@ mod tests {
             // Shell `#` comment (newline in macro value could escape comment)
             "# comment %(branch)",
             "echo ok # comment %(branch)",
-            // `case` statements inside `$(...)`
+            // `case` statements inside `$(...)` — including post-`esac`, post-`$(...)` quote desync,
+            // nested subshells (Linux `dash`/Bash 5 desync), command-position keywords, and line continuations.
             "echo \"$(case a in a) printf '%s' \"%(branch)\";; esac)\"",
             "echo \"$(if true; then case a in a) echo %(branch);; esac; fi)\"",
+            "printf '%s' \"$(case a in a) printf x;; esac; printf '%s' %(branch))\"",
+            "printf '%s' \"$(case a in (a) printf x;; esac; printf '%s' %(branch))\"",
+            "echo \"$(case a in a) printf '\"';; esac)\" %(branch)",
+            "printf '%s' \"$( (case a in a) printf x;; esac) ; printf '%s' %(branch) )\"",
+            "echo \"$(if case a in a) true;; esac; then printf '%s' %(branch); fi)\"",
+            "echo \"$(while case a in a) false;; esac; do printf '%s' %(branch); done)\"",
+            "echo \"$(until case a in a) true;; esac; do printf '%s' %(branch); done)\"",
+            "echo \"$(f() case a in a) printf x;; esac; printf '%s' %(branch))\"",
+            "echo \"$(ca\\\nse a in a) printf x;; esac; printf '%s' %(branch))\"",
+            "echo \"$\\\n(case a in a) printf x;; esac; printf '%s' %(branch))\"",
         ];
 
         for tmpl in rejected_templates {
@@ -1128,7 +1151,11 @@ mod tests {
         assert!(verify_shell_safety("echo hi # don't").is_ok());
         assert!(verify_shell_safety("echo $'a\\''").is_ok());
         assert!(verify_shell_safety("echo \"${X:-\"nested\"}\"").is_ok());
-        assert!(verify_shell_safety("echo \"$(case a in a) echo ok;; esac)\"").is_ok());
+        // `case` inside `$(...)` is rejected as non-portable across POSIX shells (macOS /bin/sh Bash 3.2);
+        // top-level `case` outside `$(...)` remains allowed.
+        assert!(verify_shell_safety("echo \"$(case a in a) echo ok;; esac)\"").is_err());
+        assert!(verify_shell_safety("echo \"$(case a in (a) echo ok;; esac)\"").is_err());
+        assert!(verify_shell_safety("case a in a) echo ok;; esac").is_ok());
         assert!(verify_shell_safety("echo \"it's $(date)\"").is_ok());
         assert!(verify_shell_safety("echo $").is_ok());
 
@@ -1256,8 +1283,42 @@ mod tests {
         );
     }
 
+    /// Runs `cmd` under `sh` plus any additionally available POSIX shells (`dash`, `bash --posix`)
+    /// so cross-shell parser-differential regressions are caught locally on Linux as well as macOS.
+    fn assert_posix_shells_output(cmd: &str, expected: &str) {
+        let mut shells: Vec<(&str, Vec<&str>)> = vec![("sh", vec!["-c", cmd])];
+        for (bin, prefix) in [("dash", vec!["-c"]), ("bash", vec!["--posix", "-c"])] {
+            if std::process::Command::new(bin)
+                .arg("-c")
+                .arg("true")
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                let mut args = prefix;
+                args.push(cmd);
+                shells.push((bin, args));
+            }
+        }
+        for (bin, args) in shells {
+            let out = std::process::Command::new(bin)
+                .args(&args)
+                .output()
+                .unwrap_or_else(|e| panic!("failed to invoke {bin}: {e}"));
+            assert!(
+                out.status.success(),
+                "{bin} failed for `{cmd}`: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&out.stdout),
+                expected,
+                "{bin} output mismatch (possible quote/parser desync) for `{cmd}`"
+            );
+        }
+    }
+
     #[test]
-    fn test_quote_unicode_control_rejection_paren_depth_and_case_recovery() {
+    fn test_quote_unicode_control_rejection_paren_depth_and_case_safety() {
         // DEL (0x7F), C1 (U+009B), and BiDi overrides (U+202E, U+2066) are rejected by verify_shell_safety
         for bad in [
             "echo hi\x7f",
@@ -1283,42 +1344,63 @@ mod tests {
         );
         assert_eq!(find_matching_close_paren("unclosed (nested)"), None);
 
-        // Closed `case ... esac` inside `$(...)` decrements case_depth back to 0 so a following macro succeeds
+        // Regression guard for macOS `/bin/sh` (Bash 3.2) & Linux `dash`/Bash 5 parser-differential RCEs:
+        // Any `case` keyword in command position inside `$(...)` must permanently fail closed in both
+        // `MacroContext::expand` and `verify_shell_safety` (including after `esac`, after closing `)`,
+        // inside nested `(case ...)`, after `if`/`while`/`until`/`f()`, and across `\<newline>`).
         let ctx = MacroContext {
             branch: Some("safe$(id)".to_string()),
             ..Default::default()
         };
-        let after_case = ctx
-            .expand(
-                "printf '%s' \"$(case a in a) printf x;; esac; printf '%s' %(branch))\"",
-                |_| None,
-            )
-            .expect("macro after closed case..esac must succeed");
-        assert!(verify_shell_safety(&after_case).is_ok());
-        let out = std::process::Command::new("sh")
-            .args(["-c", &after_case])
-            .output()
-            .expect("sh execution");
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout), "xsafe$(id)");
+        for dangerous_case_cmd in [
+            "printf '%s' \"$(case a in a) printf x;; esac; printf '%s' %(branch))\"",
+            "printf '%s' \"$(case a in (a) printf x;; esac; printf '%s' %(branch))\"",
+            "echo \"$(case a in a) printf '\"';; esac)\" %(branch)",
+            "printf '%s' \"$( (case a in a) printf x;; esac) ; printf '%s' %(branch) )\"",
+            "printf '%s' \"$(if case a in a) true;; esac; then printf '%s' %(branch); fi)\"",
+            "printf '%s' \"$(while case a in a) false;; esac; do printf '%s' %(branch); done)\"",
+            "printf '%s' \"$(until case a in a) true;; esac; do printf '%s' %(branch); done)\"",
+            "printf '%s' \"$(f() case a in a) printf x;; esac; f; printf '%s' %(branch))\"",
+            "printf '%s' \"$(ca\\\nse a in a) printf x;; esac; printf '%s' %(branch))\"",
+            "printf '%s' \"$\\\n(case a in a) printf x;; esac; printf '%s' %(branch))\"",
+            "printf '%s' \"$(case\ta in a) printf x;; esac; printf '%s' %(branch))\"",
+        ] {
+            let expand_err = ctx.expand(dangerous_case_cmd, |_| None).unwrap_err();
+            assert!(
+                matches!(expand_err, TigError::Command(_)),
+                "expand must fail closed for `{dangerous_case_cmd}`, got {expand_err:?}"
+            );
+            let manual = dangerous_case_cmd.replace("%(branch)", "'safe$(id)'");
+            let verify_err = verify_shell_safety(&manual).unwrap_err();
+            assert!(
+                matches!(verify_err, TigError::Command(_)),
+                "verify_shell_safety must fail closed for `{manual}`, got {verify_err:?}"
+            );
+        }
 
-        // Odd vs even trailing backslashes before a macro inside double quotes and unquoted
+        // Top-level `case ... esac` outside `$(...)` and non-keyword `case` arguments inside `$(...)`
+        // must remain safe and produce identical literal output across all available POSIX shells.
         for (tmpl, expected_out) in [
+            ("case a in a) printf '%s' %(branch);; esac", "safe$(id)"),
+            (
+                "printf '%s' \"$(printf '%s' case %(branch))\"",
+                "casesafe$(id)",
+            ),
+            ("printf '%s' \"$\\\n(printf '%s' %(branch))\"", "safe$(id)"),
+            ("printf '%s' $\\\n(printf '%s' %(branch))", "safe$(id)"),
             ("printf '%s' \"a\\%(branch)\"", "a\\safe$(id)"),
             ("printf '%s' \"a\\\\%(branch)\"", "a\\safe$(id)"),
             ("printf '%s' a\\%(branch)", "a\\safe$(id)"),
+            ("printf '%s' \"$\\\\%(branch)\"", "$\\safe$(id)"),
+            ("printf '%s' $\\%(branch)", "$\\safe$(id)"),
+            ("printf '%s' $\\\\%(branch)", "$\\safe$(id)"),
         ] {
-            let expanded = ctx.expand(tmpl, |_| None).expect("expand trailing bs");
+            let expanded = ctx.expand(tmpl, |_| None).expect("expand safe template");
             assert!(
                 verify_shell_safety(&expanded).is_ok(),
                 "verify_shell_safety rejected {expanded}"
             );
-            let res = std::process::Command::new("sh")
-                .args(["-c", &expanded])
-                .output()
-                .expect("sh execution");
-            assert!(res.status.success(), "sh failed for {expanded}");
-            assert_eq!(String::from_utf8_lossy(&res.stdout), expected_out);
+            assert_posix_shells_output(&expanded, expected_out);
         }
 
         // Backtick backslash-reduction keeps non-special escapes (`\a`) and honors `\"` in double-quoted backticks
@@ -1337,10 +1419,12 @@ mod tests {
         );
 
         // Lexer edge transitions: `$` followed by `)` / `}`, root subshell `( ... )`,
-        // and `$'` followed by `$(` inside double quotes.
+        // `$'` followed by `$(` inside double quotes, and `'\<newline>$(id)` inside double quotes.
         assert!(verify_shell_safety("echo $(echo $)").is_ok());
         assert!(verify_shell_safety("echo ${X:-$}").is_ok());
         assert!(verify_shell_safety("(echo hi)").is_ok());
         assert!(verify_shell_safety("echo \"$'$(id)\"").is_err());
+        assert!(verify_shell_safety("echo \"'\\\n$(id)\"").is_err());
+        assert!(verify_shell_safety("echo \"\\'$(id)\"").is_err());
     }
 }
