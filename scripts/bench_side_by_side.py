@@ -15,6 +15,7 @@ Methodology:
   render times.
 """
 
+import contextlib
 import fcntl
 import os
 import platform
@@ -488,6 +489,33 @@ def bench_interactive(
     return med_ms, med_us, med_b
 
 
+@contextlib.contextmanager
+def preserve_gitui_state(state_file: str):
+    """Backs up an existing regular `.git/gitui` file and restores it on exit."""
+    existed = os.path.lexists(state_file)
+    backup_bytes: bytes | None = None
+    backup_mode: int | None = None
+    if existed:
+        if os.path.isfile(state_file) and not os.path.islink(state_file):
+            with open(state_file, "rb") as f:
+                backup_bytes = f.read()
+            backup_mode = os.stat(state_file).st_mode & 0o777
+        else:
+            raise RuntimeError(
+                f"refusing to overwrite non-regular gitui state path: {state_file}"
+            )
+    try:
+        yield
+    finally:
+        if existed and backup_bytes is not None:
+            with open(state_file, "wb") as f:
+                f.write(backup_bytes)
+            if backup_mode is not None:
+                os.chmod(state_file, backup_mode)
+        elif not existed and os.path.lexists(state_file):
+            os.remove(state_file)
+
+
 def bench_gitui_status_log(cwd: str, fake_home: str, runs: int = 10, warmups: int = 2):
     state_file = os.path.join(cwd, ".git", "gitui")
     log_file = os.path.join(fake_home, "gitui-status.log")
@@ -539,14 +567,15 @@ def bench_gitui_status_log(cwd: str, fake_home: str, runs: int = 10, warmups: in
             os.remove(state_file)
         return dt_done, rss_done
 
-    for _ in range(warmups):
-        one()
-    ts, rs = [], []
-    for _ in range(runs):
-        t, r = one()
-        if t is not None:
-            ts.append(t)
-            rs.append(r)
+    with preserve_gitui_state(state_file):
+        for _ in range(warmups):
+            one()
+        ts, rs = [], []
+        for _ in range(runs):
+            t, r = one()
+            if t is not None:
+                ts.append(t)
+                rs.append(r)
     med = statistics.median(ts) if ts else None
     rmed = statistics.median(rs) if rs else None
     if med is not None:
@@ -687,9 +716,20 @@ def main():
 
             def _set_log_tab():
                 with open(gitui_state, "w", encoding="utf-8") as f:
-                    f.write("(\n    tab: 1,\n)\n")
+                    f.write(
+                        "(\n"
+                        "    tab: 1,\n"
+                        "    diff: (\n"
+                        "        ignore_whitespace: false,\n"
+                        "        context: 3,\n"
+                        "        interhunk_lines: 0,\n"
+                        "    ),\n"
+                        "    status_show_untracked: None,\n"
+                        "    commit_msgs: [],\n"
+                        ")\n"
+                    )
 
-            try:
+            with preserve_gitui_state(gitui_state):
                 bench_ttff(
                     "gitui log",
                     [GITUI_BIN],
@@ -699,9 +739,6 @@ def main():
                     quit_key=b"\x03",
                     pre_fn=_set_log_tab,
                 )
-            finally:
-                if os.path.exists(gitui_state):
-                    os.remove(gitui_state)
             bench_gitui_status_log(repo, fake_home)
 
         bench_ttff(
