@@ -42,6 +42,12 @@ impl ReflogView {
         self.entries.get(self.nav.cursor())
     }
 
+    /// Returns the reflog entry at display row `index`, if any.
+    #[inline]
+    pub(crate) fn entry_at(&self, index: usize) -> Option<&ReflogEntry> {
+        self.entries.get(index)
+    }
+
     /// Selected row index.
     pub fn cursor(&self) -> usize {
         self.nav.cursor()

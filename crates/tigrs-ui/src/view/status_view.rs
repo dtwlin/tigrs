@@ -260,6 +260,12 @@ impl StatusView {
         self.rows.len()
     }
 
+    /// Returns the display row at `index`, if any.
+    #[inline]
+    pub(crate) fn row_at(&self, index: usize) -> Option<&StatusRow> {
+        self.rows.get(index)
+    }
+
     /// Returns the textual representation of a row at `idx` for search matching (English).
     pub fn row_text(&self, idx: usize) -> Option<String> {
         self.row_text_localized(idx, tigrs_core::Locale::En)
@@ -820,6 +826,13 @@ impl super::View for StatusView {
 
     fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         self.render_to_canvas(canvas, ctx);
+    }
+
+    fn is_row_selectable(&self, index: usize) -> bool {
+        matches!(
+            self.rows.get(index),
+            Some(StatusRow::Header { .. } | StatusRow::Item(_))
+        )
     }
 
     fn matches_search(

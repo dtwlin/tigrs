@@ -24,6 +24,8 @@ _tigrs() {
 '--version[Print version]' \
 '(--update-mode)--read-only[Launch in read-only mode (disables staging, reverting, editor, and shell mutations)]' \
 '(--read-only)--update-mode[Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)]' \
+'(--no-mouse)--mouse[Enable mouse support for this session (default; overrides general.mouse = false in config.toml)]' \
+'(--mouse)--no-mouse[Disable mouse support for this session (overrides general.mouse = true in config.toml)]' \
 '--debug-frame-stats[Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)]' \
 '-h[Print help]' \
 '--help[Print help]' \

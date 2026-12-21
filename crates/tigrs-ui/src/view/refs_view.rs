@@ -35,6 +35,12 @@ impl RefsView {
         self.refs.get(self.nav.cursor())
     }
 
+    /// Returns the reference at display row `index`, if any.
+    #[inline]
+    pub(crate) fn entry_at(&self, index: usize) -> Option<&RefEntry> {
+        self.refs.get(index)
+    }
+
     /// Selected row index.
     pub fn cursor(&self) -> usize {
         self.nav.cursor()

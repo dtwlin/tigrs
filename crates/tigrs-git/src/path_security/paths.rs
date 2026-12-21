@@ -746,6 +746,48 @@ pub fn verify_worktree_os_path_safety(
     }
 }
 
+/// Verifies that all **parent** directory components of `rel_path` stay strictly within
+/// `worktree_root` and outside `.git`, WITHOUT dereferencing the final leaf component.
+///
+/// Use this for `symlink_metadata` / `read_link` inspection of tracked symlinks (whose
+/// targets may legitimately point outside the worktree) combined with `O_NOFOLLOW` when
+/// opening regular files.
+pub(crate) fn verify_worktree_parent_os_path_safety(
+    worktree_root: &Path,
+    rel_path: &std::ffi::OsStr,
+) -> Result<PathBuf> {
+    let clean_rel = verify_relative_os_path(rel_path)?;
+    let display_lossy = rel_path.to_string_lossy();
+
+    let canonical_root = worktree_root
+        .canonicalize()
+        .map_err(|e| TigError::Git(format!("Failed to resolve worktree root: {e}")))?;
+    let dot_git = canonical_root.join(".git");
+    let rel_p = clean_rel.as_path();
+
+    let Some(file_name) = rel_p.file_name() else {
+        return Err(TigError::Security(format!(
+            "Invalid repository-relative path: '{display_lossy}'"
+        )));
+    };
+    let resolved_parent = match rel_p.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => {
+            let mut parent_hops = 0usize;
+            resolve_worktree_components(
+                &canonical_root,
+                &dot_git,
+                &canonical_root,
+                parent,
+                &display_lossy,
+                &mut parent_hops,
+                true,
+            )?
+        }
+        _ => canonical_root,
+    };
+    Ok(resolved_parent.join(file_name))
+}
+
 pub(super) fn normalize_lexical_path(path: &Path) -> PathBuf {
     use std::path::Component;
     let mut out = PathBuf::new();

@@ -45,7 +45,10 @@ pub(crate) use git_discovery::{
 pub(crate) use index_guard::{
     verify_git_index_and_shared_indexes_nonblocking, verify_status_pre_index_nonblocking,
 };
-pub(crate) use io_helpers::{open_readonly_nonblocking, read_bounded_regular_file};
+pub(crate) use io_helpers::{
+    open_readonly_nonblocking, open_readonly_nonblocking_nofollow, read_bounded_regular_file,
+};
+pub(crate) use paths::verify_worktree_parent_os_path_safety;
 pub(crate) use refs_and_objects::{
     resolve_head_commit_oid_nonblocking, verify_git_refs_and_logs_nonblocking,
     verify_loose_object_hexes_for_dir_nonblocking, verify_loose_object_in_repo_nonblocking,

@@ -28,6 +28,16 @@ pub enum DiffRequestTarget {
     Changes(ChangesKind),
     /// Individual working-tree status item diff in `StatusView`.
     StatusItem(tigrs_git::StatusItem),
+    /// Explicit `StatusView` section header diff preserving `Unmerged` vs `Unstaged`
+    /// separation and optional raw untracked directory prefix.
+    StatusSection {
+        /// Selected section header in `StatusView`.
+        section: tigrs_git::StatusSection,
+        /// `true` when `Unstaged` excludes unmerged entries (matching `StatusView` Enter).
+        excludes_unmerged: bool,
+        /// Optional raw untracked directory prefix filter.
+        untracked_dir_prefix: Option<Vec<u8>>,
+    },
 }
 
 impl DiffRequestTarget {
@@ -37,7 +47,7 @@ impl DiffRequestTarget {
     pub const fn commit_oid(&self) -> Option<tigrs_git::ObjectId> {
         match self {
             Self::Commit(oid) => Some(*oid),
-            Self::Changes(_) | Self::StatusItem(_) => None,
+            Self::Changes(_) | Self::StatusItem(_) | Self::StatusSection { .. } => None,
         }
     }
 
@@ -47,7 +57,7 @@ impl DiffRequestTarget {
     pub const fn changes_kind(&self) -> Option<ChangesKind> {
         match self {
             Self::Changes(kind) => Some(*kind),
-            Self::Commit(_) | Self::StatusItem(_) => None,
+            Self::Commit(_) | Self::StatusItem(_) | Self::StatusSection { .. } => None,
         }
     }
 
@@ -57,7 +67,7 @@ impl DiffRequestTarget {
     pub const fn status_item(&self) -> Option<&tigrs_git::StatusItem> {
         match self {
             Self::StatusItem(item) => Some(item),
-            Self::Commit(_) | Self::Changes(_) => None,
+            Self::Commit(_) | Self::Changes(_) | Self::StatusSection { .. } => None,
         }
     }
 }
@@ -407,6 +417,247 @@ impl ActiveTaskCancels {
     }
 }
 
+/// Outcome delivered by the bounded context-menu preparation/validation worker.
+#[derive(Debug)]
+pub(crate) enum ContextMenuTaskOutcome {
+    /// Result of capturing an open-time Status-row worktree/index baseline.
+    StatusBaseline(std::result::Result<Box<crate::context_menu::StatusBaselineSnapshot>, String>),
+    /// Result of preparing a destructive Discard confirmation snapshot.
+    PreparedDiscard(std::result::Result<Box<crate::context_menu::PreparedConfirmDiscard>, String>),
+    /// Result of revalidating a mutation immediately before execution.
+    ValidatedMutation {
+        /// Armed operation that was validated.
+        op: Box<crate::app::actions::staging::CheckedMutationOp>,
+        /// `Ok(())` if live Git state still matched the reviewed/confirmed snapshot.
+        result: std::result::Result<(), String>,
+    },
+}
+
+/// Response sent over the capacity-1 context-menu worker channel.
+#[derive(Debug)]
+pub(crate) struct ContextMenuTaskResponse {
+    /// Menu instance ID the request belonged to (late replies after close/reopen are discarded).
+    pub menu_id: u64,
+    /// Monotonic request ID within [`ContextMenuTaskSlot`].
+    pub request_id: u64,
+    /// Worker outcome (`None` when cancelled/unwound before finishing).
+    pub outcome: Option<ContextMenuTaskOutcome>,
+}
+
+/// Shared latest-request-wins response slot paired with a capacity-1 wakeup channel,
+/// ensuring cancelled/stale workers can never drop or overwrite a newer live worker's reply.
+pub(crate) type LatestContextMenuSlot = Arc<std::sync::Mutex<Option<ContextMenuTaskResponse>>>;
+
+/// Bounded background worker slot for context-menu baseline & revalidation.
+#[derive(Default)]
+pub(crate) struct ContextMenuTaskSlot {
+    /// Wakeup channel sender (`bounded::<()>(1)`), monotonic request ID, and cancellation handle.
+    pub task: AsyncTaskSlot<()>,
+    /// Shared latest-request-wins response slot paired with `task.tx`.
+    pub latest_slot: Option<LatestContextMenuSlot>,
+    /// Currently executing worker's request ID (`None` when idle).
+    pub running_request_id: Option<u64>,
+}
+
+impl ContextMenuTaskSlot {
+    /// Initializes the latest-request-wins response slot and capacity-1 wakeup channel,
+    /// returning the wakeup receiver for the main event loop's `select!`.
+    pub(crate) fn init_channel(&mut self) -> crossbeam_channel::Receiver<()> {
+        let (tx, rx) = crossbeam_channel::bounded::<()>(1);
+        self.task.tx = Some(tx);
+        self.latest_slot = Some(Arc::new(std::sync::Mutex::new(None)));
+        rx
+    }
+
+    /// Publishes `resp` into `slot` only when no fresher request ID is already stored,
+    /// then nudges `wake_tx` without blocking.
+    pub(crate) fn publish_response(
+        slot: &LatestContextMenuSlot,
+        wake_tx: &crossbeam_channel::Sender<()>,
+        resp: ContextMenuTaskResponse,
+    ) {
+        if let Ok(mut guard) = slot.lock() {
+            let accept = guard
+                .as_ref()
+                .is_none_or(|existing| resp.request_id >= existing.request_id);
+            if accept {
+                *guard = Some(resp);
+                let _ = wake_tx.try_send(());
+            }
+        }
+    }
+
+    /// Takes the latest queued worker response, if any.
+    pub(crate) fn take_latest(&self) -> Option<ContextMenuTaskResponse> {
+        self.latest_slot
+            .as_ref()
+            .and_then(|s| s.lock().ok().and_then(|mut g| g.take()))
+    }
+
+    /// Begins a new async worker request, returning `(req_id, token, wake_tx, latest_slot)`
+    /// when the event loop has initialized the async channel.
+    pub(crate) fn begin_async(
+        &mut self,
+    ) -> Option<(
+        u64,
+        CancellationToken,
+        crossbeam_channel::Sender<()>,
+        LatestContextMenuSlot,
+    )> {
+        if !self.task.has_sender() {
+            return None;
+        }
+        let slot = self.latest_slot.clone()?;
+        let (req_id, token, tx_opt) = self.task.begin_request();
+        let wake_tx = tx_opt?;
+        self.running_request_id = Some(req_id);
+        Some((req_id, token, wake_tx, slot))
+    }
+
+    /// Cancels any active context-menu worker request, invalidates its ID, and discards any queued reply.
+    pub(crate) fn cancel_and_invalidate(&mut self) {
+        self.task.cancel_in_flight();
+        self.running_request_id = None;
+        if let Some(ref slot) = self.latest_slot
+            && let Ok(mut guard) = slot.lock()
+        {
+            *guard = None;
+        }
+    }
+
+    /// Releases `running_request_id` when the matching worker completes.
+    pub(crate) fn mark_completed(&mut self, request_id: u64) {
+        if self.running_request_id == Some(request_id) {
+            self.running_request_id = None;
+        }
+    }
+}
+
+/// Owned snapshot describing a pending Tree/Grep → Blob split preview load.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum BlobPreviewIntent {
+    /// Previewing a file or submodule entry selected in `TreeView`.
+    Tree {
+        /// Tree commit OID.
+        commit_id: tigrs_git::ObjectId,
+        /// Selected tree entry kind (blob, executable, symlink, or submodule commit).
+        entry_kind: tigrs_git::TreeEntryKind,
+        /// Selected tree entry OID.
+        entry_oid: tigrs_git::ObjectId,
+        /// Repository-relative path of the selected entry.
+        path: String,
+        /// Owner/child instance epoch preventing stale installation after close/reopen.
+        owner_epoch: u64,
+    },
+    /// Previewing a worktree (or HEAD fallback) file selected in `GrepView`.
+    Grep {
+        /// Repository-relative path of the selected match.
+        path: String,
+        /// 1-based match line number.
+        line_num: usize,
+        /// Whether this load was forced (e.g. after refresh/handover, clearing `BlobView` on error).
+        force: bool,
+        /// Owner/child instance epoch preventing stale installation after close/reopen.
+        owner_epoch: u64,
+    },
+}
+
+impl BlobPreviewIntent {
+    /// Returns the expected split owner view kind for this preview intent.
+    #[inline]
+    pub(crate) const fn owner_kind(&self) -> ViewKind {
+        match self {
+            Self::Tree { .. } => ViewKind::Tree,
+            Self::Grep { .. } => ViewKind::Grep,
+        }
+    }
+
+    /// Returns the owner/child instance epoch recorded when this intent was created.
+    #[inline]
+    pub(crate) const fn owner_epoch(&self) -> u64 {
+        match self {
+            Self::Tree { owner_epoch, .. } | Self::Grep { owner_epoch, .. } => *owner_epoch,
+        }
+    }
+}
+
+/// Result delivered by the single-in-flight Tree/Grep → Blob preview worker.
+#[derive(Debug)]
+pub(crate) struct BlobPreviewResponse {
+    /// Monotonic request ID assigned when this job was launched.
+    pub request_id: u64,
+    /// Repository generation captured when the job started.
+    pub generation: u64,
+    /// Original preview intent snapshot.
+    pub intent: BlobPreviewIntent,
+    /// Resolved commit OID (or null OID when worktree-only without HEAD), loaded blob,
+    /// and whether the blob came from the live working tree (`true`) or Git object store (`false`).
+    /// `None` indicates early cancellation or panic unwind before completing a read.
+    pub payload: Option<Result<(tigrs_git::ObjectId, Arc<tigrs_git::BlobContent>, bool)>>,
+}
+
+/// Bounded single-in-flight coordinator for Tree/Grep → Blob split preview reads.
+///
+/// Guarantees at most ONE submitted Rayon job at any moment plus ONE replaceable pending
+/// intent, preventing click/scroll bursts from enqueuing unbounded pool closures.
+#[derive(Default)]
+pub(crate) struct BlobPreviewSlot {
+    /// Underlying async task slot (`tx` has capacity 1).
+    pub task: AsyncTaskSlot<BlobPreviewResponse>,
+    /// Physically running worker's `request_id` (`None` when idle).
+    pub running_request_id: Option<u64>,
+    /// Latest queued intent waiting for the running worker to finish and release the slot.
+    pub pending_intent: Option<BlobPreviewIntent>,
+    /// Monotonic owner/child instance generation incremented on close/reopen/owner change.
+    pub owner_epoch: u64,
+}
+
+impl BlobPreviewSlot {
+    /// Invalidates any in-flight job, clears any pending intent, and bumps `owner_epoch`
+    /// when `bump_owner` is `true` (e.g. closing or replacing Tree/Grep/Blob).
+    pub(crate) fn cancel_and_clear(&mut self, bump_owner: bool) {
+        self.pending_intent = None;
+        self.task.cancel_in_flight();
+        if bump_owner {
+            self.owner_epoch = self.owner_epoch.wrapping_add(1);
+        }
+    }
+
+    /// Schedules `intent` immediately if idle, or cancels the running job and stores `intent`
+    /// as the single replaceable pending intent when busy.
+    ///
+    /// Returns `Some((request_id, token, sender, intent))` when the caller should spawn the
+    /// single worker job now, or `None` when busy (caller waits for completion notification).
+    pub(crate) fn schedule_or_queue(
+        &mut self,
+        intent: BlobPreviewIntent,
+    ) -> Option<(
+        u64,
+        CancellationToken,
+        crossbeam_channel::Sender<BlobPreviewResponse>,
+        BlobPreviewIntent,
+    )> {
+        if self.running_request_id.is_some() {
+            self.task.cancel_in_flight();
+            self.pending_intent = Some(intent);
+            return None;
+        }
+        let (req_id, token, tx_opt) = self.task.begin_request();
+        let tx = tx_opt?;
+        self.running_request_id = Some(req_id);
+        self.pending_intent = None;
+        Some((req_id, token, tx, intent))
+    }
+
+    /// Marks `completed_request_id` physically finished, releasing the running slot even if
+    /// the completed response was already superseded/cancelled.
+    pub(crate) fn mark_completed(&mut self, completed_request_id: u64) {
+        if self.running_request_id == Some(completed_request_id) {
+            self.running_request_id = None;
+        }
+    }
+}
+
 /// Coordinates all background worker slots, cancellation tokens, debounced targets,
 /// and bounded diff caches for [`super::AppState`].
 pub struct TaskCoordinator {
@@ -422,6 +673,10 @@ pub struct TaskCoordinator {
     pub refresh_task: AsyncTaskSlot<RefreshWorkerResponse>,
     /// Async task slot for background `MainView` ref-badge (`list_refs`) loads.
     pub refs_task: AsyncTaskSlot<RefsWorkerResponse>,
+    /// Single-in-flight async preview slot for Tree/Grep → Blob split previews.
+    pub(crate) blob_preview: BlobPreviewSlot,
+    /// Single-in-flight async worker slot for context-menu baseline and revalidation checks.
+    pub(crate) context_menu_task: ContextMenuTaskSlot,
     /// Dedicated channel sender for idle speculative prefetch and section warmup results,
     /// isolated from foreground [`Self::diff_task`] so speculative work never contends with navigation.
     pub prefetch_tx: Option<crossbeam_channel::Sender<DiffWorkerResponse>>,
@@ -429,6 +684,8 @@ pub struct TaskCoordinator {
     pub cancels: ActiveTaskCancels,
     /// Pending commit or section diff target awaiting debounce expiry: (`target`, deadline, `request_id`).
     pub pending_diff_target: Option<(DiffRequestTarget, Instant, u64)>,
+    /// Request ID of a currently spawned foreground `diff_task` worker (`None` when idle).
+    pub in_flight_diff_request_id: Option<u64>,
     /// Repository generation captured when [`Self::pending_diff_target`] was armed, used to
     /// drop stale worktree targets if a mutation bumped generation before debounce expiry.
     pub pending_diff_armed_gen: Option<u64>,
@@ -471,9 +728,12 @@ impl Default for TaskCoordinator {
             grep_task: AsyncTaskSlot::default(),
             refresh_task: AsyncTaskSlot::default(),
             refs_task: AsyncTaskSlot::default(),
+            blob_preview: BlobPreviewSlot::default(),
+            context_menu_task: ContextMenuTaskSlot::default(),
             prefetch_tx: None,
             cancels: ActiveTaskCancels::default(),
             pending_diff_target: None,
+            in_flight_diff_request_id: None,
             pending_diff_armed_gen: None,
             pending_speculative_prefetch: None,
             changes_report: None,
@@ -531,7 +791,13 @@ impl TaskCoordinator {
             }
             ViewKind::Blame => self.blame_task.cancel_in_flight(),
             ViewKind::Log => self.log_task.cancel_in_flight(),
-            ViewKind::Grep => self.grep_task.cancel_in_flight(),
+            ViewKind::Grep => {
+                self.grep_task.cancel_in_flight();
+                self.blob_preview.cancel_and_clear(true);
+            }
+            ViewKind::Tree | ViewKind::Blob => {
+                self.blob_preview.cancel_and_clear(true);
+            }
             _ => {}
         }
         self.cancels.cancel_for_view(kind);
@@ -548,6 +814,8 @@ impl TaskCoordinator {
         self.grep_task.cancel_in_flight();
         self.refresh_task.cancel_in_flight();
         self.refs_task.cancel_in_flight();
+        self.blob_preview.cancel_and_clear(true);
+        self.context_menu_task.cancel_and_invalidate();
         if let Some(ref src) = self.history_reload_cancel {
             src.cancel();
         }

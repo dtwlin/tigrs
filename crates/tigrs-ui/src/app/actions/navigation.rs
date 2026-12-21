@@ -47,6 +47,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                                 crate::app::dispatch::sync_split_tree_blob_if_open(app);
                             }
                         } else {
+                            app.tasks.blob_preview.cancel_and_clear(false);
                             let oid = entry.oid;
                             let file_path = entry.path.clone();
                             let is_commit_entry = entry.kind == tigrs_git::TreeEntryKind::Commit;
@@ -99,6 +100,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
             }
         }
         Some(ViewKind::Grep) => {
+            app.tasks.blob_preview.cancel_and_clear(false);
             let m = app.views.grep().and_then(|g| g.selected_match().cloned());
             if let (Some(m), Some(engine)) = (m, &app.engine) {
                 let head_opt = engine.head_commit_id().ok();

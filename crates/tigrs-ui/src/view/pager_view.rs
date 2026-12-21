@@ -46,6 +46,12 @@ impl PagerView {
         self.lines.len()
     }
 
+    /// Returns the pager text line at `index`, if any.
+    #[inline]
+    pub(crate) fn line_at(&self, index: usize) -> Option<&str> {
+        self.lines.get(index).map(String::as_str)
+    }
+
     /// Selected row index.
     pub fn cursor(&self) -> usize {
         self.nav.cursor()
@@ -241,6 +247,14 @@ impl super::View for PagerView {
 
     fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         self.render_to_canvas(canvas, ctx);
+    }
+
+    fn col_offset(&self) -> usize {
+        self.col_offset()
+    }
+
+    fn supports_horizontal_scroll(&self) -> bool {
+        true
     }
 
     fn matches_search(

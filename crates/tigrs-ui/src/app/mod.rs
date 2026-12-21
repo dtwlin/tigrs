@@ -53,6 +53,7 @@ pub mod actions;
 pub mod commands;
 pub mod dispatch;
 pub mod layout;
+pub(crate) mod mouse;
 pub mod render;
 pub mod session_config;
 pub mod tasks;
@@ -73,6 +74,7 @@ pub use render::*;
 pub use session_config::*;
 pub use tasks::*;
 pub use ui_session::*;
+pub(crate) use ui_session::{EventOutcome, Repaint};
 pub use view_manager::*;
 
 /// Application state holding active views, Git engine, modal overlays, session configuration,
@@ -222,10 +224,11 @@ impl AppState {
         self.invalidate_screen();
     }
 
-    /// Opens `blob_view`, cancels speculative prefetch, applies `maximized`, and invalidates the screen.
+    /// Opens `blob_view`, cancels speculative prefetch and stale blob previews, applies `maximized`, and invalidates the screen.
     pub fn open_blob_view(&mut self, blob_view: BlobView, maximized: bool) {
         self.tasks.pending_speculative_prefetch = None;
         self.tasks.cancels.cancel_prefetch();
+        self.tasks.blob_preview.cancel_and_clear(true);
         self.views.open_blob(blob_view);
         self.views.set_maximized(maximized);
         self.invalidate_screen();
@@ -755,6 +758,12 @@ impl AppState {
         {
             opts.read_only = persisted_ro;
         }
+        if self.config.cli_mouse_override.is_some()
+            && !self.config.mouse_modified_in_session
+            && let Some(persisted_mouse) = self.config.persisted_mouse
+        {
+            opts.mouse = persisted_mouse;
+        }
         if !self.config.caps.supports_unicode_box
             && !self.config.line_graphics_modified_in_session
             && let Some(persisted_lg) = self.config.persisted_line_graphics
@@ -799,6 +808,7 @@ impl AppState {
         let prev_file_filter = self.config.options.file_filter;
         let prev_rev_filter = self.config.options.rev_filter;
         let prev_ro = self.config.options.read_only;
+        let prev_mouse = self.config.options.mouse;
         let prev_lg = self.config.options.line_graphics;
         let (msg, effect) = self.config.options.apply_menu_action(action);
         if matches!(action, MenuAction::ResetAll) {
@@ -815,10 +825,20 @@ impl AppState {
                 self.config.persisted_read_only = Some(false);
                 self.config.read_only_modified_in_session = false;
             }
+            if let Some(mouse_override) = self.config.cli_mouse_override {
+                self.config.options.mouse = mouse_override;
+                // ResetAll proposes the built-in disk default (`true`) while keeping an explicit
+                // CLI `--mouse` / `--no-mouse` override live in memory.
+                self.config.persisted_mouse = Some(true);
+                self.config.mouse_modified_in_session = false;
+            }
             self.config.persisted_file_filter = Some(false);
             self.config.file_filter_modified_in_session = false;
             self.config.persisted_rev_filter = Some(false);
             self.config.rev_filter_modified_in_session = false;
+            self.ui.mouse.session_split_width = None;
+            self.ui.mouse.session_split_height = None;
+            self.reconcile_split_viewports();
         } else {
             if matches!(
                 action,
@@ -828,6 +848,15 @@ impl AppState {
             ) || self.config.options.read_only != prev_ro
             {
                 self.config.read_only_modified_in_session = true;
+            }
+            if matches!(
+                action,
+                MenuAction::Toggle(crate::options::OptionId::Mouse)
+                    | MenuAction::Prev(crate::options::OptionId::Mouse)
+                    | MenuAction::Reset(crate::options::OptionId::Mouse)
+            ) || self.config.options.mouse != prev_mouse
+            {
+                self.config.mouse_modified_in_session = true;
             }
             if matches!(
                 action,
@@ -933,6 +962,10 @@ impl AppState {
                     self.config.persisted_read_only = Some(self.config.options.read_only);
                     self.config.read_only_modified_in_session = false;
                 }
+                if self.config.mouse_modified_in_session {
+                    self.config.persisted_mouse = Some(self.config.options.mouse);
+                    self.config.mouse_modified_in_session = false;
+                }
                 if self.config.line_graphics_modified_in_session {
                     self.config.persisted_line_graphics = Some(self.config.options.line_graphics);
                     self.config.line_graphics_modified_in_session = false;
@@ -989,6 +1022,7 @@ impl AppState {
                     .with_locale_context(self.config.options.locale_context());
                 new_opts.apply_config(&cfg);
                 let sourced_persisted_ro = cfg.general.read_only;
+                let sourced_persisted_mouse = cfg.general.mouse;
                 let sourced_persisted_lg = cfg.general.line_graphics;
                 let sourced_file_filter = cfg.view.file_filter;
                 let sourced_rev_filter = cfg.view.rev_filter;
@@ -996,6 +1030,9 @@ impl AppState {
                 new_opts = new_opts.with_capabilities(&self.config.caps);
                 if let Some(ro_override) = self.config.cli_read_only_override {
                     new_opts.read_only = ro_override;
+                }
+                if let Some(mouse_override) = self.config.cli_mouse_override {
+                    new_opts.mouse = mouse_override;
                 }
                 if let Some(ff_override) = self.config.cli_file_filter_override {
                     new_opts.file_filter = ff_override;
@@ -1016,6 +1053,7 @@ impl AppState {
                 let prev_rev_filter = self.config.options.rev_filter;
                 let mut baseline = new_opts.clone();
                 baseline.read_only = sourced_persisted_ro;
+                baseline.mouse = sourced_persisted_mouse;
                 baseline.line_graphics = sourced_persisted_lg;
                 baseline.file_filter = sourced_file_filter;
                 baseline.rev_filter = sourced_rev_filter;
@@ -1024,6 +1062,8 @@ impl AppState {
                 self.config.loaded_config = cfg;
                 self.config.persisted_read_only = Some(sourced_persisted_ro);
                 self.config.read_only_modified_in_session = false;
+                self.config.persisted_mouse = Some(sourced_persisted_mouse);
+                self.config.mouse_modified_in_session = false;
                 self.config.persisted_line_graphics = Some(sourced_persisted_lg);
                 self.config.line_graphics_modified_in_session = false;
                 self.config.persisted_file_filter = Some(sourced_file_filter);
@@ -1031,6 +1071,9 @@ impl AppState {
                 self.config.persisted_rev_filter = Some(sourced_rev_filter);
                 self.config.rev_filter_modified_in_session = false;
                 self.config.config_file_path = Some(target_path.clone());
+                self.ui.mouse.session_split_width = None;
+                self.ui.mouse.session_split_height = None;
+                self.reconcile_split_viewports();
                 self.sync_read_only_state();
                 self.sync_history_size();
                 self.invalidate_screen();
@@ -1075,6 +1118,7 @@ impl AppState {
     /// Toggles an option by name and sets the status message, refreshing only affected views.
     pub fn toggle_option(&mut self, name: &str) {
         let prev_ro = self.config.options.read_only;
+        let prev_mouse = self.config.options.mouse;
         let prev_lg = self.config.options.line_graphics;
         let prev_file_filter = self.config.options.file_filter;
         let prev_rev_filter = self.config.options.rev_filter;
@@ -1084,6 +1128,9 @@ impl AppState {
                     || crate::options::targets_read_only(name)
                 {
                     self.config.read_only_modified_in_session = true;
+                }
+                if self.config.options.mouse != prev_mouse || crate::options::targets_mouse(name) {
+                    self.config.mouse_modified_in_session = true;
                 }
                 if self.config.options.line_graphics != prev_lg
                     || crate::options::targets_line_graphics(name)
@@ -1153,6 +1200,32 @@ impl AppState {
             opts.diff_layout = crate::options::DiffLayout::Unified;
         }
         opts
+    }
+
+    /// Reconciles diff layout and visible pane scroll viewports after a split dimension change.
+    pub(crate) fn reconcile_split_viewports(&mut self) {
+        let Some((w, h)) = self.ui.last_terminal_size else {
+            return;
+        };
+        self.sync_diff_layout_for_viewport(w, h);
+        if let Some(layout) = self.view_layout(w, h) {
+            let panes: [Option<PaneLayout>; 2] = match layout {
+                ViewLayout::Single(p) => [Some(p), None],
+                ViewLayout::Split {
+                    primary, secondary, ..
+                } => [Some(primary), Some(secondary)],
+            };
+            for pane in panes.into_iter().flatten() {
+                let vh = pane.visible_height();
+                if pane.kind == ViewKind::Diff {
+                    if let Some(dv) = self.views.diff_mut() {
+                        dv.adjust_scroll(vh);
+                    }
+                } else if let Some(view) = self.view_mut(pane.kind) {
+                    view.nav_mut().adjust_scroll(vh);
+                }
+            }
+        }
     }
 
     /// Synchronizes an open `DiffView`'s primary document layout (`SideBySide` vs `Unified`)
@@ -1618,11 +1691,13 @@ impl AppState {
                 let (primary, secondary) = if vertical {
                     // One column is reserved between the panes for the separator.
                     let avail_w = width.saturating_sub(1);
-                    let right_w = compute_split_secondary(
-                        avail_w,
-                        self.config.options.split_view_width,
-                        VSPLIT_MIN_PANE_WIDTH,
-                    );
+                    let width_spec = self
+                        .ui
+                        .mouse
+                        .session_split_width
+                        .unwrap_or(self.config.options.split_view_width);
+                    let right_w =
+                        compute_split_secondary(avail_w, width_spec, VSPLIT_MIN_PANE_WIDTH);
                     let left_w = avail_w.saturating_sub(right_w);
                     (
                         PaneLayout {
@@ -1641,11 +1716,13 @@ impl AppState {
                         },
                     )
                 } else {
-                    let bottom_h = compute_split_secondary(
-                        height,
-                        self.config.options.split_view_height,
-                        HSPLIT_MIN_PANE_HEIGHT,
-                    );
+                    let height_spec = self
+                        .ui
+                        .mouse
+                        .session_split_height
+                        .unwrap_or(self.config.options.split_view_height);
+                    let bottom_h =
+                        compute_split_secondary(height, height_spec, HSPLIT_MIN_PANE_HEIGHT);
                     let top_h = height.saturating_sub(bottom_h);
                     (
                         PaneLayout {
@@ -1688,6 +1765,20 @@ impl AppState {
             .store(true, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut renderer) = self.ui.renderer.try_borrow_mut() {
             renderer.invalidate();
+        }
+    }
+
+    /// Promotes the latest composed hit map after a successful terminal write/flush,
+    /// returning the published structural hit revision.
+    #[must_use]
+    pub(crate) fn commit_presented_hits(&self) -> u64 {
+        self.ui.renderer.borrow_mut().commit_pending_hits()
+    }
+
+    /// Invalidates all presented hit metadata (e.g. write/flush failure, zero size, handover).
+    pub(crate) fn invalidate_presented_hits(&self) {
+        if let Ok(mut renderer) = self.ui.renderer.try_borrow_mut() {
+            renderer.invalidate_hits();
         }
     }
 
@@ -1925,6 +2016,8 @@ impl AppState {
         let cli_read_only_override = config.and_then(|c| c.cli_read_only_override);
         let persisted_read_only =
             config.map(|c| c.persisted_read_only.unwrap_or(c.general.read_only));
+        let cli_mouse_override = config.and_then(|c| c.cli_mouse_override);
+        let persisted_mouse = config.map(|c| c.persisted_mouse.unwrap_or(c.general.mouse));
         if let Some(cfg) = config {
             options.apply_config(cfg);
             warnings.extend(cfg.startup_warnings.iter().cloned());
@@ -1933,6 +2026,9 @@ impl AppState {
         warnings.extend(extra_warnings.iter().cloned());
         if let Some(ro_override) = cli_read_only_override {
             options.read_only = ro_override;
+        }
+        if let Some(mouse_override) = cli_mouse_override {
+            options.mouse = mouse_override;
         }
         if let Some(ref mut eng) = engine {
             let effective_ro = options.read_only || eng.is_read_only();
@@ -1960,6 +2056,11 @@ impl AppState {
         {
             saved_options_baseline.read_only = persisted_ro;
         }
+        if cli_mouse_override.is_some()
+            && let Some(persisted_m) = persisted_mouse
+        {
+            saved_options_baseline.mouse = persisted_m;
+        }
         let loaded_config = config.cloned().unwrap_or_default();
         let config_file_path = config
             .and_then(|c| c.loaded_path.clone())
@@ -1980,6 +2081,9 @@ impl AppState {
                 cli_read_only_override,
                 persisted_read_only,
                 read_only_modified_in_session: false,
+                cli_mouse_override,
+                persisted_mouse,
+                mouse_modified_in_session: false,
                 persisted_line_graphics,
                 line_graphics_modified_in_session: false,
                 cli_file_filter_override: None,
@@ -2242,8 +2346,102 @@ pub fn run_app(spec: AppLaunchSpec<'_>) -> Result<()> {
 /// into a child-process handover (`!` commands and `e`/`edit`).
 struct TerminalContext<'a> {
     tty: &'a mut TtyController,
-    input_reader: &'a crate::tty::InputReader,
+    input_reader: &'a crate::tty::input::PacketInputReader,
     signals: &'a SignalCoordinator,
+}
+
+/// Computes the desired terminal mouse capture mode for the current UI state.
+fn desired_mouse_capture_mode(app: &AppState, tty_active: bool) -> crate::tty::MouseCaptureMode {
+    if !tty_active || !app.config.options.mouse {
+        return crate::tty::MouseCaptureMode::Off;
+    }
+    if let Some(ModalState::ContextMenu(ref menu)) = app.modal
+        && menu.wants_hover_tracking()
+    {
+        return crate::tty::MouseCaptureMode::WithHover;
+    }
+    crate::tty::MouseCaptureMode::ButtonsAndDrag
+}
+
+/// Reconciles `TtyController` mouse reporting and `PacketInputReader`'s atomic gate.
+///
+/// Order invariants:
+/// - Disabling capture updates the input gate (`Off` + bumped epoch) BEFORE writing disable
+///   bytes so queued pointer events cannot slip in during teardown.
+/// - Enabling or changing active modes writes + flushes BEFORE publishing the new mode to
+///   the input gate; on failure, disables the gate, records the failed target to avoid
+///   spinning, and surfaces one status notice without mutating the user's preference.
+fn reconcile_mouse_capture(
+    app: &mut AppState,
+    tty: &mut TtyController,
+    input_reader: &crate::tty::input::PacketInputReader,
+    needs_render: &mut bool,
+) {
+    use crate::tty::{AppliedMouseCapture, MouseCaptureMode};
+
+    let desired = desired_mouse_capture_mode(app, tty.is_active());
+    if app.ui.mouse.capture_failed_mode == Some(desired) {
+        return;
+    }
+    if tty.applied_mouse_mode() == AppliedMouseCapture::Known(desired) {
+        app.ui.mouse.capture_failed_mode = None;
+        let (gate_mode, gate_epoch) = input_reader.gate().snapshot_mode_epoch();
+        if gate_mode != desired {
+            let new_epoch = input_reader.gate().set_mode(desired);
+            app.ui.mouse.on_capture_mode_changed(new_epoch);
+        } else if app.ui.mouse.capture_epoch != gate_epoch {
+            app.ui.mouse.capture_epoch = gate_epoch;
+        }
+        return;
+    }
+
+    if desired == MouseCaptureMode::Off {
+        let new_epoch = input_reader.gate().set_mode(MouseCaptureMode::Off);
+        app.ui.mouse.on_capture_mode_changed(new_epoch);
+        match tty.set_mouse_mode(MouseCaptureMode::Off) {
+            Ok(_) => {
+                app.ui.mouse.capture_failed_mode = None;
+            }
+            Err(err) => {
+                app.ui.mouse.capture_failed_mode = Some(desired);
+                app.ui.status_message = Some(format!("Mouse capture update failed: {err}"));
+                *needs_render = true;
+            }
+        }
+    } else {
+        match tty.set_mouse_mode(desired) {
+            Ok(_) => {
+                app.ui.mouse.capture_failed_mode = None;
+                let new_epoch = input_reader.gate().set_mode(desired);
+                app.ui.mouse.on_capture_mode_changed(new_epoch);
+            }
+            Err(err) => {
+                let new_epoch = input_reader.gate().set_mode(MouseCaptureMode::Off);
+                app.ui.mouse.on_capture_mode_changed(new_epoch);
+                app.ui.mouse.capture_failed_mode = Some(desired);
+                app.ui.status_message = Some(format!("Mouse capture update failed: {err}"));
+                *needs_render = true;
+            }
+        }
+    }
+}
+
+/// Synchronizes `input_reader`'s gate with `tty.applied_mouse_mode()` after suspend/handover resume.
+fn sync_input_gate_after_resume(
+    app: &mut AppState,
+    tty: &TtyController,
+    input_reader: &crate::tty::input::PacketInputReader,
+) {
+    use crate::tty::{AppliedMouseCapture, MouseCaptureMode};
+
+    app.ui.mouse.capture_failed_mode = None;
+    input_reader.gate().set_hit_revision(0);
+    let mode = match tty.applied_mouse_mode() {
+        AppliedMouseCapture::Known(m) => m,
+        AppliedMouseCapture::Unknown => MouseCaptureMode::Off,
+    };
+    let new_epoch = input_reader.gate().set_mode(mode);
+    app.ui.mouse.on_capture_mode_changed(new_epoch);
 }
 
 fn apply_post_action_side_effects(
@@ -2257,17 +2455,23 @@ fn apply_post_action_side_effects(
     let input_reader = term.input_reader;
     let signals = term.signals;
 
-    if app.config.options.mouse != tty.is_mouse_enabled() {
-        let _ = tty.set_mouse_capture(app.config.options.mouse);
-    }
+    reconcile_mouse_capture(app, tty, input_reader, needs_render);
 
     if app.ui.pending_suspend {
         app.ui.pending_suspend = false;
+        let new_epoch = input_reader
+            .gate()
+            .set_mode(crate::tty::MouseCaptureMode::Off);
+        input_reader.gate().set_hit_revision(0);
+        app.invalidate_presented_hits();
+        app.ui.mouse.on_capture_mode_changed(new_epoch);
         signals.begin_handover();
-        if let Err(err) = tty.suspend_for_job_control(input_reader) {
+        if let Err(err) = tty.suspend_for_job_control_with_control(input_reader) {
             app.ui.status_message = Some(format!("Suspend failed: {err}"));
         }
         after_handover(tty, signals, (width, height));
+        sync_input_gate_after_resume(app, tty, input_reader);
+        reconcile_mouse_capture(app, tty, input_reader, needs_render);
         app.invalidate_screen();
         *needs_render = true;
     }
@@ -2278,25 +2482,47 @@ fn apply_post_action_side_effects(
             app.ui.status_message = Some(format!("Command blocked: {err}"));
             return Flow::Continue;
         }
+        let new_epoch = input_reader
+            .gate()
+            .set_mode(crate::tty::MouseCaptureMode::Off);
+        input_reader.gate().set_hit_revision(0);
+        app.invalidate_presented_hits();
+        app.tasks.blob_preview.cancel_and_clear(true);
+        app.tasks.context_menu_task.cancel_and_invalidate();
+        if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+            app.modal = None;
+        }
+        app.ui.mouse.on_capture_mode_changed(new_epoch);
         signals.begin_handover();
-        let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
-            Ok(g) => g,
+        let handover_outcome = {
+            match crate::tty::TtyHandoverGuard::enter_with_control(tty, Some(input_reader)) {
+                Ok(mut guard) => {
+                    let res = guard.execute_command(shell_cmd);
+                    if res.is_ok() && run_cmd.flags.contains(RunFlags::EXIT) {
+                        guard.disarm();
+                        drop(guard);
+                        signals.end_handover();
+                        cancel_source.cancel();
+                        return Flow::Quit;
+                    }
+                    let reclaim_res = guard.reclaim();
+                    Ok((res, reclaim_res))
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let (res, reclaim_res) = match handover_outcome {
+            Ok(pair) => pair,
             Err(err) => {
                 signals.end_handover();
+                sync_input_gate_after_resume(app, tty, input_reader);
+                reconcile_mouse_capture(app, tty, input_reader, needs_render);
                 app.ui.status_message = Some(format!("Handover error: {err}"));
+                app.invalidate_screen();
+                *needs_render = true;
                 return Flow::Continue;
             }
         };
-        let res = guard.execute_command(shell_cmd);
-        if res.is_ok() && run_cmd.flags.contains(RunFlags::EXIT) {
-            guard.disarm();
-            drop(guard);
-            signals.end_handover();
-            cancel_source.cancel();
-            return Flow::Quit;
-        }
-        let reclaim_res = guard.reclaim();
-        drop(guard);
         if let Err(err) = reclaim_res {
             if !tty.is_active() {
                 signals.end_handover();
@@ -2306,6 +2532,8 @@ fn apply_post_action_side_effects(
             app.ui.status_message = Some(format!("Terminal resume failed: {err}"));
         }
         after_handover(tty, signals, (width, height));
+        sync_input_gate_after_resume(app, tty, input_reader);
+        reconcile_mouse_capture(app, tty, input_reader, needs_render);
 
         if let Some(ref mut eng) = app.engine {
             let _ = eng.purge_caches();
@@ -2337,41 +2565,54 @@ fn apply_post_action_side_effects(
             return Flow::Continue;
         }
 
-        signals.begin_handover();
-        let mut guard = match crate::tty::TtyHandoverGuard::enter(tty, Some(input_reader)) {
-            Ok(g) => g,
-            Err(err) => {
-                signals.end_handover();
-                app.ui.status_message = Some(format!("Handover error: {err}"));
-                return Flow::Continue;
-            }
-        };
-
         let mut cmd = commands::build_shell_command(&inv.command_line);
         if let Err(err) = commands::harden_external_command(app, &mut cmd) {
-            let reclaim_res = guard.reclaim();
-            drop(guard);
-            if reclaim_res.is_err() && !tty.is_active() {
-                signals.end_handover();
-                cancel_source.cancel();
-                return Flow::Quit;
-            }
-            after_handover(tty, signals, (width, height));
             app.ui.status_message = Some(format!("Editor blocked: {err}"));
             *needs_render = true;
             return Flow::Continue;
         }
 
-        let res = guard.execute_command(cmd);
-        if res.is_ok() && exit_after_editor {
-            guard.disarm();
-            drop(guard);
-            signals.end_handover();
-            cancel_source.cancel();
-            return Flow::Quit;
+        let new_epoch = input_reader
+            .gate()
+            .set_mode(crate::tty::MouseCaptureMode::Off);
+        input_reader.gate().set_hit_revision(0);
+        app.invalidate_presented_hits();
+        app.tasks.blob_preview.cancel_and_clear(true);
+        app.tasks.context_menu_task.cancel_and_invalidate();
+        if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+            app.modal = None;
         }
-        let reclaim_res = guard.reclaim();
-        drop(guard);
+        app.ui.mouse.on_capture_mode_changed(new_epoch);
+        signals.begin_handover();
+        let editor_outcome = {
+            match crate::tty::TtyHandoverGuard::enter_with_control(tty, Some(input_reader)) {
+                Ok(mut guard) => {
+                    let res = guard.execute_command(cmd);
+                    if res.is_ok() && exit_after_editor {
+                        guard.disarm();
+                        drop(guard);
+                        signals.end_handover();
+                        cancel_source.cancel();
+                        return Flow::Quit;
+                    }
+                    let reclaim_res = guard.reclaim();
+                    Ok((res, reclaim_res))
+                }
+                Err(err) => Err(err),
+            }
+        };
+        let (res, reclaim_res) = match editor_outcome {
+            Ok(pair) => pair,
+            Err(err) => {
+                signals.end_handover();
+                sync_input_gate_after_resume(app, tty, input_reader);
+                reconcile_mouse_capture(app, tty, input_reader, needs_render);
+                app.ui.status_message = Some(format!("Handover error: {err}"));
+                app.invalidate_screen();
+                *needs_render = true;
+                return Flow::Continue;
+            }
+        };
         if let Err(err) = reclaim_res {
             if !tty.is_active() {
                 signals.end_handover();
@@ -2381,6 +2622,8 @@ fn apply_post_action_side_effects(
             app.ui.status_message = Some(format!("Terminal resume failed: {err}"));
         }
         after_handover(tty, signals, (width, height));
+        sync_input_gate_after_resume(app, tty, input_reader);
+        reconcile_mouse_capture(app, tty, input_reader, needs_render);
 
         refresh_after_editor(app, (*width, *height));
         *needs_render = true;
@@ -2406,26 +2649,72 @@ fn apply_post_action_side_effects(
     Flow::Continue
 }
 
-fn process_ui_event(
-    event: &crossterm::event::Event,
+/// Applies scheduling flags returned by [`EventOutcome`] without disturbing unrelated owed work.
+pub(crate) fn apply_event_outcome_scheduling(
+    outcome: EventOutcome,
+    now: Instant,
+    last_render: Instant,
+    last_input_at: &mut Option<Instant>,
+    needs_render: &mut bool,
+    pending_input_render: &mut bool,
+    pointer_repaint_deadline: &mut Option<Instant>,
+) {
+    if outcome.counts_as_navigation {
+        *last_input_at = Some(now);
+    }
+    match outcome.repaint {
+        Repaint::None => {}
+        Repaint::Paced => {
+            if pointer_repaint_deadline.is_none() {
+                let due = if now.saturating_duration_since(last_render) >= FRAME_INTERVAL {
+                    now
+                } else {
+                    last_render + FRAME_INTERVAL
+                };
+                *pointer_repaint_deadline = Some(due);
+            }
+        }
+        Repaint::Immediate => {
+            *needs_render = true;
+            *pending_input_render = true;
+            *pointer_repaint_deadline = None;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_input_packet(
+    packet: &crate::tty::input::InputPacket,
     app: &mut AppState,
     term: &mut TerminalContext<'_>,
     cancel_source: &CancellationSource,
     (width, height): (&mut u16, &mut u16),
+    last_render: Instant,
+    last_input_at: &mut Option<Instant>,
     needs_render: &mut bool,
+    pending_input_render: &mut bool,
 ) -> Flow {
-    if let crossterm::event::Event::Resize(rw, rh) = *event {
+    if let crossterm::event::Event::Resize(rw, rh) = packet.event {
         *width = rw;
         *height = rh;
+        term.input_reader.gate().set_hit_revision(0);
     }
 
-    match handle_event_with_dimensions(event, app, *width, *height) {
-        Flow::Quit => {
-            cancel_source.cancel();
-            return Flow::Quit;
-        }
-        Flow::Continue => *needs_render = true,
+    let outcome = handle_packet_with_dimensions(packet, app, *width, *height, true);
+    if outcome.flow == Flow::Quit {
+        cancel_source.cancel();
+        return Flow::Quit;
     }
+
+    apply_event_outcome_scheduling(
+        outcome,
+        Instant::now(),
+        last_render,
+        last_input_at,
+        needs_render,
+        pending_input_render,
+        &mut app.ui.mouse.pointer_repaint_deadline,
+    );
 
     apply_post_action_side_effects(app, term, cancel_source, (width, height), needs_render)
 }
@@ -2836,7 +3125,12 @@ pub fn run_app_with_state(
 ) -> Result<()> {
     let mut tty = TtyController::enter_with_options(app.config.options.mouse)?;
     let signals = SignalCoordinator::new()?;
-    let input_reader = crate::tty::InputReader::spawn();
+    let initial_mouse_mode = match tty.applied_mouse_mode() {
+        crate::tty::AppliedMouseCapture::Known(m) => m,
+        crate::tty::AppliedMouseCapture::Unknown => crate::tty::MouseCaptureMode::Off,
+    };
+    let input_reader = crate::tty::input::PacketInputReader::spawn(initial_mouse_mode);
+    app.ui.mouse.capture_epoch = input_reader.gate().snapshot_mode_epoch().1;
     let input_rx = input_reader.receiver();
     let (mut width, mut height) = tty.size()?;
 
@@ -2882,6 +3176,11 @@ pub fn run_app_with_state(
 
     let (refresh_tx, refresh_rx) = bounded::<RefreshWorkerResponse>(4);
     app.tasks.refresh_task.tx = Some(refresh_tx);
+
+    let (blob_preview_tx, blob_preview_rx) = bounded::<crate::app::tasks::BlobPreviewResponse>(1);
+    app.tasks.blob_preview.task.tx = Some(blob_preview_tx);
+
+    let context_menu_rx = app.tasks.context_menu_task.init_channel();
 
     // Monotonic latest-gen-wins slot + 1-slot wakeup channel: older preempted workers
     // can never overwrite or drain a fresher worker's result.
@@ -2984,19 +3283,17 @@ pub fn run_app_with_state(
             break Ok(());
         }
 
-        // Drain any pending input events with highest priority before rendering or waiting,
+        // Drain any pending input packets with highest priority before rendering or waiting,
         // coalescing repeated diff/syntax rebuilds (e.g., holding `]` or `[`) into a single
         // rebuild per frame and capping the batch so continuous key-repeat bursts never starve rendering.
         app.ui.defer_view_refresh = true;
         let mut drained_events = 0usize;
         while drained_events < 32
-            && let Ok(event) = input_rx.try_recv()
+            && let Ok(packet) = input_rx.try_recv()
         {
             drained_events += 1;
-            last_input_at = Some(Instant::now());
-            pending_input_render = true;
-            if process_ui_event(
-                &event,
+            if process_input_packet(
+                &packet,
                 &mut app,
                 &mut TerminalContext {
                     tty: &mut tty,
@@ -3005,7 +3302,10 @@ pub fn run_app_with_state(
                 },
                 cancel_source,
                 (&mut width, &mut height),
+                last_render,
+                &mut last_input_at,
                 &mut needs_render,
+                &mut pending_input_render,
             ) == Flow::Quit
             {
                 app.ui.defer_view_refresh = false;
@@ -3117,7 +3417,10 @@ pub fn run_app_with_state(
         }
 
         // ---- Render phase -------------------------------------------------
-        app.sync_diff_layout_for_viewport(width, height);
+        reconcile_mouse_capture(&mut app, &mut tty, &input_reader, &mut needs_render);
+        if !app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis) {
+            app.sync_diff_layout_for_viewport(width, height);
+        }
         if tty.screen_generation() != painted_generation {
             painted_generation = tty.screen_generation();
             app.invalidate_screen();
@@ -3126,7 +3429,12 @@ pub fn run_app_with_state(
 
         // The first frame that actually carries content bypasses the coalescing
         // cap; it is the frame the user perceives as startup latency.
-        if needs_render && tty.is_active() {
+        let paced_due = app
+            .ui
+            .mouse
+            .pointer_repaint_deadline
+            .is_some_and(|dl| Instant::now() >= dl);
+        if (needs_render || paced_due) && tty.is_active() {
             let has_content = app
                 .active_view()
                 .and_then(|k| app.view_ref(k))
@@ -3135,18 +3443,34 @@ pub fn run_app_with_state(
             let first_content = !painted_content && has_content;
             let cap_elapsed = !is_streaming || last_render.elapsed() >= FRAME_INTERVAL;
 
-            if first_content || pending_input_render || cap_elapsed {
-                if let Err(err) =
-                    render_active(&app, tty.writer(), width, height).and_then(|()| tty.flush())
-                {
-                    if let tigrs_core::TigError::Io(ref io_err) = err
-                        && (io_err.kind() == std::io::ErrorKind::BrokenPipe
-                            || io_err.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()))
-                    {
-                        cancel_source.cancel();
-                        break Ok(());
+            if (needs_render && (first_content || pending_input_render || cap_elapsed)) || paced_due
+            {
+                let render_flush_res = render_active_buffered(&app, tty.writer(), width, height)
+                    .and_then(|mapping_changed| {
+                        if mapping_changed {
+                            input_reader.gate().set_hit_revision(0);
+                        }
+                        tty.flush().map(|()| mapping_changed)
+                    });
+                match render_flush_res {
+                    Ok(_) => {
+                        app.ui.mouse.capture_failed_mode = None;
+                        let rev = app.commit_presented_hits();
+                        input_reader.gate().set_hit_revision(rev);
                     }
-                    break Err(err);
+                    Err(err) => {
+                        app.invalidate_presented_hits();
+                        input_reader.gate().set_hit_revision(0);
+                        if let tigrs_core::TigError::Io(ref io_err) = err
+                            && (io_err.kind() == std::io::ErrorKind::BrokenPipe
+                                || io_err.raw_os_error()
+                                    == Some(rustix::io::Errno::IO.raw_os_error()))
+                        {
+                            cancel_source.cancel();
+                            break Ok(());
+                        }
+                        break Err(err);
+                    }
                 }
                 needs_render = width > 0
                     && height > 0
@@ -3167,6 +3491,7 @@ pub fn run_app_with_state(
                             }
                         });
                 pending_input_render = false;
+                app.ui.mouse.pointer_repaint_deadline = None;
                 last_render = Instant::now();
                 painted_content |= has_content;
             }
@@ -3240,6 +3565,11 @@ pub fn run_app_with_state(
             wait = wait.min(remaining);
         }
 
+        if let Some(dl) = app.ui.mouse.pointer_repaint_deadline {
+            let remaining = dl.saturating_duration_since(Instant::now());
+            wait = wait.min(remaining);
+        }
+
         // During an active key-repeat burst (< 60ms since last input event), defer background
         // revwalk batch absorption, ref badge updates, and initial worktree status row insertion
         // as long as MainView already has plenty of commits loaded ahead of the cursor.
@@ -3293,121 +3623,188 @@ pub fn run_app_with_state(
                         let caps = app.config.caps.clone();
                         let render_key = app.current_diff_render_key();
                         let report_generation = match &target {
-                            DiffRequestTarget::Changes(_) => app.tasks.changes_report_generation,
+                            DiffRequestTarget::Changes(_)
+                            | DiffRequestTarget::StatusSection { .. } => {
+                                app.tasks.changes_report_generation
+                            }
                             DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => None,
                         };
                         let changes_report_snapshot = match &target {
                             DiffRequestTarget::Changes(kind) => {
                                 app.tasks.changes_report.clone().map(|r| (*kind, r))
                             }
-                            DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => None,
+                            DiffRequestTarget::Commit(_)
+                            | DiffRequestTarget::StatusItem(_)
+                            | DiffRequestTarget::StatusSection { .. } => None,
                         };
-                        let untracked_dir_snapshot = match &target {
-                            DiffRequestTarget::StatusItem(item) => {
-                                dispatch::untracked_dir_items(&app, item)
+                        let status_section_snapshot = match &target {
+                            DiffRequestTarget::StatusSection { .. } => {
+                                app.views.status().map(|s| s.report().clone())
                             }
-                            DiffRequestTarget::Commit(_) | DiffRequestTarget::Changes(_) => None,
+                            _ => None,
                         };
-                        let token = app.tasks.diff_task.reset_cancel();
-                        tigrs_core::global_compute_pool().spawn(move || {
-                            if token.is_cancelled() {
-                                return;
+                        let has_required_snapshot = match &target {
+                            DiffRequestTarget::Changes(_) => changes_report_snapshot.is_some(),
+                            DiffRequestTarget::StatusSection { .. } => {
+                                status_section_snapshot.is_some()
                             }
-                            let res = match &target {
-                                DiffRequestTarget::Commit(oid) => {
-                                    eng.compute_commit_diff_cancellable(*oid, &token)
-                                }
-                                DiffRequestTarget::Changes(_kind) => {
-                                    let Some((kind, ref report)) = changes_report_snapshot else {
-                                        return;
-                                    };
-                                    dispatch::compute_changes_diff_for_report(
-                                        &eng, report, kind, &token,
-                                    )
-                                    .map(Arc::new)
-                                }
+                            DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => true,
+                        };
+                        if has_required_snapshot {
+                            let untracked_dir_snapshot = match &target {
                                 DiffRequestTarget::StatusItem(item) => {
-                                    if let Some(ref dir_items) = untracked_dir_snapshot {
-                                        eng.compute_status_section_diff_cancellable(
-                                            tigrs_git::StatusSection::Untracked,
-                                            dir_items,
-                                            &token,
+                                    dispatch::untracked_dir_items(&app, item)
+                                }
+                                DiffRequestTarget::Commit(_)
+                                | DiffRequestTarget::Changes(_)
+                                | DiffRequestTarget::StatusSection { .. } => None,
+                            };
+                            app.tasks.in_flight_diff_request_id = Some(req_id);
+                            let token = app.tasks.diff_task.reset_cancel();
+                            tigrs_core::global_compute_pool().spawn(move || {
+                                if token.is_cancelled() {
+                                    return;
+                                }
+                                let res = match &target {
+                                    DiffRequestTarget::Commit(oid) => {
+                                        eng.compute_commit_diff_cancellable(*oid, &token)
+                                    }
+                                    DiffRequestTarget::Changes(_kind) => {
+                                        let Some((kind, ref report)) = changes_report_snapshot
+                                        else {
+                                            return;
+                                        };
+                                        dispatch::compute_changes_diff_for_report(
+                                            &eng, report, kind, &token,
                                         )
                                         .map(Arc::new)
-                                    } else {
-                                        eng.compute_status_item_diff_cancellable(item, &token)
-                                            .map(Arc::new)
                                     }
-                                }
-                            };
-                            if token.is_cancelled() {
-                                return;
-                            }
-                            let status_item_opt = match &target {
-                                DiffRequestTarget::StatusItem(item)
-                                    if untracked_dir_snapshot.is_none() =>
-                                {
-                                    Some(item.clone())
-                                }
-                                _ => None,
-                            };
-                            let is_worktree = match &target {
-                                DiffRequestTarget::StatusItem(item) => matches!(
-                                    item.section,
-                                    tigrs_git::StatusSection::Unstaged
-                                        | tigrs_git::StatusSection::Untracked
-                                        | tigrs_git::StatusSection::Unmerged
-                                ),
-                                DiffRequestTarget::Changes(kind) => {
-                                    kind.to_synthetic_diff_kind().is_worktree_backed()
-                                }
-                                DiffRequestTarget::Commit(_) => false,
-                            };
-                            let precomputed_view = if let Ok(ref diff_data) = res {
-                                let mut built = with_engine_diff_blob_source(
-                                    Some(&eng),
-                                    is_worktree,
-                                    |source| {
-                                        DiffView::new_cancellable_with_caps_and_source(
-                                            Arc::clone(diff_data),
-                                            status_item_opt,
-                                            &opts,
-                                            Some(&caps),
-                                            source,
+                                    DiffRequestTarget::StatusItem(item) => {
+                                        if let Some(ref dir_items) = untracked_dir_snapshot {
+                                            eng.compute_status_section_diff_cancellable(
+                                                tigrs_git::StatusSection::Untracked,
+                                                dir_items,
+                                                &token,
+                                            )
+                                            .map(Arc::new)
+                                        } else {
+                                            eng.compute_status_item_diff_cancellable(item, &token)
+                                                .map(Arc::new)
+                                        }
+                                    }
+                                    DiffRequestTarget::StatusSection {
+                                        section,
+                                        excludes_unmerged,
+                                        untracked_dir_prefix,
+                                    } => {
+                                        let Some(ref report) = status_section_snapshot else {
+                                            return;
+                                        };
+                                        match dispatch::recompute_synthetic_section_diff(
+                                            &eng,
+                                            report,
+                                            *section,
+                                            !*excludes_unmerged,
+                                            untracked_dir_prefix.as_deref(),
                                             &token,
-                                        )
-                                    },
-                                );
-                                if let (Some(v), DiffRequestTarget::StatusItem(item)) =
-                                    (&mut built, &target)
-                                    && untracked_dir_snapshot.is_some()
-                                {
-                                    v.set_untracked_dir_prefix(Some(
-                                        item.raw_path_bytes().to_vec(),
-                                    ));
+                                        ) {
+                                            Ok(Some(diff)) => Ok(Arc::new(diff)),
+                                            Ok(None) => Err(tigrs_core::TigError::Cancelled),
+                                            Err(err) => Err(err),
+                                        }
+                                    }
+                                };
+                                if token.is_cancelled() {
+                                    return;
                                 }
-                                built
-                            } else {
-                                None
-                            };
-                            if token.is_cancelled() {
-                                return;
-                            }
-                            let _ = tigrs_core::send_or_yield(
-                                &worker_tx,
-                                DiffWorkerResponse {
-                                    target,
-                                    render_key: Some(render_key),
-                                    is_prefetch: false,
-                                    generation,
-                                    report_generation,
-                                    request_id: req_id,
-                                    result: res,
-                                    precomputed_view,
-                                },
-                                &token,
-                            );
-                        });
+                                let status_item_opt = match &target {
+                                    DiffRequestTarget::StatusItem(item)
+                                        if untracked_dir_snapshot.is_none() =>
+                                    {
+                                        Some(item.clone())
+                                    }
+                                    _ => None,
+                                };
+                                let is_worktree = match &target {
+                                    DiffRequestTarget::StatusItem(item) => matches!(
+                                        item.section,
+                                        tigrs_git::StatusSection::Unstaged
+                                            | tigrs_git::StatusSection::Untracked
+                                            | tigrs_git::StatusSection::Unmerged
+                                    ),
+                                    DiffRequestTarget::StatusSection { section, .. } => matches!(
+                                        section,
+                                        tigrs_git::StatusSection::Unstaged
+                                            | tigrs_git::StatusSection::Untracked
+                                            | tigrs_git::StatusSection::Unmerged
+                                    ),
+                                    DiffRequestTarget::Changes(kind) => {
+                                        kind.to_synthetic_diff_kind().is_worktree_backed()
+                                    }
+                                    DiffRequestTarget::Commit(_) => false,
+                                };
+                                let precomputed_view = if let Ok(ref diff_data) = res {
+                                    let mut built = with_engine_diff_blob_source(
+                                        Some(&eng),
+                                        is_worktree,
+                                        |source| {
+                                            DiffView::new_cancellable_with_caps_and_source(
+                                                Arc::clone(diff_data),
+                                                status_item_opt,
+                                                &opts,
+                                                Some(&caps),
+                                                source,
+                                                &token,
+                                            )
+                                        },
+                                    );
+                                    if let Some(ref mut v) = built {
+                                        match &target {
+                                            DiffRequestTarget::StatusItem(item)
+                                                if untracked_dir_snapshot.is_some() =>
+                                            {
+                                                v.set_untracked_dir_prefix(Some(
+                                                    item.raw_path_bytes().to_vec(),
+                                                ));
+                                            }
+                                            DiffRequestTarget::StatusSection {
+                                                excludes_unmerged,
+                                                untracked_dir_prefix,
+                                                ..
+                                            } => {
+                                                v.set_excludes_unmerged(*excludes_unmerged);
+                                                if let Some(prefix) = untracked_dir_prefix {
+                                                    v.set_untracked_dir_prefix(Some(
+                                                        prefix.clone(),
+                                                    ));
+                                                }
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                    built
+                                } else {
+                                    None
+                                };
+                                if token.is_cancelled() {
+                                    return;
+                                }
+                                let _ = tigrs_core::send_or_yield(
+                                    &worker_tx,
+                                    DiffWorkerResponse {
+                                        target,
+                                        render_key: Some(render_key),
+                                        is_prefetch: false,
+                                        generation,
+                                        report_generation,
+                                        request_id: req_id,
+                                        result: res,
+                                        precomputed_view,
+                                    },
+                                    &token,
+                                );
+                            });
+                        }
                     }
                 }
             } else {
@@ -3566,6 +3963,46 @@ pub fn run_app_with_state(
                 }
             },
 
+            recv(blob_preview_rx) -> msg => {
+                if let Ok(resp) = msg {
+                    let vis = app.visible_height_for(
+                        ViewKind::Blob,
+                        app.active_view_visible_height(width, height),
+                    );
+                    needs_render |= dispatch::on_blob_preview_result(&mut app, resp, vis);
+                }
+            },
+
+            recv(context_menu_rx) -> msg => {
+                if msg.is_ok()
+                    && let Some(resp) = app.tasks.context_menu_task.take_latest()
+                {
+                    let vis = app.active_view_visible_height(width, height);
+                    let (flow, changed) =
+                        mouse::on_context_menu_task_response(&mut app, resp, vis);
+                    needs_render |= changed;
+                    if flow == Flow::Quit {
+                        cancel_source.cancel();
+                        break Ok(());
+                    }
+                    if changed
+                        && apply_post_action_side_effects(
+                            &mut app,
+                            &mut TerminalContext {
+                                tty: &mut tty,
+                                input_reader: &input_reader,
+                                signals: &signals,
+                            },
+                            cancel_source,
+                            (&mut width, &mut height),
+                            &mut needs_render,
+                        ) == Flow::Quit
+                    {
+                        break Ok(());
+                    }
+                }
+            },
+
             recv(eff_changes_rx) -> msg => {
                 if msg.is_ok()
                     && let Some((scan_gen, report)) =
@@ -3715,11 +4152,9 @@ pub fn run_app_with_state(
             },
 
             recv(input_rx) -> msg => {
-                if let Ok(event) = msg {
-                    last_input_at = Some(Instant::now());
-                    pending_input_render = true;
-                    if process_ui_event(
-                        &event,
+                if let Ok(packet) = msg {
+                    if process_input_packet(
+                        &packet,
                         &mut app,
                         &mut TerminalContext {
                             tty: &mut tty,
@@ -3728,7 +4163,10 @@ pub fn run_app_with_state(
                         },
                         cancel_source,
                         (&mut width, &mut height),
+                        last_render,
+                        &mut last_input_at,
                         &mut needs_render,
+                        &mut pending_input_render,
                     ) == Flow::Quit
                     {
                         break Ok(());
@@ -3889,9 +4327,16 @@ fn on_diff_result_with_height(
                 );
             }
         }
+        DiffRequestTarget::StatusSection { .. } => {
+            // Never cache filtered StatusView section diffs (e.g. Unstaged excluding Unmerged)
+            // under the unfiltered MainView `ChangesKind::Unstaged` cache key.
+        }
     }
     if resp.is_prefetch {
         return false;
+    }
+    if app.tasks.in_flight_diff_request_id == Some(resp.request_id) {
+        app.tasks.in_flight_diff_request_id = None;
     }
     if !app.views.stack_contains(ViewKind::Diff) || !app.tasks.diff_task.is_current(resp.request_id)
     {
@@ -3932,6 +4377,18 @@ fn on_diff_result_with_height(
                             .put((kind, resp.generation), (diff_data, v.clone()));
                     } else {
                         v.set_source_generation(effective_source_gen);
+                    }
+                    v
+                }
+                DiffRequestTarget::StatusSection {
+                    excludes_unmerged,
+                    untracked_dir_prefix,
+                    ..
+                } => {
+                    let mut v = app.create_diff_view(Arc::clone(&diff_data));
+                    v.set_excludes_unmerged(excludes_unmerged);
+                    if let Some(prefix) = untracked_dir_prefix {
+                        v.set_untracked_dir_prefix(Some(prefix));
                     }
                     v
                 }
@@ -4732,13 +5189,20 @@ fn handle_signal(
     sig: UiSignal,
     app: &mut AppState,
     tty: &mut TtyController,
-    input_reader: &crate::tty::InputReader,
+    input_reader: &crate::tty::input::PacketInputReader,
     signals: &SignalCoordinator,
     width: &mut u16,
     height: &mut u16,
 ) -> Result<Flow> {
     match sig {
         UiSignal::Resize => {
+            app.ui.mouse.cancel_gestures();
+            app.tasks.context_menu_task.cancel_and_invalidate();
+            if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+                app.modal = None;
+            }
+            app.invalidate_presented_hits();
+            input_reader.gate().set_hit_revision(0);
             if let Ok((w, h)) = tty.size() {
                 *width = w;
                 *height = h;
@@ -4752,7 +5216,17 @@ fn handle_signal(
             return Ok(Flow::Quit);
         }
         UiSignal::Suspend => {
-            if let Err(err) = tty.suspend_for_job_control(input_reader) {
+            let new_epoch = input_reader
+                .gate()
+                .set_mode(crate::tty::MouseCaptureMode::Off);
+            app.tasks.context_menu_task.cancel_and_invalidate();
+            if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+                app.modal = None;
+            }
+            app.invalidate_presented_hits();
+            input_reader.gate().set_hit_revision(0);
+            app.ui.mouse.on_capture_mode_changed(new_epoch);
+            if let Err(err) = tty.suspend_for_job_control_with_control(input_reader) {
                 app.ui.status_message = Some(format!("Suspend failed: {err}"));
             }
             signals.drain();
@@ -4760,10 +5234,20 @@ fn handle_signal(
                 *width = w;
                 *height = h;
             }
+            sync_input_gate_after_resume(app, tty, input_reader);
             app.invalidate_screen();
         }
         UiSignal::Resume => {
+            app.ui.mouse.cancel_gestures();
+            app.ui.mouse.capture_failed_mode = None;
+            app.tasks.context_menu_task.cancel_and_invalidate();
+            if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+                app.modal = None;
+            }
+            app.invalidate_presented_hits();
+            input_reader.gate().set_hit_revision(0);
             tty.force_resume()?;
+            sync_input_gate_after_resume(app, tty, input_reader);
             input_reader.resume();
             if let Ok((w, h)) = tty.size() {
                 *width = w;
@@ -4927,32 +5411,21 @@ fn sanitize_single_line_notice(msg: &str) -> String {
     out
 }
 
-/// Dispatches a key event to the active modal overlay (`Prompt`, `OptionMenu`, or `Confirm`).
-fn handle_modal_key_event(
+/// Applies a [`PromptResult`] produced by keyboard or mouse modal interaction.
+pub(crate) fn apply_modal_result(
     app: &mut AppState,
-    key: &crossterm::event::KeyEvent,
+    result: PromptResult,
     visible_height: usize,
 ) -> Flow {
-    let Some(ref mut modal) = app.modal else {
-        return Flow::Continue;
-    };
-    if let ModalState::OptionMenu(ref mut menu) = *modal {
-        let (w, h) = app
-            .ui
-            .last_terminal_size
-            .map_or((80, visible_height.max(24)), |(tw, th)| {
-                (tw as usize, th as usize)
-            });
-        menu.set_viewport_rows(crate::options::OptionMenuState::drawer_list_rows(w, h));
-    }
-    let result = modal.handle_key(key, &mut app.ui.history);
     match result {
         PromptResult::None => Flow::Continue,
         PromptResult::Cancel => {
             app.modal = None;
+            app.ui.mouse.cancel_gestures();
             Flow::Continue
         }
         PromptResult::Confirm(confirmed) => {
+            app.ui.mouse.cancel_gestures();
             let Some(modal_obj) = app.modal.take() else {
                 return Flow::Continue;
             };
@@ -4965,12 +5438,24 @@ fn handle_modal_key_event(
         }
         PromptResult::OptionSelected(menu_action) => {
             app.modal = None;
+            app.ui.mouse.cancel_gestures();
             app.apply_menu_action(menu_action);
             Flow::Continue
         }
         PromptResult::OptionChanged(menu_action) => {
+            let prev_mouse = app.config.options.mouse;
             app.apply_menu_action(menu_action);
-            if matches!(menu_action, crate::options::MenuAction::ResetAll)
+            if prev_mouse && !app.config.options.mouse {
+                app.ui.mouse.cancel_gestures();
+                if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                    menu.notice = Some(
+                        crate::i18n::catalog(app.config.options.locale())
+                            .options
+                            .mouse_disabled_notice
+                            .to_string(),
+                    );
+                }
+            } else if matches!(menu_action, crate::options::MenuAction::ResetAll)
                 && let Some(ModalState::OptionMenu(ref mut menu)) = app.modal
             {
                 menu.notice = app
@@ -4993,6 +5478,7 @@ fn handle_modal_key_event(
             Flow::Continue
         }
         PromptResult::Submit(text) => {
+            app.ui.mouse.cancel_gestures();
             let Some(modal_obj) = app.modal.take() else {
                 return Flow::Continue;
             };
@@ -5006,7 +5492,7 @@ fn handle_modal_key_event(
                     app.toggle_option(&text);
                     Flow::Continue
                 }
-                ModalState::Confirm(_) => Flow::Continue,
+                ModalState::Confirm(_) | ModalState::ContextMenu(_) => Flow::Continue,
                 ModalState::Prompt(prompt_obj) => match prompt_obj.kind {
                     PromptKind::Command => {
                         let parsed = ParsedCommand::parse(&text);
@@ -5040,13 +5526,49 @@ fn handle_modal_key_event(
     }
 }
 
+/// Dispatches a key event to the active modal overlay (`Prompt`, `OptionMenu`, `Confirm`, or `ContextMenu`).
+fn handle_modal_key_event(
+    app: &mut AppState,
+    key: &crossterm::event::KeyEvent,
+    visible_height: usize,
+) -> Flow {
+    if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+        return mouse::handle_context_menu_key_event(app, key, visible_height);
+    }
+    let Some(ref mut modal) = app.modal else {
+        return Flow::Continue;
+    };
+    if let ModalState::OptionMenu(ref mut menu) = *modal {
+        let (w, h) = app
+            .ui
+            .last_terminal_size
+            .map_or((80, visible_height.max(24)), |(tw, th)| {
+                (tw as usize, th as usize)
+            });
+        menu.set_viewport_rows(crate::options::OptionMenuState::drawer_list_rows(w, h));
+    }
+    let result = modal.handle_key(key, &mut app.ui.history);
+    apply_modal_result(app, result, visible_height)
+}
+
 /// Applies a terminal event to the active view, reporting whether the app should exit.
 ///
 /// Mouse events are routed to the focused pane. Prefer
 /// [`handle_event_with_dimensions`], which knows the terminal size and can route
 /// the wheel to whichever pane the pointer is over.
 pub fn handle_event(event: &Event, app: &mut AppState, visible_height: usize) -> Flow {
-    handle_event_impl(event, app, visible_height, None)
+    handle_event_outcome_impl(
+        event,
+        Instant::now(),
+        1,
+        None,
+        None,
+        None,
+        app,
+        visible_height,
+        None,
+    )
+    .flow
 }
 
 /// Applies a terminal event to the active view using terminal dimensions to derive
@@ -5057,88 +5579,194 @@ pub fn handle_event_with_dimensions(
     width: u16,
     height: u16,
 ) -> Flow {
+    handle_event_outcome_with_dimensions(
+        event,
+        Instant::now(),
+        1,
+        None,
+        None,
+        None,
+        app,
+        width,
+        height,
+    )
+    .flow
+}
+
+/// Internal packet dispatcher shared by the 32-event drain loop, the blocking `select!` arm,
+/// and deterministic unit tests.
+pub(crate) fn handle_packet_with_dimensions(
+    packet: &crate::tty::input::InputPacket,
+    app: &mut AppState,
+    width: u16,
+    height: u16,
+    enforce_epoch: bool,
+) -> EventOutcome {
+    handle_event_outcome_with_dimensions(
+        &packet.event,
+        packet.observed_at,
+        packet.count.max(1),
+        packet.drag_bounds,
+        enforce_epoch.then_some(packet.epoch),
+        Some(packet.hit_revision),
+        app,
+        width,
+        height,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn handle_event_outcome_with_dimensions(
+    event: &Event,
+    observed_at: Instant,
+    count: u8,
+    drag_bounds: Option<crate::tty::input::DragRunBounds>,
+    expected_epoch: Option<u64>,
+    hit_revision: Option<u64>,
+    app: &mut AppState,
+    width: u16,
+    height: u16,
+) -> EventOutcome {
     let (eff_w, eff_h) = match event {
         Event::Resize(rw, rh) => (*rw, *rh),
         _ => (width, height),
     };
-    app.sync_diff_layout_for_viewport(eff_w, eff_h);
+    let is_passive_pointer_motion = matches!(
+        event,
+        Event::Mouse(m)
+            if matches!(
+                m.kind,
+                crossterm::event::MouseEventKind::Drag(_)
+                    | crossterm::event::MouseEventKind::Moved
+            )
+    );
+    if !is_passive_pointer_motion && !app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis) {
+        app.sync_diff_layout_for_viewport(eff_w, eff_h);
+    }
     let visible = app.active_view_visible_height(eff_w, eff_h);
-    let flow = handle_event_impl(event, app, visible, Some((eff_w, eff_h)));
-    app.sync_diff_layout_for_viewport(eff_w, eff_h);
-    flow
+    let outcome = handle_event_outcome_impl(
+        event,
+        observed_at,
+        count,
+        drag_bounds,
+        expected_epoch,
+        hit_revision,
+        app,
+        visible,
+        Some((eff_w, eff_h)),
+    );
+    if !is_passive_pointer_motion && !app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis) {
+        app.sync_diff_layout_for_viewport(eff_w, eff_h);
+    }
+    outcome
 }
 
 /// Shared event handling. `dimensions` carries the terminal size when known,
 /// enabling pointer-accurate mouse routing; `None` falls back to the focused pane.
-fn handle_event_impl(
+#[allow(clippy::too_many_arguments)]
+fn handle_event_outcome_impl(
     event: &Event,
+    observed_at: Instant,
+    count: u8,
+    drag_bounds: Option<crate::tty::input::DragRunBounds>,
+    expected_epoch: Option<u64>,
+    hit_revision: Option<u64>,
     app: &mut AppState,
     visible_height: usize,
     dimensions: Option<(u16, u16)>,
-) -> Flow {
+) -> EventOutcome {
     match event {
         Event::Key(key) => {
             // Key events repeat on release under the Kitty protocol; only act on press.
             if key.kind == KeyEventKind::Release {
-                return Flow::Continue;
+                return EventOutcome::IGNORED;
             }
+            // Plain Escape during an active split-divider drag cancels and consumes the key.
+            if app.modal.is_none()
+                && key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+                && let Some(drag) = app.ui.mouse.divider_drag.take()
+            {
+                app.ui.mouse.cancel_gestures();
+                return if drag.moved_axis {
+                    EventOutcome::immediate(Flow::Continue)
+                } else {
+                    EventOutcome::IGNORED
+                };
+            }
+            // Any intervening keypress cancels an in-progress pointer gesture or click pair.
+            app.ui.mouse.cancel_gestures();
 
             // If a modal overlay (prompt, option menu, or confirmation) is active, intercept all key events.
             if app.modal.is_some() {
                 app.ui.clear_pending_keymap();
-                return handle_modal_key_event(app, key, visible_height);
+                return EventOutcome::immediate_nav(handle_modal_key_event(
+                    app,
+                    key,
+                    visible_height,
+                ));
             }
 
             // Global quit via Ctrl-C
             if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
                 app.ui.clear_pending_keymap();
-                return Flow::Quit;
+                return EventOutcome::immediate_nav(Flow::Quit);
             }
 
             // If user presses Escape while multi-key sequence is pending, cancel the pending sequence
             if key.code == KeyCode::Esc && !app.ui.pending_keys.is_empty() {
                 app.ui.clear_pending_keymap();
-                return Flow::Continue;
+                return EventOutcome::immediate_nav(Flow::Continue);
             }
 
             let key_entry = Key::from(*key);
-            feed_keymap_key(app, key_entry, visible_height)
+            EventOutcome::immediate_nav(feed_keymap_key(app, key_entry, visible_height))
         }
 
-        Event::Mouse(mouse) => {
-            if app.modal.is_some() {
-                return Flow::Continue;
+        Event::Resize(_, _) => {
+            app.ui.mouse.cancel_gestures();
+            app.tasks.context_menu_task.cancel_and_invalidate();
+            if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+                app.modal = None;
             }
+            app.invalidate_presented_hits();
+            EventOutcome::immediate(Flow::Continue)
+        }
 
-            // Scroll whichever pane the pointer is over, not merely the focused
-            // one: in a split layout the user expects the wheel to act on the
-            // pane under the cursor. Focus deliberately stays where it is.
-            let pointed = dimensions
-                .and_then(|(width, height)| app.view_layout(width, height))
-                .and_then(|layout| layout.pane_at(mouse.column, mouse.row));
-            let (target, pane_height) = match pointed {
-                Some(pane) => (Some(pane.kind), pane.visible_height()),
-                None => (app.active_view(), visible_height),
-            };
-            let Some(target) = target else {
-                return Flow::Continue;
-            };
-
-            match mouse.kind {
-                crossterm::event::MouseEventKind::ScrollDown => {
-                    scroll_view_down(app, target, MOUSE_SCROLL_LINES, pane_height);
-                    sync_split_views_after_scroll(app, target);
-                    Flow::Continue
+        Event::FocusLost => {
+            let had_guide = app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis);
+            let mut menu_visual_changed = false;
+            if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                menu.pressed_item_id = None;
+                if menu.hovered.take().is_some() {
+                    menu_visual_changed = true;
                 }
-                crossterm::event::MouseEventKind::ScrollUp => {
-                    scroll_view_up(app, target, MOUSE_SCROLL_LINES, pane_height);
-                    sync_split_views_after_scroll(app, target);
-                    Flow::Continue
+                if let crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) =
+                    menu.phase
+                {
+                    cfg.pressed_button = None;
                 }
-                _ => Flow::Continue,
+            }
+            app.ui.mouse.cancel_gestures();
+            if had_guide || menu_visual_changed {
+                EventOutcome::immediate(Flow::Continue)
+            } else {
+                EventOutcome::IGNORED
             }
         }
 
-        _ => Flow::Continue,
+        Event::Mouse(mouse) => mouse::handle_mouse_event(
+            *mouse,
+            observed_at,
+            count,
+            drag_bounds,
+            expected_epoch,
+            hit_revision,
+            app,
+            visible_height,
+            dimensions,
+        ),
+
+        _ => EventOutcome::IGNORED,
     }
 }

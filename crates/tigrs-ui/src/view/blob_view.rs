@@ -454,6 +454,14 @@ impl super::View for BlobView {
         self.render_to_canvas(canvas, ctx);
     }
 
+    fn col_offset(&self) -> usize {
+        self.col_offset()
+    }
+
+    fn supports_horizontal_scroll(&self) -> bool {
+        true
+    }
+
     fn needs_followup_render(&self) -> bool {
         self.syntax_cache.has_pending_work()
     }
@@ -491,6 +499,10 @@ impl super::View for BlobView {
 
     fn has_content(&self) -> bool {
         self.line_count() > 0 || self.is_binary()
+    }
+
+    fn is_row_selectable(&self, index: usize) -> bool {
+        !self.is_binary() && index < self.line_count()
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {

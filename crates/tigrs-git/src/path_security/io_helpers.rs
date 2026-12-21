@@ -210,6 +210,28 @@ pub(crate) fn open_readonly_nonblocking(path: &Path) -> std::io::Result<std::fs:
     }
 }
 
+/// Opens `path` read-only without blocking and without following a final symlink (`O_NOFOLLOW`),
+/// preventing regular-file -> external-symlink TOCTOU swaps between `symlink_metadata` and `open`.
+pub(crate) fn open_readonly_nonblocking_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        let fd = rustix::fs::open(
+            path,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::NONBLOCK
+                | rustix::fs::OFlags::CLOEXEC
+                | rustix::fs::OFlags::NOFOLLOW,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(std::io::Error::from)?;
+        Ok(std::fs::File::from(fd))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::File::open(path)
+    }
+}
+
 /// Opens `path` non-blockingly, verifies the opened file descriptor is a regular file
 /// within `max_bytes`, and reads at most `max_bytes` bytes (rejecting FIFOs, devices,
 /// directories, and oversized/growing files without blocking).

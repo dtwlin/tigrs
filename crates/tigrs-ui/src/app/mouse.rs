@@ -1,0 +1,6649 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+// Copyright (C) 2026 David Lin <dtwlin@gmail.com>
+
+//! Last-presented hit metadata, pointer routing, selection, double-click, and wheel dispatch.
+//!
+//! Coordinates are zero-based terminal cells matching [`crossterm::event::MouseEvent`].
+//! Every coordinate click resolves against the last **successfully presented** hit map
+//! rather than live mutable view state alone, preventing queued clicks from targeting a
+//! newly arrived item.
+
+use super::actions::execute_action;
+use super::apply_modal_result;
+use super::dispatch::{
+    NavMotion, dispatch_nav_motion_for_view, main_selection, scroll_view_down, scroll_view_left,
+    scroll_view_right, scroll_view_up, sync_split_status_section_header_click,
+    sync_split_views_after_scroll,
+};
+use super::layout::{
+    HSPLIT_MIN_PANE_HEIGHT, PaneLayout, VSPLIT_MIN_PANE_WIDTH, ViewKind, ViewLayout,
+    compute_split_secondary,
+};
+use super::ui_session::{
+    DividerDragState, DrawerScrollbarDrag, EventOutcome, LastOptionClick, Repaint, SplitDragAxis,
+};
+use super::{AppState, Flow};
+use crate::diff::paint::PaintedDiffRow;
+use crate::keymap::Action;
+use crate::options::menu::{ColSpan, DrawerFooterControl, DrawerLayout};
+use crate::options::{OptionMenuMode, TOGGLE_MENU_ITEMS};
+use crate::prompt::{ModalState, PromptResult};
+use crate::tty::input::DragRunBounds;
+use crate::view::{ChangesKind, HelpRow, LogLineKind, MainRow, StatusRow, TreeRow, View};
+use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use std::time::{Duration, Instant};
+use tigrs_core::SplitSize;
+use tigrs_git::{ObjectId, StatusSection};
+
+/// Normalized wheel scroll direction after resolving `Shift`+vertical shortcuts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WheelDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Maximum elapsed read-timestamp interval between two left clicks to trigger double-click.
+pub(crate) const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(400);
+
+/// Deterministic 64-bit FNV-1a offset basis.
+const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+/// Deterministic 64-bit FNV-1a prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+#[inline]
+fn fnv_mix_u64(h: &mut u64, v: u64) {
+    *h ^= v;
+    *h = h.wrapping_mul(FNV_PRIME);
+}
+
+#[inline]
+fn fnv_mix_bytes(h: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        fnv_mix_u64(h, u64::from(b));
+    }
+    fnv_mix_u64(h, 0xff);
+}
+
+/// Mixes a bounded prefix/suffix and total byte length so very long lines (e.g. minified files
+/// in `BlobView`, `BlameView`, `LogView`, or `PagerView`) remain strictly O(1) during hit hashing.
+#[inline]
+fn fnv_mix_bounded_bytes(h: &mut u64, bytes: &[u8]) {
+    const MAX_SAMPLE: usize = 64;
+    fnv_mix_u64(h, bytes.len() as u64);
+    if bytes.len() <= MAX_SAMPLE * 2 {
+        fnv_mix_bytes(h, bytes);
+    } else {
+        fnv_mix_bytes(h, &bytes[..MAX_SAMPLE]);
+        fnv_mix_bytes(h, &bytes[bytes.len() - MAX_SAMPLE..]);
+    }
+}
+
+#[inline]
+fn fnv_bytes(bytes: &[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    fnv_mix_bytes(&mut h, bytes);
+    h
+}
+
+#[inline]
+fn fnv_bounded_bytes(bytes: &[u8]) -> u64 {
+    let mut h = FNV_OFFSET;
+    fnv_mix_bounded_bytes(&mut h, bytes);
+    h
+}
+
+#[inline]
+fn fnv_oid(h: &mut u64, oid: ObjectId) {
+    fnv_mix_bytes(h, oid.as_bytes());
+}
+
+/// Top-level modal classification recorded inside [`PresentedHitMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PresentedModalKind {
+    /// No modal overlay was painted.
+    #[default]
+    None,
+    /// Options drawer (full panel or compact single-line fallback).
+    OptionMenu,
+    /// Command / search / interactive macro prompt bar.
+    Prompt,
+    /// External command confirmation bar.
+    Confirm,
+    /// Right-click context menu or typed Discard confirmation overlay.
+    ContextMenu,
+}
+
+impl PresentedModalKind {
+    /// Classifies the current [`AppState::modal`] for hit-map recording.
+    #[inline]
+    pub(crate) fn from_modal(modal: Option<&ModalState>) -> Self {
+        match modal {
+            None => Self::None,
+            Some(ModalState::OptionMenu(_)) => Self::OptionMenu,
+            Some(ModalState::Prompt(_)) => Self::Prompt,
+            Some(ModalState::Confirm(_)) => Self::Confirm,
+            Some(ModalState::ContextMenu(_)) => Self::ContextMenu,
+        }
+    }
+}
+
+/// Zero-allocation semantic identity of one visible body row captured at presentation time.
+///
+/// Independent of selection highlight or hover styling so cosmetic repaints preserve hit
+/// revisions while structural row changes immediately invalidate queued clicks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum RowIdentity {
+    /// Non-selectable row (spacer, clean notice, filler `~`, past-EOF padding).
+    #[default]
+    Inert,
+    /// Commit row in `MainView`.
+    MainCommit(ObjectId),
+    /// Synthetic uncommitted-changes row in `MainView`.
+    MainChanges(ChangesKind),
+    /// Section header row in `StatusView`.
+    StatusHeader(StatusSection),
+    /// File/directory item row in `StatusView`.
+    StatusItem {
+        /// Status section containing this item.
+        section: StatusSection,
+        /// 64-bit hash of raw current and optional old path bytes.
+        path_hash: u64,
+        /// Status code (`M`, `A`, `D`, `R`, `?`, etc.).
+        status_code: char,
+    },
+    /// Logical document row painted in `DiffView`.
+    DiffRow {
+        /// Logical row index in the painted document (`primary` or narrow `fallback`).
+        row: usize,
+        /// `true` when painted from the transient narrow unified fallback document.
+        is_fallback: bool,
+        /// Deterministic hash of the row's semantic type, file, line numbers, and hunk anchors.
+        anchor_hash: u64,
+    },
+    /// Adaptive sticky file header painted over `DiffView` body row 0.
+    DiffSticky {
+        /// 0-based file index into `CommitDiff::files`.
+        file_idx: usize,
+        /// `true` when painted over the transient narrow unified fallback document.
+        is_fallback: bool,
+    },
+    /// Entry or parent-directory row in `TreeView`.
+    TreeRow {
+        /// `true` for the `..` parent directory row.
+        is_parent: bool,
+        /// Entry OID (null for parent row).
+        oid: ObjectId,
+        /// 64-bit hash of the entry path.
+        path_hash: u64,
+    },
+    /// Match row in `GrepView`.
+    GrepMatch {
+        /// 64-bit hash of the matched file path.
+        path_hash: u64,
+        /// 1-based line number of the match.
+        line_num: usize,
+    },
+    /// Selectable indexed row in `Blob`, `Blame`, `Log`, `Refs`, `Stash`, `Reflog`, `Pager`, `Help`.
+    Indexed {
+        /// 0-based logical row index.
+        index: usize,
+        /// Deterministic 64-bit hash of the row's semantic content/OID.
+        key_hash: u64,
+    },
+}
+
+impl RowIdentity {
+    /// Mixes this identity into an FNV-1a structural fingerprint.
+    fn mix_into(self, h: &mut u64) {
+        match self {
+            Self::Inert => fnv_mix_u64(h, 0),
+            Self::MainCommit(oid) => {
+                fnv_mix_u64(h, 1);
+                fnv_oid(h, oid);
+            }
+            Self::MainChanges(kind) => {
+                fnv_mix_u64(h, 2);
+                fnv_mix_u64(h, kind as u64);
+            }
+            Self::StatusHeader(sec) => {
+                fnv_mix_u64(h, 3);
+                fnv_mix_u64(h, sec as u64);
+            }
+            Self::StatusItem {
+                section,
+                path_hash,
+                status_code,
+            } => {
+                fnv_mix_u64(h, 4);
+                fnv_mix_u64(h, section as u64);
+                fnv_mix_u64(h, path_hash);
+                fnv_mix_u64(h, status_code as u64);
+            }
+            Self::DiffRow {
+                row,
+                is_fallback,
+                anchor_hash,
+            } => {
+                fnv_mix_u64(h, 5);
+                fnv_mix_u64(h, row as u64);
+                fnv_mix_u64(h, u64::from(is_fallback));
+                fnv_mix_u64(h, anchor_hash);
+            }
+            Self::DiffSticky {
+                file_idx,
+                is_fallback,
+            } => {
+                fnv_mix_u64(h, 6);
+                fnv_mix_u64(h, file_idx as u64);
+                fnv_mix_u64(h, u64::from(is_fallback));
+            }
+            Self::TreeRow {
+                is_parent,
+                oid,
+                path_hash,
+            } => {
+                fnv_mix_u64(h, 7);
+                fnv_mix_u64(h, u64::from(is_parent));
+                fnv_oid(h, oid);
+                fnv_mix_u64(h, path_hash);
+            }
+            Self::GrepMatch {
+                path_hash,
+                line_num,
+            } => {
+                fnv_mix_u64(h, 8);
+                fnv_mix_u64(h, path_hash);
+                fnv_mix_u64(h, line_num as u64);
+            }
+            Self::Indexed { index, key_hash } => {
+                fnv_mix_u64(h, 9);
+                fnv_mix_u64(h, index as u64);
+                fnv_mix_u64(h, key_hash);
+            }
+        }
+    }
+}
+
+/// Last-painted hit metadata for one visible pane (reused across frames).
+#[derive(Debug, Clone)]
+pub(crate) struct PresentedPaneHit {
+    /// Exact on-screen cell rectangle of this pane.
+    pub pane: PaneLayout,
+    /// Focus-independent content/document identity hash.
+    pub pane_identity: u64,
+    /// Painted vertical scroll offset (`scroll_offset` for non-diff views).
+    pub scroll_offset: usize,
+    /// Painted horizontal scroll offset.
+    pub col_offset: usize,
+    /// Whether `DiffView`'s File Details popover was actually drawn over this pane.
+    pub file_details_popover_visible: bool,
+    /// Per-physical-body-row semantic identity (`len == pane.visible_height()`).
+    pub row_keys: Vec<RowIdentity>,
+}
+
+impl Default for PresentedPaneHit {
+    fn default() -> Self {
+        Self {
+            pane: PaneLayout {
+                kind: ViewKind::Main,
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 0,
+            },
+            pane_identity: 0,
+            scroll_offset: 0,
+            col_offset: 0,
+            file_details_popover_visible: false,
+            row_keys: Vec::new(),
+        }
+    }
+}
+
+/// Complete hit metadata snapshot for the last successfully presented frame.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct PresentedHitMap {
+    /// `true` once a non-zero frame was successfully written/flushed.
+    pub valid: bool,
+    /// Monotonic revision bumped ONLY when structural targets/layout/overlay bounds change.
+    pub revision: u64,
+    /// Deterministic structural fingerprint of visible geometry and target identities.
+    pub structural_hash: u64,
+    /// Terminal width when painted.
+    pub width: u16,
+    /// Terminal height when painted.
+    pub height: u16,
+    /// Authoritative layout painted on screen.
+    pub layout: Option<ViewLayout>,
+    /// Active modal overlay painted on screen.
+    pub modal_tag: PresentedModalKind,
+    /// Up to two visible panes (primary and optional secondary); buffer capacity is reused.
+    pub panes: [PresentedPaneHit; 2],
+    /// Number of active entries in `panes` (`0`, `1`, or `2`).
+    pub pane_count: usize,
+    /// Recorded Options drawer hit geometry when [`Self::modal_tag`] is [`PresentedModalKind::OptionMenu`].
+    pub drawer_layout: Option<DrawerLayout>,
+    /// Recorded context-menu hit geometry when [`Self::modal_tag`] is [`PresentedModalKind::ContextMenu`].
+    pub context_menu_layout: Option<crate::context_menu::ContextMenuLayout>,
+    /// Fingerprint of the active prompt text/scroll window when [`Self::modal_tag`] is [`PresentedModalKind::Prompt`].
+    pub prompt_fingerprint: Option<u64>,
+}
+
+impl PresentedHitMap {
+    /// Marks this hit map invalid (e.g. after write/flush failure, zero size, or handover).
+    pub(crate) fn invalidate(&mut self) {
+        self.valid = false;
+        self.revision = 0;
+        self.structural_hash = 0;
+        self.layout = None;
+        self.modal_tag = PresentedModalKind::None;
+        self.pane_count = 0;
+        self.drawer_layout = None;
+        self.context_menu_layout = None;
+        self.prompt_fingerprint = None;
+    }
+
+    /// Returns the presented pane containing `(col, row)`, if any.
+    #[must_use]
+    pub(crate) fn pane_at(&self, col: u16, row: u16) -> Option<&PresentedPaneHit> {
+        self.panes[..self.pane_count]
+            .iter()
+            .find(|p| p.pane.contains(col, row))
+    }
+
+    /// Computes and stores `structural_hash` across layout, modal tag, and visible pane rows.
+    ///
+    /// Deliberately excludes selection cursor styling, focus borders, hover highlight,
+    /// and off-screen rows below the viewport so cosmetic frames do not churn `revision`.
+    pub(crate) fn finalize(
+        &mut self,
+        width: u16,
+        height: u16,
+        layout: Option<ViewLayout>,
+        modal_tag: PresentedModalKind,
+    ) {
+        self.valid = width > 0 && height > 0;
+        self.width = width;
+        self.height = height;
+        self.layout = layout;
+        self.modal_tag = modal_tag;
+
+        let mut h = FNV_OFFSET;
+        fnv_mix_u64(&mut h, u64::from(width));
+        fnv_mix_u64(&mut h, u64::from(height));
+        fnv_mix_u64(&mut h, modal_tag as u64);
+        fnv_mix_u64(&mut h, self.pane_count as u64);
+        if let Some(ViewLayout::Split { vertical, .. }) = layout {
+            fnv_mix_u64(&mut h, 1 + u64::from(vertical));
+        } else {
+            fnv_mix_u64(&mut h, 0);
+        }
+        for pane_hit in &self.panes[..self.pane_count] {
+            fnv_mix_u64(&mut h, pane_hit.pane.kind as u64);
+            fnv_mix_u64(&mut h, u64::from(pane_hit.pane.x));
+            fnv_mix_u64(&mut h, u64::from(pane_hit.pane.y));
+            fnv_mix_u64(&mut h, u64::from(pane_hit.pane.width));
+            fnv_mix_u64(&mut h, u64::from(pane_hit.pane.height));
+            fnv_mix_u64(&mut h, pane_hit.pane_identity);
+            fnv_mix_u64(&mut h, pane_hit.scroll_offset as u64);
+            fnv_mix_u64(&mut h, pane_hit.col_offset as u64);
+            fnv_mix_u64(&mut h, u64::from(pane_hit.file_details_popover_visible));
+            fnv_mix_u64(&mut h, pane_hit.row_keys.len() as u64);
+            for &rk in &pane_hit.row_keys {
+                rk.mix_into(&mut h);
+            }
+        }
+        if let Some(ref drawer) = self.drawer_layout {
+            mix_drawer_layout(&mut h, drawer);
+        } else {
+            fnv_mix_u64(&mut h, 0);
+        }
+        if let Some(ref cm) = self.context_menu_layout {
+            mix_context_menu_layout(&mut h, cm);
+        } else {
+            fnv_mix_u64(&mut h, 0);
+        }
+        match self.prompt_fingerprint {
+            None => fnv_mix_u64(&mut h, 0),
+            Some(fp) => {
+                fnv_mix_u64(&mut h, 1);
+                fnv_mix_u64(&mut h, fp);
+            }
+        }
+        self.structural_hash = h;
+    }
+}
+
+fn mix_cell_rect(h: &mut u64, rect: Option<crate::context_menu::CellRect>) {
+    match rect {
+        None => fnv_mix_u64(h, 0),
+        Some(r) => {
+            fnv_mix_u64(h, 1);
+            fnv_mix_u64(h, u64::from(r.x));
+            fnv_mix_u64(h, u64::from(r.y));
+            fnv_mix_u64(h, u64::from(r.width));
+            fnv_mix_u64(h, u64::from(r.height));
+        }
+    }
+}
+
+fn mix_context_menu_layout(h: &mut u64, cm: &crate::context_menu::ContextMenuLayout) {
+    fnv_mix_u64(h, 1);
+    fnv_mix_u64(h, cm.menu_id);
+    mix_cell_rect(h, Some(cm.rect));
+    fnv_mix_u64(h, u64::from(cm.phase_tag));
+    fnv_mix_u64(h, cm.max_visible_rows as u64);
+    fnv_mix_u64(h, cm.rows.len() as u64);
+    for r in &cm.rows {
+        fnv_mix_u64(h, u64::from(r.y));
+        fnv_mix_u64(h, r.item_index as u64);
+        fnv_mix_u64(h, r.action_id as u64);
+        fnv_mix_u64(h, u64::from(r.enabled));
+    }
+    mix_cell_rect(h, cm.confirm_cancel_rect);
+    mix_cell_rect(h, cm.confirm_discard_rect);
+    fnv_mix_u64(h, u64::from(cm.confirm_overflowed));
+}
+
+fn mix_col_span(h: &mut u64, span: Option<ColSpan>) {
+    match span {
+        None => fnv_mix_u64(h, 0),
+        Some(s) => {
+            fnv_mix_u64(h, 1);
+            fnv_mix_u64(h, u64::from(s.start));
+            fnv_mix_u64(h, u64::from(s.end));
+        }
+    }
+}
+
+fn mix_drawer_layout(h: &mut u64, drawer: &DrawerLayout) {
+    fnv_mix_u64(h, 1);
+    fnv_mix_u64(h, u64::from(drawer.start_y));
+    fnv_mix_u64(h, u64::from(drawer.height));
+    fnv_mix_u64(h, u64::from(drawer.width));
+    fnv_mix_u64(h, u64::from(drawer.is_compact_fallback));
+    fnv_mix_u64(
+        h,
+        match drawer.mode {
+            OptionMenuMode::Browse => 1,
+            OptionMenuMode::Search => 2,
+            OptionMenuMode::ConfirmResetAll => 3,
+        },
+    );
+    fnv_mix_u64(h, u64::from(drawer.has_notice));
+    fnv_mix_u64(h, u64::from(drawer.has_filter));
+    fnv_mix_u64(h, drawer.category.map_or(u64::MAX, |c| c as u64));
+    fnv_mix_u64(h, drawer.scroll_top as u64);
+    fnv_mix_u64(h, u64::from(drawer.tab_row_y.unwrap_or(u16::MAX)));
+    fnv_mix_u64(h, drawer.tabs.len() as u64);
+    for t in &drawer.tabs {
+        fnv_mix_u64(h, u64::from(t.tab));
+        mix_col_span(h, Some(t.span));
+    }
+    mix_col_span(h, drawer.search_bar_span);
+    fnv_mix_u64(h, u64::from(drawer.list_start_y));
+    fnv_mix_u64(h, u64::from(drawer.list_rows));
+    fnv_mix_u64(h, drawer.rows.len() as u64);
+    for r in &drawer.rows {
+        fnv_mix_u64(h, u64::from(r.y));
+        fnv_mix_u64(h, r.item_idx as u64);
+        mix_col_span(h, Some(r.label_span));
+        mix_col_span(h, r.left_arrow);
+        mix_col_span(h, r.value_span);
+        mix_col_span(h, r.right_arrow);
+    }
+    match drawer.scrollbar {
+        None => fnv_mix_u64(h, 0),
+        Some(sb) => {
+            fnv_mix_u64(h, 1);
+            fnv_mix_u64(h, u64::from(sb.col));
+            fnv_mix_u64(h, u64::from(sb.start_y));
+            fnv_mix_u64(h, u64::from(sb.height));
+            fnv_mix_u64(h, u64::from(sb.thumb_start));
+            fnv_mix_u64(h, u64::from(sb.thumb_size));
+            fnv_mix_u64(h, sb.total_items as u64);
+            fnv_mix_u64(h, sb.scroll_top as u64);
+        }
+    }
+    fnv_mix_u64(h, u64::from(drawer.footer_y));
+    fnv_mix_u64(h, drawer.footer_controls.len() as u64);
+    for fc in &drawer.footer_controls {
+        fnv_mix_u64(h, fc.control as u64);
+        mix_col_span(h, Some(fc.span));
+    }
+    fnv_mix_u64(h, drawer.compact_item_idx.unwrap_or(usize::MAX) as u64);
+    mix_col_span(h, drawer.compact_value_span);
+}
+
+/// Computes a focus-independent content identity hash for `kind`.
+#[must_use]
+pub(crate) fn pane_identity_for_view(app: &AppState, kind: ViewKind) -> u64 {
+    let mut h = FNV_OFFSET;
+    fnv_mix_u64(&mut h, kind as u64);
+    match kind {
+        ViewKind::Diff => {
+            if let Some(dv) = app.views.diff() {
+                fnv_mix_u64(&mut h, dv.document_identity_hash());
+            }
+        }
+        ViewKind::Blob => {
+            if let Some(bv) = app.views.blob() {
+                fnv_oid(&mut h, bv.commit_oid());
+                fnv_oid(&mut h, bv.blob_oid());
+                fnv_mix_bytes(&mut h, bv.path().as_bytes());
+                fnv_mix_u64(&mut h, u64::from(bv.is_worktree_backed()));
+            }
+        }
+        ViewKind::Blame => {
+            if let Some(bl) = app.views.blame() {
+                fnv_oid(&mut h, bl.commit_oid());
+                fnv_mix_bytes(&mut h, bl.path().as_bytes());
+                fnv_mix_u64(&mut h, u64::from(bl.is_loading()));
+            }
+        }
+        ViewKind::Tree => {
+            if let Some(t) = app.views.tree() {
+                fnv_oid(&mut h, t.commit_oid());
+                fnv_mix_bytes(&mut h, t.current_path().as_bytes());
+            }
+        }
+        ViewKind::Grep => {
+            if let Some(g) = app.views.grep() {
+                fnv_mix_bytes(&mut h, g.pattern().as_bytes());
+            }
+        }
+        ViewKind::Pager => {
+            if let Some(p) = app.views.pager() {
+                fnv_mix_bytes(&mut h, p.title().as_bytes());
+            }
+        }
+        ViewKind::Main
+        | ViewKind::Status
+        | ViewKind::Help
+        | ViewKind::Refs
+        | ViewKind::Stash
+        | ViewKind::Reflog
+        | ViewKind::Log => {}
+    }
+    h
+}
+
+/// Resolves the live semantic [`RowIdentity`] for a non-Diff view's logical row index.
+#[must_use]
+pub(crate) fn live_row_identity(app: &AppState, kind: ViewKind, logical_row: usize) -> RowIdentity {
+    match kind {
+        ViewKind::Main => {
+            let Some(m) = app.views.main() else {
+                return RowIdentity::Inert;
+            };
+            match m.row(logical_row) {
+                Some(MainRow::Changes(c)) => RowIdentity::MainChanges(c.kind),
+                Some(MainRow::Commit(c)) => RowIdentity::MainCommit(c.id),
+                None => RowIdentity::Inert,
+            }
+        }
+        ViewKind::Status => {
+            let Some(s) = app.views.status() else {
+                return RowIdentity::Inert;
+            };
+            match s.row_at(logical_row) {
+                Some(StatusRow::Header { section, .. }) => RowIdentity::StatusHeader(*section),
+                Some(StatusRow::Item(it)) => {
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_bytes(&mut h, it.raw_path_bytes());
+                    if let Some(old) = it.os_old_path() {
+                        fnv_mix_bytes(&mut h, old.as_encoded_bytes());
+                    }
+                    RowIdentity::StatusItem {
+                        section: it.section,
+                        path_hash: h,
+                        status_code: it.status_code,
+                    }
+                }
+                Some(StatusRow::Empty | StatusRow::CleanNotice) | None => RowIdentity::Inert,
+            }
+        }
+        ViewKind::Diff => {
+            let Some(dv) = app.views.diff() else {
+                return RowIdentity::Inert;
+            };
+            let Some(anchor_hash) = dv.row_anchor_hash(logical_row, false) else {
+                return RowIdentity::Inert;
+            };
+            RowIdentity::DiffRow {
+                row: logical_row,
+                is_fallback: false,
+                anchor_hash,
+            }
+        }
+        ViewKind::Tree => {
+            let Some(t) = app.views.tree() else {
+                return RowIdentity::Inert;
+            };
+            match t.row_at(logical_row) {
+                Some(TreeRow::ParentDir) => RowIdentity::TreeRow {
+                    is_parent: true,
+                    oid: ObjectId::null(t.commit_oid().kind()),
+                    path_hash: 0,
+                },
+                Some(TreeRow::Entry(e)) => RowIdentity::TreeRow {
+                    is_parent: false,
+                    oid: e.oid,
+                    path_hash: fnv_bytes(e.path.as_bytes()),
+                },
+                None => RowIdentity::Inert,
+            }
+        }
+        ViewKind::Blob => {
+            let Some(b) = app.views.blob() else {
+                return RowIdentity::Inert;
+            };
+            if b.is_binary() || logical_row >= b.line_count() {
+                return RowIdentity::Inert;
+            }
+            let mut h = FNV_OFFSET;
+            fnv_oid(&mut h, b.blob_oid());
+            fnv_mix_bounded_bytes(
+                &mut h,
+                b.raw_lines().get(logical_row).unwrap_or("").as_bytes(),
+            );
+            RowIdentity::Indexed {
+                index: logical_row,
+                key_hash: h,
+            }
+        }
+        ViewKind::Blame => {
+            let Some(bl) = app.views.blame() else {
+                return RowIdentity::Inert;
+            };
+            if bl.is_binary() {
+                return RowIdentity::Inert;
+            }
+            let Some(l) = bl.lines().get(logical_row) else {
+                return RowIdentity::Inert;
+            };
+            let mut h = FNV_OFFSET;
+            fnv_oid(&mut h, l.commit_id);
+            fnv_mix_u64(&mut h, l.line_number as u64);
+            fnv_mix_bounded_bytes(&mut h, l.content.as_bytes());
+            RowIdentity::Indexed {
+                index: logical_row,
+                key_hash: h,
+            }
+        }
+        ViewKind::Log => {
+            let Some(lv) = app.views.log() else {
+                return RowIdentity::Inert;
+            };
+            let Some(l) = lv.line_at(logical_row) else {
+                return RowIdentity::Inert;
+            };
+            if matches!(l.kind, LogLineKind::Empty) {
+                return RowIdentity::Inert;
+            }
+            let mut h = FNV_OFFSET;
+            fnv_oid(&mut h, l.commit_id);
+            fnv_mix_bounded_bytes(&mut h, l.raw_text.as_bytes());
+            RowIdentity::Indexed {
+                index: logical_row,
+                key_hash: h,
+            }
+        }
+        ViewKind::Refs => {
+            let Some(rv) = app.views.refs() else {
+                return RowIdentity::Inert;
+            };
+            let Some(r) = rv.entry_at(logical_row) else {
+                return RowIdentity::Inert;
+            };
+            let mut h = FNV_OFFSET;
+            fnv_oid(&mut h, r.commit_id);
+            fnv_mix_bytes(&mut h, r.name.as_bytes());
+            RowIdentity::Indexed {
+                index: logical_row,
+                key_hash: h,
+            }
+        }
+        ViewKind::Stash => {
+            let Some(sv) = app.views.stash() else {
+                return RowIdentity::Inert;
+            };
+            let Some(s) = sv.entry_at(logical_row) else {
+                return RowIdentity::Inert;
+            };
+            let mut h = FNV_OFFSET;
+            fnv_oid(&mut h, s.commit_id);
+            fnv_mix_bytes(&mut h, s.summary.as_bytes());
+            RowIdentity::Indexed {
+                index: logical_row,
+                key_hash: h,
+            }
+        }
+        ViewKind::Reflog => {
+            let Some(rv) = app.views.reflog() else {
+                return RowIdentity::Inert;
+            };
+            let Some(e) = rv.entry_at(logical_row) else {
+                return RowIdentity::Inert;
+            };
+            let mut h = FNV_OFFSET;
+            fnv_oid(&mut h, e.new_id);
+            fnv_mix_u64(&mut h, e.index as u64);
+            fnv_mix_bytes(&mut h, e.message.as_bytes());
+            RowIdentity::Indexed {
+                index: logical_row,
+                key_hash: h,
+            }
+        }
+        ViewKind::Grep => {
+            let Some(gv) = app.views.grep() else {
+                return RowIdentity::Inert;
+            };
+            let Some(m) = gv.match_at(logical_row) else {
+                return RowIdentity::Inert;
+            };
+            RowIdentity::GrepMatch {
+                path_hash: fnv_bytes(m.path.as_bytes()),
+                line_num: m.line_num,
+            }
+        }
+        ViewKind::Pager => {
+            let Some(pv) = app.views.pager() else {
+                return RowIdentity::Inert;
+            };
+            let Some(line) = pv.line_at(logical_row) else {
+                return RowIdentity::Inert;
+            };
+            RowIdentity::Indexed {
+                index: logical_row,
+                key_hash: fnv_bounded_bytes(line.as_bytes()),
+            }
+        }
+        ViewKind::Help => {
+            let Some(hv) = app.views.help() else {
+                return RowIdentity::Inert;
+            };
+            match hv.rows().get(logical_row) {
+                Some(HelpRow::Section(s)) => RowIdentity::Indexed {
+                    index: logical_row,
+                    key_hash: fnv_bytes(s.as_bytes()),
+                },
+                Some(HelpRow::Binding {
+                    key,
+                    action,
+                    description,
+                }) => {
+                    let mut h = FNV_OFFSET;
+                    fnv_mix_bytes(&mut h, key.as_bytes());
+                    fnv_mix_bytes(&mut h, action.as_bytes());
+                    fnv_mix_bytes(&mut h, description.as_bytes());
+                    RowIdentity::Indexed {
+                        index: logical_row,
+                        key_hash: h,
+                    }
+                }
+                Some(HelpRow::Blank) | None => RowIdentity::Inert,
+            }
+        }
+    }
+}
+
+/// Records visible body row identities into `slot` during pane rendering (reusing buffer capacity).
+pub(crate) fn record_pane_hits(
+    app: &AppState,
+    pane: &PaneLayout,
+    diff_rows: &[PaintedDiffRow],
+    slot: &mut PresentedPaneHit,
+    file_details_popover_visible: bool,
+) {
+    slot.pane = *pane;
+    slot.pane_identity = pane_identity_for_view(app, pane.kind);
+    slot.file_details_popover_visible = file_details_popover_visible;
+    slot.row_keys.clear();
+
+    let visible_height = pane.visible_height();
+    slot.row_keys.reserve(visible_height);
+
+    let Some(view) = app.view_ref(pane.kind) else {
+        slot.scroll_offset = 0;
+        slot.col_offset = 0;
+        return;
+    };
+    slot.scroll_offset = view.scroll_offset();
+    slot.col_offset = view.col_offset();
+
+    if pane.kind == ViewKind::Diff {
+        if let Some(dv) = app.views.diff() {
+            for painted in diff_rows {
+                let id = match *painted {
+                    PaintedDiffRow::Empty => RowIdentity::Inert,
+                    PaintedDiffRow::Sticky {
+                        file_idx,
+                        is_fallback,
+                    } => RowIdentity::DiffSticky {
+                        file_idx,
+                        is_fallback,
+                    },
+                    PaintedDiffRow::Document { row, is_fallback } => dv
+                        .row_anchor_hash(row, is_fallback)
+                        .map_or(RowIdentity::Inert, |anchor_hash| RowIdentity::DiffRow {
+                            row,
+                            is_fallback,
+                            anchor_hash,
+                        }),
+                };
+                slot.row_keys.push(id);
+            }
+        }
+    } else {
+        let top = view.scroll_offset();
+        for screen_row in 0..visible_height {
+            let logical = top.saturating_add(screen_row);
+            let id = if view.is_row_selectable(logical) {
+                live_row_identity(app, pane.kind, logical)
+            } else {
+                RowIdentity::Inert
+            };
+            slot.row_keys.push(id);
+        }
+    }
+}
+
+/// Target remembered across a left-click pair for double-click detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClickTarget {
+    /// Body row with its semantic identity at click time.
+    Body(RowIdentity),
+    /// Pane title bar (`local_y == 0`) for split maximize/restore double-click.
+    TitleBar,
+}
+
+/// Pending first click tracked for 400 ms double-click pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LastLeftClick {
+    /// Pane targeted by the first press.
+    pub pane_kind: ViewKind,
+    /// Semantic target addressed by the first press.
+    pub target: ClickTarget,
+    /// Zero-based screen column of the first press.
+    pub col: u16,
+    /// Zero-based screen row of the first press.
+    pub row: u16,
+    /// Monotonic read timestamp of the first press.
+    pub pressed_at: Instant,
+    /// `true` once the matching left release arrived without intervening drag/cancel.
+    pub released: bool,
+}
+
+/// Returns `true` if `kind` defines an `Action::Enter` drill-down behavior on double-click.
+#[inline]
+const fn supports_body_double_click_enter(kind: ViewKind) -> bool {
+    matches!(
+        kind,
+        ViewKind::Main
+            | ViewKind::Status
+            | ViewKind::Diff
+            | ViewKind::Tree
+            | ViewKind::Blame
+            | ViewKind::Log
+            | ViewKind::Refs
+            | ViewKind::Reflog
+            | ViewKind::Stash
+            | ViewKind::Grep
+    )
+}
+
+/// Returns `true` if `pane_kind` is an owned split child whose displayed target lags behind
+/// its owner's current selection (e.g. debounced diff or async blob preview in flight).
+#[must_use]
+fn child_preview_is_stale(app: &AppState, pane_kind: ViewKind) -> bool {
+    let Some((owner, child)) = app.split_views() else {
+        return false;
+    };
+    if child != pane_kind {
+        return false;
+    }
+    match child {
+        ViewKind::Diff => {
+            if app.tasks.pending_diff_target.is_some()
+                || app
+                    .tasks
+                    .in_flight_diff_request_id
+                    .is_some_and(|id| app.tasks.diff_task.is_current(id))
+            {
+                return true;
+            }
+            let Some(dv) = app.views.diff() else {
+                return true;
+            };
+            match owner {
+                ViewKind::Main => match main_selection(app) {
+                    (Some(kind), _) => {
+                        dv.status_item().is_some()
+                            || dv.diff().synthetic_kind.as_ref()
+                                != Some(&kind.to_synthetic_diff_kind())
+                            || (kind == ChangesKind::Unstaged && dv.excludes_unmerged())
+                    }
+                    (None, Some(oid)) => dv.status_item().is_some() || dv.commit_id() != oid,
+                    (None, None) => false,
+                },
+                ViewKind::Status => {
+                    let Some(sv) = app.views.status() else {
+                        return true;
+                    };
+                    if let Some(item) = sv.selected_item() {
+                        if crate::view::StatusView::is_collapsed_untracked_dir(item) {
+                            dv.untracked_dir_prefix() != Some(item.raw_path_bytes())
+                        } else {
+                            dv.status_item() != Some(item)
+                        }
+                    } else {
+                        false
+                    }
+                }
+                ViewKind::Refs
+                | ViewKind::Stash
+                | ViewKind::Reflog
+                | ViewKind::Blame
+                | ViewKind::Log => app
+                    .view_ref(owner)
+                    .and_then(View::selected_commit_id)
+                    .is_some_and(|oid| dv.commit_id() != oid),
+                _ => false,
+            }
+        }
+        ViewKind::Blob => {
+            if app.tasks.blob_preview.running_request_id.is_some()
+                || app.tasks.blob_preview.pending_intent.is_some()
+            {
+                return true;
+            }
+            let Some(bv) = app.views.blob() else {
+                return true;
+            };
+            match owner {
+                ViewKind::Tree => app.views.tree().is_some_and(|t| match t.selected_row() {
+                    Some(TreeRow::Entry(e)) if !e.is_dir() => {
+                        bv.commit_oid() != t.commit_oid()
+                            || bv.blob_oid() != e.oid
+                            || bv.path() != e.path
+                    }
+                    _ => false,
+                }),
+                ViewKind::Grep => app
+                    .views
+                    .grep()
+                    .and_then(crate::view::GrepView::selected_match)
+                    .is_some_and(|m| bv.path() != m.path),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Switches focus to `target_kind` ONLY when it is the other visible half of an owned split pair.
+///
+/// Reuses [`crate::app::ViewManager::cycle_next`] and never calls `focus_only()`.
+/// Returns `true` if focus actually changed.
+fn focus_split_pane_if_other(app: &mut AppState, target_kind: ViewKind) -> bool {
+    if app.views.is_maximized() || app.active_view() == Some(target_kind) {
+        return false;
+    }
+    let Some((primary, secondary)) = app.split_views() else {
+        return false;
+    };
+    if target_kind != primary && target_kind != secondary {
+        return false;
+    }
+    if app.views.cycle_next() {
+        app.ui.clear_pending_keymap();
+        true
+    } else {
+        false
+    }
+}
+
+/// Checks whether a second left click matches `prev` (including sticky header → file header).
+fn matches_double_click(
+    app: &AppState,
+    prev: &LastLeftClick,
+    pane_kind: ViewKind,
+    target: ClickTarget,
+    col: u16,
+    row: u16,
+    observed_at: Instant,
+) -> bool {
+    if !prev.released || prev.pane_kind != pane_kind || prev.row != row {
+        return false;
+    }
+    if col.abs_diff(prev.col) > 1 {
+        return false;
+    }
+    if observed_at.saturating_duration_since(prev.pressed_at) > DOUBLE_CLICK_INTERVAL {
+        return false;
+    }
+    if prev.target == target {
+        return true;
+    }
+    // Special case: first click hit a DiffView sticky header (jumping to file_idx's header);
+    // second click folds ONLY if the exposed row at that cell is still file_idx's actual header.
+    if pane_kind == ViewKind::Diff
+        && let ClickTarget::Body(RowIdentity::DiffSticky {
+            file_idx,
+            is_fallback: false,
+        }) = prev.target
+        && let ClickTarget::Body(RowIdentity::DiffRow {
+            row: doc_row,
+            is_fallback: false,
+            ..
+        }) = target
+    {
+        return app.views.diff().and_then(|dv| dv.file_header_row(file_idx)) == Some(doc_row);
+    }
+    false
+}
+
+/// Zero-allocation snapshot of the presented pane hit metadata needed by a single click at `(col, row)`.
+#[derive(Clone, Copy)]
+struct PaneClickSnapshot {
+    valid: bool,
+    width: u16,
+    height: u16,
+    revision: u64,
+    modal_tag: PresentedModalKind,
+    layout: Option<ViewLayout>,
+    file_details_popover_visible: bool,
+    pane_hit: Option<(PaneLayout, u64, usize, RowIdentity)>,
+}
+
+/// Extracts only the `Copy` fields needed to resolve a pane click without cloning `PresentedHitMap`.
+fn snapshot_pane_click(app: &AppState, col: u16, row: u16) -> PaneClickSnapshot {
+    let renderer = app.ui.renderer.borrow();
+    let hits = renderer.presented_hits();
+    let file_details_popover_visible = hits.panes[..hits.pane_count]
+        .iter()
+        .any(|p| p.pane.kind == ViewKind::Diff && p.file_details_popover_visible);
+    let pane_hit = hits.pane_at(col, row).map(|ph| {
+        let local_y = usize::from(row.saturating_sub(ph.pane.y));
+        let presented_row = if local_y >= 1 {
+            ph.row_keys
+                .get(local_y - 1)
+                .copied()
+                .unwrap_or(RowIdentity::Inert)
+        } else {
+            RowIdentity::Inert
+        };
+        (ph.pane, ph.pane_identity, ph.scroll_offset, presented_row)
+    });
+    PaneClickSnapshot {
+        valid: hits.valid,
+        width: hits.width,
+        height: hits.height,
+        revision: hits.revision,
+        modal_tag: hits.modal_tag,
+        layout: hits.layout,
+        file_details_popover_visible,
+        pane_hit,
+    }
+}
+
+/// Snaps an absolute pointer axis coordinate into a valid [`SplitSize`], preserving
+/// the starting unit (`Percent` vs `Cells`), returning `(candidate_size, guide_pos, secondary_cells)`.
+pub(crate) fn snap_split_size(
+    avail: u16,
+    pointer_axis: u16,
+    min_pane: u16,
+    initial_size: SplitSize,
+) -> Option<(SplitSize, u16, u16)> {
+    if avail < min_pane.saturating_mul(2) {
+        return None;
+    }
+    let max_secondary = avail.saturating_sub(min_pane);
+    let target_sec = avail
+        .saturating_sub(pointer_axis)
+        .clamp(min_pane, max_secondary);
+
+    let candidate = match initial_size {
+        SplitSize::Cells(_) => SplitSize::Cells(target_sec),
+        SplitSize::Percent(old_pct) => {
+            let old_sec = compute_split_secondary(avail, SplitSize::Percent(old_pct), min_pane);
+            if target_sec == old_sec {
+                SplitSize::Percent(old_pct)
+            } else {
+                let mut best_pct = old_pct;
+                let mut best_dist = old_sec.abs_diff(target_sec);
+                let mut best_ratio_err = usize::MAX;
+                let mut best_delta = 0u8;
+                let target_scaled = usize::from(target_sec).saturating_mul(100);
+                for pct in 1u8..=100u8 {
+                    let sec = compute_split_secondary(avail, SplitSize::Percent(pct), min_pane);
+                    let dist = sec.abs_diff(target_sec);
+                    let ratio_err = usize::from(avail)
+                        .saturating_mul(usize::from(pct))
+                        .abs_diff(target_scaled);
+                    let delta = pct.abs_diff(old_pct);
+                    if (dist, ratio_err, delta) < (best_dist, best_ratio_err, best_delta) {
+                        best_pct = pct;
+                        best_dist = dist;
+                        best_ratio_err = ratio_err;
+                        best_delta = delta;
+                    }
+                }
+                let best_sec =
+                    compute_split_secondary(avail, SplitSize::Percent(best_pct), min_pane);
+                if best_sec == old_sec {
+                    SplitSize::Percent(old_pct)
+                } else {
+                    SplitSize::Percent(best_pct)
+                }
+            }
+        }
+    };
+
+    let actual_sec = compute_split_secondary(avail, candidate, min_pane);
+    let guide_pos = avail.saturating_sub(actual_sec);
+    Some((candidate, guide_pos, actual_sec))
+}
+
+/// Validates that the live split layout still matches an active [`DividerDragState`].
+fn live_split_matches_drag(
+    app: &AppState,
+    drag: DividerDragState,
+    width: u16,
+    height: u16,
+) -> Option<(PaneLayout, PaneLayout)> {
+    if drag.term_width != width || drag.term_height != height {
+        return None;
+    }
+    let Some(ViewLayout::Split {
+        primary,
+        secondary,
+        vertical,
+    }) = app.view_layout(width, height)
+    else {
+        return None;
+    };
+    let expected_vertical = drag.axis == SplitDragAxis::Vertical;
+    if vertical != expected_vertical
+        || primary.kind != drag.primary_kind
+        || secondary.kind != drag.secondary_kind
+    {
+        return None;
+    }
+    Some((primary, secondary))
+}
+
+/// Central mouse event router invoked by [`super::handle_event_outcome_impl`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn handle_mouse_event(
+    mouse: MouseEvent,
+    observed_at: Instant,
+    count: u8,
+    drag_bounds: Option<DragRunBounds>,
+    expected_epoch: Option<u64>,
+    hit_revision: Option<u64>,
+    app: &mut AppState,
+    visible_height: usize,
+    dimensions: Option<(u16, u16)>,
+) -> EventOutcome {
+    if !app.config.options.mouse {
+        return EventOutcome::IGNORED;
+    }
+    if let Some(pkt_epoch) = expected_epoch
+        && pkt_epoch != app.ui.mouse.capture_epoch
+    {
+        return EventOutcome::IGNORED;
+    }
+    if let Some((w, h)) = dimensions
+        && (w == 0 || h == 0 || mouse.column >= w || mouse.row >= h)
+    {
+        return EventOutcome::IGNORED;
+    }
+    if app.modal.is_some() {
+        app.ui.mouse.divider_drag = None;
+        return handle_modal_mouse_event(
+            mouse,
+            observed_at,
+            count,
+            hit_revision,
+            app,
+            visible_height,
+            dimensions,
+        );
+    }
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp
+        | MouseEventKind::ScrollDown
+        | MouseEventKind::ScrollLeft
+        | MouseEventKind::ScrollRight => {
+            handle_wheel_event(mouse, count, app, visible_height, dimensions)
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            let had_guide = app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis);
+            app.ui.mouse.divider_drag = None;
+            if !mouse.modifiers.is_empty() {
+                return if had_guide {
+                    EventOutcome::immediate(Flow::Continue)
+                } else {
+                    EventOutcome::IGNORED
+                };
+            }
+            let outcome = handle_left_down(mouse, observed_at, hit_revision, app, dimensions);
+            if had_guide && outcome.repaint == Repaint::None {
+                EventOutcome::immediate(outcome.flow)
+            } else {
+                outcome
+            }
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if let Some(drag) = app.ui.mouse.divider_drag.take() {
+                app.ui.mouse.last_left_click = None;
+                return if drag.moved_axis {
+                    EventOutcome::immediate(Flow::Continue)
+                } else {
+                    EventOutcome::IGNORED
+                };
+            }
+            if !mouse.modifiers.is_empty() {
+                return EventOutcome::IGNORED;
+            }
+            handle_right_down(mouse, hit_revision, app, dimensions)
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            handle_left_drag(mouse, drag_bounds, app, dimensions)
+        }
+        MouseEventKind::Up(MouseButton::Left) => handle_left_up(mouse, app, dimensions),
+        MouseEventKind::Drag(_) => {
+            app.ui.mouse.last_left_click = None;
+            EventOutcome::IGNORED
+        }
+        _ => EventOutcome::IGNORED,
+    }
+}
+
+/// Handles a Left Drag packet while a split-divider drag is armed.
+fn handle_left_drag(
+    mouse: MouseEvent,
+    drag_bounds: Option<DragRunBounds>,
+    app: &mut AppState,
+    dimensions: Option<(u16, u16)>,
+) -> EventOutcome {
+    let Some(mut drag) = app.ui.mouse.divider_drag else {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::IGNORED;
+    };
+    let Some((w, h)) = dimensions else {
+        let had_guide = drag.moved_axis;
+        app.ui.mouse.divider_drag = None;
+        return if had_guide {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    };
+    if live_split_matches_drag(app, drag, w, h).is_none() {
+        let had_guide = drag.moved_axis;
+        app.ui.mouse.divider_drag = None;
+        return if had_guide {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    }
+
+    let (avail, pointer_axis, min_pane, excursed) = match drag.axis {
+        SplitDragAxis::Vertical => {
+            let excursed = mouse.column != drag.origin_divider_pos
+                || drag_bounds.is_some_and(|b| {
+                    b.min_col != drag.origin_divider_pos || b.max_col != drag.origin_divider_pos
+                });
+            (
+                w.saturating_sub(1),
+                mouse.column,
+                VSPLIT_MIN_PANE_WIDTH,
+                excursed,
+            )
+        }
+        SplitDragAxis::Horizontal => {
+            let excursed = mouse.row != drag.origin_divider_pos
+                || drag_bounds.is_some_and(|b| {
+                    b.min_row != drag.origin_divider_pos || b.max_row != drag.origin_divider_pos
+                });
+            (h, mouse.row, HSPLIT_MIN_PANE_HEIGHT, excursed)
+        }
+    };
+
+    if !excursed && !drag.moved_axis {
+        // Sideways horizontal drag along the stacked lower title bar still cancels any
+        // pending title double-click pair so a slip never triggers maximize on release.
+        if drag.axis == SplitDragAxis::Horizontal
+            && (mouse.column.abs_diff(drag.start_col) > 1
+                || drag_bounds.is_some_and(|b| {
+                    b.min_col.abs_diff(drag.start_col) > 1 || b.max_col.abs_diff(drag.start_col) > 1
+                }))
+        {
+            app.ui.mouse.last_left_click = None;
+        }
+        return EventOutcome::IGNORED;
+    }
+
+    let Some((candidate_size, guide_pos, guide_secondary_cells)) =
+        snap_split_size(avail, pointer_axis, min_pane, drag.initial_size)
+    else {
+        let had_guide = drag.moved_axis;
+        app.ui.mouse.divider_drag = None;
+        return if had_guide {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    };
+
+    let changed = !drag.moved_axis
+        || drag.guide_pos != guide_pos
+        || drag.candidate_size != candidate_size
+        || drag.guide_secondary_cells != guide_secondary_cells;
+
+    drag.moved_axis = true;
+    drag.candidate_size = candidate_size;
+    drag.guide_pos = guide_pos;
+    drag.guide_secondary_cells = guide_secondary_cells;
+    app.ui.mouse.divider_drag = Some(drag);
+    // An actual drag breaks any pending title double-click pair.
+    app.ui.mouse.last_left_click = None;
+
+    if changed {
+        EventOutcome {
+            flow: Flow::Continue,
+            repaint: Repaint::Paced,
+            counts_as_navigation: false,
+        }
+    } else {
+        EventOutcome::IGNORED
+    }
+}
+
+/// Handles Left Up: finishes an active split-divider drag (or unmoved stacked title click)
+/// or marks a pending body/title left click as released.
+fn handle_left_up(
+    mouse: MouseEvent,
+    app: &mut AppState,
+    dimensions: Option<(u16, u16)>,
+) -> EventOutcome {
+    if let Some(drag) = app.ui.mouse.divider_drag.take() {
+        let Some((w, h)) = dimensions else {
+            return if drag.moved_axis {
+                EventOutcome::immediate(Flow::Continue)
+            } else {
+                EventOutcome::IGNORED
+            };
+        };
+        let Some((_primary, secondary)) = live_split_matches_drag(app, drag, w, h) else {
+            return if drag.moved_axis {
+                EventOutcome::immediate(Flow::Continue)
+            } else {
+                EventOutcome::IGNORED
+            };
+        };
+
+        let (avail, pointer_axis, min_pane) = match drag.axis {
+            SplitDragAxis::Vertical => (w.saturating_sub(1), mouse.column, VSPLIT_MIN_PANE_WIDTH),
+            SplitDragAxis::Horizontal => (h, mouse.row, HSPLIT_MIN_PANE_HEIGHT),
+        };
+
+        let moved_on_release = drag.moved_axis || pointer_axis != drag.origin_divider_pos;
+        if !moved_on_release {
+            // Unmoved stacked lower title-bar press/release acts as a normal title click/double-click
+            // only if the pointer did not drag sideways across the bar.
+            if drag.axis == SplitDragAxis::Horizontal
+                && mouse.row == drag.start_row
+                && mouse.column.abs_diff(drag.start_col) <= 1
+            {
+                let pane_kind = secondary.kind;
+                let pane_height = secondary.visible_height();
+                let focus_changed = focus_split_pane_if_other(app, pane_kind);
+                let target = ClickTarget::TitleBar;
+                let is_dbl = app.ui.mouse.last_left_click.as_ref().is_some_and(|prev| {
+                    matches_double_click(
+                        app,
+                        prev,
+                        pane_kind,
+                        target,
+                        drag.start_col,
+                        drag.start_row,
+                        drag.pressed_at,
+                    )
+                });
+                if is_dbl && app.split_views().is_some() {
+                    app.ui.mouse.last_left_click = None;
+                    let flow = execute_action(app, &Action::Maximize, pane_height);
+                    return EventOutcome::immediate(flow);
+                }
+                app.ui.mouse.last_left_click = Some(LastLeftClick {
+                    pane_kind,
+                    target,
+                    col: drag.start_col,
+                    row: drag.start_row,
+                    pressed_at: drag.pressed_at,
+                    released: true,
+                });
+                return if focus_changed {
+                    EventOutcome::immediate(Flow::Continue)
+                } else {
+                    EventOutcome::IGNORED
+                };
+            }
+            return EventOutcome::IGNORED;
+        }
+
+        // Actual drag (including out-and-back): suppress title click/double-click.
+        app.ui.mouse.last_left_click = None;
+        let Some((final_size, final_guide_pos, _)) =
+            snap_split_size(avail, pointer_axis, min_pane, drag.initial_size)
+        else {
+            return EventOutcome::immediate(Flow::Continue);
+        };
+
+        // Apply only if the final snapped divider actually lands on a different position
+        // or effective size; returning to the origin suppresses layout mutation and rebuilds.
+        if final_guide_pos != drag.origin_divider_pos && final_size != drag.initial_size {
+            match drag.axis {
+                SplitDragAxis::Vertical => {
+                    app.ui.mouse.session_split_width = Some(final_size);
+                }
+                SplitDragAxis::Horizontal => {
+                    app.ui.mouse.session_split_height = Some(final_size);
+                }
+            }
+            app.reconcile_split_viewports();
+        }
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    if let Some(ref mut prev) = app.ui.mouse.last_left_click {
+        prev.released = true;
+    }
+    EventOutcome::IGNORED
+}
+
+/// Routes mouse events while a modal overlay (`OptionMenu`, `Prompt`, `Confirm`, `ContextMenu`) is active.
+#[allow(clippy::too_many_lines)]
+fn handle_modal_mouse_event(
+    mouse: MouseEvent,
+    observed_at: Instant,
+    count: u8,
+    hit_revision: Option<u64>,
+    app: &mut AppState,
+    visible_height: usize,
+    dimensions: Option<(u16, u16)>,
+) -> EventOutcome {
+    let Some((w, h)) = dimensions else {
+        return EventOutcome::IGNORED;
+    };
+
+    let expected_modal = PresentedModalKind::from_modal(app.modal.as_ref());
+
+    // Zero-allocation fast path for high-frequency hover motion events (`?1003h`).
+    if mouse.kind == MouseEventKind::Moved {
+        if expected_modal != PresentedModalKind::ContextMenu {
+            return EventOutcome::IGNORED;
+        }
+        let hover_check = {
+            let renderer = app.ui.renderer.borrow();
+            let hits = renderer.presented_hits();
+            if !hits.valid
+                || hits.width != w
+                || hits.height != h
+                || hits.modal_tag != PresentedModalKind::ContextMenu
+            {
+                None
+            } else {
+                hits.context_menu_layout.as_ref().and_then(|layout| {
+                    if layout.phase_tag != 0 {
+                        return None;
+                    }
+                    let new_hover = if layout.rect.contains(mouse.column, mouse.row) {
+                        layout
+                            .rows
+                            .iter()
+                            .find(|r| r.y == mouse.row && r.enabled)
+                            .map(|r| r.item_index)
+                    } else {
+                        None
+                    };
+                    Some((layout.menu_id, new_hover))
+                })
+            }
+        };
+        let Some((layout_menu_id, new_hover)) = hover_check else {
+            return EventOutcome::IGNORED;
+        };
+        let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
+            return EventOutcome::IGNORED;
+        };
+        if menu.menu_id != layout_menu_id || menu.hovered == new_hover {
+            return EventOutcome::IGNORED;
+        }
+        menu.hovered = new_hover;
+        return EventOutcome {
+            flow: Flow::Continue,
+            repaint: Repaint::Paced,
+            counts_as_navigation: false,
+        };
+    }
+
+    let (hits_valid, hits_w, hits_h, hits_rev, hits_modal, hits_prompt_fp) = {
+        let renderer = app.ui.renderer.borrow();
+        let hits = renderer.presented_hits();
+        (
+            hits.valid,
+            hits.width,
+            hits.height,
+            hits.revision,
+            hits.modal_tag,
+            hits.prompt_fingerprint,
+        )
+    };
+    if !hits_valid || hits_w != w || hits_h != h || hits_modal != expected_modal {
+        app.ui.mouse.drawer_scrollbar_drag = None;
+        app.ui.mouse.last_option_click = None;
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let is_coord_press = matches!(
+        mouse.kind,
+        MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+    );
+    if is_coord_press
+        && let Some(pkt_rev) = hit_revision
+        && (pkt_rev == 0 || pkt_rev != hits_rev)
+    {
+        app.ui.mouse.drawer_scrollbar_drag = None;
+        app.ui.mouse.last_option_click = None;
+        return EventOutcome::IGNORED;
+    }
+
+    match expected_modal {
+        PresentedModalKind::OptionMenu => {
+            let drawer_opt = app
+                .ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .drawer_layout
+                .clone();
+            let Some(ref drawer) = drawer_opt else {
+                return EventOutcome::immediate(Flow::Continue);
+            };
+            handle_option_menu_mouse(mouse, observed_at, count, drawer, app, visible_height)
+        }
+        PresentedModalKind::Prompt => {
+            let prompt_row = h.saturating_sub(1);
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left) if mouse.modifiers.is_empty() => {
+                    if mouse.row == prompt_row {
+                        if let Some(ModalState::Prompt(ref mut prompt)) = app.modal {
+                            if hits_prompt_fp != Some(prompt.hit_fingerprint(usize::from(w))) {
+                                return EventOutcome::immediate(Flow::Continue);
+                            }
+                            if prompt
+                                .set_cursor_from_column(usize::from(mouse.column), usize::from(w))
+                            {
+                                return EventOutcome::immediate(Flow::Continue);
+                            }
+                        }
+                        EventOutcome::IGNORED
+                    } else {
+                        app.ui.history.reset_navigation();
+                        let flow = apply_modal_result(app, PromptResult::Cancel, visible_height);
+                        EventOutcome::immediate(flow)
+                    }
+                }
+                MouseEventKind::Down(MouseButton::Right) if mouse.modifiers.is_empty() => {
+                    if mouse.row == prompt_row {
+                        EventOutcome::IGNORED
+                    } else {
+                        app.ui.history.reset_navigation();
+                        let flow = apply_modal_result(app, PromptResult::Cancel, visible_height);
+                        EventOutcome::immediate(flow)
+                    }
+                }
+                _ => EventOutcome::IGNORED,
+            }
+        }
+        PresentedModalKind::Confirm => {
+            let confirm_row = h.saturating_sub(1);
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                    if mouse.modifiers.is_empty() =>
+                {
+                    if mouse.row == confirm_row {
+                        // Never infer Yes from clicking confirmation text.
+                        EventOutcome::IGNORED
+                    } else {
+                        let flow =
+                            apply_modal_result(app, PromptResult::Confirm(false), visible_height);
+                        EventOutcome::immediate(flow)
+                    }
+                }
+                _ => EventOutcome::IGNORED,
+            }
+        }
+        PresentedModalKind::ContextMenu => {
+            let cm_opt = app
+                .ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .context_menu_layout
+                .clone();
+            let Some(ref cm_layout) = cm_opt else {
+                return EventOutcome::immediate(Flow::Continue);
+            };
+            handle_context_menu_mouse(
+                mouse,
+                observed_at,
+                count,
+                hits_rev,
+                cm_layout,
+                app,
+                visible_height,
+            )
+        }
+        PresentedModalKind::None => EventOutcome::IGNORED,
+    }
+}
+
+/// Closes any open context menu and invalidates its in-flight worker requests.
+fn close_context_menu(app: &mut AppState) {
+    app.tasks.context_menu_task.cancel_and_invalidate();
+    if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
+        app.modal = None;
+    }
+}
+
+/// Opens a right-click context menu on a presented pane chrome or valid body row.
+///
+/// Right-down on a valid body row selects the row first (without activating it), syncs an
+/// existing split preview if selection changed, and builds the typed menu once.
+#[allow(clippy::too_many_lines)]
+fn handle_right_down(
+    mouse: MouseEvent,
+    hit_revision: Option<u64>,
+    app: &mut AppState,
+    dimensions: Option<(u16, u16)>,
+) -> EventOutcome {
+    let Some((w, h)) = dimensions else {
+        return EventOutcome::IGNORED;
+    };
+
+    let snap = snapshot_pane_click(app, mouse.column, mouse.row);
+    if !snap.valid
+        || snap.width != w
+        || snap.height != h
+        || snap.modal_tag != PresentedModalKind::None
+    {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::immediate(Flow::Continue);
+    }
+    if let Some(pkt_rev) = hit_revision
+        && (pkt_rev == 0 || pkt_rev != snap.revision)
+    {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::IGNORED;
+    }
+
+    // Dismiss visible DiffView File Details popover without opening a context menu underneath.
+    if snap.file_details_popover_visible {
+        app.ui.mouse.last_left_click = None;
+        if let Some(dv) = app.views.diff_mut()
+            && dv.close_file_details()
+        {
+            return EventOutcome::immediate(Flow::Continue);
+        }
+        return EventOutcome::IGNORED;
+    }
+
+    if app.view_layout(w, h) != snap.layout {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let Some((pane, pane_identity, scroll_offset, presented_row)) = snap.pane_hit else {
+        return EventOutcome::IGNORED;
+    };
+
+    let pane_kind = pane.kind;
+    let pane_height = pane.visible_height();
+    if pane_identity_for_view(app, pane_kind) != pane_identity {
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    if w < crate::context_menu::MIN_CONTEXT_MENU_WIDTH
+        || h < crate::context_menu::MIN_CONTEXT_MENU_HEIGHT
+    {
+        let cm = &crate::i18n::catalog(app.config.options.locale()).context_menu;
+        app.ui.status_message = Some(cm.too_small_menu.to_string());
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let local_y = usize::from(mouse.row.saturating_sub(pane.y));
+    let pane_h = usize::from(pane.height);
+    let is_chrome = local_y == 0 || (pane_h >= 2 && local_y >= pane_h - 1);
+
+    let mut is_fallback_diff = false;
+    let target_logical_row = if is_chrome {
+        None
+    } else {
+        let body_idx = local_y - 1;
+        if presented_row == RowIdentity::Inert || child_preview_is_stale(app, pane_kind) {
+            return EventOutcome::IGNORED;
+        }
+        let resolved = match presented_row {
+            RowIdentity::DiffSticky {
+                file_idx,
+                is_fallback,
+            } => {
+                is_fallback_diff = is_fallback;
+                let Some(header_row) = app.views.diff().and_then(|dv| dv.file_header_row(file_idx))
+                else {
+                    return EventOutcome::immediate(Flow::Continue);
+                };
+                header_row
+            }
+            RowIdentity::DiffRow {
+                row: painted_row,
+                is_fallback,
+                anchor_hash,
+            } => {
+                is_fallback_diff = is_fallback;
+                let Some(dv) = app.views.diff() else {
+                    return EventOutcome::immediate(Flow::Continue);
+                };
+                if dv.row_anchor_hash(painted_row, is_fallback) != Some(anchor_hash) {
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                if is_fallback {
+                    let Some(mapped) = dv.resolve_fallback_row_strict(painted_row) else {
+                        return EventOutcome::immediate(Flow::Continue);
+                    };
+                    mapped
+                } else {
+                    painted_row
+                }
+            }
+            _ => {
+                let logical = scroll_offset.saturating_add(body_idx);
+                if live_row_identity(app, pane_kind, logical) != presented_row {
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                logical
+            }
+        };
+        Some(resolved)
+    };
+
+    app.ui.mouse.last_left_click = None;
+    app.ui.clear_pending_keymap();
+    let _ = focus_split_pane_if_other(app, pane_kind);
+
+    let row_identity = if let Some(target_logical_row) = target_logical_row {
+        let old_cur = app.view_ref(pane_kind).map(View::cursor);
+        let old_sel_id = old_cur.map(|c| live_row_identity(app, pane_kind, c));
+        dispatch_nav_motion_for_view(
+            app,
+            pane_kind,
+            NavMotion::SetCursor(target_logical_row),
+            pane_height,
+        );
+        let new_cur = app.view_ref(pane_kind).map(View::cursor);
+        let new_sel_id = new_cur.map(|c| live_row_identity(app, pane_kind, c));
+        if old_sel_id != new_sel_id {
+            if pane_kind == ViewKind::Status
+                && matches!(presented_row, RowIdentity::StatusHeader(_))
+            {
+                sync_split_status_section_header_click(app);
+            } else {
+                sync_split_views_after_scroll(app, pane_kind);
+            }
+        }
+        Some(presented_row)
+    } else {
+        None
+    };
+
+    app.ui.mouse.next_context_menu_id = app.ui.mouse.next_context_menu_id.wrapping_add(1).max(1);
+    let menu_id = app.ui.mouse.next_context_menu_id;
+    let live_pane_id = pane_identity_for_view(app, pane_kind);
+
+    let Some(mut menu) = crate::context_menu::build_context_menu(
+        app,
+        pane_kind,
+        (mouse.column, mouse.row),
+        row_identity,
+        is_chrome,
+        is_fallback_diff,
+        live_pane_id,
+        menu_id,
+    ) else {
+        return EventOutcome::IGNORED;
+    };
+
+    // Status-row menu with eligible mutation: establish bounded open-time worktree/index baseline.
+    let needs_status_baseline = pane_kind == ViewKind::Status
+        && !is_chrome
+        && menu.target.status_item.is_some()
+        && menu.items.iter().any(|it| match it {
+            crate::context_menu::ContextMenuItem::Action {
+                enabled: true,
+                payload,
+                ..
+            } => matches!(
+                payload.as_ref(),
+                crate::context_menu::ContextMenuPayload::CheckedMutation(_)
+                    | crate::context_menu::ContextMenuPayload::CheckedDiscard(_)
+            ),
+            _ => false,
+        });
+    if needs_status_baseline
+        && let Some(status_item) = menu.target.status_item.clone()
+        && let Some(engine) = app.engine.clone()
+    {
+        let locale = app.config.options.locale();
+        if let Some((req_id, token, wake_tx, slot)) = app.tasks.context_menu_task.begin_async() {
+            menu.status_baseline =
+                crate::context_menu::StatusBaselineState::Pending { request_id: req_id };
+            tigrs_core::global_compute_pool().spawn(move || {
+                struct Guard {
+                    slot: crate::app::tasks::LatestContextMenuSlot,
+                    wake_tx: crossbeam_channel::Sender<()>,
+                    menu_id: u64,
+                    request_id: u64,
+                    sent: bool,
+                }
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        if !self.sent {
+                            crate::app::tasks::ContextMenuTaskSlot::publish_response(
+                                &self.slot,
+                                &self.wake_tx,
+                                crate::app::tasks::ContextMenuTaskResponse {
+                                    menu_id: self.menu_id,
+                                    request_id: self.request_id,
+                                    outcome: None,
+                                },
+                            );
+                        }
+                    }
+                }
+                let mut guard = Guard {
+                    slot,
+                    wake_tx,
+                    menu_id,
+                    request_id: req_id,
+                    sent: false,
+                };
+                if token.is_cancelled() {
+                    return;
+                }
+                let res = crate::context_menu::prepare_status_baseline_with_engine(
+                    &engine,
+                    &status_item,
+                    locale,
+                    &token,
+                )
+                .map(Box::new);
+                crate::app::tasks::ContextMenuTaskSlot::publish_response(
+                    &guard.slot,
+                    &guard.wake_tx,
+                    crate::app::tasks::ContextMenuTaskResponse {
+                        menu_id,
+                        request_id: req_id,
+                        outcome: Some(crate::app::tasks::ContextMenuTaskOutcome::StatusBaseline(
+                            res,
+                        )),
+                    },
+                );
+                guard.sent = true;
+            });
+        } else {
+            let (_src, tok) = tigrs_core::cancel::CancellationToken::new();
+            menu.status_baseline = match crate::context_menu::prepare_status_baseline_with_engine(
+                &engine,
+                &status_item,
+                locale,
+                &tok,
+            ) {
+                Ok(snap) => crate::context_menu::StatusBaselineState::Ready(Box::new(snap)),
+                Err(err) => crate::context_menu::StatusBaselineState::Failed(err),
+            };
+        }
+    }
+
+    app.modal = Some(ModalState::ContextMenu(Box::new(menu)));
+    EventOutcome::immediate(Flow::Continue)
+}
+
+/// Handles mouse interactions while [`ModalState::ContextMenu`] is open.
+#[allow(clippy::too_many_lines)]
+fn handle_context_menu_mouse(
+    mouse: MouseEvent,
+    observed_at: Instant,
+    count: u8,
+    presented_rev: u64,
+    layout: &crate::context_menu::ContextMenuLayout,
+    app: &mut AppState,
+    visible_height: usize,
+) -> EventOutcome {
+    let menu_id = app
+        .modal
+        .as_ref()
+        .and_then(ModalState::as_context_menu)
+        .map(|m| m.menu_id);
+    if menu_id != Some(layout.menu_id) {
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    if layout.phase_tag == 2 && layout.confirm_overflowed {
+        close_context_menu(app);
+        let cm = &crate::i18n::catalog(app.config.options.locale()).context_menu;
+        app.ui.status_message = Some(cm.too_small_confirm.to_string());
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let inside = layout.rect.contains(mouse.column, mouse.row);
+
+    match mouse.kind {
+        // Any outside press (left OR right) strictly dismisses without changing selection,
+        // focus, or opening another menu!
+        MouseEventKind::Down(MouseButton::Left | MouseButton::Right) if !inside => {
+            if !mouse.modifiers.is_empty() {
+                return EventOutcome::IGNORED;
+            }
+            close_context_menu(app);
+            EventOutcome::immediate(Flow::Continue)
+        }
+        MouseEventKind::Moved => {
+            if layout.phase_tag != 0 {
+                return EventOutcome::IGNORED;
+            }
+            let new_hover = if inside {
+                layout
+                    .rows
+                    .iter()
+                    .find(|r| r.y == mouse.row && r.enabled)
+                    .map(|r| r.item_index)
+            } else {
+                None
+            };
+            let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
+                return EventOutcome::IGNORED;
+            };
+            if menu.hovered == new_hover {
+                return EventOutcome::IGNORED;
+            }
+            menu.hovered = new_hover;
+            EventOutcome {
+                flow: Flow::Continue,
+                repaint: Repaint::Paced,
+                counts_as_navigation: false,
+            }
+        }
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            if layout.phase_tag != 0 || !inside {
+                return EventOutcome::IGNORED;
+            }
+            let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
+                return EventOutcome::IGNORED;
+            };
+            let delta = isize::try_from(usize::from(count.max(1))).unwrap_or(1);
+            let signed = if mouse.kind == MouseEventKind::ScrollUp {
+                -delta
+            } else {
+                delta
+            };
+            if menu.scroll_by(signed, layout.max_visible_rows) {
+                menu.pressed_item_id = None;
+                EventOutcome {
+                    flow: Flow::Continue,
+                    repaint: Repaint::Paced,
+                    counts_as_navigation: false,
+                }
+            } else {
+                EventOutcome::IGNORED
+            }
+        }
+        MouseEventKind::Down(MouseButton::Left) if mouse.modifiers.is_empty() => {
+            match layout.phase_tag {
+                0 => {
+                    let row_hit = layout
+                        .rows
+                        .iter()
+                        .find(|r| r.y == mouse.row && r.enabled)
+                        .copied();
+                    let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
+                        return EventOutcome::IGNORED;
+                    };
+                    if let Some(hit) = row_hit
+                        && menu.is_item_effectively_enabled(hit.item_index)
+                    {
+                        let changed = menu.selected != Some(hit.item_index);
+                        menu.selected = Some(hit.item_index);
+                        menu.hovered = Some(hit.item_index);
+                        menu.pressed_item_id = Some(hit.action_id);
+                        if changed {
+                            return EventOutcome::immediate(Flow::Continue);
+                        }
+                    } else {
+                        menu.pressed_item_id = None;
+                    }
+                    EventOutcome::IGNORED
+                }
+                2 => {
+                    // ConfirmDiscard: require fresh post-presentation press on explicit button.
+                    let on_cancel = layout
+                        .confirm_cancel_rect
+                        .is_some_and(|r| r.contains(mouse.column, mouse.row));
+                    let on_confirm = layout
+                        .confirm_discard_rect
+                        .is_some_and(|r| r.contains(mouse.column, mouse.row));
+                    let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
+                        return EventOutcome::IGNORED;
+                    };
+                    let crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) =
+                        menu.phase
+                    else {
+                        return EventOutcome::IGNORED;
+                    };
+                    cfg.presented_at_rev = Some(presented_rev);
+                    if on_cancel {
+                        cfg.focused_confirm = false;
+                        cfg.pressed_button = Some(crate::context_menu::ConfirmButton::Cancel);
+                        return EventOutcome::immediate(Flow::Continue);
+                    }
+                    if on_confirm {
+                        // Guard against a stray second click at the original Discard row within 400 ms.
+                        if cfg.browse_discard_row == Some(mouse.row)
+                            && observed_at.saturating_duration_since(cfg.initiating_click_at)
+                                <= DOUBLE_CLICK_INTERVAL
+                        {
+                            cfg.pressed_button = None;
+                            return EventOutcome::IGNORED;
+                        }
+                        cfg.focused_confirm = true;
+                        cfg.pressed_button = Some(crate::context_menu::ConfirmButton::Confirm);
+                        return EventOutcome::immediate(Flow::Continue);
+                    }
+                    cfg.pressed_button = None;
+                    EventOutcome::IGNORED
+                }
+                _ => EventOutcome::IGNORED,
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => match layout.phase_tag {
+            0 => {
+                let pressed = app
+                    .modal
+                    .as_mut()
+                    .and_then(ModalState::as_context_menu_mut)
+                    .and_then(|m| m.pressed_item_id.take());
+                let Some(pressed_id) = pressed else {
+                    return EventOutcome::IGNORED;
+                };
+                if !inside {
+                    return EventOutcome::IGNORED;
+                }
+                let Some(hit) = layout
+                    .rows
+                    .iter()
+                    .find(|r| r.y == mouse.row && r.enabled && r.action_id == pressed_id)
+                    .copied()
+                else {
+                    return EventOutcome::IGNORED;
+                };
+                activate_context_menu_item(
+                    app,
+                    hit.item_index,
+                    Some(hit.y),
+                    observed_at,
+                    visible_height,
+                )
+            }
+            2 => {
+                let btn = app
+                    .modal
+                    .as_mut()
+                    .and_then(ModalState::as_context_menu_mut)
+                    .and_then(|m| match m.phase {
+                        crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) => {
+                            cfg.pressed_button.take()
+                        }
+                        _ => None,
+                    });
+                let Some(btn) = btn else {
+                    return EventOutcome::IGNORED;
+                };
+                match btn {
+                    crate::context_menu::ConfirmButton::Cancel => {
+                        if layout
+                            .confirm_cancel_rect
+                            .is_some_and(|r| r.contains(mouse.column, mouse.row))
+                        {
+                            close_context_menu(app);
+                            return EventOutcome::immediate(Flow::Continue);
+                        }
+                        EventOutcome::IGNORED
+                    }
+                    crate::context_menu::ConfirmButton::Confirm => {
+                        if layout
+                            .confirm_discard_rect
+                            .is_some_and(|r| r.contains(mouse.column, mouse.row))
+                        {
+                            return authorize_confirm_discard(app, visible_height);
+                        }
+                        EventOutcome::IGNORED
+                    }
+                }
+            }
+            _ => EventOutcome::IGNORED,
+        },
+        _ => EventOutcome::IGNORED,
+    }
+}
+
+/// Dispatches keyboard navigation, cancellation, and deliberate activation inside `ContextMenu`.
+pub(crate) fn handle_context_menu_key_event(
+    app: &mut AppState,
+    key: &crossterm::event::KeyEvent,
+    visible_height: usize,
+) -> Flow {
+    use crossterm::event::{KeyCode, KeyEventKind};
+
+    if key.code == KeyCode::Esc
+        || key.code == KeyCode::Char('q')
+        || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+    {
+        close_context_menu(app);
+        return Flow::Continue;
+    }
+
+    let phase_kind = app
+        .modal
+        .as_ref()
+        .and_then(ModalState::as_context_menu)
+        .map(|m| match m.phase {
+            crate::context_menu::ContextMenuPhase::Browse => 0u8,
+            crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref cfg) => {
+                if cfg.focused_confirm { 2 } else { 1 }
+            }
+            _ => 3,
+        });
+
+    match phase_kind {
+        Some(0) => {
+            let max_vis = app
+                .ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .context_menu_layout
+                .as_ref()
+                .map_or(usize::MAX, |l| l.max_visible_rows.max(1));
+            match key.code {
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                        menu.select_next(max_vis);
+                    }
+                    Flow::Continue
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                        menu.select_prev(max_vis);
+                    }
+                    Flow::Continue
+                }
+                KeyCode::Enter => {
+                    let sel = app
+                        .modal
+                        .as_ref()
+                        .and_then(ModalState::as_context_menu)
+                        .and_then(crate::context_menu::ContextMenuState::active_highlight);
+                    if let Some(idx) = sel {
+                        return activate_context_menu_item(
+                            app,
+                            idx,
+                            None,
+                            Instant::now(),
+                            visible_height,
+                        )
+                        .flow;
+                    }
+                    Flow::Continue
+                }
+                _ => Flow::Continue,
+            }
+        }
+        Some(1 | 2) => {
+            match key.code {
+                KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char('h' | 'l') => {
+                    if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal
+                        && let crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) =
+                            menu.phase
+                    {
+                        cfg.focused_confirm = !cfg.focused_confirm;
+                    }
+                    Flow::Continue
+                }
+                KeyCode::Enter => {
+                    // Held/repeated Enter or Enter on default Cancel can never authorize a write.
+                    if phase_kind == Some(1) || key.kind == KeyEventKind::Repeat {
+                        close_context_menu(app);
+                        return Flow::Continue;
+                    }
+                    // Require ConfirmDiscard to have been presented without overflow before approving.
+                    let (presented_ok, overflowed) = {
+                        let hits = app.ui.renderer.borrow();
+                        let h = hits.presented_hits();
+                        let cur_menu_id = app
+                            .modal
+                            .as_ref()
+                            .and_then(ModalState::as_context_menu)
+                            .map(|m| m.menu_id);
+                        let matching = h
+                            .context_menu_layout
+                            .as_ref()
+                            .filter(|l| l.phase_tag == 2 && Some(l.menu_id) == cur_menu_id);
+                        let ok = h.valid
+                            && h.modal_tag == PresentedModalKind::ContextMenu
+                            && matching.is_some_and(|l| !l.confirm_overflowed);
+                        let ovf = matching.is_some_and(|l| l.confirm_overflowed);
+                        (ok, ovf)
+                    };
+                    if !presented_ok {
+                        close_context_menu(app);
+                        if overflowed {
+                            let cm =
+                                &crate::i18n::catalog(app.config.options.locale()).context_menu;
+                            app.ui.status_message = Some(cm.too_small_confirm.to_string());
+                        }
+                        return Flow::Continue;
+                    }
+                    authorize_confirm_discard(app, visible_height).flow
+                }
+                _ => Flow::Continue,
+            }
+        }
+        _ => Flow::Continue,
+    }
+}
+
+/// Activates an enabled Browse-phase context-menu item by index.
+#[allow(clippy::too_many_lines)]
+fn activate_context_menu_item(
+    app: &mut AppState,
+    item_index: usize,
+    browse_item_row: Option<u16>,
+    observed_at: Instant,
+    visible_height: usize,
+) -> EventOutcome {
+    let extracted = {
+        let Some(ModalState::ContextMenu(ref menu)) = app.modal else {
+            return EventOutcome::IGNORED;
+        };
+        if !matches!(menu.phase, crate::context_menu::ContextMenuPhase::Browse)
+            || !menu.is_item_effectively_enabled(item_index)
+        {
+            return EventOutcome::IGNORED;
+        }
+        let Some(crate::context_menu::ContextMenuItem::Action { id, payload, .. }) =
+            menu.items.get(item_index)
+        else {
+            return EventOutcome::IGNORED;
+        };
+        (
+            menu.menu_id,
+            *id,
+            payload.as_ref().clone(),
+            menu.target.clone(),
+            menu.status_baseline.clone(),
+        )
+    };
+    let (menu_id, action_id, payload, target, status_baseline) = extracted;
+
+    // Revalidate live UI target first before executing anything.
+    let locale = app.config.options.locale();
+    let stale_msg = crate::i18n::catalog(locale).context_menu.stale_selection;
+    if !crate::context_menu::revalidate_live_ui_target(app, &target) {
+        close_context_menu(app);
+        app.ui.status_message = Some(stale_msg.to_string());
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    match payload {
+        crate::context_menu::ContextMenuPayload::CopyText { text, notice } => {
+            close_context_menu(app);
+            *app.ui.pending_clipboard_yank.borrow_mut() = Some(text);
+            app.ui.status_message = Some(notice);
+            EventOutcome::immediate(Flow::Continue)
+        }
+        crate::context_menu::ContextMenuPayload::AppAction(action) => {
+            // Re-check Edit eligibility & [RO] right before closing/dispatching.
+            if action == Action::Edit {
+                if app.check_read_only_blocked("edit") {
+                    close_context_menu(app);
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                if crate::editor::resolve_edit_target(app).is_err() {
+                    close_context_menu(app);
+                    app.ui.status_message = Some(stale_msg.to_string());
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+            }
+            // Close menu BEFORE dispatching so newly opened Options drawer or Prompt survives!
+            close_context_menu(app);
+            let flow = execute_action(app, &action, visible_height);
+            EventOutcome::immediate_nav(flow)
+        }
+        crate::context_menu::ContextMenuPayload::CheckedMutation(op) => {
+            if app.check_read_only_blocked("status-update") {
+                close_context_menu(app);
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            let Some(engine) = app.engine.clone() else {
+                close_context_menu(app);
+                return EventOutcome::immediate(Flow::Continue);
+            };
+            if let Some((req_id, token, wake_tx, slot)) = app.tasks.context_menu_task.begin_async()
+            {
+                if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                    menu.phase = crate::context_menu::ContextMenuPhase::Validating {
+                        request_id: req_id,
+                        op: Box::new(op.clone()),
+                    };
+                }
+                spawn_validate_mutation_worker(
+                    slot,
+                    wake_tx,
+                    menu_id,
+                    req_id,
+                    token,
+                    engine,
+                    target,
+                    op,
+                    status_baseline,
+                    None,
+                    locale,
+                );
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            let (_src, tok) = tigrs_core::cancel::CancellationToken::new();
+            match crate::context_menu::validate_mutation_with_engine(
+                &engine,
+                &target,
+                &op,
+                &status_baseline,
+                None,
+                locale,
+                &tok,
+            ) {
+                Ok(()) => {
+                    close_context_menu(app);
+                    let flow = crate::app::actions::staging::execute_checked_mutation(
+                        app,
+                        &op,
+                        visible_height,
+                    );
+                    EventOutcome::immediate_nav(flow)
+                }
+                Err(msg) => {
+                    close_context_menu(app);
+                    app.ui.status_message = Some(msg);
+                    EventOutcome::immediate(Flow::Continue)
+                }
+            }
+        }
+        crate::context_menu::ContextMenuPayload::CheckedDiscard(op) => {
+            if app.check_read_only_blocked("status-revert") {
+                close_context_menu(app);
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            let Some(engine) = app.engine.clone() else {
+                close_context_menu(app);
+                return EventOutcome::immediate(Flow::Continue);
+            };
+            if let Some((req_id, token, wake_tx, slot)) = app.tasks.context_menu_task.begin_async()
+            {
+                if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                    menu.phase = crate::context_menu::ContextMenuPhase::Preparing {
+                        request_id: req_id,
+                        action_id,
+                        is_destructive: true,
+                        initiating_click_at: observed_at,
+                        browse_item_row,
+                    };
+                }
+                tigrs_core::global_compute_pool().spawn(move || {
+                    struct Guard {
+                        slot: crate::app::tasks::LatestContextMenuSlot,
+                        wake_tx: crossbeam_channel::Sender<()>,
+                        menu_id: u64,
+                        request_id: u64,
+                        sent: bool,
+                    }
+                    impl Drop for Guard {
+                        fn drop(&mut self) {
+                            if !self.sent {
+                                crate::app::tasks::ContextMenuTaskSlot::publish_response(
+                                    &self.slot,
+                                    &self.wake_tx,
+                                    crate::app::tasks::ContextMenuTaskResponse {
+                                        menu_id: self.menu_id,
+                                        request_id: self.request_id,
+                                        outcome: None,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    let mut guard = Guard {
+                        slot,
+                        wake_tx,
+                        menu_id,
+                        request_id: req_id,
+                        sent: false,
+                    };
+                    if token.is_cancelled() {
+                        return;
+                    }
+                    let res = crate::context_menu::prepare_confirm_discard_with_engine(
+                        &engine,
+                        &target,
+                        &op,
+                        &status_baseline,
+                        locale,
+                        &token,
+                    )
+                    .map(Box::new);
+                    crate::app::tasks::ContextMenuTaskSlot::publish_response(
+                        &guard.slot,
+                        &guard.wake_tx,
+                        crate::app::tasks::ContextMenuTaskResponse {
+                            menu_id,
+                            request_id: req_id,
+                            outcome: Some(
+                                crate::app::tasks::ContextMenuTaskOutcome::PreparedDiscard(res),
+                            ),
+                        },
+                    );
+                    guard.sent = true;
+                });
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            let (_src, tok) = tigrs_core::cancel::CancellationToken::new();
+            match crate::context_menu::prepare_confirm_discard_with_engine(
+                &engine,
+                &target,
+                &op,
+                &status_baseline,
+                locale,
+                &tok,
+            ) {
+                Ok(prepared) => {
+                    enter_confirm_discard_phase(app, prepared, observed_at, browse_item_row);
+                    EventOutcome::immediate(Flow::Continue)
+                }
+                Err(msg) => {
+                    close_context_menu(app);
+                    app.ui.status_message = Some(msg);
+                    EventOutcome::immediate(Flow::Continue)
+                }
+            }
+        }
+    }
+}
+
+fn enter_confirm_discard_phase(
+    app: &mut AppState,
+    prepared: crate::context_menu::PreparedConfirmDiscard,
+    initiating_click_at: Instant,
+    browse_discard_row: Option<u16>,
+) {
+    let cm = &crate::i18n::catalog(app.config.options.locale()).context_menu;
+    let cancel_label = cm.btn_cancel.to_string();
+    let too_small_msg = cm.too_small_confirm.to_string();
+
+    let anchor_opt = app
+        .modal
+        .as_ref()
+        .and_then(ModalState::as_context_menu)
+        .map(|m| m.anchor);
+    let presented_dims = {
+        let renderer = app.ui.renderer.borrow();
+        let hits = renderer.presented_hits();
+        hits.valid.then_some((hits.width, hits.height))
+    };
+    if let (Some(anchor), Some((w, h))) = (anchor_opt, presented_dims)
+        && !prepared.fits_terminal(w, h, anchor, &cancel_label, browse_discard_row)
+    {
+        close_context_menu(app);
+        app.ui.status_message = Some(too_small_msg);
+        return;
+    }
+
+    if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+        menu.pressed_item_id = None;
+        menu.hovered = None;
+        menu.phase = crate::context_menu::ContextMenuPhase::ConfirmDiscard(Box::new(
+            crate::context_menu::ConfirmDiscardState {
+                op: prepared.op,
+                scope_title: prepared.scope_title,
+                display_path: prepared.display_path,
+                hunk_range: prepared.hunk_range,
+                confirm_label: prepared.confirm_label,
+                cancel_label,
+                focused_confirm: false,
+                snapshot: prepared.snapshot,
+                status_item: prepared.status_item,
+                browse_discard_row,
+                presented_at_rev: None,
+                initiating_click_at,
+                pressed_button: None,
+            },
+        ));
+    }
+}
+
+/// Revalidates an armed `ConfirmDiscard` confirmation and executes the destructive write once.
+fn authorize_confirm_discard(app: &mut AppState, visible_height: usize) -> EventOutcome {
+    if app.check_read_only_blocked("status-revert") {
+        close_context_menu(app);
+        return EventOutcome::immediate(Flow::Continue);
+    }
+    let extracted = {
+        let Some(ModalState::ContextMenu(ref menu)) = app.modal else {
+            return EventOutcome::IGNORED;
+        };
+        let crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref cfg) = menu.phase else {
+            return EventOutcome::IGNORED;
+        };
+        (
+            menu.menu_id,
+            menu.target.clone(),
+            menu.status_baseline.clone(),
+            cfg.op.clone(),
+            cfg.snapshot.clone(),
+        )
+    };
+    let (menu_id, target, status_baseline, op, confirm_snapshot) = extracted;
+    let locale = app.config.options.locale();
+    let stale_msg = crate::i18n::catalog(locale).context_menu.stale_selection;
+
+    if !crate::context_menu::revalidate_live_ui_target(app, &target) {
+        close_context_menu(app);
+        app.ui.status_message = Some(stale_msg.to_string());
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let Some(engine) = app.engine.clone() else {
+        close_context_menu(app);
+        return EventOutcome::immediate(Flow::Continue);
+    };
+
+    if let Some((req_id, token, wake_tx, slot)) = app.tasks.context_menu_task.begin_async() {
+        if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+            menu.phase = crate::context_menu::ContextMenuPhase::Validating {
+                request_id: req_id,
+                op: Box::new(op.clone()),
+            };
+        }
+        spawn_validate_mutation_worker(
+            slot,
+            wake_tx,
+            menu_id,
+            req_id,
+            token,
+            engine,
+            target,
+            op,
+            status_baseline,
+            Some(confirm_snapshot),
+            locale,
+        );
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let (_src, tok) = tigrs_core::cancel::CancellationToken::new();
+    match crate::context_menu::validate_mutation_with_engine(
+        &engine,
+        &target,
+        &op,
+        &status_baseline,
+        Some(&confirm_snapshot),
+        locale,
+        &tok,
+    ) {
+        Ok(()) => {
+            close_context_menu(app);
+            let flow =
+                crate::app::actions::staging::execute_checked_mutation(app, &op, visible_height);
+            EventOutcome::immediate_nav(flow)
+        }
+        Err(msg) => {
+            close_context_menu(app);
+            app.ui.status_message = Some(msg);
+            EventOutcome::immediate(Flow::Continue)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_validate_mutation_worker(
+    slot: crate::app::tasks::LatestContextMenuSlot,
+    wake_tx: crossbeam_channel::Sender<()>,
+    menu_id: u64,
+    request_id: u64,
+    token: tigrs_core::cancel::CancellationToken,
+    engine: tigrs_git::GitEngine,
+    target: crate::context_menu::ContextMenuTargetSnapshot,
+    op: crate::app::actions::staging::CheckedMutationOp,
+    status_baseline: crate::context_menu::StatusBaselineState,
+    confirm_snapshot: Option<tigrs_git::WorktreeTargetFingerprint>,
+    locale: tigrs_core::Locale,
+) {
+    tigrs_core::global_compute_pool().spawn(move || {
+        struct Guard {
+            slot: crate::app::tasks::LatestContextMenuSlot,
+            wake_tx: crossbeam_channel::Sender<()>,
+            menu_id: u64,
+            request_id: u64,
+            sent: bool,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                if !self.sent {
+                    crate::app::tasks::ContextMenuTaskSlot::publish_response(
+                        &self.slot,
+                        &self.wake_tx,
+                        crate::app::tasks::ContextMenuTaskResponse {
+                            menu_id: self.menu_id,
+                            request_id: self.request_id,
+                            outcome: None,
+                        },
+                    );
+                }
+            }
+        }
+        let mut guard = Guard {
+            slot,
+            wake_tx,
+            menu_id,
+            request_id,
+            sent: false,
+        };
+        if token.is_cancelled() {
+            return;
+        }
+        let res = crate::context_menu::validate_mutation_with_engine(
+            &engine,
+            &target,
+            &op,
+            &status_baseline,
+            confirm_snapshot.as_ref(),
+            locale,
+            &token,
+        );
+        crate::app::tasks::ContextMenuTaskSlot::publish_response(
+            &guard.slot,
+            &guard.wake_tx,
+            crate::app::tasks::ContextMenuTaskResponse {
+                menu_id,
+                request_id,
+                outcome: Some(
+                    crate::app::tasks::ContextMenuTaskOutcome::ValidatedMutation {
+                        op: Box::new(op),
+                        result: res,
+                    },
+                ),
+            },
+        );
+        guard.sent = true;
+    });
+}
+
+/// Processes a background context-menu preparation/validation worker reply on the UI thread,
+/// strictly discarding late replies after close, phase change, resize, handover, or reopen.
+///
+/// Returns `(flow, changed)` so stale/discarded worker replies do not schedule redundant renders.
+pub(crate) fn on_context_menu_task_response(
+    app: &mut AppState,
+    resp: crate::app::tasks::ContextMenuTaskResponse,
+    visible_height: usize,
+) -> (Flow, bool) {
+    app.tasks.context_menu_task.mark_completed(resp.request_id);
+    if !app.tasks.context_menu_task.task.is_current(resp.request_id) {
+        return (Flow::Continue, false);
+    }
+
+    let matches_menu = app
+        .modal
+        .as_ref()
+        .and_then(ModalState::as_context_menu)
+        .is_some_and(|m| m.menu_id == resp.menu_id);
+    if !matches_menu {
+        return (Flow::Continue, false);
+    }
+
+    let Some(outcome) = resp.outcome else {
+        let abort_msg = crate::i18n::catalog(app.config.options.locale())
+            .context_menu
+            .stale_selection
+            .to_string();
+        let mut handled = false;
+        let mut should_close = false;
+        if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+            if matches!(
+                menu.status_baseline,
+                crate::context_menu::StatusBaselineState::Pending { request_id }
+                    if request_id == resp.request_id
+            ) {
+                menu.status_baseline =
+                    crate::context_menu::StatusBaselineState::Failed(abort_msg.clone());
+                handled = true;
+            }
+            if matches!(
+                menu.phase,
+                crate::context_menu::ContextMenuPhase::Preparing { request_id, .. }
+                    | crate::context_menu::ContextMenuPhase::Validating { request_id, .. }
+                    if request_id == resp.request_id
+            ) {
+                should_close = true;
+                handled = true;
+            }
+        }
+        if should_close {
+            close_context_menu(app);
+        }
+        if handled {
+            app.ui.status_message = Some(abort_msg);
+        }
+        return (Flow::Continue, handled);
+    };
+
+    match outcome {
+        crate::app::tasks::ContextMenuTaskOutcome::StatusBaseline(res) => {
+            let mut updated = false;
+            let mut err_notice = None;
+            if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal
+                && matches!(
+                    menu.status_baseline,
+                    crate::context_menu::StatusBaselineState::Pending { request_id }
+                        if request_id == resp.request_id
+                )
+            {
+                menu.status_baseline = match res {
+                    Ok(snap) => crate::context_menu::StatusBaselineState::Ready(snap),
+                    Err(err) => {
+                        err_notice = Some(err.clone());
+                        crate::context_menu::StatusBaselineState::Failed(err)
+                    }
+                };
+                updated = true;
+            }
+            if let Some(msg) = err_notice {
+                app.ui.status_message = Some(msg);
+            }
+            (Flow::Continue, updated)
+        }
+        crate::app::tasks::ContextMenuTaskOutcome::PreparedDiscard(res) => {
+            let prep_meta = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .and_then(|m| match m.phase {
+                    crate::context_menu::ContextMenuPhase::Preparing {
+                        request_id,
+                        is_destructive: true,
+                        initiating_click_at,
+                        browse_item_row,
+                        ..
+                    } if request_id == resp.request_id => {
+                        Some((m.target.clone(), initiating_click_at, browse_item_row))
+                    }
+                    _ => None,
+                });
+            let Some((target, initiating_click_at, browse_item_row)) = prep_meta else {
+                return (Flow::Continue, false);
+            };
+            if !crate::context_menu::revalidate_live_ui_target(app, &target) {
+                close_context_menu(app);
+                let cm = &crate::i18n::catalog(app.config.options.locale()).context_menu;
+                app.ui.status_message = Some(cm.stale_selection.to_string());
+                return (Flow::Continue, true);
+            }
+            match res {
+                Ok(prepared) => {
+                    enter_confirm_discard_phase(
+                        app,
+                        *prepared,
+                        initiating_click_at,
+                        browse_item_row,
+                    );
+                }
+                Err(msg) => {
+                    close_context_menu(app);
+                    app.ui.status_message = Some(msg);
+                }
+            }
+            (Flow::Continue, true)
+        }
+        crate::app::tasks::ContextMenuTaskOutcome::ValidatedMutation { op, result } => {
+            let armed_target = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .and_then(|m| match m.phase {
+                    crate::context_menu::ContextMenuPhase::Validating {
+                        request_id,
+                        op: ref armed_op,
+                    } if request_id == resp.request_id && armed_op.as_ref() == op.as_ref() => {
+                        Some(m.target.clone())
+                    }
+                    _ => None,
+                });
+            let Some(target) = armed_target else {
+                return (Flow::Continue, false);
+            };
+            if !crate::context_menu::revalidate_live_ui_target(app, &target) {
+                close_context_menu(app);
+                let cm = &crate::i18n::catalog(app.config.options.locale()).context_menu;
+                app.ui.status_message = Some(cm.stale_selection.to_string());
+                return (Flow::Continue, true);
+            }
+            match result {
+                Ok(()) => {
+                    close_context_menu(app);
+                    let flow = crate::app::actions::staging::execute_checked_mutation(
+                        app,
+                        op.as_ref(),
+                        visible_height,
+                    );
+                    (flow, true)
+                }
+                Err(msg) => {
+                    close_context_menu(app);
+                    app.ui.status_message = Some(msg);
+                    (Flow::Continue, true)
+                }
+            }
+        }
+    }
+}
+
+/// Handles mouse interactions inside or outside the interactive Options & Config drawer.
+#[allow(clippy::too_many_lines)]
+fn handle_option_menu_mouse(
+    mouse: MouseEvent,
+    observed_at: Instant,
+    count: u8,
+    drawer: &DrawerLayout,
+    app: &mut AppState,
+    visible_height: usize,
+) -> EventOutcome {
+    // Revalidate live OptionMenuState against the presented DrawerLayout so a keyboard mutation
+    // earlier in the same drained batch (e.g. cancelling ConfirmResetAll, toggling search,
+    // switching category, or scrolling) cannot let a queued click hit stale drawer coordinates.
+    let live_stale = match app.modal.as_ref().and_then(ModalState::as_option_menu) {
+        None => true,
+        Some(live) => {
+            let mode_or_filter_changed = live.mode != drawer.mode
+                || live.notice.is_some() != drawer.has_notice
+                || live.filter_query.trim().is_empty() == drawer.has_filter
+                || (!drawer.is_compact_fallback && live.category != drawer.category);
+            let scroll_changed_for_press = !drawer.is_compact_fallback
+                && matches!(
+                    mouse.kind,
+                    MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                )
+                && live.effective_scroll_top(
+                    usize::from(drawer.list_rows),
+                    app.config.options.locale(),
+                ) != drawer.scroll_top;
+            mode_or_filter_changed || scroll_changed_for_press
+        }
+    };
+    if live_stale {
+        app.ui.mouse.drawer_scrollbar_drag = None;
+        app.ui.mouse.last_option_click = None;
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let in_drawer = mouse.row >= drawer.start_y
+        && mouse.row < drawer.start_y.saturating_add(drawer.height)
+        && mouse.column < drawer.width;
+
+    match mouse.kind {
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            if mouse
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            {
+                return EventOutcome::IGNORED;
+            }
+            if !in_drawer || drawer.mode == OptionMenuMode::ConfirmResetAll {
+                return EventOutcome::IGNORED;
+            }
+            let Some(ModalState::OptionMenu(ref mut menu)) = app.modal else {
+                return EventOutcome::IGNORED;
+            };
+            let notches = usize::from(count.max(1));
+            if drawer.is_compact_fallback {
+                if drawer.mode != OptionMenuMode::Browse || drawer.has_notice {
+                    return EventOutcome::IGNORED;
+                }
+                let before = menu.selected;
+                for _ in 0..notches {
+                    if mouse.kind == MouseEventKind::ScrollUp {
+                        menu.prev();
+                    } else {
+                        menu.next();
+                    }
+                }
+                return if menu.selected == before {
+                    EventOutcome::IGNORED
+                } else {
+                    EventOutcome {
+                        flow: Flow::Continue,
+                        repaint: Repaint::Paced,
+                        counts_as_navigation: false,
+                    }
+                };
+            }
+            let wheel_step = usize::from(app.config.options.mouse_scroll).max(1);
+            let step = wheel_step.saturating_mul(notches);
+            let step_isize = isize::try_from(step).unwrap_or(isize::MAX);
+            let delta = if mouse.kind == MouseEventKind::ScrollUp {
+                -step_isize
+            } else {
+                step_isize
+            };
+            if menu.scroll_clamped(delta, usize::from(drawer.list_rows)) {
+                menu.notice = None;
+                EventOutcome {
+                    flow: Flow::Continue,
+                    repaint: Repaint::Paced,
+                    counts_as_navigation: false,
+                }
+            } else {
+                EventOutcome::IGNORED
+            }
+        }
+        MouseEventKind::Up(MouseButton::Left) => {
+            app.ui.mouse.drawer_scrollbar_drag = None;
+            if let Some(ref mut prev) = app.ui.mouse.last_option_click {
+                prev.released = true;
+            }
+            EventOutcome::IGNORED
+        }
+        MouseEventKind::Drag(MouseButton::Left) => {
+            let Some(sb_drag) = app.ui.mouse.drawer_scrollbar_drag else {
+                app.ui.mouse.last_option_click = None;
+                return EventOutcome::IGNORED;
+            };
+            let travel = sb_drag.track_height.saturating_sub(sb_drag.thumb_size);
+            if travel == 0 || sb_drag.total_items <= usize::from(sb_drag.track_height) {
+                return EventOutcome::IGNORED;
+            }
+            let desired_thumb = (i32::from(mouse.row)
+                - i32::from(sb_drag.track_start_y)
+                - i32::from(sb_drag.grab_offset))
+            .clamp(0, i32::from(travel));
+            let desired_thumb_u = usize::try_from(desired_thumb).unwrap_or(0);
+            let travel_u = usize::from(travel);
+            let max_scroll = sb_drag
+                .total_items
+                .saturating_sub(usize::from(sb_drag.track_height));
+            let scroll_top = (desired_thumb_u.saturating_mul(max_scroll) + travel_u / 2) / travel_u;
+            let Some(ModalState::OptionMenu(ref mut menu)) = app.modal else {
+                return EventOutcome::IGNORED;
+            };
+            if menu.set_scroll_top(scroll_top, usize::from(sb_drag.track_height)) {
+                menu.notice = None;
+                EventOutcome {
+                    flow: Flow::Continue,
+                    repaint: Repaint::Paced,
+                    counts_as_navigation: false,
+                }
+            } else {
+                EventOutcome::IGNORED
+            }
+        }
+        MouseEventKind::Down(MouseButton::Right) => {
+            if !mouse.modifiers.is_empty() {
+                return EventOutcome::IGNORED;
+            }
+            app.ui.mouse.drawer_scrollbar_drag = None;
+            app.ui.mouse.last_option_click = None;
+            if in_drawer {
+                // Right-click inside the Options drawer (including option rows) is a strict no-op.
+                return EventOutcome::IGNORED;
+            }
+            if drawer.mode == OptionMenuMode::ConfirmResetAll {
+                if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                    menu.mode = OptionMenuMode::Browse;
+                }
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            let flow = apply_modal_result(app, PromptResult::Cancel, visible_height);
+            EventOutcome::immediate(flow)
+        }
+        MouseEventKind::Down(MouseButton::Left) => {
+            if !mouse.modifiers.is_empty() {
+                return EventOutcome::IGNORED;
+            }
+            app.ui.mouse.drawer_scrollbar_drag = None;
+            if !in_drawer {
+                app.ui.mouse.last_option_click = None;
+                if drawer.mode == OptionMenuMode::ConfirmResetAll {
+                    if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                        menu.mode = OptionMenuMode::Browse;
+                    }
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                let flow = apply_modal_result(app, PromptResult::Cancel, visible_height);
+                return EventOutcome::immediate(flow);
+            }
+
+            if drawer.mode == OptionMenuMode::ConfirmResetAll {
+                app.ui.mouse.last_option_click = None;
+                if mouse.row == drawer.footer_y
+                    && let Some(hit) = drawer
+                        .footer_controls
+                        .iter()
+                        .find(|c| c.span.contains(mouse.column))
+                {
+                    match hit.control {
+                        DrawerFooterControl::ConfirmResetYes => {
+                            if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                                menu.mode = OptionMenuMode::Browse;
+                            }
+                            let flow = apply_modal_result(
+                                app,
+                                PromptResult::OptionChanged(crate::options::MenuAction::ResetAll),
+                                visible_height,
+                            );
+                            return EventOutcome::immediate(flow);
+                        }
+                        DrawerFooterControl::ConfirmResetNo => {
+                            if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                                menu.mode = OptionMenuMode::Browse;
+                            }
+                            return EventOutcome::immediate(Flow::Continue);
+                        }
+                        _ => {}
+                    }
+                }
+                return EventOutcome::IGNORED;
+            }
+
+            if drawer.is_compact_fallback {
+                if drawer.has_notice {
+                    if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                        menu.notice = None;
+                    }
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                if drawer.mode == OptionMenuMode::Browse
+                    && let (Some(item_idx), Some(val_span)) =
+                        (drawer.compact_item_idx, drawer.compact_value_span)
+                    && val_span.contains(mouse.column)
+                {
+                    let matches_live = app
+                        .modal
+                        .as_ref()
+                        .and_then(ModalState::as_option_menu)
+                        .is_some_and(|m| m.selected == item_idx);
+                    if !matches_live {
+                        return EventOutcome::IGNORED;
+                    }
+                    if suppress_option_second_click(app, item_idx, observed_at) {
+                        return EventOutcome::IGNORED;
+                    }
+                    app.ui.mouse.last_option_click = Some(LastOptionClick {
+                        item_idx,
+                        pressed_at: observed_at,
+                        released: false,
+                        activated: true,
+                    });
+                    let flow = apply_modal_result(
+                        app,
+                        PromptResult::OptionChanged(TOGGLE_MENU_ITEMS[item_idx].action),
+                        visible_height,
+                    );
+                    return EventOutcome::immediate(flow);
+                }
+                return EventOutcome::IGNORED;
+            }
+
+            // Full drawer: footer controls (or dismiss notice).
+            if mouse.row == drawer.footer_y {
+                app.ui.mouse.last_option_click = None;
+                if drawer.has_notice {
+                    if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                        menu.notice = None;
+                    }
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                let Some(hit) = drawer
+                    .footer_controls
+                    .iter()
+                    .find(|c| c.span.contains(mouse.column))
+                else {
+                    return EventOutcome::IGNORED;
+                };
+                match hit.control {
+                    DrawerFooterControl::Search => {
+                        if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                            menu.notice = None;
+                            menu.mode = OptionMenuMode::Search;
+                        }
+                        return EventOutcome::immediate(Flow::Continue);
+                    }
+                    DrawerFooterControl::Save => {
+                        if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                            menu.notice = None;
+                        }
+                        let flow = apply_modal_result(
+                            app,
+                            PromptResult::SaveConfig {
+                                path: None,
+                                minimal: true,
+                            },
+                            visible_height,
+                        );
+                        return EventOutcome::immediate(flow);
+                    }
+                    DrawerFooterControl::Reset => {
+                        let reset_act =
+                            if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                                menu.notice = None;
+                                menu.sync_selection_to_visible();
+                                if menu.visible_indices().is_empty() {
+                                    None
+                                } else {
+                                    menu.current_reset_action()
+                                }
+                            } else {
+                                None
+                            };
+                        if let Some(act) = reset_act {
+                            let flow = apply_modal_result(
+                                app,
+                                PromptResult::OptionChanged(act),
+                                visible_height,
+                            );
+                            return EventOutcome::immediate(flow);
+                        }
+                        return EventOutcome::IGNORED;
+                    }
+                    DrawerFooterControl::Close => {
+                        let flow = apply_modal_result(app, PromptResult::Cancel, visible_height);
+                        return EventOutcome::immediate(flow);
+                    }
+                    DrawerFooterControl::Done => {
+                        if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                            menu.notice = None;
+                            if menu.filter_query.trim().is_empty() {
+                                menu.filter_query.clear();
+                            }
+                            menu.mode = OptionMenuMode::Browse;
+                        }
+                        return EventOutcome::immediate(Flow::Continue);
+                    }
+                    DrawerFooterControl::Clear => {
+                        if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                            menu.notice = None;
+                            menu.filter_query.clear();
+                            menu.mode = OptionMenuMode::Browse;
+                            menu.sync_selection_to_visible();
+                        }
+                        return EventOutcome::immediate(Flow::Continue);
+                    }
+                    DrawerFooterControl::ConfirmResetYes | DrawerFooterControl::ConfirmResetNo => {
+                        return EventOutcome::IGNORED;
+                    }
+                }
+            }
+
+            // Full drawer: tab bar or search bar.
+            if Some(mouse.row) == drawer.tab_row_y {
+                app.ui.mouse.last_option_click = None;
+                if let Some(span) = drawer.search_bar_span
+                    && span.contains(mouse.column)
+                {
+                    if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                        menu.notice = None;
+                        menu.mode = OptionMenuMode::Search;
+                    }
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                if let Some(tab_hit) = drawer.tabs.iter().find(|t| t.span.contains(mouse.column)) {
+                    if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                        menu.notice = None;
+                        menu.set_category_tab(tab_hit.tab);
+                    }
+                    return EventOutcome::immediate(Flow::Continue);
+                }
+                return EventOutcome::IGNORED;
+            }
+
+            // Full drawer: scrollbar column (track paging or thumb grab).
+            if let Some(sb) = drawer.scrollbar
+                && mouse.column == sb.col
+                && mouse.row >= sb.start_y
+                && mouse.row < sb.start_y.saturating_add(sb.height)
+            {
+                app.ui.mouse.last_option_click = None;
+                let rel_y = mouse.row - sb.start_y;
+                if rel_y < sb.thumb_start {
+                    if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal
+                        && menu.scroll_clamped(
+                            -(isize::try_from(sb.height.max(1)).unwrap_or(1)),
+                            usize::from(sb.height),
+                        )
+                    {
+                        menu.notice = None;
+                        return EventOutcome::immediate(Flow::Continue);
+                    }
+                    return EventOutcome::IGNORED;
+                }
+                if rel_y >= sb.thumb_start.saturating_add(sb.thumb_size) {
+                    if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal
+                        && menu.scroll_clamped(
+                            isize::try_from(sb.height.max(1)).unwrap_or(1),
+                            usize::from(sb.height),
+                        )
+                    {
+                        menu.notice = None;
+                        return EventOutcome::immediate(Flow::Continue);
+                    }
+                    return EventOutcome::IGNORED;
+                }
+                if sb.height > sb.thumb_size && sb.total_items > usize::from(sb.height) {
+                    app.ui.mouse.drawer_scrollbar_drag = Some(DrawerScrollbarDrag {
+                        grab_offset: rel_y - sb.thumb_start,
+                        track_start_y: sb.start_y,
+                        track_height: sb.height,
+                        thumb_size: sb.thumb_size,
+                        total_items: sb.total_items,
+                    });
+                }
+                return EventOutcome::IGNORED;
+            }
+
+            // Full drawer: visible option row.
+            let Some(row_hit) = drawer.rows.iter().find(|r| r.y == mouse.row) else {
+                return EventOutcome::IGNORED;
+            };
+            let is_live_visible = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .is_some_and(|m| m.visible_indices().contains(&row_hit.item_idx));
+            if !is_live_visible {
+                return EventOutcome::IGNORED;
+            }
+
+            let on_left_arrow = row_hit.left_arrow.is_some_and(|s| s.contains(mouse.column));
+            let on_right_arrow = row_hit
+                .right_arrow
+                .is_some_and(|s| s.contains(mouse.column));
+            let on_value = row_hit.value_span.is_some_and(|s| s.contains(mouse.column));
+            let on_label = row_hit.label_span.contains(mouse.column);
+
+            if drawer.mode == OptionMenuMode::Search {
+                if !(on_label || on_value || on_left_arrow || on_right_arrow) {
+                    return EventOutcome::IGNORED;
+                }
+                if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                    menu.notice = None;
+                    if menu.filter_query.trim().is_empty() {
+                        menu.filter_query.clear();
+                    }
+                    menu.mode = OptionMenuMode::Browse;
+                    menu.set_viewport_rows(usize::from(drawer.list_rows.max(1)));
+                    let _ = menu.select_visible_item(row_hit.item_idx);
+                }
+                app.ui.mouse.last_option_click = Some(LastOptionClick {
+                    item_idx: row_hit.item_idx,
+                    pressed_at: observed_at,
+                    released: false,
+                    activated: false,
+                });
+                return EventOutcome::immediate(Flow::Continue);
+            }
+
+            // Padding outside label, value, and arrows never adjusts values.
+            if !(on_label || on_value || on_left_arrow || on_right_arrow) {
+                return EventOutcome::IGNORED;
+            }
+
+            let was_selected = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .is_some_and(|m| m.selected == row_hit.item_idx);
+
+            if !was_selected && on_label {
+                if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                    menu.notice = None;
+                    menu.set_viewport_rows(usize::from(drawer.list_rows.max(1)));
+                    let _ = menu.select_visible_item(row_hit.item_idx);
+                }
+                app.ui.mouse.last_option_click = Some(LastOptionClick {
+                    item_idx: row_hit.item_idx,
+                    pressed_at: observed_at,
+                    released: false,
+                    activated: false,
+                });
+                return EventOutcome::immediate(Flow::Continue);
+            }
+
+            if suppress_option_second_click(app, row_hit.item_idx, observed_at) {
+                return EventOutcome::IGNORED;
+            }
+
+            let action = if let Some(ModalState::OptionMenu(ref mut menu)) = app.modal {
+                menu.notice = None;
+                menu.set_viewport_rows(usize::from(drawer.list_rows.max(1)));
+                let _ = menu.select_visible_item(row_hit.item_idx);
+                if on_left_arrow {
+                    menu.current_prev_action()
+                } else {
+                    menu.current_item().action
+                }
+            } else {
+                return EventOutcome::IGNORED;
+            };
+
+            app.ui.mouse.last_option_click = Some(LastOptionClick {
+                item_idx: row_hit.item_idx,
+                pressed_at: observed_at,
+                released: false,
+                activated: true,
+            });
+            let flow = apply_modal_result(app, PromptResult::OptionChanged(action), visible_height);
+            EventOutcome::immediate(flow)
+        }
+        _ => EventOutcome::IGNORED,
+    }
+}
+
+/// Returns `true` (and consumes the pair) if this click is the suppressed second click
+/// within 400 ms of a prior activation on the same option.
+fn suppress_option_second_click(app: &mut AppState, item_idx: usize, observed_at: Instant) -> bool {
+    let suppress = app.ui.mouse.last_option_click.is_some_and(|prev| {
+        prev.activated
+            && prev.released
+            && prev.item_idx == item_idx
+            && observed_at.saturating_duration_since(prev.pressed_at) <= DOUBLE_CLICK_INTERVAL
+    });
+    if suppress {
+        app.ui.mouse.last_option_click = None;
+    }
+    suppress
+}
+
+/// Dispatches vertical and horizontal (native or Shift+vertical) wheel bursts.
+fn handle_wheel_event(
+    mouse: MouseEvent,
+    count: u8,
+    app: &mut AppState,
+    visible_height: usize,
+    dimensions: Option<(u16, u16)>,
+) -> EventOutcome {
+    // Reject unsupported Ctrl/Alt modifiers on wheel events.
+    if mouse
+        .modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+    {
+        return EventOutcome::IGNORED;
+    }
+    app.ui.mouse.last_left_click = None;
+
+    // Prefer last-presented layout when matching current dimensions; fall back to `view_layout`
+    // (or focused pane on separator / geometry-free `handle_event`) preserving legacy wheel tests.
+    let layout_opt = dimensions.and_then(|(w, h)| {
+        let presented = app.ui.renderer.borrow();
+        let hits = presented.presented_hits();
+        if hits.valid && hits.width == w && hits.height == h && hits.layout.is_some() {
+            hits.layout
+        } else {
+            drop(presented);
+            app.view_layout(w, h)
+        }
+    });
+    let pointed = layout_opt.and_then(|layout| layout.pane_at(mouse.column, mouse.row));
+    let (target, pane_height) = match pointed {
+        Some(pane) => (Some(pane.kind), pane.visible_height()),
+        None => (app.active_view(), visible_height),
+    };
+    let Some(target) = target else {
+        return EventOutcome::IGNORED;
+    };
+
+    let notches = usize::from(count.max(1));
+    let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+
+    // Horizontal wheel: native Left/Right (never remapped twice) or Shift+Up/Down.
+    let dir = match mouse.kind {
+        MouseEventKind::ScrollLeft => WheelDir::Left,
+        MouseEventKind::ScrollRight => WheelDir::Right,
+        MouseEventKind::ScrollUp if shift => WheelDir::Left,
+        MouseEventKind::ScrollDown if shift => WheelDir::Right,
+        MouseEventKind::ScrollUp => WheelDir::Up,
+        MouseEventKind::ScrollDown => WheelDir::Down,
+        _ => return EventOutcome::IGNORED,
+    };
+
+    let before = app.view_ref(target).map(|v| {
+        (
+            v.cursor(),
+            v.scroll_offset(),
+            v.col_offset(),
+            v.supports_horizontal_scroll(),
+        )
+    });
+    let Some((before_cur, before_scroll, before_col, supports_horiz)) = before else {
+        return EventOutcome::IGNORED;
+    };
+
+    match dir {
+        WheelDir::Left => {
+            if !supports_horiz {
+                return EventOutcome::IGNORED;
+            }
+            let step = app.horizontal_scroll_step(target);
+            for _ in 0..notches {
+                scroll_view_left(app, target, step);
+            }
+        }
+        WheelDir::Right => {
+            if !supports_horiz {
+                return EventOutcome::IGNORED;
+            }
+            let step = app.horizontal_scroll_step(target);
+            for _ in 0..notches {
+                scroll_view_right(app, target, step);
+            }
+        }
+        WheelDir::Down => {
+            let wheel_step = usize::from(app.config.options.mouse_scroll).max(1);
+            for _ in 0..notches {
+                scroll_view_down(app, target, wheel_step, pane_height);
+            }
+        }
+        WheelDir::Up => {
+            let wheel_step = usize::from(app.config.options.mouse_scroll).max(1);
+            for _ in 0..notches {
+                scroll_view_up(app, target, wheel_step, pane_height);
+            }
+        }
+    }
+
+    let after = app
+        .view_ref(target)
+        .map(|v| (v.cursor(), v.scroll_offset(), v.col_offset()));
+    let Some((after_cur, after_scroll, after_col)) = after else {
+        return EventOutcome::IGNORED;
+    };
+
+    if (before_cur, before_scroll, before_col) == (after_cur, after_scroll, after_col) {
+        return EventOutcome::IGNORED;
+    }
+
+    if matches!(dir, WheelDir::Up | WheelDir::Down) {
+        sync_split_views_after_scroll(app, target);
+    }
+
+    EventOutcome {
+        flow: Flow::Continue,
+        repaint: Repaint::Paced,
+        counts_as_navigation: true,
+    }
+}
+
+/// Dispatches a plain left-button press against the last-presented hit map.
+#[allow(clippy::too_many_lines)]
+fn handle_left_down(
+    mouse: MouseEvent,
+    observed_at: Instant,
+    hit_revision: Option<u64>,
+    app: &mut AppState,
+    dimensions: Option<(u16, u16)>,
+) -> EventOutcome {
+    let Some((w, h)) = dimensions else {
+        // Coordinate clicks require reliable geometry; never guess in geometry-free `handle_event`.
+        return EventOutcome::IGNORED;
+    };
+
+    let snap = snapshot_pane_click(app, mouse.column, mouse.row);
+    if !snap.valid
+        || snap.width != w
+        || snap.height != h
+        || snap.modal_tag != PresentedModalKind::None
+    {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::immediate(Flow::Continue);
+    }
+    if let Some(pkt_rev) = hit_revision
+        && (pkt_rev == 0 || pkt_rev != snap.revision)
+    {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::IGNORED;
+    }
+
+    // Visible DiffView File Details popover owns input above dividers and panes:
+    // first click anywhere dismisses it without click-through.
+    if snap.file_details_popover_visible {
+        app.ui.mouse.last_left_click = None;
+        if let Some(dv) = app.views.diff_mut()
+            && dv.close_file_details()
+        {
+            return EventOutcome::immediate(Flow::Continue);
+        }
+        return EventOutcome::IGNORED;
+    }
+
+    // Check split divider hit (vertical separator `x == primary.width` or stacked lower title bar
+    // `y == secondary.y`) before pane chrome/body dispatch.
+    if let Some(ViewLayout::Split {
+        primary,
+        secondary,
+        vertical,
+    }) = snap.layout
+    {
+        let vertical_hit = vertical && mouse.column == primary.width && primary.width < w;
+        let horizontal_hit = !vertical && mouse.row == secondary.y && secondary.y < h;
+        if vertical_hit || horizontal_hit {
+            let live_matches = matches!(
+                app.view_layout(w, h),
+                Some(ViewLayout::Split {
+                    primary: lp,
+                    secondary: ls,
+                    vertical: lv,
+                }) if lv == vertical
+                    && lp.kind == primary.kind
+                    && ls.kind == secondary.kind
+                    && ((vertical && lp.width == primary.width)
+                        || (!vertical && ls.y == secondary.y))
+            );
+            if !live_matches {
+                app.ui.mouse.last_left_click = None;
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            let (axis, origin_pos, initial_size, secondary_cells) = if vertical {
+                app.ui.mouse.last_left_click = None;
+                (
+                    SplitDragAxis::Vertical,
+                    primary.width,
+                    app.ui
+                        .mouse
+                        .session_split_width
+                        .unwrap_or(app.config.options.split_view_width),
+                    secondary.width,
+                )
+            } else {
+                // Keep `last_left_click` intact until movement happens so an unmoved
+                // second click on the stacked lower title bar can double-click maximize.
+                (
+                    SplitDragAxis::Horizontal,
+                    secondary.y,
+                    app.ui
+                        .mouse
+                        .session_split_height
+                        .unwrap_or(app.config.options.split_view_height),
+                    secondary.height,
+                )
+            };
+            app.ui.mouse.divider_drag = Some(DividerDragState {
+                axis,
+                primary_kind: primary.kind,
+                secondary_kind: secondary.kind,
+                term_width: w,
+                term_height: h,
+                start_col: mouse.column,
+                start_row: mouse.row,
+                pressed_at: observed_at,
+                origin_divider_pos: origin_pos,
+                initial_size,
+                candidate_size: initial_size,
+                guide_pos: origin_pos,
+                guide_secondary_cells: secondary_cells,
+                moved_axis: false,
+            });
+            return EventOutcome::IGNORED;
+        }
+    }
+
+    // Reject stale pane clicks if the live layout changed in the same drained batch
+    // (e.g. a prior keypress switched views, closed/opened split, or toggled maximize).
+    if app.view_layout(w, h) != snap.layout {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let Some((pane, pane_identity, scroll_offset, presented_row)) = snap.pane_hit else {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::IGNORED;
+    };
+
+    let pane_kind = pane.kind;
+    let pane_height = pane.visible_height();
+
+    // Verify the live pane still matches the painted pane identity.
+    if pane_identity_for_view(app, pane_kind) != pane_identity {
+        app.ui.mouse.last_left_click = None;
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let local_y = usize::from(mouse.row.saturating_sub(pane.y));
+    let pane_h = usize::from(pane.height);
+    let focus_changed = focus_split_pane_if_other(app, pane_kind);
+
+    // Title bar (row 0): focus; double-click toggles maximize/restore only for an owned split.
+    if local_y == 0 {
+        let target = ClickTarget::TitleBar;
+        let is_dbl = app.ui.mouse.last_left_click.as_ref().is_some_and(|prev| {
+            matches_double_click(
+                app,
+                prev,
+                pane_kind,
+                target,
+                mouse.column,
+                mouse.row,
+                observed_at,
+            )
+        });
+        if is_dbl && app.split_views().is_some() {
+            app.ui.mouse.last_left_click = None;
+            let flow = execute_action(app, &Action::Maximize, pane_height);
+            return EventOutcome::immediate(flow);
+        }
+        app.ui.mouse.last_left_click = Some(LastLeftClick {
+            pane_kind,
+            target,
+            col: mouse.column,
+            row: mouse.row,
+            pressed_at: observed_at,
+            released: false,
+        });
+        return if focus_changed {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    }
+
+    // Status bar (bottom row of pane): focus only, never implicit row selection.
+    if pane_h >= 2 && local_y >= pane_h - 1 {
+        app.ui.mouse.last_left_click = None;
+        return if focus_changed {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    }
+
+    // Body row (`1 .. pane_h - 1`).
+    let body_idx = local_y - 1;
+    if presented_row == RowIdentity::Inert {
+        app.ui.mouse.last_left_click = None;
+        return if focus_changed {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    }
+
+    // Reject row actions on an out-of-date split child preview until owner and child agree.
+    if child_preview_is_stale(app, pane_kind) {
+        app.ui.mouse.last_left_click = None;
+        return if focus_changed {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    }
+
+    // Resolve and revalidate the live logical row against the presented row identity.
+    let target_logical_row = match presented_row {
+        RowIdentity::DiffSticky { file_idx, .. } => {
+            let Some(header_row) = app.views.diff().and_then(|dv| dv.file_header_row(file_idx))
+            else {
+                app.ui.mouse.last_left_click = None;
+                return EventOutcome::immediate(Flow::Continue);
+            };
+            header_row
+        }
+        RowIdentity::DiffRow {
+            row: painted_row,
+            is_fallback,
+            anchor_hash,
+        } => {
+            let Some(dv) = app.views.diff() else {
+                app.ui.mouse.last_left_click = None;
+                return EventOutcome::immediate(Flow::Continue);
+            };
+            if dv.row_anchor_hash(painted_row, is_fallback) != Some(anchor_hash) {
+                app.ui.mouse.last_left_click = None;
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            if is_fallback {
+                let Some(mapped) = dv.resolve_fallback_row_strict(painted_row) else {
+                    // Ambiguous/missing fallback match: align and repaint first, require another click.
+                    app.ui.mouse.last_left_click = None;
+                    return EventOutcome::immediate(Flow::Continue);
+                };
+                mapped
+            } else {
+                painted_row
+            }
+        }
+        _ => {
+            let logical = scroll_offset.saturating_add(body_idx);
+            let live_id = live_row_identity(app, pane_kind, logical);
+            if live_id != presented_row {
+                app.ui.mouse.last_left_click = None;
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            logical
+        }
+    };
+
+    // Snapshot old selection before moving cursor via `dispatch_nav_motion_for_view`.
+    let old_cur = app.view_ref(pane_kind).map(View::cursor);
+    let old_scroll = app.view_ref(pane_kind).map(View::scroll_offset);
+    let old_sel_id = old_cur.map(|c| live_row_identity(app, pane_kind, c));
+
+    app.ui.clear_pending_keymap();
+    dispatch_nav_motion_for_view(
+        app,
+        pane_kind,
+        NavMotion::SetCursor(target_logical_row),
+        pane_height,
+    );
+
+    let new_cur = app.view_ref(pane_kind).map(View::cursor);
+    let new_scroll = app.view_ref(pane_kind).map(View::scroll_offset);
+    let new_sel_id = new_cur.map(|c| live_row_identity(app, pane_kind, c));
+    let selection_changed = old_sel_id != new_sel_id;
+    let moved_or_scrolled = old_cur != new_cur || old_scroll != new_scroll;
+
+    // Sync an already-open split preview ONCE when the semantic target changed.
+    if selection_changed {
+        if pane_kind == ViewKind::Status && matches!(presented_row, RowIdentity::StatusHeader(_)) {
+            sync_split_status_section_header_click(app);
+        } else {
+            sync_split_views_after_scroll(app, pane_kind);
+        }
+    }
+
+    // Check for double-click activation (requires prior release, <=400ms, same target/cell).
+    let click_target = ClickTarget::Body(presented_row);
+    let is_double_click = supports_body_double_click_enter(pane_kind)
+        && app.ui.mouse.last_left_click.as_ref().is_some_and(|prev| {
+            matches_double_click(
+                app,
+                prev,
+                pane_kind,
+                click_target,
+                mouse.column,
+                mouse.row,
+                observed_at,
+            )
+        });
+
+    if is_double_click {
+        // Clear pair immediately so a triple click cannot activate twice.
+        app.ui.mouse.last_left_click = None;
+        if matches!(pane_kind, ViewKind::Tree | ViewKind::Grep) {
+            app.tasks.blob_preview.cancel_and_clear(false);
+        }
+        let flow = execute_action(app, &Action::Enter, pane_height);
+        return EventOutcome::immediate_nav(flow);
+    }
+
+    app.ui.mouse.last_left_click = Some(LastLeftClick {
+        pane_kind,
+        target: click_target,
+        col: mouse.column,
+        row: mouse.row,
+        pressed_at: observed_at,
+        released: false,
+    });
+
+    if focus_changed || moved_or_scrolled || selection_changed {
+        EventOutcome {
+            flow: Flow::Continue,
+            repaint: Repaint::Immediate,
+            counts_as_navigation: moved_or_scrolled || selection_changed,
+        }
+    } else {
+        EventOutcome::IGNORED
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::{
+        handle_event_outcome_with_dimensions, handle_packet_with_dimensions, render_active,
+    };
+    use crate::headless::HeadlessTerminal;
+    use crate::tty::input::InputPacket;
+    use crate::view::{
+        BlameView, BlobView, DiffView, GrepMatch, GrepView, HelpView, LogView, MainView, PagerView,
+        ReflogView, RefsView, StashView, StatusView, TreeView,
+    };
+    use crossterm::event::{Event, KeyCode, KeyEvent};
+    use std::io;
+    use std::sync::Arc;
+    use tigrs_git::{
+        BlameLine, BlameResult, BlobContent, CommitDiff, CommitSummary, DiffHunk, DiffLineKind,
+        DiffSummaryStats, FileChangeStatus, FileDiff, HunkLine, RefEntry, RefKind, ReflogEntry,
+        StashEntry, StatusItem, StatusReport, TreeEntry, TreeEntryKind, TreeListing,
+    };
+
+    fn oid(byte: u8) -> ObjectId {
+        let mut bytes = [0u8; 20];
+        bytes[0] = byte;
+        bytes[19] = byte.wrapping_add(1);
+        ObjectId::from_bytes_or_panic(&bytes)
+    }
+
+    fn make_commit(n: u8, subject: &str) -> CommitSummary {
+        CommitSummary {
+            id: oid(n),
+            parents: smallvec::SmallVec::new(),
+            author_name: Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_000 + i64::from(n) * 60,
+            summary: Box::from(subject),
+        }
+    }
+
+    fn make_diff(commit_byte: u8, line_count: usize) -> CommitDiff {
+        let lines: Vec<HunkLine> = (0..line_count)
+            .map(|i| HunkLine {
+                kind: if i % 3 == 0 {
+                    DiffLineKind::Add
+                } else {
+                    DiffLineKind::Context
+                },
+                content: format!("diff line {i} with enough text to test wrap and scroll"),
+                no_newline_at_eof: false,
+            })
+            .collect();
+        CommitDiff {
+            commit_id: oid(commit_byte),
+            parent_ids: vec![],
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Tue Nov 14 22:13:20 2023 +0000".to_string(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Tue Nov 14 22:13:20 2023 +0000".to_string(),
+            title: Arc::from(format!("Commit {commit_byte}")),
+            body: None,
+            files: vec![FileDiff {
+                path: "src/lib.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_644),
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: line_count as u32,
+                    new_start: 1,
+                    new_len: line_count as u32,
+                    func_context: Some("fn sample()".to_string()),
+                    lines,
+                    raw_lines: Vec::new(),
+                }],
+                additions: line_count / 3,
+                deletions: 0,
+                ..FileDiff::default()
+            }],
+            stats: DiffSummaryStats {
+                files_changed: 1,
+                insertions: line_count / 3,
+                deletions: 0,
+            },
+            synthetic_kind: None,
+            is_shallow: false,
+        }
+    }
+
+    fn left_down(col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn left_up(col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn render_and_rev(app: &AppState, w: u16, h: u16) -> (HeadlessTerminal, u64) {
+        let mut term = HeadlessTerminal::new(w, h);
+        render_active(app, &mut term, w, h).expect("render");
+        let rev = app.ui.renderer.borrow().presented_hits().revision;
+        (term, rev)
+    }
+
+    #[test]
+    fn test_mouse_step2_click_selection_and_hit_revision_race_guards() {
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.ui.mouse.capture_epoch = 1;
+        let mut main = MainView::new("main".to_string());
+        let mut initial = vec![
+            make_commit(1, "Alpha commit"),
+            make_commit(2, "Beta commit"),
+            make_commit(3, "Gamma commit"),
+        ];
+        for i in 4..=12u8 {
+            initial.push(make_commit(i, &format!("Visible filler {i}")));
+        }
+        main.append_commits(initial);
+        main.set_finished();
+        app.views.set_main(main);
+        app.push_view(ViewKind::Main);
+
+        let (term, rev1) = render_and_rev(&app, 80, 12);
+        assert!(rev1 > 0);
+        term.assert_line_contains(2, "Beta commit");
+
+        let t0 = Instant::now();
+        // Click row 2 (Beta commit, logical index 1) with matching revision.
+        let pkt = InputPacket::single(left_down(10, 2), t0, 1, rev1);
+        let out = handle_packet_with_dimensions(&pkt, &mut app, 80, 12, true);
+        assert_eq!(out.repaint, Repaint::Immediate);
+        assert!(out.counts_as_navigation);
+        assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+
+        // Cosmetic-only repaint (cursor highlight moved from 0 -> 1) must NOT churn revision.
+        let (_, rev_cosmetic) = render_and_rev(&app, 80, 12);
+        assert_eq!(
+            rev_cosmetic, rev1,
+            "cosmetic cursor-only repaint must preserve structural hit revision"
+        );
+
+        // Appending commits strictly below the 10-row visible viewport must NOT churn revision.
+        let mut extra = Vec::new();
+        for i in 13..=30u8 {
+            extra.push(make_commit(i, &format!("Below viewport {i}")));
+        }
+        app.views.main_mut().unwrap().append_commits(extra);
+        let (_, rev_below) = render_and_rev(&app, 80, 12);
+        assert_eq!(
+            rev_below, rev1,
+            "commits appended below visible viewport must preserve hit revision"
+        );
+
+        // Now replace row 1 with a DIFFERENT OID having the IDENTICAL display text ("Beta commit").
+        let mut replaced = MainView::new("main".to_string());
+        replaced.append_commits(vec![
+            make_commit(1, "Alpha commit"),
+            make_commit(99, "Beta commit"),
+            make_commit(3, "Gamma commit"),
+        ]);
+        replaced.set_finished();
+        app.views.set_main(replaced);
+
+        // A queued click read BEFORE the replacement (using old `rev1`) MUST be rejected even
+        // before flushing (live identity mismatch) AND after flushing (revision mismatch).
+        let stale_before_flush =
+            InputPacket::single(left_down(10, 2), t0 + Duration::from_millis(50), 1, rev1);
+        let _ = handle_packet_with_dimensions(&stale_before_flush, &mut app, 80, 12, true);
+        assert_eq!(
+            app.views.main().unwrap().cursor_index(),
+            0,
+            "queued click on replaced OID (identical text) must not select new row before flush"
+        );
+
+        let (_, rev2) = render_and_rev(&app, 80, 12);
+        assert_ne!(
+            rev2, rev1,
+            "replacing OID at same row must bump structural hit revision"
+        );
+        let stale_after_flush =
+            InputPacket::single(left_down(10, 2), t0 + Duration::from_millis(60), 1, rev1);
+        let out_stale = handle_packet_with_dimensions(&stale_after_flush, &mut app, 80, 12, true);
+        assert_eq!(out_stale, EventOutcome::IGNORED);
+        assert_eq!(app.views.main().unwrap().cursor_index(), 0);
+
+        // Fresh click with `rev2` selects the newly presented row.
+        let fresh = InputPacket::single(left_down(10, 2), t0 + Duration::from_millis(70), 1, rev2);
+        let _ = handle_packet_with_dimensions(&fresh, &mut app, 80, 12, true);
+        assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+    }
+
+    #[test]
+    fn test_mouse_step2_failed_write_and_zero_size_invalidate_hits() {
+        struct FailWriter;
+        impl io::Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(io::ErrorKind::BrokenPipe, "boom"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "One"), make_commit(2, "Two")]);
+        main.set_finished();
+        app.views.set_main(main);
+        app.push_view(ViewKind::Main);
+
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        assert!(rev > 0);
+
+        // Zero-sized frame invalidates hits.
+        let mut sink = Vec::new();
+        render_active(&app, &mut sink, 0, 10).expect("zero render ok");
+        assert!(!app.ui.renderer.borrow().presented_hits().valid);
+        assert_eq!(app.ui.renderer.borrow().presented_hits().revision, 0);
+
+        // Re-present validly, then fail write_all -> hits must be invalidated.
+        let (_, rev2) = render_and_rev(&app, 80, 10);
+        assert!(rev2 > 0);
+        app.invalidate_screen();
+        let mut fail = FailWriter;
+        assert!(render_active(&app, &mut fail, 80, 10).is_err());
+        assert!(!app.ui.renderer.borrow().presented_hits().valid);
+        assert_eq!(app.ui.renderer.borrow().presented_hits().revision, 0);
+    }
+
+    #[test]
+    fn test_mouse_step2_double_click_timing_boundaries_triple_click_and_intervening_key() {
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.ui.mouse.capture_epoch = 1;
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "One"), make_commit(2, "Two")]);
+        main.set_finished();
+        app.views.set_main(main);
+        app.views.set_diff(DiffView::new(make_diff(1, 20)));
+        app.push_view(ViewKind::Main);
+        app.push_view(ViewKind::Diff);
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+        assert!(!app.views.is_maximized());
+
+        let (_, rev) = render_and_rev(&app, 100, 20);
+        let t0 = Instant::now();
+
+        // Title bar double-click at 401 ms must NOT toggle maximize.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 0),
+            t0,
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, 0),
+            t0 + Duration::from_millis(50),
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 0),
+            t0 + Duration::from_millis(401),
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        assert!(
+            !app.views.is_maximized(),
+            "401ms elapsed must not double-click"
+        );
+
+        // Intervening keypress clears pending click pair so a subsequent click at 100ms does not double-click.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, 0),
+            t0 + Duration::from_millis(420),
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            t0 + Duration::from_millis(430),
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 0),
+            t0 + Duration::from_millis(500),
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        assert!(
+            !app.views.is_maximized(),
+            "intervening key must clear click pair"
+        );
+
+        // Exact 400 ms boundary with release in between MUST trigger maximize; 3rd click must NOT toggle back.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, 0),
+            t0 + Duration::from_millis(510),
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(11, 0),
+            t0 + Duration::from_millis(900),
+            1,
+            None,
+            Some(1),
+            Some(rev),
+            &mut app,
+            100,
+            20,
+        );
+        assert!(
+            app.views.is_maximized(),
+            "400ms (+-1 col) title double-click must maximize split"
+        );
+
+        // Re-render maximized and send immediate 3rd click -> must stay maximized (triple click clears pair).
+        let (_, rev_max) = render_and_rev(&app, 100, 20);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(11, 0),
+            t0 + Duration::from_millis(910),
+            1,
+            None,
+            Some(1),
+            Some(rev_max),
+            &mut app,
+            100,
+            20,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(11, 0),
+            t0 + Duration::from_millis(950),
+            1,
+            None,
+            Some(1),
+            Some(rev_max),
+            &mut app,
+            100,
+            20,
+        );
+        assert!(
+            app.views.is_maximized(),
+            "triple click must not activate twice"
+        );
+    }
+
+    #[test]
+    fn test_mouse_step2_all_13_views_targeting_and_inert_rejection() {
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+
+        // 1. Main
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "C1"), make_commit(2, "C2")]);
+        main.set_finished();
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+        // Past-EOF filler `~` at row 5 must not move cursor.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 5),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+
+        // 2. Status (Header selectable, Item selectable, Empty spacer inert)
+        let report = StatusReport {
+            branch: "main".to_string(),
+            head_commit: Some(oid(1)),
+            staged: vec![StatusItem::new('M', StatusSection::Staged, "a.rs", None)],
+            unstaged: vec![StatusItem::new('M', StatusSection::Unstaged, "b.rs", None)],
+            untracked: vec![],
+            unmerged: vec![],
+        };
+        app.views.set_status(StatusView::new(report));
+        app.views.focus_only(ViewKind::Status);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        // Row 0 = title; body rows: 0=Staged header (y=1), 1=a.rs (y=2), 2=Empty (y=3), 3=Unstaged header (y=4), 4=b.rs (y=5)
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(4, 5),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.status().unwrap().cursor_index(), 4);
+        // Clicking Empty spacer (y=3) is inert -> cursor stays at 4.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(4, 3),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.status().unwrap().cursor_index(), 4);
+        // Clicking Staged Header (y=1) selects header row 0.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(4, 1),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.status().unwrap().cursor_index(), 0);
+
+        // 3. Diff (including popover click-through blocking & horizontal Shift+wheel)
+        let mut dv = DiffView::new(make_diff(1, 30));
+        dv.toggle_file_details();
+        app.views.set_diff(dv);
+        app.views.focus_only(ViewKind::Diff);
+        let (_, rev) = render_and_rev(&app, 80, 14);
+        // First click dismisses file-details popover without moving cursor.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 4),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            14,
+        );
+        assert!(!app.views.diff().unwrap().is_showing_file_details());
+        assert_eq!(app.views.diff().unwrap().cursor(), 0);
+        // Next render & click moves cursor.
+        let (_, rev) = render_and_rev(&app, 80, 14);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 4),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            14,
+        );
+        assert_eq!(app.views.diff().unwrap().cursor(), 3);
+
+        // 4. Tree
+        let listing = TreeListing {
+            commit_oid: oid(1),
+            path: String::new(),
+            parent_path: None,
+            entries: vec![
+                TreeEntry {
+                    name: "a.rs".to_string(),
+                    path: "a.rs".to_string(),
+                    kind: TreeEntryKind::Blob,
+                    mode: 0o100_644,
+                    oid: oid(10),
+                    size: Some(12),
+                },
+                TreeEntry {
+                    name: "b.rs".to_string(),
+                    path: "b.rs".to_string(),
+                    kind: TreeEntryKind::Blob,
+                    mode: 0o100_644,
+                    oid: oid(11),
+                    size: Some(24),
+                },
+            ],
+        };
+        app.views.set_tree(TreeView::new(listing));
+        app.views.focus_only(ViewKind::Tree);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.tree().unwrap().cursor(), 1);
+
+        // 5. Blob (including Shift+wheel horizontal scroll)
+        let blob = BlobContent {
+            oid: oid(10),
+            path: "a.rs".to_string(),
+            size: 100,
+            is_binary: false,
+            lines: tigrs_core::LineBuffer::from(vec![
+                "fn first_very_long_line_for_horizontal_scroll() {}".to_string(),
+                "fn second() {}".to_string(),
+            ]),
+        };
+        app.views.set_blob(BlobView::new(oid(1), blob));
+        app.views.focus_only(ViewKind::Blob);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.blob().unwrap().cursor(), 1);
+        let shift_down = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::SHIFT,
+        });
+        let _ = handle_event_outcome_with_dimensions(
+            &shift_down,
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert!(app.views.blob().unwrap().col_offset() > 0);
+        let native_left = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollLeft,
+            column: 5,
+            row: 2,
+            modifiers: KeyModifiers::NONE,
+        });
+        let _ = handle_event_outcome_with_dimensions(
+            &native_left,
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.blob().unwrap().col_offset(), 0);
+
+        // 6. Blame
+        let blame = BlameResult {
+            commit_id: oid(1),
+            path: "a.rs".to_string(),
+            is_binary: false,
+            lines: vec![
+                BlameLine {
+                    line_number: 1,
+                    commit_id: oid(1),
+                    short_commit_id: Arc::from("0100000"),
+                    author: Arc::from("Alice"),
+                    author_date: Arc::from("2026-01-01"),
+                    summary: Arc::from("init"),
+                    content: "line 1".to_string(),
+                    is_hunk_start: true,
+                    parent_commit_id: None,
+                    source_path: None,
+                    source_line_number: 1,
+                },
+                BlameLine {
+                    line_number: 2,
+                    commit_id: oid(2),
+                    short_commit_id: Arc::from("0200000"),
+                    author: Arc::from("Alice"),
+                    author_date: Arc::from("2026-01-02"),
+                    summary: Arc::from("edit"),
+                    content: "line 2".to_string(),
+                    is_hunk_start: true,
+                    parent_commit_id: Some(oid(1)),
+                    source_path: None,
+                    source_line_number: 2,
+                },
+            ],
+        };
+        app.views.set_blame(BlameView::from_result(blame));
+        app.views.focus_only(ViewKind::Blame);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.blame().unwrap().cursor(), 1);
+
+        // 7. Refs
+        app.views.set_refs(RefsView::new(vec![
+            RefEntry {
+                name: "main".to_string(),
+                full_name: "refs/heads/main".to_string(),
+                kind: RefKind::LocalBranch,
+                commit_id: oid(1),
+                author_time_secs: 1_700_000_000,
+                author_name: "Alice".to_string(),
+                summary: "c1".to_string(),
+            },
+            RefEntry {
+                name: "v1".to_string(),
+                full_name: "refs/tags/v1".to_string(),
+                kind: RefKind::Tag,
+                commit_id: oid(2),
+                author_time_secs: 1_700_000_060,
+                author_name: "Alice".to_string(),
+                summary: "c2".to_string(),
+            },
+        ]));
+        app.views.focus_only(ViewKind::Refs);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.refs().unwrap().cursor(), 1);
+
+        // 8. Stash
+        app.views.set_stash(StashView::new(vec![
+            StashEntry {
+                index: 0,
+                commit_id: oid(1),
+                time_secs: 1_700_000_000,
+                summary: "WIP 0".to_string(),
+            },
+            StashEntry {
+                index: 1,
+                commit_id: oid(2),
+                time_secs: 1_700_000_060,
+                summary: "WIP 1".to_string(),
+            },
+        ]));
+        app.views.focus_only(ViewKind::Stash);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.stash().unwrap().cursor(), 1);
+
+        // 9. Reflog
+        app.views.set_reflog(ReflogView::new(
+            "HEAD".to_string(),
+            vec![
+                ReflogEntry {
+                    index: 0,
+                    old_id: oid(0),
+                    new_id: oid(1),
+                    committer_name: "Alice".to_string(),
+                    time_secs: 1_700_000_000,
+                    message: "commit: one".to_string(),
+                },
+                ReflogEntry {
+                    index: 1,
+                    old_id: oid(1),
+                    new_id: oid(2),
+                    committer_name: "Alice".to_string(),
+                    time_secs: 1_700_000_060,
+                    message: "commit: two".to_string(),
+                },
+            ],
+        ));
+        app.views.focus_only(ViewKind::Reflog);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.reflog().unwrap().cursor(), 1);
+
+        // 10. Grep
+        app.views.set_grep(GrepView::new(
+            "fn".to_string(),
+            vec![
+                GrepMatch {
+                    path: "a.rs".to_string(),
+                    line_num: 1,
+                    content: "fn a()".to_string(),
+                },
+                GrepMatch {
+                    path: "b.rs".to_string(),
+                    line_num: 4,
+                    content: "fn b()".to_string(),
+                },
+            ],
+        ));
+        app.views.focus_only(ViewKind::Grep);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.grep().unwrap().cursor(), 1);
+
+        // 11. Log (Empty spacer lines are inert; non-empty lines are selectable)
+        let mut log = LogView::new("main");
+        log.append_commit_diff(&make_diff(1, 2), None);
+        app.views.set_log(log);
+        app.views.focus_only(ViewKind::Log);
+        let (_, rev) = render_and_rev(&app, 80, 14);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            14,
+        );
+        assert_eq!(app.views.log().unwrap().cursor(), 1);
+
+        // 12. Pager
+        app.views.set_pager(PagerView::new(
+            "stdin".to_string(),
+            vec!["row 0".to_string(), "row 1".to_string()],
+        ));
+        app.views.focus_only(ViewKind::Pager);
+        let (_, rev) = render_and_rev(&app, 80, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            10,
+        );
+        assert_eq!(app.views.pager().unwrap().cursor(), 1);
+
+        // 13. Help (Blank rows inert; double-clicking never executes listed command)
+        app.views.set_help(HelpView::new());
+        app.views.focus_only(ViewKind::Help);
+        let (_, rev) = render_and_rev(&app, 80, 20);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, 2),
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            20,
+        );
+        assert_eq!(app.views.help().unwrap().cursor(), 1);
+    }
+
+    #[test]
+    fn test_mouse_step2_blob_preview_slot_single_in_flight_coalescing_and_stale_release() {
+        use crate::app::tasks::{BlobPreviewIntent, BlobPreviewResponse, BlobPreviewSlot};
+
+        let (tx, _rx) = crossbeam_channel::bounded::<BlobPreviewResponse>(1);
+        let mut slot = BlobPreviewSlot::default();
+        slot.task.tx = Some(tx);
+
+        let intent_a = BlobPreviewIntent::Tree {
+            commit_id: oid(1),
+            entry_kind: TreeEntryKind::Blob,
+            entry_oid: oid(10),
+            path: "a.rs".to_string(),
+            owner_epoch: 0,
+        };
+        let intent_b = BlobPreviewIntent::Tree {
+            commit_id: oid(1),
+            entry_kind: TreeEntryKind::Blob,
+            entry_oid: oid(11),
+            path: "b.rs".to_string(),
+            owner_epoch: 0,
+        };
+        let intent_c = BlobPreviewIntent::Tree {
+            commit_id: oid(1),
+            entry_kind: TreeEntryKind::Blob,
+            entry_oid: oid(12),
+            path: "c.rs".to_string(),
+            owner_epoch: 0,
+        };
+
+        // Start A: slot is idle, launches A immediately.
+        let (req_a, tok_a, _, _) = slot.schedule_or_queue(intent_a).expect("A starts");
+        assert_eq!(slot.running_request_id, Some(req_a));
+
+        // While A is running, select B then C: neither spawns a new job; A is cancelled; C replaces B.
+        assert!(slot.schedule_or_queue(intent_b).is_none());
+        assert!(tok_a.is_cancelled());
+        assert!(slot.schedule_or_queue(intent_c.clone()).is_none());
+        assert_eq!(slot.running_request_id, Some(req_a));
+        assert_eq!(slot.pending_intent, Some(intent_c.clone()));
+        assert!(!slot.task.is_current(req_a));
+
+        // When A finally finishes (even as a stale/cancelled response), it releases `running_request_id`
+        // WITHOUT clearing `pending_intent` (C), allowing C to launch next.
+        slot.mark_completed(req_a);
+        assert_eq!(slot.running_request_id, None);
+        let next = slot.pending_intent.take().expect("C preserved");
+        assert_eq!(next, intent_c);
+        let (req_c, _, _, _) = slot.schedule_or_queue(next).expect("C starts");
+        assert_eq!(slot.running_request_id, Some(req_c));
+        assert!(slot.task.is_current(req_c));
+    }
+
+    fn left_drag(col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn right_down(col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Right),
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn wheel_down(col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    fn wheel_up(col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollUp,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
+
+    #[test]
+    fn test_mouse_step3_split_divider_drag_guide_zero_rebuild_and_ephemeral_isolation() {
+        use crate::options::{DiffLayout, VerticalSplitMode};
+        use crate::prompt::ParsedCommand;
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.vertical_split = VerticalSplitMode::Vertical;
+        app.config.options.split_view_width = SplitSize::Cells(80);
+        app.config.options.diff_layout = DiffLayout::SideBySide;
+        app.config.options.side_by_side_min_width = 80;
+        app.config.saved_options_baseline = app.effective_disk_options();
+
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "init"), make_commit(2, "feat")]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+        app.ui.last_terminal_size = Some((160, 24));
+
+        // Open a SideBySide diff child at width 160 -> primary=79, sep=79, secondary=80 cols.
+        let diff = make_diff(2, 5);
+        let dv = app.create_diff_view(diff);
+        app.views.open_diff(dv);
+        app.sync_diff_layout_for_viewport(160, 24);
+
+        let initial_doc_id = app.views.diff().unwrap().document_identity_hash();
+        assert!(
+            app.views.diff().unwrap().is_side_by_side_document(),
+            "80-col child must start in side-by-side layout"
+        );
+
+        let (_, rev) = render_and_rev(&app, 160, 24);
+        assert_eq!(
+            app.view_layout(160, 24),
+            Some(ViewLayout::Split {
+                primary: PaneLayout {
+                    kind: ViewKind::Main,
+                    x: 0,
+                    y: 0,
+                    width: 79,
+                    height: 24,
+                },
+                secondary: PaneLayout {
+                    kind: ViewKind::Diff,
+                    x: 80,
+                    y: 0,
+                    width: 80,
+                    height: 24,
+                },
+                vertical: true,
+            })
+        );
+
+        // Press separator at x=79: arms drag without changing dimensions or rebuilding diff.
+        let t0 = Instant::now();
+        let out_down = handle_event_outcome_with_dimensions(
+            &left_down(79, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            160,
+            24,
+        );
+        assert_eq!(out_down.repaint, Repaint::None);
+        assert!(app.ui.mouse.divider_drag.is_some());
+        assert_eq!(
+            app.views.diff().unwrap().document_identity_hash(),
+            initial_doc_id
+        );
+
+        // Oscillate across the 80-col threshold (x=80 <-> x=79): guide/readout paints,
+        // ZERO pane layout changes, ZERO diff rebuilds!
+        for x in [80u16, 79, 80, 79, 80] {
+            let out_drag = handle_event_outcome_with_dimensions(
+                &left_drag(x, 5),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                160,
+                24,
+            );
+            assert_eq!(out_drag.repaint, Repaint::Paced);
+            assert!(!out_drag.counts_as_navigation);
+            assert_eq!(
+                app.views.diff().unwrap().document_identity_hash(),
+                initial_doc_id,
+                "oscillating drag must never rebuild diff document"
+            );
+            assert!(app.views.diff().unwrap().is_side_by_side_document());
+            assert_eq!(app.ui.mouse.session_split_width, None);
+        }
+
+        // Verify the preview guide and size readout actually paint onto the terminal screen.
+        let (term_guide, rev_during_guide) = render_and_rev(&app, 160, 24);
+        assert_eq!(
+            rev_during_guide, rev,
+            "moving the drag guide must not churn hit revision"
+        );
+        let mid_line = term_guide.line_text(12);
+        assert!(
+            mid_line.contains("79 cols"),
+            "guide readout must display snapped cell count, got: {mid_line:?}"
+        );
+
+        // Release at x=80: ONE layout change (secondary=79 cols), ONE diff rebuild to Unified!
+        let out_up = handle_event_outcome_with_dimensions(
+            &left_up(80, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            160,
+            24,
+        );
+        assert_eq!(out_up.repaint, Repaint::Immediate);
+        assert!(app.ui.mouse.divider_drag.is_none());
+        assert_eq!(app.ui.mouse.session_split_width, Some(SplitSize::Cells(79)));
+        assert_eq!(
+            app.config.options.split_view_width,
+            SplitSize::Cells(80),
+            "dragged split size must be strictly session-only"
+        );
+        assert_eq!(
+            app.effective_disk_options()
+                .count_modified_from(&app.config.saved_options_baseline),
+            0,
+            "session-only drag must never dirty modified count or config.toml"
+        );
+        assert!(
+            !app.views.diff().unwrap().is_side_by_side_document(),
+            "releasing at 79 cols must rebuild diff once to unified"
+        );
+        let unified_doc_id = app.views.diff().unwrap().document_identity_hash();
+        assert_ne!(unified_doc_id, initial_doc_id);
+
+        // Drag out and release back on original side (x=80 -> 82 -> 80): ZERO rebuilds!
+        let (_, rev2) = render_and_rev(&app, 160, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(80, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            160,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(82, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            160,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(80, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            160,
+            24,
+        );
+        assert_eq!(app.ui.mouse.session_split_width, Some(SplitSize::Cells(79)));
+        assert_eq!(
+            app.views.diff().unwrap().document_identity_hash(),
+            unified_doc_id,
+            "releasing on original side must not rebuild diff"
+        );
+
+        // Terminal resize 159 <-> 160 in Auto cancels active drag and recomputes orientation.
+        app.config.options.vertical_split = VerticalSplitMode::Auto;
+        let (_, rev3) = render_and_rev(&app, 160, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(80, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev3),
+            &mut app,
+            160,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(70, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev3),
+            &mut app,
+            160,
+            24,
+        );
+        assert!(app.ui.mouse.divider_drag.is_some());
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::Resize(159, 24),
+            t0,
+            1,
+            None,
+            None,
+            None,
+            &mut app,
+            160,
+            24,
+        );
+        assert!(app.ui.mouse.divider_drag.is_none());
+        assert!(matches!(
+            app.view_layout(159, 24),
+            Some(ViewLayout::Split {
+                vertical: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            app.view_layout(160, 24),
+            Some(ViewLayout::Split { vertical: true, .. })
+        ));
+
+        // Ephemeral session override lifecycle:
+        // Failed `:set` preserves override; setting height clears only height; setting width
+        // (case-insensitive underscore spelling, even to existing disk value) clears width!
+        app.ui.mouse.session_split_height = Some(SplitSize::Percent(40));
+        let _ = crate::app::commands::execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "split-view-width".to_string(),
+                value: "not-a-size".to_string(),
+            },
+            22,
+        );
+        assert_eq!(app.ui.mouse.session_split_width, Some(SplitSize::Cells(79)));
+
+        let _ = crate::app::commands::execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "SPLIT_VIEW_WIDTH".to_string(),
+                value: "80".to_string(),
+            },
+            22,
+        );
+        assert_eq!(app.ui.mouse.session_split_width, None);
+        assert_eq!(
+            app.ui.mouse.session_split_height,
+            Some(SplitSize::Percent(40))
+        );
+
+        let _ = crate::app::commands::execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "split-view-height".to_string(),
+                value: "67%".to_string(),
+            },
+            22,
+        );
+        assert_eq!(app.ui.mouse.session_split_height, None);
+
+        // ResetAll clears both session overrides.
+        app.ui.mouse.session_split_width = Some(SplitSize::Cells(50));
+        app.ui.mouse.session_split_height = Some(SplitSize::Percent(45));
+        app.apply_menu_action(crate::options::MenuAction::ResetAll);
+        assert_eq!(app.ui.mouse.session_split_width, None);
+        assert_eq!(app.ui.mouse.session_split_height, None);
+    }
+
+    #[test]
+    fn test_mouse_step3_percentage_snapping_and_stacked_title_drag_out_and_back() {
+        use crate::options::VerticalSplitMode;
+
+        // Percentage snapping: width=100 (avail=99), pointer x=59 -> 40 cols -> Percent(40).
+        let snapped = snap_split_size(99, 59, VSPLIT_MIN_PANE_WIDTH, SplitSize::Percent(50))
+            .expect("valid snap");
+        assert_eq!(snapped, (SplitSize::Percent(40), 59, 40));
+
+        // Retaining old percentage on tie/no movement (avail=99, x=49 -> 50 cols == old 50%).
+        let unchanged = snap_split_size(99, 49, VSPLIT_MIN_PANE_WIDTH, SplitSize::Percent(50))
+            .expect("valid snap");
+        assert_eq!(unchanged, (SplitSize::Percent(50), 49, 50));
+
+        // Stacked horizontal split: lower title bar at y = secondary.y.
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.vertical_split = VerticalSplitMode::Horizontal;
+        app.config.options.split_view_height = SplitSize::Percent(50);
+
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "init")]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+        app.views.open_diff(app.create_diff_view(make_diff(1, 3)));
+        // Focus back on Main (primary) so we can verify focus stability during drag vs click.
+        assert!(app.views.cycle_next());
+        assert_eq!(app.active_view(), Some(ViewKind::Main));
+
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let sec_y = match app.view_layout(80, 24) {
+            Some(ViewLayout::Split {
+                secondary,
+                vertical: false,
+                ..
+            }) => secondary.y,
+            other => panic!("expected horizontal split, got {other:?}"),
+        };
+        assert_eq!(sec_y, 12);
+
+        // Coalesced drag out-and-back (min_row=8, max_row=12, final row=12):
+        // must suppress BOTH resize AND title click/focus!
+        let t0 = Instant::now();
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, sec_y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        let bounds = DragRunBounds {
+            min_col: 10,
+            max_col: 10,
+            min_row: 8,
+            max_row: sec_y,
+        };
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(10, sec_y),
+            t0,
+            1,
+            Some(bounds),
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, sec_y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.active_view(),
+            Some(ViewKind::Main),
+            "drag out-and-back must not focus lower pane"
+        );
+        assert_eq!(app.ui.mouse.session_split_height, None);
+
+        // Actual drag to row 8: resizes bottom pane to 16 rows (67%), keeps focus on Main!
+        let (_, rev2) = render_and_rev(&app, 80, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, sec_y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(10, 8),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, 8),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(app.active_view(), Some(ViewKind::Main));
+        assert_eq!(
+            app.ui.mouse.session_split_height,
+            Some(SplitSize::Percent(67))
+        );
+
+        // Unmoved click on lower title bar focuses secondary; second unmoved click maximizes!
+        let (_, rev3) = render_and_rev(&app, 80, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 8),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev3),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, 8),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev3),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(app.active_view(), Some(ViewKind::Diff));
+        assert!(!app.views.is_maximized());
+
+        let (_, rev4) = render_and_rev(&app, 80, 24);
+        let t1 = t0 + Duration::from_millis(150);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 8),
+            t1,
+            1,
+            None,
+            None,
+            Some(rev4),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, 8),
+            t1,
+            1,
+            None,
+            None,
+            Some(rev4),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            app.views.is_maximized(),
+            "double-clicking unmoved lower title bar must maximize"
+        );
+    }
+
+    #[test]
+    fn test_mouse_step3_divider_drag_cancel_paths_and_lost_up_recovery() {
+        use crate::options::VerticalSplitMode;
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.vertical_split = VerticalSplitMode::Vertical;
+        app.config.options.split_view_width = SplitSize::Cells(40);
+
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "c1"), make_commit(2, "c2")]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+        app.views.open_diff(app.create_diff_view(make_diff(1, 2)));
+        let _ = app.views.cycle_next(); // focus Main
+
+        let t0 = Instant::now();
+        let start_drag = |app: &mut AppState| {
+            let (_, rev) = render_and_rev(app, 100, 24);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(59, 4),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                app,
+                100,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(45, 4),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                app,
+                100,
+                24,
+            );
+            assert!(app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis));
+            rev
+        };
+
+        // 1. Esc cancels and consumes key.
+        let _ = start_drag(&mut app);
+        let out = handle_event_outcome_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            t0,
+            1,
+            None,
+            None,
+            None,
+            &mut app,
+            100,
+            24,
+        );
+        assert_eq!(out.repaint, Repaint::Immediate);
+        assert!(app.ui.mouse.divider_drag.is_none());
+        assert_eq!(app.ui.mouse.session_split_width, None);
+
+        // 2. Right-click cancels and consumes event.
+        let rev = start_drag(&mut app);
+        let out = handle_event_outcome_with_dimensions(
+            &right_down(45, 4),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            100,
+            24,
+        );
+        assert_eq!(out.repaint, Repaint::Immediate);
+        assert!(app.ui.mouse.divider_drag.is_none());
+        assert_eq!(app.ui.mouse.session_split_width, None);
+
+        // 3. FocusLost cancels and requests immediate repaint to remove guide.
+        let _ = start_drag(&mut app);
+        let out = handle_event_outcome_with_dimensions(
+            &Event::FocusLost,
+            t0,
+            1,
+            None,
+            None,
+            None,
+            &mut app,
+            100,
+            24,
+        );
+        assert_eq!(out.repaint, Repaint::Immediate);
+        assert!(app.ui.mouse.divider_drag.is_none());
+
+        // 4. Lost Up followed by an unrelated key cancels drag and still processes the key!
+        let _ = start_drag(&mut app);
+        assert_eq!(app.views.main().unwrap().cursor(), 0);
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE)),
+            t0,
+            1,
+            None,
+            None,
+            None,
+            &mut app,
+            100,
+            24,
+        );
+        assert!(app.ui.mouse.divider_drag.is_none());
+        assert_eq!(app.views.main().unwrap().cursor(), 1);
+    }
+
+    #[test]
+    fn test_mouse_step3_options_drawer_interactions_scrollbar_compact_and_mouse_off_notice() {
+        use crate::options::{OptionCategory, OptionId, OptionMenuState};
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        let mut main = MainView::new("main".to_string());
+        main.append_commits((1..=20).map(|i| make_commit(i, &format!("c{i}"))).collect());
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+
+        // Open Options drawer on All tab (45 items -> overflowing scrollbar).
+        app.modal = Some(ModalState::OptionMenu(OptionMenuState::new()));
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .expect("drawer layout recorded");
+        assert!(!drawer.is_compact_fallback);
+        assert_eq!(drawer.tabs.len(), 5);
+        assert!(drawer.scrollbar.is_some());
+
+        let t0 = Instant::now();
+
+        // Outside wheel is consumed without scrolling underlying MainView!
+        let out_wheel_out = handle_event_outcome_with_dimensions(
+            &wheel_down(10, 0),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(out_wheel_out.repaint, Repaint::None);
+        assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
+
+        // Wheel up at top is clamped without wrapping!
+        let inside_y = drawer.list_start_y + 1;
+        let out_wheel_top = handle_event_outcome_with_dimensions(
+            &wheel_up(10, inside_y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(out_wheel_top.repaint, Repaint::None);
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected,
+            0
+        );
+
+        // Inside wheel scrolls filtered list clamped without wrapping.
+        let out_wheel_in = handle_event_outcome_with_dimensions(
+            &wheel_down(10, inside_y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(out_wheel_in.repaint, Repaint::Paced);
+        let after_scroll = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_option_menu)
+            .unwrap()
+            .selected;
+        assert!(after_scroll > 0);
+
+        // Scrollbar thumb drag maps to clamped scroll offset and never mutates options.
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        let sb = drawer.scrollbar.expect("scrollbar present");
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(sb.col, sb.start_y + sb.thumb_start),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(sb.col, sb.start_y + sb.height - 1),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(sb.col, sb.start_y + sb.height - 1),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected
+                >= 30,
+            "dragging scrollbar thumb to bottom must scroll near end"
+        );
+
+        // Click tab 1 (Theme & UI).
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        let tab1 = drawer.tabs.iter().find(|t| t.tab == 1).unwrap();
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(tab1.span.start + 1, drawer.tab_row_y.unwrap()),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .category,
+            Some(OptionCategory::Appearance)
+        );
+
+        // First click on unselected label (ReadOnly) selects ONLY without mutating.
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        let ro_row = drawer
+            .rows
+            .iter()
+            .find(|r| {
+                TOGGLE_MENU_ITEMS[r.item_idx].action
+                    == crate::options::MenuAction::Toggle(OptionId::ReadOnly)
+            })
+            .copied()
+            .expect("ReadOnly row visible");
+        assert!(!app.config.options.read_only);
+
+        // Right-click on option row is a strict no-op (never mutates, never closes).
+        let _ = handle_event_outcome_with_dimensions(
+            &right_down(ro_row.label_span.start + 2, ro_row.y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(!app.config.options.read_only);
+        assert!(app.modal.is_some());
+
+        // First left-click on unselected label: selects only!
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(ro_row.label_span.start + 2, ro_row.y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(ro_row.label_span.start + 2, ro_row.y),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(!app.config.options.read_only);
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected,
+            ro_row.item_idx
+        );
+
+        // Second click on now-selected label activates ONCE (initial select-only permits activation).
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        let ro_row_sel = drawer
+            .rows
+            .iter()
+            .find(|r| r.item_idx == ro_row.item_idx)
+            .copied()
+            .unwrap();
+        assert!(ro_row_sel.left_arrow.is_some());
+        assert!(ro_row_sel.right_arrow.is_some());
+        let t1 = t0 + Duration::from_millis(120);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(ro_row_sel.label_span.start + 2, ro_row_sel.y),
+            t1,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(ro_row_sel.label_span.start + 2, ro_row_sel.y),
+            t1,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.config.options.read_only);
+
+        // Rapid third click within 400ms of activation is SUPPRESSED!
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let t2 = t1 + Duration::from_millis(100);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(ro_row_sel.label_span.start + 2, ro_row_sel.y),
+            t2,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            app.config.options.read_only,
+            "second rapid click after activation must be suppressed"
+        );
+
+        // Clicking trailing padding on row never mutates value.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(75, ro_row_sel.y),
+            t2 + Duration::from_secs(1),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.config.options.read_only);
+
+        // Clicking left arrow cycles backward (turns ReadOnly back off).
+        let la = ro_row_sel.left_arrow.unwrap();
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(la.start, ro_row_sel.y),
+            t2 + Duration::from_secs(2),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(!app.config.options.read_only);
+
+        // ConfirmResetAll explicit separate 'y' / 'n' hit spans; outside click cancels to Browse.
+        app.config.options.read_only = true;
+        if let Some(ModalState::OptionMenu(ref mut m)) = app.modal {
+            m.mode = OptionMenuMode::ConfirmResetAll;
+        }
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        let yes_hit = drawer
+            .footer_controls
+            .iter()
+            .find(|c| c.control == DrawerFooterControl::ConfirmResetYes)
+            .copied()
+            .expect("explicit ConfirmResetYes hit span");
+        let no_hit = drawer
+            .footer_controls
+            .iter()
+            .find(|c| c.control == DrawerFooterControl::ConfirmResetNo)
+            .copied()
+            .expect("explicit ConfirmResetNo hit span");
+        assert_ne!(yes_hit.span, no_hit.span);
+        // Click 'n' cancels confirmation without resetting.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(no_hit.span.start, drawer.footer_y),
+            t2 + Duration::from_secs(3),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.config.options.read_only);
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .mode,
+            OptionMenuMode::Browse
+        );
+
+        // Toggling Mouse OFF keeps drawer open, sets keyboard recovery notice, and ignores queued click.
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        let mouse_row = drawer
+            .rows
+            .iter()
+            .find(|r| {
+                TOGGLE_MENU_ITEMS[r.item_idx].action
+                    == crate::options::MenuAction::Toggle(OptionId::Mouse)
+            })
+            .copied()
+            .expect("Mouse row visible");
+        let val_span = mouse_row.value_span.expect("Mouse value span");
+        let t_off = t2 + Duration::from_secs(4);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(val_span.start, mouse_row.y),
+            t_off,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(!app.config.options.mouse);
+        assert!(app.modal.is_some());
+        let notice = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_option_menu)
+            .and_then(|m| m.notice.as_deref())
+            .expect("keyboard recovery notice must be shown");
+        assert!(notice.contains("Space") && notice.contains('p') && notice.contains('q'));
+        // With mouse disabled, hit-map recording is bypassed for zero --no-mouse overhead.
+        let (_, _) = render_and_rev(&app, 80, 24);
+        assert!(!app.ui.renderer.borrow().presented_hits().valid);
+        assert!(
+            app.ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .drawer_layout
+                .is_none()
+        );
+
+        // Re-enable mouse while notice is still shown: notice hides footer controls on render!
+        app.config.options.mouse = true;
+        let (_, _) = render_and_rev(&app, 80, 24);
+        assert!(
+            app.ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .drawer_layout
+                .as_ref()
+                .unwrap()
+                .footer_controls
+                .is_empty()
+        );
+
+        // Clear notice to verify compact fallback boundary (29 cols / 7 rows).
+        if let Some(ModalState::OptionMenu(ref mut m)) = app.modal {
+            m.notice = None;
+        }
+        let (_, rev_compact) = render_and_rev(&app, 29, 24);
+        let compact = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        assert!(compact.is_compact_fallback);
+        let before_sel = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_option_menu)
+            .unwrap()
+            .selected;
+        let _ = handle_event_outcome_with_dimensions(
+            &wheel_down(5, 23),
+            t_off,
+            1,
+            None,
+            None,
+            Some(rev_compact),
+            &mut app,
+            29,
+            24,
+        );
+        assert_ne!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected,
+            before_sel
+        );
+
+        // Boundary 30x8 uses full drawer, 80x7 uses compact fallback.
+        let _ = render_and_rev(&app, 30, 8);
+        assert!(
+            !app.ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .drawer_layout
+                .as_ref()
+                .unwrap()
+                .is_compact_fallback
+        );
+        let _ = render_and_rev(&app, 80, 7);
+        assert!(
+            app.ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .drawer_layout
+                .as_ref()
+                .unwrap()
+                .is_compact_fallback
+        );
+
+        // Outside right-click dismisses Options drawer without click-through to MainView!
+        let (_, rev_out) = render_and_rev(&app, 80, 24);
+        let main_cursor_before = app.views.main().unwrap().cursor();
+        let _ = handle_event_outcome_with_dimensions(
+            &right_down(10, 2),
+            t_off,
+            1,
+            None,
+            None,
+            Some(rev_out),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.modal.is_none());
+        assert_eq!(app.views.main().unwrap().cursor(), main_cursor_before);
+    }
+
+    #[test]
+    fn test_mouse_step3_prompt_cursor_placement_and_confirm_mouse_safety() {
+        use crate::keymap::{RunCommand, RunFlags};
+        use crate::prompt::{PromptKind, PromptState};
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "init")]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+
+        // Prompt cursor placement across ASCII, CJK double-width, combining marks, and horizontal scroll.
+        let mut prompt = PromptState::with_initial_text(PromptKind::Command, "a中e\u{0301}b");
+        // Prefix ":" is col 0; 'a' is col 1; '中' is cols 2..4; "e\u{0301}" is col 4; 'b' is col 5.
+        assert_eq!(prompt.cursor_index_for_col(0, 20), Some(0)); // prefix -> start
+        assert_eq!(prompt.cursor_index_for_col(1, 20), Some(0)); // 'a'
+        assert_eq!(prompt.cursor_index_for_col(2, 20), Some(1)); // left half of '中' -> before '中'
+        assert_eq!(prompt.cursor_index_for_col(3, 20), Some(2)); // right half of '中' -> after '中'
+        assert_eq!(prompt.cursor_index_for_col(4, 20), Some(2)); // combining grapheme starts at 'e'
+        assert_eq!(prompt.cursor_index_for_col(5, 20), Some(4)); // 'b' (past 'e' + '\u{0301}')
+        assert_eq!(prompt.cursor_index_for_col(15, 20), Some(5)); // trailing padding -> visible end
+
+        // Horizontal scroll: long input exceeding narrow width=10.
+        prompt.buffer = "0123456789abcdef".to_string();
+        prompt.cursor = 16;
+        let (_rendered, cur_x) = prompt.render_line(10);
+        assert_eq!(cur_x, 9);
+        assert_eq!(prompt.cursor_index_for_col(0, 10), Some(0)); // prefix -> start
+        assert_eq!(prompt.cursor_index_for_col(1, 10), Some(8)); // first visible char after scroll
+
+        // Stripped control characters must not place cursor at an ambiguous middle offset.
+        let ctrl_prompt = PromptState::with_initial_text(PromptKind::Command, "ab\x1b[31mcd");
+        assert_eq!(ctrl_prompt.cursor_index_for_col(3, 20), None);
+        assert_eq!(ctrl_prompt.cursor_index_for_col(0, 20), Some(0));
+
+        // Interactive click in prompt bar moves cursor; outside click cancels + resets history.
+        app.ui.history.add("set mouse on");
+        let _ = app.ui.history.prev("");
+        app.modal = Some(ModalState::Prompt(PromptState::with_initial_text(
+            PromptKind::Command,
+            "a中b",
+        )));
+        let (_, rev) = render_and_rev(&app, 40, 10);
+        let t0 = Instant::now();
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(2, 9),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            40,
+            10,
+        );
+        assert_eq!(app.modal.as_ref().unwrap().as_prompt().unwrap().cursor, 1);
+
+        // Outside click cancels prompt and resets history navigation.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(2, 2),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            40,
+            10,
+        );
+        assert!(app.modal.is_none());
+
+        // Confirm modal: inside click NEVER confirms Yes; outside click cancels!
+        let run_cmd = Arc::new(RunCommand {
+            flags: RunFlags::CONFIRM,
+            command: "echo should-not-run".to_string(),
+        });
+        app.modal = Some(ModalState::confirm(
+            "Run: echo should-not-run? [y/N]".to_string(),
+            "echo should-not-run".to_string(),
+            run_cmd,
+        ));
+        let (_, rev) = render_and_rev(&app, 60, 10);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(28, 9),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            60,
+            10,
+        );
+        assert!(
+            app.modal.is_some(),
+            "inside click on Confirm bar must be ignored (never infer Yes)"
+        );
+        assert!(app.ui.pending_handover.is_none());
+
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, 3),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            60,
+            10,
+        );
+        assert!(app.modal.is_none(), "outside click must cancel Confirm");
+        assert!(app.ui.pending_handover.is_none());
+    }
+
+    #[test]
+    fn test_mouse_step4_hover_mode_transition_and_late_worker_reply_rejection() {
+        use crate::app::tasks::{ContextMenuTaskOutcome, ContextMenuTaskResponse};
+        use crate::context_menu::{ContextMenuPhase, StatusBaselineState};
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "init"), make_commit(2, "second")]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+
+        // Normal browsing uses ButtonsAndDrag (never idle WithHover).
+        assert_eq!(
+            crate::app::desired_mouse_capture_mode(&app, true),
+            crate::tty::MouseCaptureMode::ButtonsAndDrag
+        );
+
+        // Right-click opens context menu in Browse -> enables WithHover (?1003h).
+        let (_, rev) = render_and_rev(&app, 80, 20);
+        let t0 = Instant::now();
+        let _ = handle_event_outcome_with_dimensions(
+            &right_down(5, 1),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            20,
+        );
+        assert!(matches!(app.modal, Some(ModalState::ContextMenu(_))));
+        assert_eq!(
+            crate::app::desired_mouse_capture_mode(&app, true),
+            crate::tty::MouseCaptureMode::WithHover
+        );
+
+        let first_menu_id = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap()
+            .menu_id;
+
+        // Hover over same item produces Repaint::Paced once, then Repaint::None (zero extra frames).
+        let (_, menu_rev) = render_and_rev(&app, 80, 20);
+        let row0_y = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .context_menu_layout
+            .as_ref()
+            .unwrap()
+            .rows[0]
+            .y;
+        let box_x = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .context_menu_layout
+            .as_ref()
+            .unwrap()
+            .rect
+            .x;
+        let move_ev = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: box_x + 2,
+            row: row0_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let first_hover = handle_event_outcome_with_dimensions(
+            &move_ev,
+            t0,
+            1,
+            None,
+            None,
+            Some(menu_rev),
+            &mut app,
+            80,
+            20,
+        );
+        assert_eq!(first_hover.repaint, Repaint::Paced);
+        assert!(!first_hover.counts_as_navigation);
+        let second_hover = handle_event_outcome_with_dimensions(
+            &move_ev,
+            t0,
+            1,
+            None,
+            None,
+            Some(menu_rev),
+            &mut app,
+            80,
+            20,
+        );
+        assert_eq!(
+            second_hover.repaint,
+            Repaint::None,
+            "hovering the same item again must not schedule another dirty frame"
+        );
+
+        // Close menu while validation/baseline could be in-flight, reopen a new menu, and deliver
+        // a late worker response belonging to `first_menu_id` -> must be discarded cleanly!
+        let (req_id, _, _) = app.tasks.context_menu_task.task.begin_request();
+        close_context_menu(&mut app);
+        assert_eq!(
+            crate::app::desired_mouse_capture_mode(&app, true),
+            crate::tty::MouseCaptureMode::ButtonsAndDrag
+        );
+
+        let (_, rev2) = render_and_rev(&app, 80, 20);
+        let _ = handle_event_outcome_with_dimensions(
+            &right_down(5, 1),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            80,
+            20,
+        );
+        let second_menu_id = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap()
+            .menu_id;
+        assert_ne!(first_menu_id, second_menu_id);
+
+        let late_resp = ContextMenuTaskResponse {
+            menu_id: first_menu_id,
+            request_id: req_id,
+            outcome: Some(ContextMenuTaskOutcome::StatusBaseline(Err(
+                "stale error".to_string()
+            ))),
+        };
+        assert_eq!(
+            on_context_menu_task_response(&mut app, late_resp, 18),
+            (Flow::Continue, false)
+        );
+        assert!(matches!(
+            app.modal.as_ref().and_then(ModalState::as_context_menu),
+            Some(m) if m.menu_id == second_menu_id
+                && matches!(m.phase, ContextMenuPhase::Browse)
+                && matches!(m.status_baseline, StatusBaselineState::NotNeeded)
+        ));
+    }
+
+    #[test]
+    fn test_mouse_production_audit_regressions_slots_stale_races_focus_lost_and_binary_views() {
+        use crate::app::tasks::{
+            ContextMenuTaskOutcome, ContextMenuTaskResponse, ContextMenuTaskSlot,
+        };
+        use crate::context_menu::{
+            ConfirmButton, ConfirmDiscardState, ContextMenuPhase, PreparedConfirmDiscard,
+            StatusBaselineState,
+        };
+
+        // 1. ContextMenuTaskSlot latest-request-wins: stale req 1 cannot overwrite fresher req 2.
+        let mut slot_host = ContextMenuTaskSlot::default();
+        let rx = slot_host.init_channel();
+        let (req1, _, wake1, shared1) = slot_host.begin_async().expect("req1");
+        let (req2, _, wake2, shared2) = slot_host.begin_async().expect("req2");
+        assert!(req2 > req1);
+        ContextMenuTaskSlot::publish_response(
+            &shared2,
+            &wake2,
+            ContextMenuTaskResponse {
+                menu_id: 2,
+                request_id: req2,
+                outcome: Some(ContextMenuTaskOutcome::StatusBaseline(Err("r2".into()))),
+            },
+        );
+        ContextMenuTaskSlot::publish_response(
+            &shared1,
+            &wake1,
+            ContextMenuTaskResponse {
+                menu_id: 1,
+                request_id: req1,
+                outcome: None,
+            },
+        );
+        assert!(rx.try_recv().is_ok());
+        let taken = slot_host.take_latest().expect("latest response");
+        assert_eq!(taken.request_id, req2);
+        assert_eq!(taken.menu_id, 2);
+
+        // 2. Worker panic/cancel `outcome: None` for the CURRENT request unblocks Pending/Preparing.
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        let _cm_rx = app.tasks.context_menu_task.init_channel();
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "C1"), make_commit(2, "C2")]);
+        main.set_finished();
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+
+        let (_, rev) = render_and_rev(&app, 80, 20);
+        let t0 = Instant::now();
+        let _ = handle_event_outcome_with_dimensions(
+            &right_down(5, 1),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            80,
+            20,
+        );
+        let menu_id = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap()
+            .menu_id;
+        let (cur_req, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        if let Some(ModalState::ContextMenu(ref mut m)) = app.modal {
+            m.status_baseline = StatusBaselineState::Pending {
+                request_id: cur_req,
+            };
+        }
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id,
+                    request_id: cur_req,
+                    outcome: None,
+                },
+                18,
+            ),
+            (Flow::Continue, true)
+        );
+        assert!(matches!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .map(|m| &m.status_baseline),
+            Some(StatusBaselineState::Failed(_))
+        ));
+
+        // `outcome: None` while in `Preparing` closes the menu and sets a status message.
+        let (prep_req, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        if let Some(ModalState::ContextMenu(ref mut m)) = app.modal {
+            m.phase = ContextMenuPhase::Preparing {
+                request_id: prep_req,
+                action_id: crate::context_menu::ContextMenuActionId::DiscardMutation,
+                is_destructive: true,
+                initiating_click_at: t0,
+                browse_item_row: Some(3),
+            };
+        }
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id,
+                    request_id: prep_req,
+                    outcome: None,
+                },
+                18,
+            ),
+            (Flow::Continue, true)
+        );
+        assert!(
+            app.modal.is_none(),
+            "aborted Preparing worker must close menu cleanly"
+        );
+        assert!(app.ui.status_message.is_some());
+
+        // 3. Stale ConfirmResetAll click after keyboard cancel in same hit_revision must NOT reset.
+        app.config.options.read_only = true;
+        app.modal = Some(ModalState::option_menu());
+        if let Some(ModalState::OptionMenu(ref mut m)) = app.modal {
+            m.mode = OptionMenuMode::ConfirmResetAll;
+        }
+        let (_, opt_rev) = render_and_rev(&app, 80, 24);
+        let drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        let yes_hit = drawer
+            .footer_controls
+            .iter()
+            .find(|c| c.control == DrawerFooterControl::ConfirmResetYes)
+            .copied()
+            .expect("ConfirmResetYes span");
+        // Keyboard cancels ConfirmResetAll before a queued mouse click at `yes_hit` is processed.
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE)),
+            t0,
+            1,
+            None,
+            None,
+            Some(opt_rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .mode,
+            OptionMenuMode::Browse
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(yes_hit.span.start, drawer.footer_y),
+            t0 + Duration::from_millis(10),
+            1,
+            None,
+            None,
+            Some(opt_rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            app.config.options.read_only,
+            "stale ConfirmResetYes click after keyboard cancel must NOT execute ResetAll"
+        );
+        app.modal = None;
+        app.config.options.read_only = false;
+
+        // 4. Stale Prompt click after buffer edit in same hit_revision must NOT misplace cursor.
+        app.modal = Some(ModalState::prompt_with_initial_text(
+            crate::prompt::PromptKind::Command,
+            "set mouse",
+        ));
+        let (_, prompt_rev) = render_and_rev(&app, 80, 24);
+        if let Some(ModalState::Prompt(ref mut p)) = app.modal {
+            p.insert_char('!');
+        }
+        let cur_before = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_prompt)
+            .unwrap()
+            .cursor;
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(2, 23),
+            t0,
+            1,
+            None,
+            None,
+            Some(prompt_rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_prompt)
+                .unwrap()
+                .cursor,
+            cur_before,
+            "queued click on mutated prompt before repaint must not move cursor"
+        );
+        app.modal = None;
+
+        // 5. Stale pane click after Maximize must NOT mutate buried split child or rotate focus.
+        app.views.set_diff(DiffView::new(make_diff(1, 20)));
+        app.views.focus_only(ViewKind::Main);
+        app.push_view(ViewKind::Diff);
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+        assert!(!app.views.is_maximized());
+        let (_, split_rev) = render_and_rev(&app, 100, 20);
+        // Focus Main and maximize it without re-rendering yet (same-batch keyboard maximize).
+        let _ = app.views.cycle_next();
+        assert_eq!(app.active_view(), Some(ViewKind::Main));
+        let _ = execute_action(&mut app, &Action::Maximize, 18);
+        assert!(app.views.is_maximized());
+        let diff_cur_before = app.views.diff().unwrap().cursor();
+        // Queued click aimed at the now-buried right half (Diff pane) with old `split_rev`.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(80, 5),
+            t0,
+            1,
+            None,
+            None,
+            Some(split_rev),
+            &mut app,
+            100,
+            20,
+        );
+        assert_eq!(app.active_view(), Some(ViewKind::Main));
+        assert!(app.views.is_maximized());
+        assert_eq!(app.views.diff().unwrap().cursor(), diff_cur_before);
+
+        // 6. Sideways drag along stacked horizontal split lower title bar must NOT trigger maximize.
+        let _ = execute_action(&mut app, &Action::Maximize, 18);
+        assert!(!app.views.is_maximized());
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+        let (_, hsplit_rev) = render_and_rev(&app, 80, 24);
+        let lower_y = match app.view_layout(80, 24) {
+            Some(ViewLayout::Split { secondary, .. }) => secondary.y,
+            other => panic!("expected horizontal split, got {other:?}"),
+        };
+        let t_drag = t0 + Duration::from_secs(2);
+        // First click + release arms title-bar click pair.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, lower_y),
+            t_drag,
+            1,
+            None,
+            None,
+            Some(hsplit_rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(10, lower_y),
+            t_drag + Duration::from_millis(20),
+            1,
+            None,
+            None,
+            Some(hsplit_rev),
+            &mut app,
+            80,
+            24,
+        );
+        // Second press on same row followed by sideways drag (col 10 -> 25) and release at col 25.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(10, lower_y),
+            t_drag + Duration::from_millis(80),
+            1,
+            None,
+            None,
+            Some(hsplit_rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: 25,
+                row: lower_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            t_drag + Duration::from_millis(90),
+            1,
+            None,
+            None,
+            Some(hsplit_rev),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(25, lower_y),
+            t_drag + Duration::from_millis(100),
+            1,
+            None,
+            None,
+            Some(hsplit_rev),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            !app.views.is_maximized(),
+            "sideways drag along stacked lower title bar must not double-click maximize"
+        );
+
+        // 7. FocusLost clears ConfirmDiscard pressed_button and Browse pressed_item_id/hovered.
+        app.views.focus_only(ViewKind::Main);
+        let (_, mrev) = render_and_rev(&app, 80, 20);
+        let _ = handle_event_outcome_with_dimensions(
+            &right_down(5, 1),
+            t0,
+            1,
+            None,
+            None,
+            Some(mrev),
+            &mut app,
+            80,
+            20,
+        );
+        if let Some(ModalState::ContextMenu(ref mut m)) = app.modal {
+            m.hovered = Some(0);
+            m.pressed_item_id = Some(crate::context_menu::ContextMenuActionId::CopySha);
+            m.phase = ContextMenuPhase::ConfirmDiscard(Box::new(ConfirmDiscardState {
+                op: crate::app::actions::staging::CheckedMutationOp::DiscardFile {
+                    status_item: StatusItem::new('M', StatusSection::Unstaged, "a.rs", None),
+                    from_diff: false,
+                },
+                scope_title: "Discard file".to_string(),
+                display_path: "a.rs".to_string(),
+                hunk_range: None,
+                confirm_label: "Discard".to_string(),
+                cancel_label: "Cancel".to_string(),
+                focused_confirm: true,
+                snapshot: tigrs_git::WorktreeTargetFingerprint {
+                    primary: tigrs_git::WorktreeEntryFingerprint {
+                        worktree: tigrs_git::WorktreeFileState::Missing,
+                        index_entries: Vec::new(),
+                    },
+                    old: None,
+                },
+                status_item: StatusItem::new('M', StatusSection::Unstaged, "a.rs", None),
+                browse_discard_row: Some(3),
+                presented_at_rev: Some(1),
+                initiating_click_at: t0,
+                pressed_button: Some(ConfirmButton::Confirm),
+            }));
+        }
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::FocusLost,
+            t0,
+            1,
+            None,
+            None,
+            Some(mrev),
+            &mut app,
+            80,
+            20,
+        );
+        let cm_after_blur = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .expect("menu still open after FocusLost");
+        assert!(cm_after_blur.hovered.is_none());
+        assert!(cm_after_blur.pressed_item_id.is_none());
+        assert!(matches!(
+            cm_after_blur.phase,
+            ContextMenuPhase::ConfirmDiscard(ref cfg) if cfg.pressed_button.is_none()
+        ));
+
+        // 8. Narrow ConfirmDiscard overflow closes immediately in enter_confirm_discard_phase.
+        let (_, _) = render_and_rev(&app, 20, 10);
+        enter_confirm_discard_phase(
+            &mut app,
+            PreparedConfirmDiscard {
+                op: crate::app::actions::staging::CheckedMutationOp::DiscardFile {
+                    status_item: StatusItem::new(
+                        'M',
+                        StatusSection::Unstaged,
+                        "very/long/path/that/cannot/fit.rs",
+                        None,
+                    ),
+                    from_diff: false,
+                },
+                scope_title: "Discard file".to_string(),
+                display_path: "very/long/path/that/cannot/fit.rs".to_string(),
+                hunk_range: None,
+                confirm_label: "Discard".to_string(),
+                snapshot: tigrs_git::WorktreeTargetFingerprint {
+                    primary: tigrs_git::WorktreeEntryFingerprint {
+                        worktree: tigrs_git::WorktreeFileState::Missing,
+                        index_entries: Vec::new(),
+                    },
+                    old: None,
+                },
+                status_item: StatusItem::new(
+                    'M',
+                    StatusSection::Unstaged,
+                    "very/long/path/that/cannot/fit.rs",
+                    None,
+                ),
+            },
+            t0,
+            Some(3),
+        );
+        assert!(
+            app.modal.is_none(),
+            "overflowing ConfirmDiscard must close immediately instead of trapping keys"
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(
+                crate::i18n::catalog(tigrs_core::Locale::En)
+                    .context_menu
+                    .too_small_confirm
+            )
+        );
+
+        // 9. Binary BlobView and BlameView rows are non-selectable and Inert in hit-map.
+        let bin_blob = BlobContent {
+            oid: oid(42),
+            path: "bin.dat".to_string(),
+            size: 4,
+            is_binary: true,
+            lines: tigrs_core::LineBuffer::default(),
+        };
+        app.views
+            .set_blob(BlobView::new(oid(1), Arc::new(bin_blob)));
+        assert!(!app.views.blob().unwrap().is_row_selectable(0));
+        assert_eq!(
+            live_row_identity(&app, ViewKind::Blob, 0),
+            RowIdentity::Inert
+        );
+
+        let bin_blame = BlameResult {
+            commit_id: oid(1),
+            path: "bin.dat".to_string(),
+            is_binary: true,
+            lines: Vec::new(),
+        };
+        app.views.set_blame(BlameView::from_result(bin_blame));
+        assert!(!app.views.blame().unwrap().is_row_selectable(0));
+        assert_eq!(
+            live_row_identity(&app, ViewKind::Blame, 0),
+            RowIdentity::Inert
+        );
+
+        // 10. French ConfirmDiscard labels distinguish Discard from Cancel.
+        let fr_cm = &crate::i18n::catalog(tigrs_core::Locale::Fr).context_menu;
+        assert_ne!(
+            fr_cm.btn_discard, fr_cm.btn_cancel,
+            "French ConfirmDiscard Discard and Cancel buttons must have distinct labels"
+        );
+    }
+}

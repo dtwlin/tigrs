@@ -64,6 +64,12 @@ impl GrepView {
         self.matches.get(self.nav.cursor())
     }
 
+    /// Returns the grep match at display row `index`, if any.
+    #[inline]
+    pub(crate) fn match_at(&self, index: usize) -> Option<&GrepMatch> {
+        self.matches.get(index)
+    }
+
     /// Selected row index.
     pub fn cursor(&self) -> usize {
         self.nav.cursor()
@@ -280,6 +286,14 @@ impl super::View for GrepView {
 
     fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         self.render_to_canvas(canvas, ctx);
+    }
+
+    fn col_offset(&self) -> usize {
+        self.col_offset()
+    }
+
+    fn supports_horizontal_scroll(&self) -> bool {
+        true
     }
 
     fn matches_search(

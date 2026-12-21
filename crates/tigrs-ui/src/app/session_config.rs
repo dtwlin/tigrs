@@ -25,6 +25,12 @@ pub struct SessionConfig {
     pub persisted_read_only: Option<bool>,
     /// True once the user explicitly edits `read-only` interactively during the session.
     pub read_only_modified_in_session: bool,
+    /// Explicit CLI `--mouse` / `--no-mouse` override preserved across `:source` and `ResetAll`.
+    pub cli_mouse_override: Option<bool>,
+    /// On-disk `general.mouse` value prior to any CLI `--mouse` / `--no-mouse` override.
+    pub persisted_mouse: Option<bool>,
+    /// True once the user explicitly edits `mouse` interactively during the session.
+    pub mouse_modified_in_session: bool,
     /// On-disk `general.line_graphics` value prior to any ephemeral terminal-capability downgrade.
     pub persisted_line_graphics: Option<tigrs_core::LineGraphics>,
     /// True once the user explicitly edits `line-graphics` interactively during the session.

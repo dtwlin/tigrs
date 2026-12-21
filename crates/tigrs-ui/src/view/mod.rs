@@ -152,6 +152,22 @@ pub trait View {
         self.nav_mut().scroll_line_up(n, visible_height);
     }
 
+    /// Returns `true` if logical row `index` is selectable by pointer or cursor navigation
+    /// (excluding spacers, section blanks, clean notices, and past-EOF filler lines).
+    fn is_row_selectable(&self, index: usize) -> bool {
+        index < self.line_count()
+    }
+
+    /// Current horizontal scroll offset in columns (`0` for views without horizontal scrolling).
+    fn col_offset(&self) -> usize {
+        0
+    }
+
+    /// Returns `true` if this view implements horizontal scrolling (`scroll_left` / `scroll_right`).
+    fn supports_horizontal_scroll(&self) -> bool {
+        false
+    }
+
     /// Scrolls the viewport `n` columns to the left. No-op for views without
     /// horizontal scrolling.
     fn scroll_left(&mut self, _n: usize) {}

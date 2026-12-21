@@ -104,6 +104,8 @@ pub enum ModalState {
     OptionMenu(crate::options::OptionMenuState),
     /// Yes/No confirmation bar (`?` flag on user commands).
     Confirm(ConfirmState),
+    /// Right-click context menu overlay (including typed Discard confirmation).
+    ContextMenu(Box<crate::context_menu::ContextMenuState>),
 }
 
 impl ModalState {
@@ -158,7 +160,7 @@ impl ModalState {
     pub fn as_prompt(&self) -> Option<&PromptState> {
         match self {
             Self::Prompt(p) => Some(p),
-            Self::OptionMenu(_) | Self::Confirm(_) => None,
+            Self::OptionMenu(_) | Self::Confirm(_) | Self::ContextMenu(_) => None,
         }
     }
 
@@ -167,7 +169,7 @@ impl ModalState {
     pub fn as_prompt_mut(&mut self) -> Option<&mut PromptState> {
         match self {
             Self::Prompt(p) => Some(p),
-            Self::OptionMenu(_) | Self::Confirm(_) => None,
+            Self::OptionMenu(_) | Self::Confirm(_) | Self::ContextMenu(_) => None,
         }
     }
 
@@ -176,7 +178,7 @@ impl ModalState {
     pub fn as_option_menu(&self) -> Option<&crate::options::OptionMenuState> {
         match self {
             Self::OptionMenu(m) => Some(m),
-            Self::Prompt(_) | Self::Confirm(_) => None,
+            Self::Prompt(_) | Self::Confirm(_) | Self::ContextMenu(_) => None,
         }
     }
 
@@ -185,7 +187,7 @@ impl ModalState {
     pub fn as_option_menu_mut(&mut self) -> Option<&mut crate::options::OptionMenuState> {
         match self {
             Self::OptionMenu(m) => Some(m),
-            Self::Prompt(_) | Self::Confirm(_) => None,
+            Self::Prompt(_) | Self::Confirm(_) | Self::ContextMenu(_) => None,
         }
     }
 
@@ -194,7 +196,25 @@ impl ModalState {
     pub fn as_confirm(&self) -> Option<&ConfirmState> {
         match self {
             Self::Confirm(c) => Some(c),
-            Self::Prompt(_) | Self::OptionMenu(_) => None,
+            Self::Prompt(_) | Self::OptionMenu(_) | Self::ContextMenu(_) => None,
+        }
+    }
+
+    /// Returns a reference to the inner [`ContextMenuState`](crate::context_menu::ContextMenuState) when active.
+    #[must_use]
+    pub fn as_context_menu(&self) -> Option<&crate::context_menu::ContextMenuState> {
+        match self {
+            Self::ContextMenu(m) => Some(m),
+            Self::Prompt(_) | Self::OptionMenu(_) | Self::Confirm(_) => None,
+        }
+    }
+
+    /// Returns a mutable reference to the inner [`ContextMenuState`](crate::context_menu::ContextMenuState) when active.
+    #[must_use]
+    pub fn as_context_menu_mut(&mut self) -> Option<&mut crate::context_menu::ContextMenuState> {
+        match self {
+            Self::ContextMenu(m) => Some(m),
+            Self::Prompt(_) | Self::OptionMenu(_) | Self::Confirm(_) => None,
         }
     }
 
@@ -204,6 +224,41 @@ impl ModalState {
             Self::Prompt(p) => p.handle_key(key, history),
             Self::OptionMenu(menu) => handle_option_menu_key(menu, key),
             Self::Confirm(confirm) => confirm.handle_key(key),
+            Self::ContextMenu(menu) => {
+                if key.code == KeyCode::Esc
+                    || key.code == KeyCode::Char('q')
+                    || (key.code == KeyCode::Char('c')
+                        && key.modifiers.contains(KeyModifiers::CONTROL))
+                {
+                    return PromptResult::Cancel;
+                }
+                match menu.phase {
+                    crate::context_menu::ContextMenuPhase::Browse => match key.code {
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            menu.select_next(usize::MAX);
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            menu.select_prev(usize::MAX);
+                        }
+                        _ => {}
+                    },
+                    crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) => {
+                        match key.code {
+                            KeyCode::Left
+                            | KeyCode::Right
+                            | KeyCode::Tab
+                            | KeyCode::BackTab
+                            | KeyCode::Char('h' | 'l') => {
+                                cfg.focused_confirm = !cfg.focused_confirm;
+                            }
+                            _ => {}
+                        }
+                    }
+                    crate::context_menu::ContextMenuPhase::Preparing { .. }
+                    | crate::context_menu::ContextMenuPhase::Validating { .. } => {}
+                }
+                PromptResult::None
+            }
         }
     }
 
@@ -218,6 +273,11 @@ impl ModalState {
                 (rendered, len.min(width.saturating_sub(1)))
             }
             Self::Confirm(confirm) => confirm.render_line(width),
+            Self::ContextMenu(menu) => {
+                let rendered = menu.render_compact_line(width);
+                let len = UnicodeWidthStr::width(rendered.as_str());
+                (rendered, len.min(width.saturating_sub(1)))
+            }
         }
     }
 }
@@ -968,70 +1028,234 @@ impl PromptState {
         PromptResult::None
     }
 
+    /// Returns a compact fingerprint of the currently rendered prompt text, cursor, and
+    /// horizontal window at `width` so `PresentedHitMap` bumps its revision whenever prompt
+    /// input, history recall, scrolling, or prompt chaining changes painted columns.
+    #[must_use]
+    pub(crate) fn hit_fingerprint(&self, width: usize) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix_u64 = |state: &mut u64, v: u64| {
+            for b in v.to_le_bytes() {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        let mix_bytes = |state: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *state ^= u64::from(b);
+                *state = state.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        mix_u64(&mut h, self.cursor as u64);
+        mix_u64(&mut h, width as u64);
+        mix_bytes(&mut h, self.prompt_prefix().as_bytes());
+        mix_u64(&mut h, 0xff);
+        let buf = self.buffer.as_bytes();
+        mix_u64(&mut h, buf.len() as u64);
+        if buf.len() <= 256 {
+            mix_bytes(&mut h, buf);
+        } else {
+            mix_bytes(&mut h, &buf[..128]);
+            mix_bytes(&mut h, &buf[buf.len() - 128..]);
+        }
+        h
+    }
+
+    /// Moves the prompt cursor to the character offset corresponding to 0-based terminal
+    /// column `col` on a prompt bar of `width` columns, snapping to extended grapheme boundaries.
+    ///
+    /// Returns `true` if `self.cursor` changed. Prefix clicks jump to `0`; trailing padding
+    /// clicks jump to the end of the visible text; ambiguous positions leave the cursor intact.
+    pub(crate) fn set_cursor_from_column(&mut self, col: usize, width: usize) -> bool {
+        let Some(target) = self.cursor_index_for_col(col, width) else {
+            return false;
+        };
+        if target == self.cursor {
+            return false;
+        }
+        self.cursor = target;
+        true
+    }
+
+    /// Computes the original Unicode scalar index in `self.buffer` matching terminal column `col`.
+    #[must_use]
+    pub(crate) fn cursor_index_for_col(&self, col: usize, width: usize) -> Option<usize> {
+        let win = self.compute_render_window(width)?;
+        if col < win.prefix_width {
+            return Some(0);
+        }
+        let rel = col - win.prefix_width;
+        if win.has_stripped_controls {
+            // When control sequences were stripped from `self.buffer`, only unambiguous
+            // start/end anchors are safe; never place the cursor into a shifted middle offset.
+            if rel >= win.used_width {
+                return Some(self.char_count());
+            }
+            return None;
+        }
+        if rel >= win.used_width {
+            return Some(win.end_char);
+        }
+        for seg in &win.graphemes {
+            if rel < seg.col_end {
+                // Click in left half of a wide cluster places cursor before it; right half after it.
+                let width_cells = seg.col_end.saturating_sub(seg.col_start);
+                if width_cells > 1 && rel > seg.col_start {
+                    return Some(seg.char_end);
+                }
+                return Some(seg.char_start);
+            }
+        }
+        Some(win.end_char)
+    }
+
+    /// Shared render window computation used by both [`Self::render_line`] and
+    /// [`Self::cursor_index_for_col`] so display cells and pointer clicks stay 1:1.
+    fn compute_render_window(&self, width: usize) -> Option<PromptRenderWindow> {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let prefix_cow = tigrs_core::ansi::strip_control_chars(self.prompt_prefix());
+        let prefix = prefix_cow.as_ref();
+        let prefix_width = crate::canvas::display_width_graphemes(prefix);
+        if width <= prefix_width {
+            return None;
+        }
+
+        let max_content_width = width - prefix_width;
+        let safe_cow = tigrs_core::ansi::strip_control_chars(&self.buffer);
+        let has_stripped_controls = matches!(safe_cow, std::borrow::Cow::Owned(_));
+        let safe_buf = safe_cow.as_ref();
+
+        // Partition into extended grapheme clusters tracking scalar offsets and display widths.
+        let mut all_clusters: Vec<(usize, usize, usize, &str)> = Vec::new();
+        let mut scalar_pos = 0usize;
+        for g in safe_buf.graphemes(true) {
+            let count = g.chars().count();
+            let gw = if g == "\t" {
+                1
+            } else {
+                crate::canvas::display_width_graphemes(g)
+            };
+            all_clusters.push((scalar_pos, scalar_pos + count, gw, g));
+            scalar_pos += count;
+        }
+        let total_chars = scalar_pos;
+        let cursor_idx = self.cursor.min(total_chars);
+
+        // Locate cluster containing cursor_idx.
+        let cursor_cluster_idx = all_clusters
+            .iter()
+            .position(|&(start, end, _, _)| cursor_idx >= start && cursor_idx < end)
+            .unwrap_or(all_clusters.len());
+        let width_before_cursor: usize = all_clusters[..cursor_cluster_idx]
+            .iter()
+            .map(|&(_, _, gw, _)| gw)
+            .sum();
+
+        let cursor_cell_width = all_clusters
+            .get(cursor_cluster_idx)
+            .map_or(1, |&(_, _, gw, _)| gw)
+            .max(1);
+
+        let (start_cluster, screen_cursor) =
+            if width_before_cursor + cursor_cell_width <= max_content_width {
+                (0, prefix_width + width_before_cursor)
+            } else {
+                let avail_before = max_content_width.saturating_sub(cursor_cell_width);
+                let mut start = cursor_cluster_idx;
+                let mut acc = 0usize;
+                while start > 0 {
+                    let gw = all_clusters[start - 1].2;
+                    if acc + gw > avail_before {
+                        break;
+                    }
+                    acc += gw;
+                    start -= 1;
+                }
+                (start, prefix_width + acc)
+            };
+
+        let mut visible_chars = String::new();
+        let mut used_width = 0usize;
+        let mut graphemes = Vec::new();
+        let mut end_char = all_clusters
+            .get(start_cluster)
+            .map_or(total_chars, |&(s, _, _, _)| s);
+        for &(c_start, c_end, gw, g) in all_clusters.iter().skip(start_cluster) {
+            if used_width + gw > max_content_width {
+                break;
+            }
+            let col_start = used_width;
+            used_width += gw;
+            if g == "\t" {
+                visible_chars.push(' ');
+            } else {
+                visible_chars.push_str(g);
+            }
+            graphemes.push(PromptGraphemeSpan {
+                col_start,
+                col_end: used_width,
+                char_start: c_start,
+                char_end: c_end,
+            });
+            end_char = c_end;
+        }
+
+        Some(PromptRenderWindow {
+            prefix: prefix.to_string(),
+            prefix_width,
+            visible_chars,
+            used_width,
+            screen_cursor: screen_cursor.min(width.saturating_sub(1)),
+            end_char,
+            graphemes,
+            has_stripped_controls,
+        })
+    }
+
     /// Formats the prompt line for rendering on the screen within the given `width`.
     ///
     /// Returns a tuple `(rendered_text, screen_cursor_x)` where `screen_cursor_x`
     /// is the 0-based column index where the terminal cursor should be placed.
     pub fn render_line(&self, width: usize) -> (String, usize) {
-        let prefix_cow = tigrs_core::ansi::strip_control_chars(self.prompt_prefix());
-        let prefix = prefix_cow.as_ref();
-        let prefix_width = UnicodeWidthStr::width(prefix);
-
-        if width <= prefix_width {
+        let Some(win) = self.compute_render_window(width) else {
+            let prefix_cow = tigrs_core::ansi::strip_control_chars(self.prompt_prefix());
             return (
-                tigrs_core::ansi::truncate_display_width(prefix, width).to_string(),
+                tigrs_core::ansi::truncate_display_width(prefix_cow.as_ref(), width).to_string(),
                 0,
             );
-        }
-
-        let max_content_width = width - prefix_width;
-        let safe_buf = tigrs_core::ansi::strip_control_chars(&self.buffer);
-        let chars: Vec<char> = safe_buf.chars().collect();
-        let char_widths: Vec<usize> = chars
-            .iter()
-            .map(|c| unicode_width::UnicodeWidthChar::width(*c).unwrap_or(0))
-            .collect();
-        let cursor_idx = self.cursor.min(chars.len());
-        let width_before_cursor: usize = char_widths[..cursor_idx].iter().sum();
-
-        let (start_char, screen_cursor) = if width_before_cursor < max_content_width {
-            (0, prefix_width + width_before_cursor)
-        } else {
-            let cursor_cell_width = char_widths.get(cursor_idx).copied().unwrap_or(1).max(1);
-            let avail_before = max_content_width.saturating_sub(cursor_cell_width);
-            let mut start = cursor_idx;
-            let mut acc = 0;
-            while start > 0 {
-                let w = char_widths[start - 1];
-                if acc + w > avail_before {
-                    break;
-                }
-                acc += w;
-                start -= 1;
-            }
-            (start, prefix_width + acc)
         };
 
-        let mut visible_chars = String::new();
-        let mut used_width = 0;
-        for (i, &ch) in chars.iter().enumerate().skip(start_char) {
-            let w = char_widths[i];
-            if used_width + w > max_content_width {
-                break;
-            }
-            visible_chars.push(ch);
-            used_width += w;
-        }
-
-        let mut line = format!("{prefix}{visible_chars}");
-        let total_line_width = prefix_width + used_width;
+        let mut line = format!("{}{}", win.prefix, win.visible_chars);
+        let total_line_width = win.prefix_width + win.used_width;
         if total_line_width < width {
             let pad = " ".repeat(width - total_line_width);
             line.push_str(&pad);
         }
-
-        (line, screen_cursor.min(width.saturating_sub(1)))
+        (line, win.screen_cursor)
     }
+}
+
+/// One visible extended grapheme cluster inside a rendered prompt line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PromptGraphemeSpan {
+    col_start: usize,
+    col_end: usize,
+    char_start: usize,
+    char_end: usize,
+}
+
+/// Shared layout computed once for prompt rendering and pointer cursor placement.
+#[derive(Debug, Clone)]
+struct PromptRenderWindow {
+    prefix: String,
+    prefix_width: usize,
+    visible_chars: String,
+    used_width: usize,
+    screen_cursor: usize,
+    end_char: usize,
+    graphemes: Vec<PromptGraphemeSpan>,
+    has_stripped_controls: bool,
 }
 
 #[cfg(test)]
@@ -1837,6 +2061,33 @@ mod tests {
         assert_eq!(
             ParsedCommand::parse("set mouse"),
             ParsedCommand::Toggle("mouse".to_string())
+        );
+    }
+
+    #[test]
+    fn test_prompt_render_window_wide_cjk_cursor_does_not_clip_and_fingerprint() {
+        // Prefix ":" occupies 1 cell; at width = 6, max_content_width = 5.
+        // With "abcd漢" and cursor on '漢' (byte index 4), width_before_cursor = 4 and
+        // cursor_cell_width = 2 -> 4 + 2 = 6 > 5, so the window must scroll left rather than
+        // clipping the 2-cell glyph off the right edge.
+        let mut p = PromptState::with_initial_text(PromptKind::Command, "abcd漢");
+        p.cursor = 4; // on '漢'
+        let (rendered, cursor_x) = p.render_line(6);
+        assert!(
+            cursor_x + 2 <= 6,
+            "2-cell char under cursor must fit inside terminal width: cursor_x={cursor_x}, rendered={rendered:?}"
+        );
+        assert!(
+            rendered.contains('漢'),
+            "wide CJK char under cursor must remain visible: {rendered:?}"
+        );
+
+        let fp1 = p.hit_fingerprint(6);
+        p.insert_char('x');
+        let fp2 = p.hit_fingerprint(6);
+        assert_ne!(
+            fp1, fp2,
+            "prompt hit_fingerprint must change when buffer/window mutates"
         );
     }
 }

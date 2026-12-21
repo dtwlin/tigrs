@@ -1301,3 +1301,382 @@ fn test_pty_piped_mode_plus_line_jump_and_sigterm_exit_code() {
         );
     }
 }
+
+/// Ensures child PTY processes are killed and reaped even if an assertion panics.
+struct PtyChildGuard(Option<std::process::Child>);
+
+impl PtyChildGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn wait_bounded(mut self, screen: &Screen, context: &str) -> std::process::ExitStatus {
+        let mut child = self.0.take().expect("child already waited");
+        wait_child_bounded(&mut child, screen, context)
+    }
+}
+
+impl Drop for PtyChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+#[test]
+fn test_pty_mouse_default_capture_context_menu_hover_and_post_close_click_and_drag() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let repo_dir = tempfile::tempdir().expect("temp repo");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    init_comprehensive_repo(repo_dir.path());
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg(env!("CARGO_BIN_EXE_tigrs"))
+        .current_dir(repo_dir.path())
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .env("TERM", "xterm-256color")
+        .spawn()
+        .expect("spawn tigrs default mouse PTY");
+    let guard = PtyChildGuard::new(child);
+
+    drop(cmd);
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    // 1. Default startup emits +1000 +1002 +1006 and NO ?1003h idle hover tracking.
+    assert!(
+        screen.wait_for("initial commit", 1, Duration::from_secs(10)),
+        "tigrs did not paint commit rows; screen:\n{}",
+        tigrs_core::ansi::strip_control_chars(&screen.contents())
+    );
+    let startup_raw = screen.contents();
+    assert!(
+        startup_raw.contains("\x1b[?1000h\x1b[?1002h\x1b[?1006h"),
+        "default startup must enable SGR button+drag capture (+1000 +1002 +1006)"
+    );
+    assert!(
+        !startup_raw.contains("\x1b[?1003h"),
+        "normal browsing must NEVER enable ?1003h idle hover motion"
+    );
+
+    // 2. Right-click on row 3 (1-based SGR row 3 = second commit / commit row) opens context menu
+    //    and enables ?1003h hover tracking strictly during Browse.
+    let rearm_before = startup_raw
+        .matches("\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h")
+        .count();
+    master
+        .write_all(b"\x1b[<2;10;3M\x1b[<2;10;3m")
+        .expect("send right click");
+    master.flush().expect("flush");
+
+    assert!(
+        screen.wait_for("\x1b[?1003h", 1, Duration::from_secs(5)),
+        "opening context menu must enable ?1003h hover tracking; raw len={}",
+        screen.contents().len()
+    );
+    assert!(
+        screen.wait_for("Options", 1, Duration::from_secs(5)),
+        "context menu must render Options entry; screen:\n{}",
+        tigrs_core::ansi::strip_control_chars(&screen.contents())
+    );
+
+    // Send an unpressed hover motion event while the context menu is open.
+    master
+        .write_all(b"\x1b[<35;12;5M")
+        .expect("send hover motion");
+    master.flush().expect("flush");
+
+    // 3. Click outside context menu (col 78, row 22) -> dismisses menu AND emits -1003 +1000 +1002 +1006.
+    master
+        .write_all(b"\x1b[<0;78;22M\x1b[<0;78;22m")
+        .expect("send outside click");
+    master.flush().expect("flush");
+
+    assert!(
+        screen.wait_for(
+            "\x1b[?1003l\x1b[?1000h\x1b[?1002h\x1b[?1006h",
+            rearm_before + 1,
+            Duration::from_secs(5)
+        ),
+        "closing context menu must disable ?1003l and re-arm +1000 +1002 +1006"
+    );
+
+    // 4. Verify a SECOND normal click AND a split-divider drag still work after closing the menu!
+    // Click commit row 4 (1-based row 4) and press Enter to open horizontal split diff (80x24 -> secondary at 0-based y=8, 1-based row 9).
+    master
+        .write_all(b"\x1b[<0;10;4M\x1b[<0;10;4m")
+        .expect("send post-close normal click");
+    master.flush().expect("flush");
+    std::thread::sleep(Duration::from_millis(80));
+    master.write_all(b"\r").expect("open split diff");
+    master.flush().expect("flush");
+
+    assert!(
+        screen.wait_for("[diff]", 1, Duration::from_secs(5)),
+        "post-close click + Enter must open split [diff]; screen:\n{}",
+        tigrs_core::ansi::strip_control_chars(&screen.contents())
+    );
+
+    // Drag the horizontal split lower title bar from 1-based row 9 down to row 12 (24 - 11 = 13 rows -> 54%).
+    master
+        .write_all(b"\x1b[<0;15;9M")
+        .expect("arm horizontal divider drag");
+    master.flush().expect("flush");
+    std::thread::sleep(Duration::from_millis(40));
+    master
+        .write_all(b"\x1b[<32;15;12M")
+        .expect("drag horizontal divider");
+    master.flush().expect("flush");
+    assert!(
+        screen.wait_for("% ", 1, Duration::from_secs(5)),
+        "post-close divider drag must paint live size guide badge; screen:\n{}",
+        tigrs_core::ansi::strip_control_chars(&screen.contents())
+    );
+    master
+        .write_all(b"\x1b[<0;15;12m")
+        .expect("release horizontal divider");
+    master.flush().expect("flush");
+
+    // 5. Clean quit disables mouse capture (-1003 -1002 -1000 -1006) and restores alt screen.
+    master.write_all(b"Q").expect("quit");
+    master.flush().expect("flush");
+    let status = guard.wait_bounded(&screen, "default mouse PTY");
+    assert!(status.success(), "default mouse PTY failed: {status}");
+
+    assert!(
+        screen.wait_for("\x1b[?1049l", 1, Duration::from_secs(2)),
+        "clean exit must restore alternate screen"
+    );
+    let final_raw = screen.contents();
+    assert!(
+        final_raw.contains("\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1015l\x1b[?1006l"),
+        "clean exit must disable all mouse capture modes"
+    );
+}
+
+#[test]
+fn test_pty_no_mouse_flag_live_toggle_and_piped_mode() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+
+    // Part A: `--no-mouse` emits zero mouse-enable sequences; live `:set mouse = on` / `off` toggles capture cleanly.
+    {
+        let Some(pty) = open_pty() else {
+            return;
+        };
+        let repo_dir = tempfile::tempdir().expect("temp repo");
+        let fake_home = tempfile::tempdir().expect("temp home");
+        init_comprehensive_repo(repo_dir.path());
+
+        let mut cmd = Command::new("setsid");
+        isolate_tigrs_env(&mut cmd, fake_home.path());
+        let child = cmd
+            .arg("--wait")
+            .arg("--ctty")
+            .arg(env!("CARGO_BIN_EXE_tigrs"))
+            .args(["--no-mouse", "status"])
+            .current_dir(repo_dir.path())
+            .stdin(pty.slave.try_clone().expect("clone pts"))
+            .stdout(pty.slave.try_clone().expect("clone pts"))
+            .stderr(pty.slave.try_clone().expect("clone pts"))
+            .env("TERM", "xterm-256color")
+            .spawn()
+            .expect("spawn tigrs --no-mouse status");
+        let guard = PtyChildGuard::new(child);
+
+        drop(cmd);
+        drop(pty.slave);
+        let mut master = pty.master.try_clone().expect("clone pty master");
+        let screen = Screen::capture(pty.master);
+
+        assert!(
+            screen.wait_for("hello.txt", 1, Duration::from_secs(10)),
+            "--no-mouse status did not paint"
+        );
+        let before_toggle = screen.contents();
+        assert!(
+            !before_toggle.contains("\x1b[?1000h")
+                && !before_toggle.contains("\x1b[?1002h")
+                && !before_toggle.contains("\x1b[?1003h")
+                && !before_toggle.contains("\x1b[?1006h"),
+            "--no-mouse must emit zero mouse-enable escape sequences on startup"
+        );
+
+        // Live toggle ON via `:set mouse = on`.
+        master
+            .write_all(b":set mouse = on\r")
+            .expect("enable mouse live");
+        master.flush().expect("flush");
+        assert!(
+            screen.wait_for(
+                "\x1b[?1000h\x1b[?1002h\x1b[?1006h",
+                1,
+                Duration::from_secs(5)
+            ),
+            ":set mouse = on must emit +1000 +1002 +1006"
+        );
+
+        // Live toggle OFF via `:set mouse = off`.
+        master
+            .write_all(b":set mouse = off\r")
+            .expect("disable mouse live");
+        master.flush().expect("flush");
+        assert!(
+            screen.wait_for(
+                "\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l",
+                1,
+                Duration::from_secs(5)
+            ),
+            ":set mouse = off must emit -1003 -1002 -1000 -1006"
+        );
+
+        master.write_all(b"Q").expect("quit");
+        master.flush().expect("flush");
+        let status = guard.wait_bounded(&screen, "--no-mouse live toggle");
+        assert!(status.success(), "--no-mouse live toggle failed: {status}");
+    }
+
+    // Part B: Piped pager mode respects `--no-mouse` (zero mouse-enable sequences).
+    {
+        let Some(pty) = open_pty() else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fake_home = tempfile::tempdir().expect("temp home");
+
+        let mut cmd = Command::new("setsid");
+        isolate_tigrs_env(&mut cmd, fake_home.path());
+        let child = cmd
+            .arg("--wait")
+            .arg("--ctty")
+            .arg("sh")
+            .arg("-c")
+            .arg(format!(
+                "printf 'piped_no_mouse_1\\npiped_no_mouse_2\\n' | '{}' --no-mouse",
+                env!("CARGO_BIN_EXE_tigrs")
+            ))
+            .current_dir(dir.path())
+            .stdin(pty.slave.try_clone().expect("clone pts"))
+            .stdout(pty.slave.try_clone().expect("clone pts"))
+            .stderr(pty.slave.try_clone().expect("clone pts"))
+            .env("TERM", "xterm-256color")
+            .spawn()
+            .expect("spawn piped --no-mouse");
+        let guard = PtyChildGuard::new(child);
+
+        drop(cmd);
+        drop(pty.slave);
+        let mut master = pty.master.try_clone().expect("clone pty master");
+        let screen = Screen::capture(pty.master);
+
+        assert!(
+            screen.wait_for("piped_no_mouse_1", 1, Duration::from_secs(10)),
+            "piped --no-mouse did not paint"
+        );
+        let raw = screen.contents();
+        assert!(
+            !raw.contains("\x1b[?1000h")
+                && !raw.contains("\x1b[?1002h")
+                && !raw.contains("\x1b[?1003h")
+                && !raw.contains("\x1b[?1006h"),
+            "piped --no-mouse must emit zero mouse-enable sequences"
+        );
+
+        master.write_all(b"Q").expect("quit");
+        master.flush().expect("flush");
+        let status = guard.wait_bounded(&screen, "piped --no-mouse");
+        assert!(status.success(), "piped --no-mouse failed: {status}");
+    }
+
+    // Part C: Piped pager mode enables default mouse capture and responds to wheel scroll.
+    {
+        let Some(pty) = open_pty() else {
+            return;
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let fake_home = tempfile::tempdir().expect("temp home");
+        let input_path = dir.path().join("pager_lines.txt");
+        let mut content = String::new();
+        for i in 1..=30 {
+            use std::fmt::Write as _;
+            let _ = writeln!(content, "pager_row_{i:02}");
+        }
+        std::fs::write(&input_path, &content).expect("write pager lines");
+
+        let mut cmd = Command::new("setsid");
+        isolate_tigrs_env(&mut cmd, fake_home.path());
+        let child = cmd
+            .arg("--wait")
+            .arg("--ctty")
+            .arg("sh")
+            .arg("-c")
+            .arg(format!(
+                "'{}' < '{}'",
+                env!("CARGO_BIN_EXE_tigrs"),
+                input_path.display()
+            ))
+            .current_dir(dir.path())
+            .stdin(pty.slave.try_clone().expect("clone pts"))
+            .stdout(pty.slave.try_clone().expect("clone pts"))
+            .stderr(pty.slave.try_clone().expect("clone pts"))
+            .env("TERM", "xterm-256color")
+            .spawn()
+            .expect("spawn piped default mouse");
+        let guard = PtyChildGuard::new(child);
+
+        drop(cmd);
+        drop(pty.slave);
+        let mut master = pty.master.try_clone().expect("clone pty master");
+        let screen = Screen::capture(pty.master);
+
+        assert!(
+            screen.wait_for("pager_row_01", 1, Duration::from_secs(10)),
+            "piped default mouse did not paint"
+        );
+        let startup = screen.contents();
+        assert!(startup.contains("\x1b[?1000h\x1b[?1002h\x1b[?1006h"));
+        assert!(!startup.contains("\x1b[?1003h"));
+
+        // Send SGR wheel down (`65`) at (5, 3) -> moves cursor down by default mouse_scroll = 3 (line 1 -> line 4).
+        master
+            .write_all(b"\x1b[<65;5;3M")
+            .expect("send SGR wheel down");
+        master.flush().expect("flush");
+        assert!(
+            screen.wait_for("line 4 of 30", 1, Duration::from_secs(5)),
+            "piped pager wheel down must scroll by default mouse_scroll=3; screen:\n{}",
+            tigrs_core::ansi::strip_control_chars(&screen.contents())
+        );
+
+        master.write_all(b"Q").expect("quit");
+        master.flush().expect("flush");
+        let status = guard.wait_bounded(&screen, "piped default mouse");
+        assert!(status.success(), "piped default mouse failed: {status}");
+        assert!(
+            screen.wait_for("\x1b[?1049l", 1, Duration::from_secs(2)),
+            "piped default mouse must restore alternate screen on exit"
+        );
+        assert!(
+            screen
+                .contents()
+                .contains("\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1015l\x1b[?1006l"),
+            "piped default mouse must disable capture on exit"
+        );
+    }
+}

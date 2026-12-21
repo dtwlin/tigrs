@@ -7,7 +7,7 @@ use crate::app::layout::ViewKind;
 use crate::app::{AppState, Flow};
 use std::sync::Arc;
 use tigrs_core::cancel::CancellationToken;
-use tigrs_git::{CommitDiff, StatusItem, StatusSection};
+use tigrs_git::{CommitDiff, DiffHunk, DiffLineKind, FileDiff, StatusItem, StatusSection};
 
 fn refresh_status_report_and_views(app: &mut AppState, visible_height: usize) {
     app.tasks.cancels.status_cancel.cancel();
@@ -116,6 +116,628 @@ fn diff_has_submodule(diff: &crate::view::DiffView) -> bool {
         .files
         .iter()
         .any(|f| f.old_mode == Some(0o160_000) || f.new_mode == Some(0o160_000))
+}
+
+/// Exact, strongly-typed mutation operation resolved once from the live view and verified
+/// before any Git engine write executes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum CheckedMutationOp {
+    /// Stage one explicitly named file from `StatusView` or an atomic/zero-hunk/untracked `DiffView`.
+    StageFile {
+        /// Status item metadata for post-write diff refresh when invoked from `DiffView`.
+        status_item: StatusItem,
+        /// Whether invoked from `DiffView` (requires updating the open diff view).
+        from_diff: bool,
+    },
+    /// Unstage one explicitly named file from `StatusView` or an atomic/zero-hunk `DiffView`.
+    UnstageFile {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Whether invoked from `DiffView`.
+        from_diff: bool,
+    },
+    /// Stage one verified hunk from a tracked unstaged `DiffView`.
+    StageHunk {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Exact reviewed file diff.
+        file: FileDiff,
+        /// Exact reviewed hunk.
+        hunk: DiffHunk,
+    },
+    /// Unstage one verified hunk from a tracked staged `DiffView`.
+    UnstageHunk {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Exact reviewed file diff.
+        file: FileDiff,
+        /// Exact reviewed hunk.
+        hunk: DiffHunk,
+    },
+    /// Stage one or two (paired side-by-side) verified added/deleted lines from a `DiffView`.
+    StageLines {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Exact reviewed file diff.
+        file: FileDiff,
+        /// Exact reviewed hunk.
+        hunk: DiffHunk,
+        /// Sorted 0-based line indices within `hunk.lines` (all Added/Deleted).
+        line_indices: Vec<usize>,
+    },
+    /// Unstage one or two (paired side-by-side) verified added/deleted lines from a staged `DiffView`.
+    UnstageLines {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Exact reviewed file diff.
+        file: FileDiff,
+        /// Exact reviewed hunk.
+        hunk: DiffHunk,
+        /// Sorted 0-based line indices within `hunk.lines` (all Added/Deleted).
+        line_indices: Vec<usize>,
+    },
+    /// Discard unstaged worktree changes for one verified regular tracked file.
+    DiscardFile {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Whether invoked from `DiffView`.
+        from_diff: bool,
+    },
+    /// Discard one verified unstaged hunk from a tracked regular file.
+    DiscardHunk {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Exact reviewed file diff.
+        file: FileDiff,
+        /// Exact reviewed hunk.
+        hunk: DiffHunk,
+    },
+    /// Delete one explicitly named untracked regular file from the working tree.
+    DeleteUntrackedFile {
+        /// Status item metadata.
+        status_item: StatusItem,
+        /// Whether invoked from `DiffView`.
+        from_diff: bool,
+    },
+}
+
+impl CheckedMutationOp {
+    /// Returns the underlying [`StatusItem`] targeted by this mutation.
+    #[must_use]
+    pub(crate) fn status_item(&self) -> &StatusItem {
+        match self {
+            Self::StageFile { status_item, .. }
+            | Self::UnstageFile { status_item, .. }
+            | Self::StageHunk { status_item, .. }
+            | Self::UnstageHunk { status_item, .. }
+            | Self::StageLines { status_item, .. }
+            | Self::UnstageLines { status_item, .. }
+            | Self::DiscardFile { status_item, .. }
+            | Self::DiscardHunk { status_item, .. }
+            | Self::DeleteUntrackedFile { status_item, .. } => status_item,
+        }
+    }
+
+    /// Returns the human-readable localized menu action label matching the exact scope of this operation.
+    #[must_use]
+    pub(crate) fn menu_label_localized(&self, locale: tigrs_core::Locale) -> &'static str {
+        let cm = &crate::i18n::catalog(locale).context_menu;
+        match self {
+            Self::StageFile { .. } => cm.stage_file,
+            Self::UnstageFile { .. } => cm.unstage_file,
+            Self::StageHunk { .. } => cm.stage_hunk,
+            Self::UnstageHunk { .. } => cm.unstage_hunk,
+            Self::StageLines { line_indices, .. } => {
+                if line_indices.len() > 1 {
+                    cm.stage_both_lines
+                } else {
+                    cm.stage_line
+                }
+            }
+            Self::UnstageLines { line_indices, .. } => {
+                if line_indices.len() > 1 {
+                    cm.unstage_both_lines
+                } else {
+                    cm.unstage_line
+                }
+            }
+            Self::DiscardFile { .. } => cm.discard_file,
+            Self::DiscardHunk { .. } => cm.discard_hunk,
+            Self::DeleteUntrackedFile { .. } => cm.delete_untracked_file,
+        }
+    }
+
+    /// Returns the matching [`crate::keymap::Action`] used to resolve live shortcut hints.
+    #[must_use]
+    pub(crate) const fn keymap_action(&self) -> crate::keymap::Action {
+        match self {
+            Self::StageFile { .. }
+            | Self::UnstageFile { .. }
+            | Self::StageHunk { .. }
+            | Self::UnstageHunk { .. } => crate::keymap::Action::StatusUpdate,
+            Self::StageLines { .. } | Self::UnstageLines { .. } => {
+                crate::keymap::Action::StageUpdateLine
+            }
+            Self::DiscardFile { .. }
+            | Self::DiscardHunk { .. }
+            | Self::DeleteUntrackedFile { .. } => crate::keymap::Action::StatusRevert,
+        }
+    }
+}
+
+/// Complete set of eligible staging/discard operations resolved for the current selection.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StagingCapabilities {
+    /// Eligible file- or hunk-level stage/unstage operation (`StatusUpdate`).
+    pub primary_toggle: Option<CheckedMutationOp>,
+    /// Eligible single- or paired-line stage/unstage operation (`StageUpdateLine`).
+    pub line_toggle: Option<CheckedMutationOp>,
+    /// Eligible destructive discard/delete operation (`StatusRevert`, gated by `ConfirmDiscard`).
+    pub discard: Option<CheckedMutationOp>,
+}
+
+/// Fast metadata-only check verifying that a status item refers to a regular file eligible
+/// for worktree discard/deletion (never a submodule, symlink, typechange, FIFO, directory, or
+/// file over 50 MiB). Performs zero file-body reads, zero hashing, and zero `.git/index` parsing
+/// on the UI thread; full cryptographic content + index-stage verification runs asynchronously
+/// in the context-menu preparation and validation workers before any confirmation or write.
+fn status_item_is_verified_regular_file(
+    engine: Option<&tigrs_git::GitEngine>,
+    item: &StatusItem,
+) -> bool {
+    if item.status_code == 'T' {
+        return false;
+    }
+    let Some(engine) = engine else {
+        return false;
+    };
+    if engine.info().is_bare {
+        return false;
+    }
+    let Some(work_dir) = engine.info().work_dir.as_deref() else {
+        return false;
+    };
+    if tigrs_git::stage::is_checked_out_submodule_os(work_dir, item.os_path()) {
+        return false;
+    }
+    match item.section {
+        StatusSection::Untracked => engine.is_worktree_regular_file_fast_os(item.os_path(), false),
+        StatusSection::Unstaged => {
+            engine.is_worktree_regular_file_fast_os(item.os_path(), item.status_code == 'D')
+        }
+        StatusSection::Staged | StatusSection::Unmerged => false,
+    }
+}
+
+/// Single shared eligibility resolver for context menu construction and checked execution.
+///
+/// Shares all file-type, symlink, submodule, unmerged, and zero-hunk rules with the
+/// keyboard handlers while strictly disallowing bulk directory mutations, staged discards,
+/// context-line staging, external-formatter mutations, and narrow-fallback writes.
+#[must_use]
+pub(crate) fn resolve_context_menu_staging_capabilities(
+    app: &AppState,
+    kind: ViewKind,
+    is_fallback_diff: bool,
+) -> StagingCapabilities {
+    let mut caps = StagingCapabilities::default();
+    if app.engine.is_none() {
+        return caps;
+    }
+
+    match kind {
+        ViewKind::Status => {
+            let Some(item) = app.views.status().and_then(|s| s.selected_item().cloned()) else {
+                return caps;
+            };
+            // Collapsed untracked directories and unmerged paths never receive context-menu mutations.
+            if crate::app::dispatch::untracked_dir_items(app, &item).is_some()
+                || item.section == StatusSection::Unmerged
+            {
+                return caps;
+            }
+            caps.primary_toggle = match item.section {
+                StatusSection::Staged => Some(CheckedMutationOp::UnstageFile {
+                    status_item: item.clone(),
+                    from_diff: false,
+                }),
+                StatusSection::Unstaged | StatusSection::Untracked => {
+                    Some(CheckedMutationOp::StageFile {
+                        status_item: item.clone(),
+                        from_diff: false,
+                    })
+                }
+                StatusSection::Unmerged => None,
+            };
+            if status_item_is_verified_regular_file(app.engine.as_ref(), &item) {
+                caps.discard = match item.section {
+                    StatusSection::Unstaged => Some(CheckedMutationOp::DiscardFile {
+                        status_item: item,
+                        from_diff: false,
+                    }),
+                    StatusSection::Untracked => Some(CheckedMutationOp::DeleteUntrackedFile {
+                        status_item: item,
+                        from_diff: false,
+                    }),
+                    StatusSection::Staged | StatusSection::Unmerged => None,
+                };
+            }
+        }
+        ViewKind::Diff => {
+            if is_fallback_diff {
+                return caps;
+            }
+            let Some(diff) = app.views.diff() else {
+                return caps;
+            };
+            if diff.is_external_formatter() || diff.diff().files.is_empty() {
+                return caps;
+            }
+            let Some(status_item) = diff.status_item().cloned() else {
+                return caps;
+            };
+            if status_item.section == StatusSection::Unmerged {
+                return caps;
+            }
+            let is_atomic = diff_is_atomic_typechange(diff, &status_item);
+            let has_symlink = diff_has_symlink(diff);
+            let has_submodule = diff_has_submodule(diff);
+
+            if is_atomic || has_symlink || has_submodule {
+                // Unsupported symlinks, type changes, or submodules: file-level stage/unstage only,
+                // omitting line/hunk and discard actions.
+                caps.primary_toggle = match status_item.section {
+                    StatusSection::Staged => Some(CheckedMutationOp::UnstageFile {
+                        status_item,
+                        from_diff: true,
+                    }),
+                    StatusSection::Unstaged | StatusSection::Untracked => {
+                        Some(CheckedMutationOp::StageFile {
+                            status_item,
+                            from_diff: true,
+                        })
+                    }
+                    StatusSection::Unmerged => None,
+                };
+                return caps;
+            }
+
+            // Eligible line-level action ONLY on added/deleted hunk anchors (never unchanged context).
+            if let Some((file, hunk, line_indices)) = diff.selected_lines()
+                && !line_indices.is_empty()
+                && line_indices.iter().all(|&idx| {
+                    matches!(
+                        hunk.lines.get(idx).map(|l| l.kind),
+                        Some(DiffLineKind::Add | DiffLineKind::Remove)
+                    )
+                })
+            {
+                caps.line_toggle = Some(if status_item.section == StatusSection::Staged {
+                    CheckedMutationOp::UnstageLines {
+                        status_item: status_item.clone(),
+                        file: file.clone(),
+                        hunk: hunk.clone(),
+                        line_indices,
+                    }
+                } else {
+                    CheckedMutationOp::StageLines {
+                        status_item: status_item.clone(),
+                        file: file.clone(),
+                        hunk: hunk.clone(),
+                        line_indices,
+                    }
+                });
+            }
+
+            let has_zero_hunks = diff.diff().files.iter().all(|f| f.hunks.is_empty());
+            match status_item.section {
+                StatusSection::Untracked => {
+                    // Untracked `StatusUpdate` stages the entire file; label explicitly as Stage file.
+                    caps.primary_toggle = Some(CheckedMutationOp::StageFile {
+                        status_item: status_item.clone(),
+                        from_diff: true,
+                    });
+                    if status_item_is_verified_regular_file(app.engine.as_ref(), &status_item) {
+                        caps.discard = Some(CheckedMutationOp::DeleteUntrackedFile {
+                            status_item,
+                            from_diff: true,
+                        });
+                    }
+                }
+                StatusSection::Staged => {
+                    if let Some((file, hunk)) = diff.selected_hunk() {
+                        caps.primary_toggle = Some(CheckedMutationOp::UnstageHunk {
+                            status_item,
+                            file: file.clone(),
+                            hunk: hunk.clone(),
+                        });
+                    } else if has_zero_hunks {
+                        caps.primary_toggle = Some(CheckedMutationOp::UnstageFile {
+                            status_item,
+                            from_diff: true,
+                        });
+                    }
+                }
+                StatusSection::Unstaged => {
+                    let regular_ok =
+                        status_item_is_verified_regular_file(app.engine.as_ref(), &status_item);
+                    if let Some((file, hunk)) = diff.selected_hunk() {
+                        caps.primary_toggle = Some(CheckedMutationOp::StageHunk {
+                            status_item: status_item.clone(),
+                            file: file.clone(),
+                            hunk: hunk.clone(),
+                        });
+                        if regular_ok {
+                            caps.discard = Some(CheckedMutationOp::DiscardHunk {
+                                status_item,
+                                file: file.clone(),
+                                hunk: hunk.clone(),
+                            });
+                        }
+                    } else if has_zero_hunks {
+                        caps.primary_toggle = Some(CheckedMutationOp::StageFile {
+                            status_item: status_item.clone(),
+                            from_diff: true,
+                        });
+                        if regular_ok {
+                            caps.discard = Some(CheckedMutationOp::DiscardFile {
+                                status_item,
+                                from_diff: true,
+                            });
+                        }
+                    }
+                }
+                StatusSection::Unmerged => {}
+            }
+        }
+        _ => {}
+    }
+
+    caps
+}
+
+/// Executes one pre-validated [`CheckedMutationOp`] without ever broadening hunk scope to
+/// whole-file or iterating directories, separating write errors from post-write refresh errors.
+pub(crate) fn execute_checked_mutation(
+    app: &mut AppState,
+    op: &CheckedMutationOp,
+    visible_height: usize,
+) -> Flow {
+    let gate_name = match op {
+        CheckedMutationOp::StageFile { .. }
+        | CheckedMutationOp::UnstageFile { .. }
+        | CheckedMutationOp::StageHunk { .. }
+        | CheckedMutationOp::UnstageHunk { .. } => "status-update",
+        CheckedMutationOp::StageLines { .. } | CheckedMutationOp::UnstageLines { .. } => {
+            "stage-update-line"
+        }
+        CheckedMutationOp::DiscardFile { .. }
+        | CheckedMutationOp::DiscardHunk { .. }
+        | CheckedMutationOp::DeleteUntrackedFile { .. } => "status-revert",
+    };
+    if app.check_read_only_blocked(gate_name) {
+        return Flow::Continue;
+    }
+
+    let Some(engine) = app.engine.clone() else {
+        return Flow::Continue;
+    };
+    if let Err(err) = engine.ensure_writable(gate_name) {
+        app.ui.status_message = Some(format!("Action blocked: {err}"));
+        return Flow::Continue;
+    }
+
+    match op {
+        CheckedMutationOp::StageFile {
+            status_item,
+            from_diff,
+        } => {
+            if let Err(err) = engine.stage_file_os(status_item.os_path(), status_item.os_old_path())
+            {
+                app.ui.status_message = Some(format!("Staging failed: {err}"));
+                return Flow::Continue;
+            }
+            if *from_diff {
+                let mut refreshed = status_item.clone();
+                if refreshed.section == StatusSection::Untracked {
+                    refreshed.section = StatusSection::Unstaged;
+                    refreshed.status_code = 'M';
+                }
+                match engine.compute_status_item_diff(&refreshed) {
+                    Ok(diff_data) => {
+                        apply_updated_status_diff(app, diff_data, refreshed, visible_height);
+                    }
+                    Err(err) => {
+                        refresh_status_report_and_views(app, visible_height);
+                        app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                    }
+                }
+            } else {
+                refresh_status_report_and_views(app, visible_height);
+                crate::app::dispatch::sync_split_status_diff_if_open(app);
+            }
+        }
+        CheckedMutationOp::UnstageFile {
+            status_item,
+            from_diff,
+        } => {
+            if let Err(err) =
+                engine.unstage_file_os(status_item.os_path(), status_item.os_old_path())
+            {
+                app.ui.status_message = Some(format!("Unstaging failed: {err}"));
+                return Flow::Continue;
+            }
+            if *from_diff {
+                match engine.compute_status_item_diff(status_item) {
+                    Ok(diff_data) => {
+                        apply_updated_status_diff(
+                            app,
+                            diff_data,
+                            status_item.clone(),
+                            visible_height,
+                        );
+                    }
+                    Err(err) => {
+                        refresh_status_report_and_views(app, visible_height);
+                        app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                    }
+                }
+            } else {
+                refresh_status_report_and_views(app, visible_height);
+                crate::app::dispatch::sync_split_status_diff_if_open(app);
+            }
+        }
+        CheckedMutationOp::StageHunk {
+            status_item,
+            file,
+            hunk,
+        } => {
+            if let Err(err) = engine.stage_hunk(file, hunk) {
+                app.ui.status_message = Some(format!("Stage hunk failed: {err}"));
+                return Flow::Continue;
+            }
+            match engine.compute_status_item_diff(status_item) {
+                Ok(diff_data) => {
+                    apply_updated_status_diff(app, diff_data, status_item.clone(), visible_height);
+                }
+                Err(err) => {
+                    refresh_status_report_and_views(app, visible_height);
+                    app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                }
+            }
+        }
+        CheckedMutationOp::UnstageHunk {
+            status_item,
+            file,
+            hunk,
+        } => {
+            if let Err(err) = engine.unstage_hunk(file, hunk) {
+                app.ui.status_message = Some(format!("Unstage hunk failed: {err}"));
+                return Flow::Continue;
+            }
+            match engine.compute_status_item_diff(status_item) {
+                Ok(diff_data) => {
+                    apply_updated_status_diff(app, diff_data, status_item.clone(), visible_height);
+                }
+                Err(err) => {
+                    refresh_status_report_and_views(app, visible_height);
+                    app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                }
+            }
+        }
+        CheckedMutationOp::StageLines {
+            status_item,
+            file,
+            hunk,
+            line_indices,
+        } => {
+            if let Err(err) = engine.stage_lines(file, hunk, line_indices) {
+                app.ui.status_message = Some(format!("Stage line failed: {err}"));
+                return Flow::Continue;
+            }
+            let mut refreshed = status_item.clone();
+            if refreshed.section == StatusSection::Untracked {
+                refreshed.section = StatusSection::Unstaged;
+                refreshed.status_code = 'M';
+            }
+            match engine.compute_status_item_diff(&refreshed) {
+                Ok(diff_data) => {
+                    apply_updated_status_diff(app, diff_data, refreshed, visible_height);
+                }
+                Err(err) => {
+                    refresh_status_report_and_views(app, visible_height);
+                    app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                }
+            }
+        }
+        CheckedMutationOp::UnstageLines {
+            status_item,
+            file,
+            hunk,
+            line_indices,
+        } => {
+            if let Err(err) = engine.unstage_lines(file, hunk, line_indices) {
+                app.ui.status_message = Some(format!("Unstage line failed: {err}"));
+                return Flow::Continue;
+            }
+            match engine.compute_status_item_diff(status_item) {
+                Ok(diff_data) => {
+                    apply_updated_status_diff(app, diff_data, status_item.clone(), visible_height);
+                }
+                Err(err) => {
+                    refresh_status_report_and_views(app, visible_height);
+                    app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                }
+            }
+        }
+        CheckedMutationOp::DiscardFile {
+            status_item,
+            from_diff,
+        } => {
+            if let Err(err) =
+                engine.discard_file_changes_os(status_item.os_path(), status_item.os_old_path())
+            {
+                app.ui.status_message = Some(format!("Revert failed: {err}"));
+                return Flow::Continue;
+            }
+            if *from_diff {
+                match engine.compute_status_item_diff(status_item) {
+                    Ok(diff_data) => {
+                        apply_updated_status_diff(
+                            app,
+                            diff_data,
+                            status_item.clone(),
+                            visible_height,
+                        );
+                    }
+                    Err(err) => {
+                        refresh_status_report_and_views(app, visible_height);
+                        crate::app::dispatch::sync_split_status_diff_if_open(app);
+                        app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                    }
+                }
+            } else {
+                refresh_status_report_and_views(app, visible_height);
+                crate::app::dispatch::sync_split_status_diff_if_open(app);
+            }
+        }
+        CheckedMutationOp::DiscardHunk {
+            status_item,
+            file,
+            hunk,
+        } => {
+            if let Err(err) = engine.discard_hunk(file, hunk) {
+                app.ui.status_message = Some(format!("Revert failed: {err}"));
+                return Flow::Continue;
+            }
+            match engine.compute_status_item_diff(status_item) {
+                Ok(diff_data) => {
+                    apply_updated_status_diff(app, diff_data, status_item.clone(), visible_height);
+                }
+                Err(err) => {
+                    refresh_status_report_and_views(app, visible_height);
+                    crate::app::dispatch::sync_split_status_diff_if_open(app);
+                    app.ui.status_message = Some(format!("Failed to refresh diff: {err}"));
+                }
+            }
+        }
+        CheckedMutationOp::DeleteUntrackedFile {
+            status_item,
+            from_diff,
+        } => {
+            if let Err(err) = engine.discard_untracked_file_os(status_item.os_path()) {
+                app.ui.status_message = Some(format!("Revert failed: {err}"));
+                return Flow::Continue;
+            }
+            if *from_diff {
+                app.close_or_empty_diff_view(visible_height);
+            }
+            refresh_status_report_and_views(app, visible_height);
+            crate::app::dispatch::sync_split_status_diff_if_open(app);
+        }
+    }
+
+    Flow::Continue
 }
 
 /// Handles the `StatusUpdate` action: stages/unstages the selected file in `StatusView`

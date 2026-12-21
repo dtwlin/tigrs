@@ -37,7 +37,10 @@ pub use diff::{
     CommitDiff, DiffHunk, DiffLineKind, DiffSummaryStats, FileChangeStatus, FileDiff, HunkLine,
     SyntheticDiffKind, compute_commit_diff,
 };
-pub use engine::{GitEngine, ParsedRevArgs};
+pub use engine::{
+    GitEngine, ParsedRevArgs, WorktreeEntryFingerprint, WorktreeFileState,
+    WorktreeTargetFingerprint,
+};
 pub use gix::ObjectId;
 pub use graph_table::GraphOidTable;
 pub use grep::{

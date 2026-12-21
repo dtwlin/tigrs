@@ -875,12 +875,30 @@ define_options! {
         human_title: "Mouse Support",
         category: OptionCategory::Appearance,
         toml: ("general", "mouse"),
-        description: "Enable mouse wheel scrolling and row click selection",
+        description: "Enable mouse clicks, split dragging, context menus, and wheel scrolling",
         effect: OptionEffect::None,
         invalidates_screen: false,
         toggle_fn: toggle_mouse,
         prev_fn: toggle_mouse,
         set_fn: set_mouse,
+    },
+    /// Lines scrolled per vertical mouse wheel notch (`mouse-scroll`, `1..=20`).
+    MouseScroll {
+        field: mouse_scroll,
+        kind: custom(value_mouse_scroll, display_mouse_scroll),
+        action: "toggle-mouse-scroll",
+        canonical: "mouse-scroll",
+        aliases: &["mouse_scroll"],
+        menu_label: "mouse scroll lines",
+        human_title: "Mouse Scroll",
+        category: OptionCategory::Appearance,
+        toml: ("general", "mouse_scroll"),
+        description: "Lines scrolled per vertical mouse wheel notch (1-20)",
+        effect: OptionEffect::None,
+        invalidates_screen: false,
+        toggle_fn: toggle_mouse_scroll,
+        prev_fn: prev_mouse_scroll,
+        set_fn: set_mouse_scroll,
     },
     /// Code syntax highlighting in diff, blob, and blame views (`syntax-highlighting`).
     SyntaxHighlighting {
@@ -1236,6 +1254,13 @@ pub fn targets_read_only(variable: &str) -> bool {
     find_descriptor(&lower).is_some_and(|desc| desc.id == OptionId::ReadOnly)
 }
 
+/// Returns `true` if `variable` names `mouse` or any of its aliases.
+#[must_use]
+pub fn targets_mouse(variable: &str) -> bool {
+    let lower = variable.trim().to_ascii_lowercase();
+    find_descriptor(&lower).is_some_and(|desc| desc.id == OptionId::Mouse)
+}
+
 /// Returns `true` if `variable` names `line-graphics` or any of its aliases.
 #[must_use]
 pub fn targets_line_graphics(variable: &str) -> bool {
@@ -1398,6 +1423,69 @@ impl ViewOptions {
 
     fn value_language(&self) -> String {
         self.language.as_str().to_string()
+    }
+
+    fn value_mouse_scroll(&self) -> String {
+        self.mouse_scroll.to_string()
+    }
+
+    /// Preset cycle order for interactive `mouse-scroll` stepping.
+    const MOUSE_SCROLL_PRESETS: [u16; 6] = [1, 2, 3, 5, 8, 10];
+
+    /// Cycles `mouse-scroll` forward through `[1, 2, 3, 5, 8, 10]`, wrapping around.
+    /// Non-preset values step to the nearest preset above (or wrap to `1`).
+    pub fn toggle_mouse_scroll(&mut self) -> String {
+        let next = Self::MOUSE_SCROLL_PRESETS
+            .iter()
+            .copied()
+            .find(|&p| p > self.mouse_scroll)
+            .unwrap_or(Self::MOUSE_SCROLL_PRESETS[0]);
+        self.mouse_scroll = next;
+        format!(":set mouse-scroll = {next}")
+    }
+
+    /// Cycles `mouse-scroll` backward through `[1, 2, 3, 5, 8, 10]`, wrapping around.
+    /// Non-preset values step to the nearest preset below (or wrap to `10`).
+    pub fn prev_mouse_scroll(&mut self) -> String {
+        let prev = Self::MOUSE_SCROLL_PRESETS
+            .iter()
+            .rev()
+            .copied()
+            .find(|&p| p < self.mouse_scroll)
+            .unwrap_or(Self::MOUSE_SCROLL_PRESETS[Self::MOUSE_SCROLL_PRESETS.len() - 1]);
+        self.mouse_scroll = prev;
+        format!(":set mouse-scroll = {prev}")
+    }
+
+    /// Sets `mouse-scroll` strictly to an integer in `1..=20`, leaving the last value
+    /// intact on invalid input.
+    pub fn set_mouse_scroll(
+        &mut self,
+        _key: &str,
+        value: &str,
+    ) -> Result<(String, OptionEffect), String> {
+        let trimmed = value.trim();
+        let min = tigrs_core::config::MIN_MOUSE_SCROLL;
+        let max = tigrs_core::config::MAX_MOUSE_SCROLL;
+        match trimmed.parse::<u16>() {
+            Ok(n) if (min..=max).contains(&n) => {
+                self.mouse_scroll = n;
+                Ok((format!(":set mouse-scroll = {n}"), OptionEffect::None))
+            }
+            _ => Err(format!(
+                "Invalid value for 'mouse-scroll': '{value}' (expected integer {min}..={max})"
+            )),
+        }
+    }
+
+    fn display_mouse_scroll(&self, locale: Locale) -> String {
+        let cat = catalog(locale);
+        fmt_plural1(
+            locale,
+            usize::from(self.mouse_scroll),
+            cat.options.mouse_scroll_lines_one,
+            cat.options.mouse_scroll_lines_many,
+        )
     }
 
     fn display_commit_title_overflow(&self, locale: Locale) -> String {

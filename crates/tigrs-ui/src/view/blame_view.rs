@@ -720,6 +720,14 @@ impl super::View for BlameView {
         self.render_to_canvas(canvas, ctx);
     }
 
+    fn col_offset(&self) -> usize {
+        self.col_offset()
+    }
+
+    fn supports_horizontal_scroll(&self) -> bool {
+        true
+    }
+
     fn needs_followup_render(&self) -> bool {
         self.syntax_cache.has_pending_work()
     }
@@ -771,6 +779,10 @@ impl super::View for BlameView {
 
     fn scroll_offset(&self) -> usize {
         self.scroll_offset()
+    }
+
+    fn is_row_selectable(&self, index: usize) -> bool {
+        !self.is_binary() && index < self.line_count()
     }
 
     fn set_cursor(&mut self, pos: usize, visible_height: usize) {

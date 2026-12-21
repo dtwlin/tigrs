@@ -1097,6 +1097,7 @@ fn test_headless_split_view_scrolling_rolls_down_content() {
     main.set_finished();
 
     let mut app = AppState::default();
+    app.config.options.mouse = true;
     app.views.set_main(main);
     app.views.set_diff(DiffView::new(sample_commit_diff()));
     app.push_view(ViewKind::Main);
@@ -1162,6 +1163,7 @@ fn test_headless_vertical_split_wheel_scrolls_pane_under_pointer() {
     main.set_finished();
 
     let mut app = AppState::default();
+    app.config.options.mouse = true;
     app.views.set_main(main);
     app.views.set_diff(DiffView::new(sample_commit_diff()));
     app.push_view(ViewKind::Main);

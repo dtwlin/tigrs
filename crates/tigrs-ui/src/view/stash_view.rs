@@ -35,6 +35,12 @@ impl StashView {
         self.stashes.get(self.nav.cursor())
     }
 
+    /// Returns the stash entry at display row `index`, if any.
+    #[inline]
+    pub(crate) fn entry_at(&self, index: usize) -> Option<&StashEntry> {
+        self.stashes.get(index)
+    }
+
     /// Selected row index.
     pub fn cursor(&self) -> usize {
         self.nav.cursor()

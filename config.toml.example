@@ -12,8 +12,12 @@ tab_size = 8
 # Case-insensitive search: true, false, or "auto" for smart-case (default: false)
 ignore_case = false
 
-# Enable mouse support for cursor positioning and scrolling (default: false)
-mouse = false
+# Enable mouse click, drag, context menu, and wheel scrolling support (default: true).
+# Disable with `mouse = false` or `--no-mouse` when you prefer native terminal text selection.
+mouse = true
+
+# Number of lines scrolled per vertical mouse wheel notch (1..=20, default: 3)
+mouse_scroll = 3
 
 # Wrap search around when reaching the beginning or end of buffer (default: true)
 wrap_search = true

@@ -729,6 +729,38 @@ impl HelpView {
         );
         add_binding(&mut rows, ":!<command>", ":exec", cat.help.desc_cmd_exec);
 
+        add_section(&mut rows, cat.help.sec_mouse);
+        add_binding(
+            &mut rows,
+            "Left-click",
+            "mouse-select",
+            cat.help.desc_mouse_click,
+        );
+        add_binding(
+            &mut rows,
+            "Right-click",
+            "context-menu",
+            cat.help.desc_mouse_right_click,
+        );
+        add_binding(
+            &mut rows,
+            "Wheel / Shift",
+            "mouse-scroll",
+            cat.help.desc_mouse_wheel,
+        );
+        add_binding(
+            &mut rows,
+            "Drag divider",
+            "resize-split",
+            cat.help.desc_mouse_split_drag,
+        );
+        add_binding(
+            &mut rows,
+            "--no-mouse",
+            ":set mouse = off",
+            cat.help.desc_mouse_disable,
+        );
+
         // Append any custom user-defined external/internal Run bindings from config.toml.
         let custom_runs: Vec<_> = keymap
             .all_bindings()
@@ -994,6 +1026,13 @@ impl super::View for HelpView {
 
     fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         self.render_to_canvas(canvas, ctx);
+    }
+
+    fn is_row_selectable(&self, index: usize) -> bool {
+        matches!(
+            self.rows.get(index),
+            Some(HelpRow::Section(_) | HelpRow::Binding { .. })
+        )
     }
 
     fn matches_search(

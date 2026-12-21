@@ -56,6 +56,7 @@ fn parse_plus_line_arg(raw: &str) -> Result<usize, String> {
     about = "Fast, memory-safe text-mode interface for Git written in pure Rust",
     after_help = PIPED_MODE_HELP
 )]
+#[allow(clippy::struct_excessive_bools)]
 pub struct CliArgs {
     /// Print version information (`tigrs 0.3.0`).
     #[arg(
@@ -91,6 +92,22 @@ pub struct CliArgs {
         help = "Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)"
     )]
     pub update_mode: bool,
+
+    /// Enable mouse support for this session (default; overrides `general.mouse = false` in `config.toml`).
+    #[arg(
+        long = "mouse",
+        conflicts_with = "no_mouse",
+        help = "Enable mouse support for this session (default; overrides general.mouse = false in config.toml)"
+    )]
+    pub mouse: bool,
+
+    /// Disable mouse support for this session (overrides `general.mouse = true` in `config.toml`).
+    #[arg(
+        long = "no-mouse",
+        conflicts_with = "mouse",
+        help = "Disable mouse support for this session (overrides general.mouse = true in config.toml)"
+    )]
+    pub no_mouse: bool,
 
     /// Override UI display language for this session (auto, en, zh-CN, zh-TW, es, ja, fr, de, pt-BR).
     #[arg(
@@ -1148,5 +1165,73 @@ mod tests {
                 literal_path: Some("+10".to_string()),
             })
         );
+    }
+
+    #[test]
+    fn test_mouse_and_no_mouse_flags_scope_conflict_and_passthrough() {
+        let default_args = CliArgs::try_parse_cli_from(["tigrs"]).expect("default");
+        assert!(!default_args.mouse);
+        assert!(!default_args.no_mouse);
+
+        let enable_args = CliArgs::try_parse_cli_from(["tigrs", "--mouse", "status"]).unwrap();
+        assert!(enable_args.mouse);
+        assert!(!enable_args.no_mouse);
+        assert_eq!(enable_args.command, Some(CliCommand::Status { line: None }));
+
+        let disable_args =
+            CliArgs::try_parse_cli_from(["tigrs", "--no-mouse", "-C", "/tmp/repo", "+42"]).unwrap();
+        assert!(disable_args.no_mouse);
+        assert!(!disable_args.mouse);
+        assert_eq!(disable_args.directory, Some(PathBuf::from("/tmp/repo")));
+        assert_eq!(
+            disable_args.command,
+            Some(CliCommand::BareRevArgs(vec!["+42".to_string()]))
+        );
+
+        let dash_dash =
+            CliArgs::try_parse_cli_from(["tigrs", "--no-mouse", "--", "README.md"]).unwrap();
+        assert!(dash_dash.no_mouse);
+        assert_eq!(
+            dash_dash.command,
+            Some(CliCommand::Main {
+                rev_args: vec![],
+                pathspecs: vec!["README.md".to_string()],
+            })
+        );
+
+        // Mutual exclusion at top level.
+        let conflict = CliArgs::try_parse_cli_from(["tigrs", "--mouse", "--no-mouse"]);
+        assert!(conflict.is_err());
+        assert_eq!(
+            conflict.unwrap_err().kind(),
+            clap::error::ErrorKind::ArgumentConflict
+        );
+
+        // Non-global: `grep --no-mouse` / `grep --mouse` stays a positional grep argument!
+        let grep_no_mouse = CliArgs::try_parse_cli_from(["tigrs", "grep", "--no-mouse"]).unwrap();
+        assert!(!grep_no_mouse.no_mouse);
+        assert_eq!(
+            grep_no_mouse.command,
+            Some(CliCommand::Grep {
+                args: vec!["--no-mouse".to_string()],
+                literal_pattern: None,
+            })
+        );
+
+        // Non-global: rejected after non-pass-through subcommands.
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "status", "--no-mouse"]).is_err());
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "status", "--mouse"]).is_err());
+        assert!(CliArgs::try_parse_cli_from(["tigrs", "show", "HEAD", "--no-mouse"]).is_err());
+
+        // Utility subcommands must not advertise top-level mouse flags.
+        for utility in ["version", "man", "completions"] {
+            let err_str = CliArgs::try_parse_from(["tigrs", utility, "--help"])
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err_str.contains("--mouse") && !err_str.contains("--no-mouse"),
+                "utility '{utility}' should not advertise top-level mouse flags:\n{err_str}"
+            );
+        }
     }
 }

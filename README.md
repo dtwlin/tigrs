@@ -29,7 +29,8 @@ Built-in protection for untrusted repositories.
 * **Fast startup.** Browse 1.5M Linux kernel commits in **63 ms** to first populated history ([benchmarks](#benchmarks)).
 * **Visual history.** Follow branches, spotlight authors, spot synced remotes (`⇄`), and see unpushed commits (`↑`).
 * **Code review.** Compare changes side-by-side or unified with syntax highlighting and word-level diffs.
-* **Precise staging.** Stage entire files, individual hunks, or single lines without leaving the terminal.
+* **Precise staging.** Stage entire files, individual hunks, or single lines via keyboard or right-click context menus.
+* **Full mouse support.** Click to focus/select, double-click to open or fold, drag split dividers, scroll pointed panes, and right-click for contextual actions—with zero idle pointer overhead (`--no-mouse` to disable).
 * **Personalization.** Choose from 14 built-in themes and 8 interface languages in a live settings drawer.
 * **Safe by default.** Inspect unfamiliar repos with automatic sandboxing, pure-Rust `gix` (SHA-1/SHA-256 `files`), and Git 2.45+ CLI fallback for `reftable`.
 
@@ -83,6 +84,7 @@ tigrs show HEAD           # Inspect the latest commit diff
 tigrs blame README.md     # Trace line-by-line authorship and time-travel
 tigrs grep "TODO"         # Search across all tracked files
 tigrs --read-only         # Open locked in read-only mode [RO]
+tigrs --no-mouse          # Disable mouse capture for this session
 ```
 
 | Key | Action |
@@ -111,6 +113,23 @@ tigrs --read-only         # Open locked in read-only mode [RO]
 | `:ro` / `:rw` | Prompt (`:`) | Enable or disable read-only mode (`[RO]`) |
 
 Saved config lives at `~/.config/tigrs/config.toml` (history at `$TIGRS_HISTORY`, `$XDG_DATA_HOME/tigrs/history`, or `~/.local/share/tigrs/history`). See [`config.toml.example`](config.toml.example).
+
+</details>
+
+<details>
+<summary><strong>Mouse support &amp; context menus</strong></summary>
+
+Mouse support is **enabled by default** (`mouse = true`, `mouse_scroll = 3`) using SGR button/drag reporting (`?1000h` + `?1002h` + `?1006h`) with **no idle pointer motion reporting** (`?1003h` is enabled only while a right-click context menu is open for hover highlighting).
+
+| Gesture | Action |
+| :--- | :--- |
+| **Left-click** | Focus pane, select row, and sync an open split preview (in Options drawer: click tabs, options, `<`/`>`, or footer controls) |
+| **Double-click** | Open commit/diff/file/directory or toggle file fold |
+| **Right-click** | Open a typed context menu (navigation, copy SHA/path/line, file/hunk/line staging, confirmation-gated discard, pane controls, and Options); clicking anywhere outside dismisses without click-through |
+| **Wheel / Shift+Wheel** | Scroll the pane under the pointer (`mouse_scroll` = `1..=20` lines per notch); Shift+wheel or horizontal wheel pans horizontally |
+| **Drag split divider** | Drag the vertical separator or lower pane title bar to preview and resize split panes for the current session (`config.toml` is never modified) |
+
+**Disabling mouse / native terminal text selection:** Most terminals let you hold `Shift` (or `Option`/`Fn` on macOS) to select text natively while mouse reporting is active. To turn mouse capture off completely, pass `--no-mouse` (or `--mouse` to force on), run `:set mouse = off`, set `[general].mouse = false` in `config.toml`, or toggle **Mouse Support** in `o` → `1 Theme & UI`. Flag precedence: `--mouse`/`--no-mouse` → `[general].mouse` → default `true` (CLI flags never overwrite `config.toml` unless you explicitly edit `mouse` in-session).
 
 </details>
 

@@ -142,6 +142,7 @@ pub fn execute_parsed_command(
 
         ParsedCommand::Set { variable, value } => {
             let prev_ro = app.config.options.read_only;
+            let prev_mouse = app.config.options.mouse;
             let prev_lg = app.config.options.line_graphics;
             let prev_file_filter = app.config.options.file_filter;
             let prev_rev_filter = app.config.options.rev_filter;
@@ -151,6 +152,11 @@ pub fn execute_parsed_command(
                         || crate::options::targets_read_only(&variable)
                     {
                         app.config.read_only_modified_in_session = true;
+                    }
+                    if app.config.options.mouse != prev_mouse
+                        || crate::options::targets_mouse(&variable)
+                    {
+                        app.config.mouse_modified_in_session = true;
                     }
                     if app.config.options.line_graphics != prev_lg
                         || crate::options::targets_line_graphics(&variable)
@@ -169,6 +175,17 @@ pub fn execute_parsed_command(
                     }
                     app.sync_read_only_state();
                     app.sync_history_size();
+                    let var_lower = variable.trim().to_ascii_lowercase();
+                    if matches!(var_lower.as_str(), "split-view-width" | "split_view_width") {
+                        app.ui.mouse.session_split_width = None;
+                        app.reconcile_split_viewports();
+                    } else if matches!(
+                        var_lower.as_str(),
+                        "split-view-height" | "split_view_height"
+                    ) {
+                        app.ui.mouse.session_split_height = None;
+                        app.reconcile_split_viewports();
+                    }
                     app.invalidate_screen();
                     app.ui.status_message = Some(msg);
                     app.apply_option_effect(effect);

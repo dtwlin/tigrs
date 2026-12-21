@@ -84,14 +84,14 @@ const fn menu_toggle(id: OptionId) -> ToggleMenuItem {
     }
 }
 
-/// All 45 interactive options in the Options & Config drawer, ordered by category
+/// All 46 interactive options in the Options & Config drawer, ordered by category
 /// with dependent options placed directly under the option they depend on:
-/// 1. `Appearance` (`Theme & UI`, 8 items)
+/// 1. `Appearance` (`Theme & UI`, 9 items)
 /// 2. `Diff` (`Diff & Code`, 13 items)
 /// 3. `History` (`History & Graph`, 17 items)
 /// 4. `Files` (`Files & Filters`, 7 items)
 pub static TOGGLE_MENU_ITEMS: &[ToggleMenuItem] = &[
-    // 1. Theme & UI (8)
+    // 1. Theme & UI (9)
     menu_toggle(OptionId::UiTheme),
     menu_toggle(OptionId::SyntaxTheme),
     menu_toggle(OptionId::SyntaxHighlighting),
@@ -99,6 +99,7 @@ pub static TOGGLE_MENU_ITEMS: &[ToggleMenuItem] = &[
     menu_toggle(OptionId::VerticalSplit),
     menu_toggle(OptionId::LineGraphics),
     menu_toggle(OptionId::Mouse),
+    menu_toggle(OptionId::MouseScroll),
     menu_toggle(OptionId::ReadOnly),
     // 2. Diff & Code (13)
     menu_toggle(OptionId::DiffLayout),
@@ -155,6 +156,144 @@ pub enum OptionMenuMode {
     Search,
     /// Waiting for `y` / `n` confirmation before resetting all options (`R`).
     ConfirmResetAll,
+}
+
+/// Zero-based half-open horizontal cell span (`start..end`) inside a rendered drawer row.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct ColSpan {
+    /// Inclusive start column.
+    pub start: u16,
+    /// Exclusive end column.
+    pub end: u16,
+}
+
+impl ColSpan {
+    /// Returns `true` if `col` falls inside `[start, end)`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn contains(self, col: u16) -> bool {
+        col >= self.start && col < self.end
+    }
+}
+
+/// Clickable category tab hit region recorded during Options drawer painting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DrawerTabHit {
+    /// 1-based category tab index (`1..=5`).
+    pub tab: u8,
+    /// Painted horizontal cell span.
+    pub span: ColSpan,
+}
+
+/// Clickable visible option row regions recorded during Options drawer painting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DrawerRowHit {
+    /// Zero-based terminal row index.
+    pub y: u16,
+    /// Index into [`TOGGLE_MENU_ITEMS`].
+    pub item_idx: usize,
+    /// Label column span (cursor/marker + option title).
+    pub label_span: ColSpan,
+    /// Visible decrement arrow span (`< ` / `◀ `) on the selected row, if it fit.
+    pub left_arrow: Option<ColSpan>,
+    /// Visible value text span (excluding trailing row padding), if it fit.
+    pub value_span: Option<ColSpan>,
+    /// Visible increment arrow span (` >` / ` ▶`) on the selected row, if it fit.
+    pub right_arrow: Option<ColSpan>,
+}
+
+/// Painted scrollbar geometry recorded during Options drawer painting when the list overflows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DrawerScrollbarHit {
+    /// Zero-based terminal column of the scrollbar.
+    pub col: u16,
+    /// Zero-based terminal row where the track begins.
+    pub start_y: u16,
+    /// Number of vertical cells in the track (`list_rows`).
+    pub height: u16,
+    /// Thumb offset relative to `start_y`.
+    pub thumb_start: u16,
+    /// Thumb height in rows.
+    pub thumb_size: u16,
+    /// Total filtered visible option count.
+    pub total_items: usize,
+    /// First visible filtered item index (`scroll_top`).
+    pub scroll_top: usize,
+}
+
+/// Typed clickable footer controls recorded only when rendered completely and unclipped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum DrawerFooterControl {
+    /// Enter `/` search mode.
+    Search,
+    /// Save modified options minimally (`PromptResult::SaveConfig { path: None, minimal: true }`).
+    Save,
+    /// Reset only the currently selected option.
+    Reset,
+    /// Close the Options drawer without saving.
+    Close,
+    /// Finish search typing and return to filtered Browse mode.
+    Done,
+    /// Clear the active search filter and return to Browse mode.
+    Clear,
+    /// Explicit positive confirmation target for `ConfirmResetAll` (`y`).
+    ConfirmResetYes,
+    /// Explicit negative cancellation target for `ConfirmResetAll` (`n`).
+    ConfirmResetNo,
+}
+
+/// Clickable footer control span recorded during Options drawer painting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct DrawerFooterControlHit {
+    /// Semantic control action.
+    pub control: DrawerFooterControl,
+    /// Painted horizontal cell span of the complete control.
+    pub span: ColSpan,
+}
+
+/// Complete hit-testing geometry recorded while painting the interactive Options drawer.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrawerLayout {
+    /// Top terminal row of the drawer.
+    pub start_y: u16,
+    /// Total terminal rows occupied by the drawer (`1` in compact fallback).
+    pub height: u16,
+    /// Total terminal width of the drawer.
+    pub width: u16,
+    /// `true` when rendered as the single-line fallback (`width < 30 || height < 8`).
+    pub is_compact_fallback: bool,
+    /// Drawer sub-mode painted in this frame.
+    pub mode: OptionMenuMode,
+    /// Whether a one-shot notice replaced the footer controls.
+    pub has_notice: bool,
+    /// Whether a non-empty search filter was active.
+    pub has_filter: bool,
+    /// Active category tab painted in this frame (`None` = All).
+    pub category: Option<OptionCategory>,
+    /// Vertical scroll offset painted in this frame.
+    pub scroll_top: usize,
+    /// Row holding either the category tabs or the search strip (`None` in compact fallback).
+    pub tab_row_y: Option<u16>,
+    /// Visible category tab spans.
+    pub tabs: Vec<DrawerTabHit>,
+    /// Clickable search input bar span when the search strip is displayed.
+    pub search_bar_span: Option<ColSpan>,
+    /// First terminal row of the visible option list.
+    pub list_start_y: u16,
+    /// Number of visible list rows.
+    pub list_rows: u16,
+    /// Visible option rows in top-to-bottom order.
+    pub rows: Vec<DrawerRowHit>,
+    /// Scrollbar geometry when `visible.len() > list_rows`.
+    pub scrollbar: Option<DrawerScrollbarHit>,
+    /// Terminal row holding footer controls or confirmation prompt.
+    pub footer_y: u16,
+    /// Complete, unclipped clickable footer controls.
+    pub footer_controls: Vec<DrawerFooterControlHit>,
+    /// Selected option index displayed in compact single-line fallback mode.
+    pub compact_item_idx: Option<usize>,
+    /// Displayed unclipped value span in compact single-line fallback mode.
+    pub compact_value_span: Option<ColSpan>,
 }
 
 /// State of an active interactive Options & Config drawer (`o` / `:options`).
@@ -525,6 +664,102 @@ impl OptionMenuState {
         self.selected = visible[self.cursor.cursor()];
     }
 
+    /// Selects `item_idx` if it is currently visible under the active tab/filter.
+    ///
+    /// Returns `true` if the selected item or cursor changed.
+    pub(crate) fn select_visible_item(&mut self, item_idx: usize) -> bool {
+        let visible = self.visible_indices();
+        let Some(pos) = visible.iter().position(|&i| i == item_idx) else {
+            return false;
+        };
+        let changed = self.selected != item_idx || self.cursor.cursor() != pos;
+        self.selected = item_idx;
+        self.cursor
+            .set_cursor(pos, visible.len(), self.viewport_rows);
+        changed
+    }
+
+    /// Scrolls the visible option list by `delta` rows, clamping without wrapping and
+    /// keeping the highlighted item and description aligned inside the viewport.
+    ///
+    /// Returns `true` if the scroll offset or selection actually changed.
+    pub(crate) fn scroll_clamped(&mut self, delta: isize, list_rows: usize) -> bool {
+        let rows = list_rows.max(1);
+        self.viewport_rows = rows;
+        let visible = self.visible_indices();
+        if visible.is_empty() || delta == 0 {
+            return false;
+        }
+        let pos = visible
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0);
+        self.cursor.set_cursor(pos, visible.len(), rows);
+        let before = (self.cursor.scroll_offset(), self.selected);
+        if delta > 0 {
+            self.cursor
+                .scroll_line_down(delta.unsigned_abs(), visible.len(), rows);
+        } else {
+            self.cursor.scroll_line_up(delta.unsigned_abs(), rows);
+        }
+        self.selected = visible[self.cursor.cursor()];
+        (self.cursor.scroll_offset(), self.selected) != before
+    }
+
+    /// Computes the effective clamped scroll offset for `list_rows` and `locale`, matching
+    /// [`Self::render_panel_rows`] so mouse hit validation detects stale scroll offsets.
+    #[must_use]
+    pub(crate) fn effective_scroll_top(&self, list_rows: usize, locale: Locale) -> usize {
+        let visible = self.visible_indices_for_locale(locale);
+        if visible.is_empty() {
+            return 0;
+        }
+        let rows = list_rows.max(1);
+        let sel_pos = visible
+            .iter()
+            .position(|&idx| idx == self.selected)
+            .unwrap_or(0);
+        let max_scroll = visible.len().saturating_sub(rows);
+        let mut scroll_top = self.cursor.scroll_offset().min(max_scroll);
+        if sel_pos < scroll_top {
+            scroll_top = sel_pos;
+        } else if sel_pos >= scroll_top + rows {
+            scroll_top = (sel_pos + 1 - rows).min(max_scroll);
+        }
+        scroll_top
+    }
+
+    /// Sets the list's top visible index directly (for scrollbar thumb dragging),
+    /// clamping to valid bounds and keeping the highlighted item inside the viewport.
+    ///
+    /// Returns `true` if the scroll offset or selection actually changed.
+    pub(crate) fn set_scroll_top(&mut self, scroll_top: usize, list_rows: usize) -> bool {
+        let rows = list_rows.max(1);
+        self.viewport_rows = rows;
+        let visible = self.visible_indices();
+        if visible.is_empty() {
+            return false;
+        }
+        let pos = visible
+            .iter()
+            .position(|&i| i == self.selected)
+            .unwrap_or(0);
+        self.cursor.set_cursor(pos, visible.len(), rows);
+        let before = (self.cursor.scroll_offset(), self.selected);
+        let max_scroll = visible.len().saturating_sub(rows);
+        let clamped_top = scroll_top.min(max_scroll);
+        self.cursor.scroll_offset = clamped_top;
+        if self.cursor.cursor < clamped_top {
+            self.cursor.cursor = clamped_top;
+        } else if self.cursor.cursor >= clamped_top + rows {
+            self.cursor.cursor = (clamped_top + rows)
+                .saturating_sub(1)
+                .min(visible.len() - 1);
+        }
+        self.selected = visible[self.cursor.cursor];
+        (self.cursor.scroll_offset(), self.selected) != before
+    }
+
     /// Moves selection to the previous visible menu item, wrapping around.
     pub fn prev(&mut self) {
         let visible = self.visible_indices();
@@ -794,26 +1029,41 @@ impl OptionMenuState {
         saved_baseline: &ViewOptions,
         max_rows: usize,
     ) {
-        use crate::canvas::{CellAttrs, Style};
+        let _ = self.render_panel_to_canvas_with_disk_recording(
+            canvas,
+            start_y,
+            current,
+            disk_current,
+            saved_baseline,
+            max_rows,
+        );
+    }
 
+    /// Renders the Options & Config drawer (or its single-line compact fallback) while
+    /// recording exact painted hit-test geometry in [`DrawerLayout`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn render_panel_to_canvas_with_disk_recording(
+        &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        start_y: usize,
+        current: &ViewOptions,
+        disk_current: &ViewOptions,
+        saved_baseline: &ViewOptions,
+        max_rows: usize,
+    ) -> DrawerLayout {
         let width = canvas.width();
         let palette = current.ui_palette();
         let locale = current.locale();
+        let cat = catalog(locale);
+        let glyphs = PanelGlyphs::for_graphics(current.line_graphics);
+
         if width < Self::MIN_DRAWER_WIDTH || max_rows < Self::CHROME_ROWS + 1 {
-            let line = self.render_line_with_options(width, current);
-            let st = if current.no_color {
-                Style::attrs_only(CellAttrs::REVERSE)
-            } else {
-                palette.status_bar
-            };
-            canvas.fill_row(start_y, st);
-            canvas.put_str(0, start_y, &line, st);
-            return;
+            return self.render_compact_line_to_canvas_recording(
+                canvas, start_y, current, cat, &palette, &glyphs,
+            );
         }
 
         let styles = PanelStyles::resolve(current.no_color, &palette);
-        let glyphs = PanelGlyphs::for_graphics(current.line_graphics);
-        let cat = catalog(locale);
         let visible = self.visible_indices_for_locale(locale);
         let list_rows = max_rows.saturating_sub(Self::CHROME_ROWS).max(1);
         let sel_pos = visible
@@ -821,6 +1071,29 @@ impl OptionMenuState {
             .position(|&idx| idx == self.selected)
             .unwrap_or(0);
         let effective_selected = visible.get(sel_pos).copied();
+
+        let mut layout = DrawerLayout {
+            start_y: u16::try_from(start_y).unwrap_or(u16::MAX),
+            height: u16::try_from(max_rows).unwrap_or(u16::MAX),
+            width: u16::try_from(width).unwrap_or(u16::MAX),
+            is_compact_fallback: false,
+            mode: self.mode.clone(),
+            has_notice: self.notice.is_some(),
+            has_filter: !self.filter_query.trim().is_empty(),
+            category: self.category,
+            scroll_top: self.cursor.scroll_offset(),
+            tab_row_y: Some(u16::try_from(start_y + 1).unwrap_or(u16::MAX)),
+            tabs: Vec::with_capacity(5),
+            search_bar_span: None,
+            list_start_y: u16::try_from(start_y + 2).unwrap_or(u16::MAX),
+            list_rows: u16::try_from(list_rows).unwrap_or(u16::MAX),
+            rows: Vec::with_capacity(list_rows),
+            scrollbar: None,
+            footer_y: u16::try_from(start_y + 3 + list_rows).unwrap_or(u16::MAX),
+            footer_controls: Vec::new(),
+            compact_item_idx: None,
+            compact_value_span: None,
+        };
 
         Self::render_panel_header(
             canvas,
@@ -831,7 +1104,7 @@ impl OptionMenuState {
             disk_current,
             saved_baseline,
         );
-        self.render_panel_tabs_or_search(canvas, start_y + 1, cat, &styles, &glyphs);
+        self.render_panel_tabs_or_search(canvas, start_y + 1, cat, &styles, &glyphs, &mut layout);
         self.render_panel_rows(
             canvas,
             start_y + 2,
@@ -845,6 +1118,7 @@ impl OptionMenuState {
             current,
             disk_current,
             saved_baseline,
+            &mut layout,
         );
         Self::render_panel_description(
             canvas,
@@ -855,7 +1129,126 @@ impl OptionMenuState {
             effective_selected,
             current,
         );
-        self.render_panel_footer(canvas, start_y + 3 + list_rows, cat, &styles, &glyphs);
+        self.render_panel_footer(
+            canvas,
+            start_y + 3 + list_rows,
+            cat,
+            &styles,
+            &glyphs,
+            &mut layout,
+        );
+        layout
+    }
+
+    fn render_compact_line_to_canvas_recording(
+        &self,
+        canvas: &mut crate::canvas::Canvas<'_>,
+        start_y: usize,
+        current: &ViewOptions,
+        cat: &crate::i18n::Catalog,
+        palette: &crate::ui_theme::UiPalette,
+        glyphs: &PanelGlyphs,
+    ) -> DrawerLayout {
+        use crate::canvas::{CellAttrs, Style};
+
+        let width = canvas.width();
+        let locale = current.locale();
+        let st = if current.no_color {
+            Style::attrs_only(CellAttrs::REVERSE)
+        } else {
+            palette.status_bar
+        };
+        canvas.fill_row(start_y, st);
+
+        let mut layout = DrawerLayout {
+            start_y: u16::try_from(start_y).unwrap_or(u16::MAX),
+            height: 1,
+            width: u16::try_from(width).unwrap_or(u16::MAX),
+            is_compact_fallback: true,
+            mode: self.mode.clone(),
+            has_notice: self.notice.is_some(),
+            has_filter: !self.filter_query.trim().is_empty(),
+            category: self.category,
+            scroll_top: self.cursor.scroll_offset(),
+            tab_row_y: None,
+            tabs: Vec::new(),
+            search_bar_span: None,
+            list_start_y: u16::try_from(start_y).unwrap_or(u16::MAX),
+            list_rows: 1,
+            rows: Vec::new(),
+            scrollbar: None,
+            footer_y: u16::try_from(start_y).unwrap_or(u16::MAX),
+            footer_controls: Vec::new(),
+            compact_item_idx: None,
+            compact_value_span: None,
+        };
+
+        if self.mode == OptionMenuMode::ConfirmResetAll {
+            paint_confirm_line_recording(
+                canvas,
+                0,
+                start_y,
+                width,
+                cat.options.confirm_reset_all,
+                glyphs.ellipsis,
+                st,
+                &mut layout.footer_controls,
+            );
+            return layout;
+        }
+
+        if let Some(ref notice) = self.notice {
+            let shown = truncate_with_ellipsis(notice, width, glyphs.ellipsis);
+            canvas.put_str(0, start_y, &shown, st);
+            return layout;
+        }
+
+        let visible = self.visible_indices_for_locale(locale);
+        if self.mode == OptionMenuMode::Search || visible.is_empty() {
+            let line = self.render_line_with_options(width, current);
+            canvas.put_str(0, start_y, &line, st);
+            return layout;
+        }
+
+        let sel_pos = visible
+            .iter()
+            .position(|&idx| idx == self.selected)
+            .unwrap_or(0);
+        let item_idx = visible[sel_pos];
+        let item = &TOGGLE_MENU_ITEMS[item_idx];
+        let title = Self::item_human_title_localized(item.action, locale);
+        let val_raw = current.option_display_value(item.action, locale);
+        let prefix = format!("{title}: ");
+        let left = format!("{prefix}{val_raw}");
+        let right = fmt2(
+            cat.chrome.of_total_parens,
+            &(sel_pos + 1).to_string(),
+            &visible.len().to_string(),
+        );
+        let left_w = display_width_graphemes(&left);
+        let right_w = display_width_graphemes(&right);
+
+        layout.compact_item_idx = Some(item_idx);
+        if left_w <= width {
+            let prefix_w = canvas.put_str(0, start_y, &prefix, st);
+            let val_w = canvas.put_str(prefix_w, start_y, &val_raw, st);
+            if val_w > 0 {
+                layout.compact_value_span = Some(ColSpan {
+                    start: u16::try_from(prefix_w).unwrap_or(u16::MAX),
+                    end: u16::try_from(prefix_w + val_w).unwrap_or(u16::MAX),
+                });
+            }
+            if left_w + 1 + right_w <= width {
+                canvas.put_str(width - right_w, start_y, &right, st);
+            }
+        } else {
+            // Left text had to be truncated: display it faithfully and refuse value clicks
+            // because the displayed value is clipped or hidden.
+            let shown = truncate_with_ellipsis(&left, width, glyphs.ellipsis);
+            canvas.put_str(0, start_y, &shown, st);
+        }
+
+        layout
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -890,6 +1283,7 @@ impl OptionMenuState {
         cat: &crate::i18n::Catalog,
         styles: &PanelStyles,
         glyphs: &PanelGlyphs,
+        layout: &mut DrawerLayout,
     ) {
         let width = canvas.width();
         canvas.fill_row(y, styles.tab_bar);
@@ -910,6 +1304,10 @@ impl OptionMenuState {
                 truncate_with_ellipsis(&field, width, glyphs.ellipsis).into_owned()
             };
             canvas.put_str(0, y, &shown, styles.tab_bar);
+            layout.search_bar_span = Some(ColSpan {
+                start: 0,
+                end: u16::try_from(width).unwrap_or(u16::MAX),
+            });
             return;
         }
 
@@ -943,13 +1341,23 @@ impl OptionMenuState {
 
         let mut col = 0usize;
         if full_w <= width {
-            for (i, &(cat_opt, _, _)) in tab_specs.iter().enumerate() {
+            for (i, &(cat_opt, num, _)) in tab_specs.iter().enumerate() {
                 let st = if self.category == cat_opt {
                     styles.tab_active
                 } else {
                     styles.tab_bar
                 };
+                let start = col;
                 col += canvas.put_str(col, y, &full_labels[i], st);
+                if col > start {
+                    layout.tabs.push(DrawerTabHit {
+                        tab: num,
+                        span: ColSpan {
+                            start: u16::try_from(start).unwrap_or(u16::MAX),
+                            end: u16::try_from(col).unwrap_or(u16::MAX),
+                        },
+                    });
+                }
             }
         } else {
             // Narrow fallback: shrink inactive tabs to their digit, keep active tab's label.
@@ -963,6 +1371,7 @@ impl OptionMenuState {
                 if col >= width {
                     break;
                 }
+                let start = col;
                 if self.category == cat_opt {
                     let shown = truncate_with_ellipsis(
                         &full_labels[i],
@@ -973,6 +1382,15 @@ impl OptionMenuState {
                 } else {
                     let short = format!(" {num} ");
                     col += canvas.put_str_max(col, y, &short, width - col, styles.tab_bar);
+                }
+                if col > start {
+                    layout.tabs.push(DrawerTabHit {
+                        tab: num,
+                        span: ColSpan {
+                            start: u16::try_from(start).unwrap_or(u16::MAX),
+                            end: u16::try_from(col).unwrap_or(u16::MAX),
+                        },
+                    });
                 }
             }
         }
@@ -993,6 +1411,7 @@ impl OptionMenuState {
         current: &ViewOptions,
         disk_current: &ViewOptions,
         saved_baseline: &ViewOptions,
+        layout: &mut DrawerLayout,
     ) {
         use crate::canvas::CellAttrs;
 
@@ -1021,6 +1440,7 @@ impl OptionMenuState {
         } else if sel_pos >= scroll_top + list_rows {
             scroll_top = (sel_pos + 1 - list_rows).min(max_scroll);
         }
+        layout.scroll_top = scroll_top;
 
         let total_vis = visible.len().max(1);
         let thumb_size = ((list_rows * list_rows) / total_vis).clamp(1, list_rows);
@@ -1029,6 +1449,18 @@ impl OptionMenuState {
             .unwrap_or(0);
 
         let usable_w = width.saturating_sub(1);
+        if total_vis > list_rows {
+            layout.scrollbar = Some(DrawerScrollbarHit {
+                col: u16::try_from(usable_w).unwrap_or(u16::MAX),
+                start_y: u16::try_from(list_start_y).unwrap_or(u16::MAX),
+                height: u16::try_from(list_rows).unwrap_or(u16::MAX),
+                thumb_start: u16::try_from(thumb_start).unwrap_or(u16::MAX),
+                thumb_size: u16::try_from(thumb_size).unwrap_or(u16::MAX),
+                total_items: visible.len(),
+                scroll_top,
+            });
+        }
+
         let name_col_w = if width >= 56 {
             26
         } else {
@@ -1081,41 +1513,102 @@ impl OptionMenuState {
             let title_budget = name_col_w.min(usable_w.saturating_sub(col));
             let title_disp = truncate_with_ellipsis(human_title, title_budget, glyphs.ellipsis);
             col += canvas.put_str_padded(col, y, &title_disp, title_budget, title_style);
+            let label_span = ColSpan {
+                start: 0,
+                end: u16::try_from(col).unwrap_or(u16::MAX),
+            };
 
             // Value column (2-col arrow slot reserved on every row so values never shift sideways)
             let val_avail = usable_w.saturating_sub(col);
             let val_raw = current.option_display_value(item.action, locale);
+            let mut left_arrow = None;
+            let mut value_span = None;
+            let mut right_arrow = None;
             if is_selected {
                 if val_avail >= 5 {
                     let val_disp = truncate_with_ellipsis(&val_raw, val_avail - 4, glyphs.ellipsis);
-                    col += canvas.put_str_max(
+                    let l_start = col;
+                    let l_w = canvas.put_str_max(
                         col,
                         y,
                         glyphs.arrow_left,
                         usable_w.saturating_sub(col),
                         base,
                     );
-                    col +=
+                    col += l_w;
+                    if l_w > 0 {
+                        left_arrow = Some(ColSpan {
+                            start: u16::try_from(l_start).unwrap_or(u16::MAX),
+                            end: u16::try_from(col).unwrap_or(u16::MAX),
+                        });
+                    }
+                    let v_start = col;
+                    let v_w =
                         canvas.put_str_max(col, y, &val_disp, usable_w.saturating_sub(col), base);
-                    canvas.put_str_max(
+                    col += v_w;
+                    if v_w > 0 {
+                        value_span = Some(ColSpan {
+                            start: u16::try_from(v_start).unwrap_or(u16::MAX),
+                            end: u16::try_from(col).unwrap_or(u16::MAX),
+                        });
+                    }
+                    let r_start = col;
+                    let r_w = canvas.put_str_max(
                         col,
                         y,
                         glyphs.arrow_right,
                         usable_w.saturating_sub(col),
                         base,
                     );
+                    if r_w > 0 {
+                        right_arrow = Some(ColSpan {
+                            start: u16::try_from(r_start).unwrap_or(u16::MAX),
+                            end: u16::try_from(r_start + r_w).unwrap_or(u16::MAX),
+                        });
+                    }
                 } else if val_avail > 0 {
                     let val_disp = truncate_with_ellipsis(&val_raw, val_avail, glyphs.ellipsis);
-                    canvas.put_str_max(col, y, &val_disp, usable_w.saturating_sub(col), base);
+                    let v_start = col;
+                    let v_w =
+                        canvas.put_str_max(col, y, &val_disp, usable_w.saturating_sub(col), base);
+                    if v_w > 0 {
+                        value_span = Some(ColSpan {
+                            start: u16::try_from(v_start).unwrap_or(u16::MAX),
+                            end: u16::try_from(v_start + v_w).unwrap_or(u16::MAX),
+                        });
+                    }
                 }
             } else if val_avail > 2 {
                 col += canvas.put_str_max(col, y, "  ", usable_w.saturating_sub(col), base);
                 let val_disp = truncate_with_ellipsis(&val_raw, val_avail - 2, glyphs.ellipsis);
-                canvas.put_str_max(col, y, &val_disp, usable_w.saturating_sub(col), base);
+                let v_start = col;
+                let v_w = canvas.put_str_max(col, y, &val_disp, usable_w.saturating_sub(col), base);
+                if v_w > 0 {
+                    value_span = Some(ColSpan {
+                        start: u16::try_from(v_start).unwrap_or(u16::MAX),
+                        end: u16::try_from(v_start + v_w).unwrap_or(u16::MAX),
+                    });
+                }
             } else if val_avail > 0 {
                 let val_disp = truncate_with_ellipsis(&val_raw, val_avail, glyphs.ellipsis);
-                canvas.put_str_max(col, y, &val_disp, usable_w.saturating_sub(col), base);
+                let v_start = col;
+                let v_w = canvas.put_str_max(col, y, &val_disp, usable_w.saturating_sub(col), base);
+                if v_w > 0 {
+                    value_span = Some(ColSpan {
+                        start: u16::try_from(v_start).unwrap_or(u16::MAX),
+                        end: u16::try_from(v_start + v_w).unwrap_or(u16::MAX),
+                    });
+                }
             }
+
+            layout.rows.push(DrawerRowHit {
+                y: u16::try_from(y).unwrap_or(u16::MAX),
+                item_idx,
+                label_span,
+                left_arrow,
+                value_span,
+                right_arrow,
+            });
 
             // Scrollbar in final column when list overflows
             if total_vis > list_rows {
@@ -1173,14 +1666,23 @@ impl OptionMenuState {
         cat: &crate::i18n::Catalog,
         styles: &PanelStyles,
         glyphs: &PanelGlyphs,
+        layout: &mut DrawerLayout,
     ) {
         let width = canvas.width();
         let avail = width.saturating_sub(1);
 
         if self.mode == OptionMenuMode::ConfirmResetAll {
             canvas.fill_row(y, styles.notice_bar);
-            let shown = format_confirm_line(cat.options.confirm_reset_all, avail, glyphs.ellipsis);
-            canvas.put_str(1, y, &shown, styles.notice_bar);
+            paint_confirm_line_recording(
+                canvas,
+                1,
+                y,
+                avail,
+                cat.options.confirm_reset_all,
+                glyphs.ellipsis,
+                styles.notice_bar,
+                &mut layout.footer_controls,
+            );
             return;
         }
 
@@ -1192,17 +1694,176 @@ impl OptionMenuState {
         }
 
         canvas.fill_row(y, styles.footer);
-        let line = if self.mode == OptionMenuMode::Search {
-            Self::format_search_key_line(cat, glyphs, avail)
+        let (segments, sep) = if self.mode == OptionMenuMode::Search {
+            Self::search_footer_segments(cat, glyphs, avail)
         } else {
-            Self::format_browse_key_line(cat, glyphs, avail)
+            Self::browse_footer_segments(cat, glyphs, avail)
         };
-        let shown = truncate_with_ellipsis(&line, avail, glyphs.ellipsis);
-        canvas.put_str(1, y, &shown, styles.footer);
+
+        let mut col = 1usize;
+        let max_col = 1 + avail;
+        let sep_w = display_width_graphemes(sep);
+        let joined_w: usize = segments
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, text))| display_width_graphemes(text) + if idx > 0 { sep_w } else { 0 })
+            .sum();
+
+        if joined_w <= avail {
+            for (idx, (ctrl, text)) in segments.iter().enumerate() {
+                if idx > 0 {
+                    col += canvas.put_str(col, y, sep, styles.footer);
+                }
+                let start = col;
+                col += canvas.put_str(col, y, text, styles.footer);
+                if let Some(control) = *ctrl
+                    && col > start
+                {
+                    layout.footer_controls.push(DrawerFooterControlHit {
+                        control,
+                        span: ColSpan {
+                            start: u16::try_from(start).unwrap_or(u16::MAX),
+                            end: u16::try_from(col).unwrap_or(u16::MAX),
+                        },
+                    });
+                }
+            }
+        } else {
+            // Line overflows `avail`: paint exact truncated line with ellipsis, and record ONLY
+            // controls that appeared completely before truncation.
+            let full_line = segments
+                .iter()
+                .map(|(_, text)| text.as_str())
+                .collect::<Vec<_>>()
+                .join(sep);
+            let shown = truncate_with_ellipsis(&full_line, avail, glyphs.ellipsis);
+            canvas.put_str(1, y, &shown, styles.footer);
+            let ew = display_width_graphemes(glyphs.ellipsis);
+            let unclipped_end = 1 + avail.saturating_sub(ew);
+            for (idx, (ctrl, text)) in segments.iter().enumerate() {
+                if idx > 0 {
+                    col += sep_w;
+                }
+                let item_w = display_width_graphemes(text);
+                let start = col;
+                let end = col + item_w;
+                if let Some(control) = *ctrl
+                    && end <= unclipped_end
+                    && end <= max_col
+                    && end > start
+                {
+                    layout.footer_controls.push(DrawerFooterControlHit {
+                        control,
+                        span: ColSpan {
+                            start: u16::try_from(start).unwrap_or(u16::MAX),
+                            end: u16::try_from(end).unwrap_or(u16::MAX),
+                        },
+                    });
+                }
+                col = end;
+            }
+        }
+    }
+
+    fn browse_footer_segments(
+        cat: &crate::i18n::Catalog,
+        glyphs: &PanelGlyphs,
+        max_w: usize,
+    ) -> (Vec<(Option<DrawerFooterControl>, String)>, &'static str) {
+        const SUBSETS: &[&[usize]] = &[
+            &[0, 1, 2, 3, 4, 5],
+            &[0, 1, 2, 3, 5],
+            &[0, 1, 3, 5],
+            &[1, 3, 5],
+            &[3, 5],
+        ];
+        let all_pairs = [
+            (None, glyphs.key_move, cat.options.hint_move),
+            (None, glyphs.key_change, cat.options.hint_change),
+            (
+                Some(DrawerFooterControl::Search),
+                "/",
+                cat.options.hint_search,
+            ),
+            (Some(DrawerFooterControl::Save), "p", cat.options.hint_save),
+            (
+                Some(DrawerFooterControl::Reset),
+                "r",
+                cat.options.hint_reset,
+            ),
+            (
+                Some(DrawerFooterControl::Close),
+                "q",
+                cat.options.hint_close,
+            ),
+        ];
+        for &subset in SUBSETS {
+            let segs: Vec<(Option<DrawerFooterControl>, String)> = subset
+                .iter()
+                .map(|&i| {
+                    (
+                        all_pairs[i].0,
+                        format!("{} {}", all_pairs[i].1, all_pairs[i].2),
+                    )
+                })
+                .collect();
+            let total_w: usize = segs
+                .iter()
+                .enumerate()
+                .map(|(idx, (_, s))| display_width_graphemes(s) + if idx > 0 { 3 } else { 0 })
+                .sum();
+            if total_w <= max_w {
+                return (segs, "   ");
+            }
+        }
+        (
+            vec![
+                (
+                    Some(DrawerFooterControl::Save),
+                    format!("p {}", cat.options.hint_save),
+                ),
+                (
+                    Some(DrawerFooterControl::Close),
+                    format!("q {}", cat.options.hint_close),
+                ),
+            ],
+            "  ",
+        )
+    }
+
+    fn search_footer_segments(
+        cat: &crate::i18n::Catalog,
+        glyphs: &PanelGlyphs,
+        max_w: usize,
+    ) -> (Vec<(Option<DrawerFooterControl>, String)>, &'static str) {
+        let full = vec![
+            (
+                None,
+                format!("{} {}", glyphs.key_move, cat.options.hint_move),
+            ),
+            (
+                Some(DrawerFooterControl::Done),
+                format!("Enter {}", cat.options.hint_done),
+            ),
+            (
+                Some(DrawerFooterControl::Clear),
+                format!("Esc {}", cat.options.hint_clear_search),
+            ),
+        ];
+        let full_w: usize = full
+            .iter()
+            .enumerate()
+            .map(|(idx, (_, s))| display_width_graphemes(s) + if idx > 0 { 3 } else { 0 })
+            .sum();
+        if full_w <= max_w {
+            return (full, "   ");
+        }
+        (full.into_iter().skip(1).collect(), "   ")
     }
 
     /// Formats the normal browsing key line from `(key, localized_verb)` pairs, dropping
     /// lower-priority pairs only on narrow widths so `save` and `close` remain visible.
+    #[cfg(test)]
     pub(crate) fn format_browse_key_line(
         cat: &crate::i18n::Catalog,
         glyphs: &PanelGlyphs,
@@ -1238,6 +1899,7 @@ impl OptionMenuState {
     }
 
     /// Formats the search-typing key line from `(key, localized_verb)` pairs.
+    #[cfg(test)]
     pub(crate) fn format_search_key_line(
         cat: &crate::i18n::Catalog,
         glyphs: &PanelGlyphs,
@@ -1322,6 +1984,71 @@ fn truncate_with_ellipsis<'a>(text: &'a str, max_w: usize, ellipsis: &str) -> Co
     }
     let prefix = truncate_graphemes_to_width(text, max_w - ew);
     Cow::Owned(format!("{prefix}{ellipsis}"))
+}
+
+/// Paints a confirmation prompt within `max_w` columns starting at `(start_col, y)`,
+/// recording explicit separate hit spans for `"y"` and `"n"` ONLY when the trailing
+/// `" (y/n)"` suffix fits completely without clipping.
+#[allow(clippy::too_many_arguments)]
+fn paint_confirm_line_recording(
+    canvas: &mut crate::canvas::Canvas<'_>,
+    start_col: usize,
+    y: usize,
+    max_w: usize,
+    prompt: &str,
+    ellipsis: &str,
+    style: crate::canvas::Style,
+    controls: &mut Vec<DrawerFooterControlHit>,
+) {
+    const SUFFIX: &str = " (y/n)";
+    if let Some(stem) = prompt.strip_suffix(SUFFIX) {
+        let prompt_w = display_width_graphemes(prompt);
+        let ew = display_width_graphemes(ellipsis);
+        let sw = display_width_graphemes(SUFFIX);
+        let mut col = start_col;
+        if prompt_w <= max_w {
+            col += canvas.put_str(col, y, stem, style);
+        } else if ew + sw <= max_w {
+            let stem_budget = max_w - ew - sw;
+            let prefix = truncate_graphemes_to_width(stem, stem_budget).trim_end();
+            col += canvas.put_str(col, y, prefix, style);
+            col += canvas.put_str(col, y, ellipsis, style);
+        } else {
+            let shown = truncate_with_ellipsis(prompt, max_w, ellipsis);
+            canvas.put_str(start_col, y, &shown, style);
+            return;
+        }
+
+        col += canvas.put_str(col, y, " (", style);
+        let y_start = col;
+        let y_w = canvas.put_str(col, y, "y", style);
+        col += y_w;
+        col += canvas.put_str(col, y, "/", style);
+        let n_start = col;
+        let n_w = canvas.put_str(col, y, "n", style);
+        col += n_w;
+        let _ = canvas.put_str(col, y, ")", style);
+        if y_w > 0 && n_w > 0 {
+            controls.push(DrawerFooterControlHit {
+                control: DrawerFooterControl::ConfirmResetYes,
+                span: ColSpan {
+                    start: u16::try_from(y_start).unwrap_or(u16::MAX),
+                    end: u16::try_from(y_start + y_w).unwrap_or(u16::MAX),
+                },
+            });
+            controls.push(DrawerFooterControlHit {
+                control: DrawerFooterControl::ConfirmResetNo,
+                span: ColSpan {
+                    start: u16::try_from(n_start).unwrap_or(u16::MAX),
+                    end: u16::try_from(n_start + n_w).unwrap_or(u16::MAX),
+                },
+            });
+        }
+        return;
+    }
+
+    let shown = format_confirm_line(prompt, max_w, ellipsis);
+    canvas.put_str(start_col, y, &shown, style);
 }
 
 /// Formats a confirmation prompt within `max_w` display columns, preserving a trailing
@@ -1505,8 +2232,8 @@ mod tests {
         assert_eq!(menu.category, None);
         let all_len = menu.visible_indices().len();
         assert_eq!(
-            all_len, 45,
-            "All 45 options must be present in TOGGLE_MENU_ITEMS"
+            all_len, 46,
+            "All 46 options must be present in TOGGLE_MENU_ITEMS"
         );
 
         menu.next();
@@ -1516,14 +2243,14 @@ mod tests {
 
         // Jump to last ('G') and first ('g')
         menu.last();
-        assert_eq!(menu.selected, 44);
+        assert_eq!(menu.selected, 45);
         menu.first();
         assert_eq!(menu.selected, 0);
 
         // Cycle category tabs forward: None -> 1:Appearance -> 2:Diff -> 3:History -> 4:Files -> 5:All
         menu.next_category_tab();
         assert_eq!(menu.category, Some(OptionCategory::Appearance));
-        assert_eq!(menu.visible_indices().len(), 8);
+        assert_eq!(menu.visible_indices().len(), 9);
 
         // Direct category selection (2 = Diff & Code)
         menu.set_category_tab(2);

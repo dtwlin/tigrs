@@ -1012,6 +1012,77 @@ fn sync_split_status_diff_if_open_inner(
     None
 }
 
+/// Schedules or installs the section diff corresponding to a deliberately clicked
+/// `StatusRow::Header` while a `Status` + `Diff` split pane is already open.
+///
+/// Mirrors Enter's `StatusSection` semantics (preserving `Unmerged` vs `Unstaged`
+/// separation) and cancels any pending file-level diff request without altering
+/// keyboard navigation over headers.
+pub(crate) fn sync_split_status_section_header_click(app: &mut AppState) {
+    if app.split_views() != Some((ViewKind::Status, ViewKind::Diff)) || app.views.diff().is_none() {
+        return;
+    }
+    let Some(section) = app
+        .views
+        .status()
+        .and_then(|s| match s.row_at(s.cursor_index())? {
+            crate::view::StatusRow::Header { section, .. } => Some(*section),
+            _ => None,
+        })
+    else {
+        return;
+    };
+    let Some(engine) = app.engine.clone() else {
+        return;
+    };
+    let generation = engine.generation();
+    let excludes_unmerged = section == tigrs_git::StatusSection::Unstaged;
+    let target = DiffRequestTarget::StatusSection {
+        section,
+        excludes_unmerged,
+        untracked_dir_prefix: None,
+    };
+
+    if app.tasks.diff_task.has_sender() {
+        app.tasks.diff_task.cancel_in_flight();
+        let req_id = app.tasks.diff_task.active_request_id;
+        let deadline = Instant::now() + DIFF_DEBOUNCE_INTERVAL;
+        app.tasks.pending_diff_target = Some((target, deadline, req_id));
+        app.tasks.pending_diff_armed_gen = Some(generation);
+        return;
+    }
+
+    app.tasks.pending_diff_target = None;
+    app.tasks.pending_diff_armed_gen = None;
+    app.tasks.diff_task.cancel_in_flight();
+    let Some(report) = app.views.status().map(|s| s.report().clone()) else {
+        return;
+    };
+    let (_src, token) = CancellationToken::new();
+    match recompute_synthetic_section_diff(
+        &engine,
+        &report,
+        section,
+        !excludes_unmerged,
+        None,
+        &token,
+    ) {
+        Ok(Some(diff_data)) => {
+            let mut view = app.create_diff_view(diff_data);
+            view.set_excludes_unmerged(excludes_unmerged);
+            let diff_vis = diff_visible_height(app);
+            app.install_diff_preserving_same_target(view, diff_vis);
+        }
+        Ok(None) => {
+            let diff_vis = diff_visible_height(app);
+            app.close_or_empty_diff_view(diff_vis);
+        }
+        Err(err) => {
+            app.ui.status_message = Some(format!("Failed to compute diff: {err}"));
+        }
+    }
+}
+
 /// Resolves the commit that `kind`'s cursor currently points at.
 ///
 /// Only covers the views whose `Enter` action opens a commit diff, which are
@@ -1347,6 +1418,217 @@ pub fn sync_split_views_after_scroll(app: &mut AppState, kind: ViewKind) {
     }
 }
 
+/// Executes one Tree/Grep blob preview load on the global Rayon pool.
+///
+/// Guarantees exactly one nonblocking `try_send` completion signal on exit (including
+/// early cancellation, error, or panic unwind) so the single-in-flight slot is never wedged.
+pub(crate) fn spawn_blob_preview_worker(
+    engine: tigrs_git::GitEngine,
+    request_id: u64,
+    token: CancellationToken,
+    tx: crossbeam_channel::Sender<crate::app::tasks::BlobPreviewResponse>,
+    intent: crate::app::tasks::BlobPreviewIntent,
+) {
+    use crate::app::tasks::{BlobPreviewIntent, BlobPreviewResponse};
+
+    let generation = engine.generation();
+    tigrs_core::global_compute_pool().spawn(move || {
+        // Ensure a single completion notification is delivered even if cancelled or unwinding.
+        let mut guard = scopeguard::guard(Some((tx, intent)), move |state| {
+            if let Some((tx, intent)) = state {
+                let _ = tx.try_send(BlobPreviewResponse {
+                    request_id,
+                    generation,
+                    intent,
+                    payload: None,
+                });
+            }
+        });
+
+        let is_tree_intent = matches!(guard.as_ref(), Some((_, BlobPreviewIntent::Tree { .. })));
+        if token.is_cancelled() || (!is_tree_intent && engine.generation() != generation) {
+            return;
+        }
+
+        let payload = match guard.as_ref().map(|(_, i)| i) {
+            Some(BlobPreviewIntent::Tree {
+                commit_id,
+                entry_kind,
+                entry_oid,
+                path,
+                ..
+            }) => {
+                let commit_id = *commit_id;
+                let entry_kind = *entry_kind;
+                let entry_oid = *entry_oid;
+                let res = if entry_kind == tigrs_git::TreeEntryKind::Commit {
+                    Ok(Arc::new(tigrs_git::BlobContent {
+                        oid: entry_oid,
+                        path: path.clone(),
+                        size: 0,
+                        is_binary: false,
+                        lines: tigrs_core::LineBuffer::from(vec![format!(
+                            "Subproject commit {entry_oid}"
+                        )]),
+                    }))
+                } else {
+                    engine.read_blob(entry_oid, path)
+                };
+                if token.is_cancelled() {
+                    return;
+                }
+                Some(res.map(|blob| (commit_id, blob, false)))
+            }
+            Some(BlobPreviewIntent::Grep { path, .. }) => {
+                let head_opt = engine.head_commit_id().ok();
+                if token.is_cancelled() || engine.generation() != generation {
+                    return;
+                }
+                let (blob_res, is_worktree) = match engine.read_worktree_blob(path) {
+                    Ok(blob) => (Ok(Arc::new(blob)), true),
+                    Err(wt_err) => {
+                        if let Some(head_id) = head_opt {
+                            (engine.read_blob_at_commit_path(head_id, path), false)
+                        } else {
+                            (Err(wt_err), false)
+                        }
+                    }
+                };
+                if token.is_cancelled() || engine.generation() != generation {
+                    return;
+                }
+                Some(blob_res.map(|blob| {
+                    let commit_id =
+                        head_opt.unwrap_or_else(|| tigrs_git::ObjectId::null(blob.oid.kind()));
+                    (commit_id, blob, is_worktree)
+                }))
+            }
+            None => None,
+        };
+
+        if let Some((tx, intent)) = guard.take() {
+            let _ = tx.try_send(BlobPreviewResponse {
+                request_id,
+                generation,
+                intent,
+                payload,
+            });
+        }
+    });
+}
+
+/// Validates whether `intent` still matches the live owner/child split pair and cursor target.
+fn blob_preview_intent_still_matches(
+    app: &AppState,
+    intent: &crate::app::tasks::BlobPreviewIntent,
+) -> bool {
+    use crate::app::tasks::BlobPreviewIntent;
+
+    if intent.owner_epoch() != app.tasks.blob_preview.owner_epoch {
+        return false;
+    }
+    if app.split_views() != Some((intent.owner_kind(), ViewKind::Blob))
+        || app.views.blob().is_none()
+    {
+        return false;
+    }
+    match intent {
+        BlobPreviewIntent::Tree {
+            commit_id,
+            entry_kind,
+            entry_oid,
+            path,
+            ..
+        } => app.views.tree().is_some_and(|t| {
+            t.commit_oid() == *commit_id
+                && matches!(
+                    t.selected_row(),
+                    Some(crate::view::TreeRow::Entry(e))
+                        if !e.is_dir()
+                            && e.kind == *entry_kind
+                            && e.oid == *entry_oid
+                            && e.path == *path
+                )
+        }),
+        BlobPreviewIntent::Grep { path, .. } => app
+            .views
+            .grep()
+            .and_then(crate::view::GrepView::selected_match)
+            .is_some_and(|m| m.path == *path),
+    }
+}
+
+/// Handles one completed [`crate::app::tasks::BlobPreviewResponse`] on the UI thread:
+/// releases the running slot, installs the blob only if still current, and spawns at most
+/// one queued pending intent if still valid.
+pub(crate) fn on_blob_preview_result(
+    app: &mut AppState,
+    resp: crate::app::tasks::BlobPreviewResponse,
+    visible_height: usize,
+) -> bool {
+    use crate::app::tasks::BlobPreviewIntent;
+
+    app.tasks.blob_preview.mark_completed(resp.request_id);
+
+    let mut installed = false;
+    let is_current = app.tasks.blob_preview.task.is_current(resp.request_id);
+    let is_tree_intent = matches!(resp.intent, BlobPreviewIntent::Tree { .. });
+    let gen_ok = is_tree_intent
+        || app
+            .engine
+            .as_ref()
+            .is_some_and(|e| e.generation() == resp.generation);
+    let intent_matches = blob_preview_intent_still_matches(app, &resp.intent);
+
+    if is_current && gen_ok && intent_matches {
+        match resp.payload {
+            Some(Ok((commit_id, blob, is_worktree))) => {
+                let mut bv =
+                    crate::view::BlobView::new_with_options(commit_id, blob, &app.config.options)
+                        .with_worktree_backed(is_worktree);
+                if let BlobPreviewIntent::Grep { .. } = resp.intent {
+                    let live_line = app
+                        .views
+                        .grep()
+                        .and_then(crate::view::GrepView::selected_match)
+                        .map_or(1, |m| m.line_num);
+                    bv.set_cursor(live_line.saturating_sub(1), visible_height);
+                }
+                app.views.set_blob(bv);
+                installed = true;
+            }
+            Some(Err(_)) => {
+                if let BlobPreviewIntent::Grep { force: true, .. } = resp.intent {
+                    app.views.clear_view(ViewKind::Blob);
+                    installed = true;
+                }
+            }
+            None => {}
+        }
+    } else if is_current
+        && !gen_ok
+        && intent_matches
+        && app.tasks.blob_preview.pending_intent.is_none()
+    {
+        // Worktree generation bumped mid-load for a Grep preview: re-queue once at the current
+        // generation so the split Blob preview never strands on the previous file.
+        app.tasks.blob_preview.pending_intent = Some(resp.intent);
+    }
+
+    // Launch the single replaceable pending intent if idle and still current.
+    if app.tasks.blob_preview.running_request_id.is_none()
+        && let Some(next_intent) = app.tasks.blob_preview.pending_intent.take()
+        && blob_preview_intent_still_matches(app, &next_intent)
+        && let Some(engine) = app.engine.clone()
+        && let Some((req_id, token, tx, intent)) =
+            app.tasks.blob_preview.schedule_or_queue(next_intent)
+    {
+        spawn_blob_preview_worker(engine, req_id, token, tx, intent);
+    }
+
+    installed
+}
+
 /// Synchronizes the split `BlobView` pane with `TreeView`'s selected file entry if open.
 pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
     if app.split_views() != Some((ViewKind::Tree, ViewKind::Blob)) || app.views.blob().is_none() {
@@ -1365,11 +1647,26 @@ pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
     if app.views.blob().is_some_and(|bv| {
         bv.commit_oid() == commit_id && bv.blob_oid() == entry_oid && bv.path() == entry_path
     }) {
+        app.tasks.blob_preview.cancel_and_clear(false);
         return;
     }
-    let Some(engine) = &app.engine else {
+    let Some(engine) = app.engine.clone() else {
         return;
     };
+    if app.tasks.blob_preview.task.has_sender() {
+        let intent = crate::app::tasks::BlobPreviewIntent::Tree {
+            commit_id,
+            entry_kind,
+            entry_oid,
+            path: entry_path,
+            owner_epoch: app.tasks.blob_preview.owner_epoch,
+        };
+        if let Some((req_id, token, tx, intent)) = app.tasks.blob_preview.schedule_or_queue(intent)
+        {
+            spawn_blob_preview_worker(engine, req_id, token, tx, intent);
+        }
+        return;
+    }
     let blob_res = if entry_kind == tigrs_git::TreeEntryKind::Commit {
         Ok(std::sync::Arc::new(tigrs_git::BlobContent {
             oid: entry_oid,
@@ -1407,25 +1704,41 @@ pub fn sync_split_grep_blob_if_open_force(app: &mut AppState, force: bool) {
         .and_then(|g| g.selected_match().map(|m| (m.path.clone(), m.line_num)))
     else {
         if force {
+            app.tasks.blob_preview.cancel_and_clear(true);
             app.views.clear_view(ViewKind::Blob);
         }
         return;
     };
-    let Some(engine) = &app.engine else {
-        return;
-    };
-    let head_opt = engine.head_commit_id().ok();
     let visible = app.ui.last_terminal_size.map_or(24, |(w, h)| {
         app.visible_height_for(ViewKind::Blob, app.active_view_visible_height(w, h))
     });
+    // Same-file worktree shortcut MUST run before any Git calls (`head_commit_id`).
     if !force
         && let Some(bv) = app.views.blob_mut()
         && bv.is_worktree_backed()
         && bv.path() == path
     {
         bv.set_cursor(line_num.saturating_sub(1), visible);
+        app.tasks.blob_preview.cancel_and_clear(false);
         return;
     }
+    let Some(engine) = app.engine.clone() else {
+        return;
+    };
+    if app.tasks.blob_preview.task.has_sender() {
+        let intent = crate::app::tasks::BlobPreviewIntent::Grep {
+            path,
+            line_num,
+            force,
+            owner_epoch: app.tasks.blob_preview.owner_epoch,
+        };
+        if let Some((req_id, token, tx, intent)) = app.tasks.blob_preview.schedule_or_queue(intent)
+        {
+            spawn_blob_preview_worker(engine, req_id, token, tx, intent);
+        }
+        return;
+    }
+    let head_opt = engine.head_commit_id().ok();
     let (blob_res, is_worktree) = match engine.read_worktree_blob(&path) {
         Ok(blob) => (Ok(std::sync::Arc::new(blob)), true),
         Err(wt_err) => {

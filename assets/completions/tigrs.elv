@@ -27,6 +27,8 @@ set edit:completion:arg-completer[tigrs] = {|@words|
             cand --version 'Print version'
             cand --read-only 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)'
             cand --update-mode 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)'
+            cand --mouse 'Enable mouse support for this session (default; overrides general.mouse = false in config.toml)'
+            cand --no-mouse 'Disable mouse support for this session (overrides general.mouse = true in config.toml)'
             cand --debug-frame-stats 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)'
             cand -h 'Print help'
             cand --help 'Print help'

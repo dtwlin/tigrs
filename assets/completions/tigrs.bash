@@ -113,7 +113,7 @@ _tigrs() {
 
     case "${cmd}" in
         tigrs)
-            opts="-v -C -c -h --version --directory --config --read-only --update-mode --lang --debug-frame-stats --help main log status show blame tree blob refs stash reflog grep completions man version help"
+            opts="-v -C -c -h --version --directory --config --read-only --update-mode --mouse --no-mouse --lang --debug-frame-stats --help main log status show blame tree blob refs stash reflog grep completions man version help"
             if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
                 COMPREPLY=( $(compgen -W "${opts}" -- "${cur}") )
                 return 0

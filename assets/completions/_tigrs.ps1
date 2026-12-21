@@ -30,6 +30,8 @@ Register-ArgumentCompleter -Native -CommandName 'tigrs' -ScriptBlock {
             [CompletionResult]::new('--version', '--version', [CompletionResultType]::ParameterName, 'Print version')
             [CompletionResult]::new('--read-only', '--read-only', [CompletionResultType]::ParameterName, 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)')
             [CompletionResult]::new('--update-mode', '--update-mode', [CompletionResultType]::ParameterName, 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)')
+            [CompletionResult]::new('--mouse', '--mouse', [CompletionResultType]::ParameterName, 'Enable mouse support for this session (default; overrides general.mouse = false in config.toml)')
+            [CompletionResult]::new('--no-mouse', '--no-mouse', [CompletionResultType]::ParameterName, 'Disable mouse support for this session (overrides general.mouse = true in config.toml)')
             [CompletionResult]::new('--debug-frame-stats', '--debug-frame-stats', [CompletionResultType]::ParameterName, 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)')
             [CompletionResult]::new('-h', '-h', [CompletionResultType]::ParameterName, 'Print help')
             [CompletionResult]::new('--help', '--help', [CompletionResultType]::ParameterName, 'Print help')

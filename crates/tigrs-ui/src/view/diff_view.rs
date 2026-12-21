@@ -1888,12 +1888,178 @@ impl DiffView {
         crate::canvas::render_view_to_writer(self, writer, width, height, options, caps)
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Returns the primary document row index of `file_idx`'s file header, if present.
+    #[must_use]
+    pub(crate) fn file_header_row(&self, file_idx: usize) -> Option<usize> {
+        self.document.file_indices.get(file_idx).copied()
+    }
+
+    /// Computes a deterministic 64-bit identity hash for the current diff document state
+    /// (independent of cursor highlight or focus styling) without cloning any strings.
+    #[must_use]
+    pub(crate) fn document_identity_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, std::sync::Arc::as_ptr(&self.diff) as usize as u64);
+        mix(&mut h, self.document.len() as u64);
+        mix(&mut h, u64::from(self.document.is_side_by_side));
+        mix(&mut h, u64::from(self.is_external_formatter));
+        mix(&mut h, self.source_generation.unwrap_or(0));
+        mix(&mut h, self.folded_files.len() as u64);
+        for &f in &self.folded_files {
+            mix(&mut h, f as u64);
+        }
+        mix(&mut h, self.hunk_extra_context.len() as u64);
+        for (&(fi, hi), &extra) in &self.hunk_extra_context {
+            mix(&mut h, fi as u64);
+            mix(&mut h, hi as u64);
+            mix(&mut h, extra as u64);
+        }
+        if let Some(ref item) = self.status_item {
+            mix(&mut h, item.section as u64);
+            mix(&mut h, item.status_code as u64);
+            for &b in item.raw_path_bytes() {
+                mix(&mut h, u64::from(b));
+            }
+        }
+        h
+    }
+
+    /// Computes a deterministic anchor hash for logical row `row_idx` inside either the
+    /// primary document or the transient narrow unified fallback document.
+    #[must_use]
+    pub(crate) fn row_anchor_hash(&self, row_idx: usize, is_fallback: bool) -> Option<u64> {
+        let doc = if is_fallback {
+            self.unified_fallback_document.get()?
+        } else {
+            &self.document
+        };
+        let row = doc.rows.get(row_idx)?;
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, row.row_type as u64);
+        let file_idx = doc
+            .line_to_file
+            .get(row_idx)
+            .copied()
+            .flatten()
+            .unwrap_or(u32::MAX);
+        mix(&mut h, u64::from(file_idx));
+        let (old_ln, new_ln) = row.line_numbers();
+        mix(&mut h, u64::from(old_ln.unwrap_or(0)));
+        mix(&mut h, u64::from(new_ln.unwrap_or(0)));
+        if let Some(loc) = row
+            .anchor
+            .or_else(|| doc.line_to_hunk.get(row_idx).copied().flatten())
+        {
+            mix(&mut h, loc.file_idx as u64);
+            mix(&mut h, loc.hunk_idx as u64);
+            mix(&mut h, loc.line_idx.map_or(u64::MAX, |i| i as u64));
+        }
+        if let Some(paired) = row.paired_anchor {
+            mix(&mut h, paired.file_idx as u64);
+            mix(&mut h, paired.hunk_idx as u64);
+            mix(&mut h, paired.line_idx.map_or(u64::MAX, |i| i as u64));
+        }
+        Some(h)
+    }
+
+    /// Maps a row painted from `unified_fallback_document` back to `self.document` ONLY when
+    /// an exact semantic anchor match exists (never returning a best-effort clamped row).
+    #[must_use]
+    pub(crate) fn resolve_fallback_row_strict(&self, fallback_row: usize) -> Option<usize> {
+        let fallback_doc = self.unified_fallback_document.get()?;
+        let src_row = fallback_doc.rows.get(fallback_row)?;
+        let mapped = fallback_doc.map_cursor_to(fallback_row, &self.document);
+        let tgt_row = self.document.rows.get(mapped)?;
+
+        let src_loc = src_row.anchor.or_else(|| {
+            fallback_doc
+                .line_to_hunk
+                .get(fallback_row)
+                .copied()
+                .flatten()
+        });
+        let tgt_primary = tgt_row
+            .anchor
+            .or_else(|| self.document.line_to_hunk.get(mapped).copied().flatten());
+        let tgt_paired = tgt_row.paired_anchor;
+
+        // 1. Line-anchored rows require an exact HunkLocation match.
+        if let Some(loc) = src_loc
+            && loc.line_idx.is_some()
+        {
+            if tgt_primary == Some(loc) || tgt_paired == Some(loc) {
+                return Some(mapped);
+            }
+            return None;
+        }
+
+        // 2. Reject unanchored Empty spacer rows (raw index clamping could jump across files).
+        if src_row.row_type == crate::diff::document::DiffLineType::Empty {
+            return None;
+        }
+
+        // 3. File/hunk headers and non-content rows require matching row_type + file/hunk identity.
+        if src_row.row_type != tgt_row.row_type {
+            return None;
+        }
+        let src_file = fallback_doc
+            .line_to_file
+            .get(fallback_row)
+            .copied()
+            .flatten();
+        let tgt_file = self.document.line_to_file.get(mapped).copied().flatten();
+        if src_file != tgt_file {
+            return None;
+        }
+        if src_loc != tgt_primary {
+            return None;
+        }
+        if src_file.is_none() && src_loc.is_none() && mapped != fallback_row {
+            return None;
+        }
+        if src_row.row_type == crate::diff::document::DiffLineType::DiffContext {
+            // Expanded context rows carry `(Some(new_ln), Some(new_ln))` in unified fallback vs
+            // `(Some(old_ln), Some(new_ln))` in side-by-side when `old_ln != new_ln`. Match on
+            // the non-None new-side line number.
+            let src_new = src_row.line_numbers().1;
+            let tgt_new = tgt_row.line_numbers().1;
+            if src_new.is_none() || src_new != tgt_new {
+                return None;
+            }
+        } else if src_row.line_numbers() != tgt_row.line_numbers() {
+            return None;
+        }
+        Some(mapped)
+    }
+
     fn render_to_canvas(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
+        let _ = self.render_to_canvas_recording(canvas, ctx, None);
+    }
+
+    /// Renders `DiffView` onto `canvas`, optionally recording each emitted physical body row
+    /// into `recorded`. Returns `true` when the on-demand File Details popover was drawn.
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn render_to_canvas_recording(
+        &self,
+        canvas: &mut Canvas<'_>,
+        ctx: &RenderContext<'_>,
+        mut recorded: Option<&mut Vec<crate::diff::paint::PaintedDiffRow>>,
+    ) -> bool {
+        if let Some(ref mut rec) = recorded {
+            rec.clear();
+        }
         let w = canvas.width();
         let h = canvas.height();
         if w == 0 || h == 0 {
-            return;
+            return false;
         }
 
         let options = ctx.options;
@@ -2003,8 +2169,14 @@ impl DiffView {
                 cursor: mapped_cursor,
                 is_external_formatter: false,
             };
-            let (top_row, top_wraps) =
-                crate::diff::paint::paint_diff_with_top_row(canvas, fallback_doc, ctx, &viewport);
+            let (top_row, top_wraps) = crate::diff::paint::paint_diff_recording(
+                canvas,
+                fallback_doc,
+                ctx,
+                &viewport,
+                true,
+                recorded.as_deref_mut(),
+            );
             (fallback_doc, top_row, top_wraps, mapped_cursor)
         } else {
             let layout_key = crate::diff::paint::WrapLayoutKey::from_context(
@@ -2022,8 +2194,14 @@ impl DiffView {
                 cursor: self.nav.cursor,
                 is_external_formatter: self.is_external_formatter,
             };
-            let (top_row, top_wraps) =
-                crate::diff::paint::paint_diff_with_top_row(canvas, &self.document, ctx, &viewport);
+            let (top_row, top_wraps) = crate::diff::paint::paint_diff_recording(
+                canvas,
+                &self.document,
+                ctx,
+                &viewport,
+                false,
+                recorded.as_deref_mut(),
+            );
             (&self.document, top_row, top_wraps, self.nav.cursor)
         };
 
@@ -2102,10 +2280,19 @@ impl DiffView {
                 let sticky_style = ctx.status_bar_style();
                 canvas.fill_row(1, sticky_style);
                 canvas.put_str(0, 1, &sticky_raw, sticky_style);
+                if let Some(rec) = recorded
+                    && let Some(first) = rec.first_mut()
+                {
+                    *first = crate::diff::paint::PaintedDiffRow::Sticky {
+                        file_idx: f_idx,
+                        is_fallback: is_narrow_fallback && !self.is_external_formatter,
+                    };
+                }
             }
         }
 
         // 2c. On-Demand File Details Popover (`i` key, P5)
+        let mut file_details_visible = false;
         if self.show_file_details
             && visible_height >= 6
             && let Some(file) = self
@@ -2114,6 +2301,7 @@ impl DiffView {
                 .or_else(|| self.diff.files.first())
         {
             Self::render_file_details_popover(canvas, ctx, visible_height, file, ascii);
+            file_details_visible = true;
         }
 
         // 3. Status bar (Row height - 1)
@@ -2172,6 +2360,7 @@ impl DiffView {
             }
             super::chrome::render_status_bar(canvas, ctx, &status_left, None);
         }
+        file_details_visible
     }
 
     fn render_file_details_popover(
@@ -2418,6 +2607,14 @@ impl super::View for DiffView {
 
     fn page_up(&mut self, visible_height: usize) {
         self.page_up(visible_height);
+    }
+
+    fn col_offset(&self) -> usize {
+        self.col_offset()
+    }
+
+    fn supports_horizontal_scroll(&self) -> bool {
+        true
     }
 
     fn scroll_left(&mut self, n: usize) {
@@ -4161,5 +4358,89 @@ mod tests {
         assert!(ext_view.is_external_formatter());
         ext_opts.read_only = true;
         assert_eq!(ext_view.diff().files.len(), 4);
+    }
+
+    #[test]
+    fn test_resolve_fallback_row_strict_shifted_context_line_and_sticky_fallback_flag() {
+        // Side-by-side DiffView with an inserted line shifting subsequent context line numbers
+        // (old_ln=2, new_ln=3) so narrow unified fallback must still map context rows by new_ln.
+        let mut lines = vec![
+            hunk_line(DiffLineKind::Context, "first"),
+            hunk_line(DiffLineKind::Add, "inserted"),
+            hunk_line(DiffLineKind::Context, "shifted_ctx"),
+        ];
+        for i in 4..=24 {
+            lines.push(hunk_line(DiffLineKind::Context, &format!("ctx_line_{i}")));
+        }
+        let diff = Arc::new(diff_with_lines(lines));
+        let opts = ViewOptions {
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            diff_sticky_header: true,
+            ..Default::default()
+        };
+        let mut view = DiffView::new_with_options(diff, &opts, None);
+
+        // Render narrow (width 40 < side-by-side threshold) at height 14 (visible_height = 12 >= 10)
+        // to populate narrow unified fallback and activate the sticky header.
+        let palette = opts.ui_palette();
+        let diff_theme = opts.diff_theme(&crate::term_cap::TerminalCapabilities::default());
+        let caps = crate::term_cap::TerminalCapabilities::default();
+        let ctx = crate::RenderContext {
+            options: &opts,
+            palette: &palette,
+            diff_theme: &diff_theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let last_row = view.document.len().saturating_sub(1);
+        view.set_cursor(last_row, 12);
+        let mut grid = crate::canvas::ScreenGrid::new(40, 14);
+        let mut graphemes = crate::canvas::GraphemeTable::new();
+        let mut canvas = crate::canvas::Canvas::new(&mut grid, &mut graphemes);
+        let mut painted = Vec::new();
+        let _ = view.render_to_canvas_recording(&mut canvas, &ctx, Some(&mut painted));
+
+        assert!(
+            painted.iter().any(|r| matches!(
+                r,
+                crate::diff::paint::PaintedDiffRow::Sticky {
+                    is_fallback: true,
+                    ..
+                }
+            )),
+            "sticky header in narrow fallback must stamp is_fallback=true: {painted:?}"
+        );
+
+        let fb = view
+            .unified_fallback_document
+            .get()
+            .expect("narrow fallback populated");
+        let shifted_fb_idx = fb
+            .rows
+            .iter()
+            .position(|r| {
+                r.row_type == DiffLineType::DiffContext && r.search_text().contains("shifted_ctx")
+            })
+            .expect("shifted context row in fallback");
+        let mapped = view
+            .resolve_fallback_row_strict(shifted_fb_idx)
+            .expect("shifted context line must resolve cleanly via new-side line number");
+        assert!(
+            view.document.rows[mapped]
+                .search_text()
+                .contains("shifted_ctx")
+        );
+
+        // Blank/empty rows must never resolve across fallback -> primary.
+        if let Some(empty_fb_idx) = fb
+            .rows
+            .iter()
+            .position(|r| r.row_type == DiffLineType::Empty)
+        {
+            assert!(
+                view.resolve_fallback_row_strict(empty_fb_idx).is_none(),
+                "Empty rows must return None from resolve_fallback_row_strict"
+            );
+        }
     }
 }

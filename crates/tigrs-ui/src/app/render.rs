@@ -4,7 +4,8 @@
 //! Direct [`Canvas`] terminal screen rendering, split compositing, and damage tracking.
 
 use super::AppState;
-use super::layout::{PaneLayout, ViewLayout};
+use super::layout::{PaneLayout, ViewKind, ViewLayout};
+use super::mouse::{PresentedHitMap, PresentedModalKind, PresentedPaneHit, record_pane_hits};
 use crate::canvas::{
     Canvas, CellAttrs, GraphemeTable, RenderContext, Style, write_screen_grid_to_spool,
 };
@@ -49,13 +50,37 @@ fn env_frame_stats_enabled() -> bool {
     *ENV_FRAME_STATS.get_or_init(|| std::env::var_os("TIGRS_FRAME_STATS").is_some())
 }
 
-/// Renders the currently active view of `app` to `writer`.
+/// Renders the currently active view of `app` to `writer` and commits presented hit metadata
+/// on successful write (used by public callers and headless terminal tests).
 pub fn render_active<W: Write>(
     app: &AppState,
     writer: &mut W,
     width: u16,
     height: u16,
 ) -> Result<()> {
+    let res = render_active_buffered(app, writer, width, height);
+    match res {
+        Ok(_) => {
+            let _ = app.commit_presented_hits();
+            Ok(())
+        }
+        Err(err) => {
+            app.invalidate_presented_hits();
+            Err(err)
+        }
+    }
+}
+
+/// Renders the currently active view into `writer` (typically a `BufWriter`) WITHOUT promoting
+/// `pending_hits` yet, returning `Ok(mapping_changed)` so the live event loop can invalidate
+/// the reader's `hit_revision` before `tty.flush()` and publish the new revision only after
+/// the outer flush succeeds.
+pub(crate) fn render_active_buffered<W: Write>(
+    app: &AppState,
+    writer: &mut W,
+    width: u16,
+    height: u16,
+) -> Result<bool> {
     let t0 = Instant::now();
     let log_stats = app.config.debug_frame_stats
         || GLOBAL_DEBUG_FRAME_STATS.load(Ordering::Relaxed)
@@ -66,8 +91,8 @@ pub fn render_active<W: Write>(
     };
 
     // Color-profile reduction and DEC 2026 synchronized output framing happen
-    // inside `render_active_direct` so unchanged frames emit 0 bytes.
-    let res = render_active_direct(app, &mut counting, width, height);
+    // inside `render_active_direct_buffered` so unchanged frames emit 0 bytes.
+    let res = render_active_direct_buffered(app, &mut counting, width, height);
 
     if log_stats && res.is_ok() {
         let dur = t0.elapsed();
@@ -78,8 +103,8 @@ pub fn render_active<W: Write>(
     res
 }
 
-/// Stateful terminal renderer maintaining double-buffered [`ScreenGrid`]s and a
-/// single shared [`GraphemeTable`] for zero-allocation differential frame output.
+/// Stateful terminal renderer maintaining double-buffered [`ScreenGrid`]s, a
+/// single shared [`GraphemeTable`], and reusable candidate/presented hit maps.
 #[derive(Debug)]
 pub struct TerminalRenderer {
     front_grid: ScreenGrid,
@@ -89,6 +114,14 @@ pub struct TerminalRenderer {
     /// Last emitted hardware cursor visibility state (`None` = unknown after invalidation).
     cursor_visible: Option<bool>,
     frame_spool: Vec<u8>,
+    /// Candidate hit metadata recorded during the latest composition pass (unpromoted until flush).
+    pending_hits: PresentedHitMap,
+    /// Last successfully presented hit metadata used for pointer coordinate resolution.
+    presented_hits: PresentedHitMap,
+    /// Scratch buffer reused across frames when recording painted `DiffView` rows (never cloned into hit maps).
+    diff_rows_scratch: Vec<crate::diff::paint::PaintedDiffRow>,
+    /// Monotonic structural hit-map revision counter.
+    next_hit_revision: u64,
 }
 
 impl Default for TerminalRenderer {
@@ -100,6 +133,10 @@ impl Default for TerminalRenderer {
             has_valid_back_grid: false,
             cursor_visible: Some(false),
             frame_spool: Vec::with_capacity(64 * 1024),
+            pending_hits: PresentedHitMap::default(),
+            presented_hits: PresentedHitMap::default(),
+            diff_rows_scratch: Vec::new(),
+            next_hit_revision: 0,
         }
     }
 }
@@ -116,6 +153,38 @@ impl TerminalRenderer {
     pub fn invalidate(&mut self) {
         self.has_valid_back_grid = false;
         self.cursor_visible = None;
+    }
+
+    /// Returns the last successfully presented hit map.
+    #[inline]
+    pub(crate) fn presented_hits(&self) -> &PresentedHitMap {
+        &self.presented_hits
+    }
+
+    /// Invalidates both candidate and presented hit metadata (e.g. write/flush error, zero size, handover).
+    pub(crate) fn invalidate_hits(&mut self) {
+        self.pending_hits.invalidate();
+        self.presented_hits.invalidate();
+    }
+
+    /// Promotes `pending_hits` to `presented_hits` after a successful write/flush, bumping
+    /// `revision` ONLY when structural geometry or visible row identities changed.
+    pub(crate) fn commit_pending_hits(&mut self) -> u64 {
+        if !self.pending_hits.valid {
+            self.presented_hits.invalidate();
+            return 0;
+        }
+        let rev = if !self.presented_hits.valid
+            || self.pending_hits.structural_hash != self.presented_hits.structural_hash
+        {
+            self.next_hit_revision = self.next_hit_revision.wrapping_add(1).max(1);
+            self.next_hit_revision
+        } else {
+            self.presented_hits.revision.max(1)
+        };
+        self.pending_hits.revision = rev;
+        std::mem::swap(&mut self.pending_hits, &mut self.presented_hits);
+        rev
     }
 
     /// Returns whether a valid back grid is currently cached.
@@ -137,18 +206,119 @@ impl TerminalRenderer {
     }
 }
 
-/// Paints any active Options drawer, command/search prompt, or status message
-/// directly onto `canvas`, returning an optional 1-based hardware cursor column for
-/// active text-entry prompts.
+/// Paints the 1-cell ephemeral split-divider preview guide and clipped size readout badge
+/// while a divider drag has moved along its resizing axis and the rendered layout still matches.
+fn paint_divider_drag_guide(
+    app: &AppState,
+    layout: Option<ViewLayout>,
+    canvas: &mut Canvas<'_>,
+    palette: &crate::ui_theme::UiPalette,
+) {
+    let Some(drag) = app.ui.mouse.divider_drag else {
+        return;
+    };
+    if !drag.moved_axis || app.modal.is_some() {
+        return;
+    }
+    let w = canvas.width();
+    let h = canvas.height();
+    if w == 0 || h == 0 || w != usize::from(drag.term_width) || h != usize::from(drag.term_height) {
+        return;
+    }
+    let layout_matches = matches!(
+        layout,
+        Some(ViewLayout::Split {
+            primary,
+            secondary,
+            vertical,
+        }) if vertical == (drag.axis == super::ui_session::SplitDragAxis::Vertical)
+            && primary.kind == drag.primary_kind
+            && secondary.kind == drag.secondary_kind
+    );
+    if !layout_matches {
+        return;
+    }
+
+    let guide_style = if app.config.options.no_color {
+        Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
+    } else {
+        palette.drawer_header
+    };
+    let (v_char, h_char) = match app.config.options.line_graphics {
+        crate::options::LineGraphics::Ascii => ('|', '-'),
+        crate::options::LineGraphics::Utf8 => ('┃', '━'),
+    };
+    let cat = crate::i18n::catalog(app.config.options.locale());
+    let badge = match drag.candidate_size {
+        tigrs_core::SplitSize::Percent(pct) => format!(" {pct}% "),
+        tigrs_core::SplitSize::Cells(cells) => match drag.axis {
+            super::ui_session::SplitDragAxis::Vertical => {
+                format!(
+                    " {} ",
+                    crate::i18n::fmt::fmt1(cat.options.split_drag_cols, &cells.to_string())
+                )
+            }
+            super::ui_session::SplitDragAxis::Horizontal => {
+                format!(
+                    " {} ",
+                    crate::i18n::fmt::fmt1(cat.options.split_drag_rows, &cells.to_string())
+                )
+            }
+        },
+    };
+    let badge_w = crate::canvas::display_width_graphemes(&badge);
+
+    match drag.axis {
+        super::ui_session::SplitDragAxis::Vertical => {
+            let x = usize::from(drag.guide_pos);
+            if x < w {
+                canvas.fill_rect(x, 0, 1, h, v_char, guide_style);
+                let badge_y = h / 2;
+                let badge_x = if badge_w >= w {
+                    0
+                } else {
+                    x.saturating_sub(badge_w / 2).min(w - badge_w)
+                };
+                canvas.put_str_max(
+                    badge_x,
+                    badge_y,
+                    &badge,
+                    w.saturating_sub(badge_x),
+                    guide_style,
+                );
+            }
+        }
+        super::ui_session::SplitDragAxis::Horizontal => {
+            let y = usize::from(drag.guide_pos);
+            if y < h {
+                canvas.fill_rect(0, y, w, 1, h_char, guide_style);
+                let badge_x = if badge_w >= w {
+                    0
+                } else {
+                    (w / 2).saturating_sub(badge_w / 2).min(w - badge_w)
+                };
+                canvas.put_str_max(badge_x, y, &badge, w.saturating_sub(badge_x), guide_style);
+            }
+        }
+    }
+}
+
+/// Paints any active Options drawer, context menu, command/search prompt, or status message
+/// directly onto `canvas`, returning an optional 1-based hardware cursor column and any
+/// recorded overlay hit layouts.
 fn paint_overlay_to_canvas(
     app: &AppState,
     canvas: &mut Canvas<'_>,
     palette: &crate::ui_theme::UiPalette,
-) -> Option<usize> {
+) -> (
+    Option<usize>,
+    Option<crate::options::menu::DrawerLayout>,
+    Option<crate::context_menu::ContextMenuLayout>,
+) {
     let width = canvas.width();
     let height = canvas.height();
     if height == 0 || width == 0 {
-        return None;
+        return (None, None, None);
     }
     let bar_style = if app.config.options.no_color {
         Style::attrs_only(CellAttrs::REVERSE)
@@ -170,7 +340,7 @@ fn paint_overlay_to_canvas(
                 );
                 let start_y = height.saturating_sub(panel_h);
                 let disk_current = app.effective_disk_options();
-                menu.render_panel_to_canvas_with_disk(
+                let drawer_layout = menu.render_panel_to_canvas_with_disk_recording(
                     canvas,
                     start_y,
                     &app.config.options,
@@ -178,47 +348,79 @@ fn paint_overlay_to_canvas(
                     &app.config.saved_options_baseline,
                     max_panel_rows,
                 );
-                None
+                (None, Some(drawer_layout), None)
             }
             crate::prompt::ModalState::OptionMenu(menu) => {
-                let text = menu.render_line_with_options(width, &app.config.options);
-                canvas.fill_row(height - 1, bar_style);
-                canvas.put_str(0, height - 1, &text, bar_style);
-                None
+                let disk_current = app.effective_disk_options();
+                let drawer_layout = menu.render_panel_to_canvas_with_disk_recording(
+                    canvas,
+                    height - 1,
+                    &app.config.options,
+                    &disk_current,
+                    &app.config.saved_options_baseline,
+                    1,
+                );
+                (None, Some(drawer_layout), None)
+            }
+            crate::prompt::ModalState::ContextMenu(menu) => {
+                let cm_layout = crate::context_menu::render_context_menu_to_canvas(
+                    menu,
+                    canvas,
+                    &app.config.options,
+                    palette,
+                );
+                (None, None, Some(cm_layout))
             }
             crate::prompt::ModalState::Prompt(prompt) => {
                 let (prompt_text, cursor_x) = prompt.render_line(width);
                 let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
                 canvas.fill_row(height - 1, bar_style);
                 canvas.put_str(0, height - 1, &prompt_text, bar_style);
-                Some(cursor_col_1based)
+                (Some(cursor_col_1based), None, None)
             }
             crate::prompt::ModalState::Confirm(confirm) => {
                 let (confirm_text, cursor_x) = confirm.render_line(width);
                 let cursor_col_1based = cursor_x.min(width.saturating_sub(1)) + 1;
                 canvas.fill_row(height - 1, bar_style);
                 canvas.put_str(0, height - 1, &confirm_text, bar_style);
-                Some(cursor_col_1based)
+                (Some(cursor_col_1based), None, None)
             }
         }
     } else if let Some(ref msg) = app.ui.status_message {
         let clean = tigrs_core::ansi::strip_control_chars(msg);
         canvas.fill_row(height - 1, bar_style);
         canvas.put_str(0, height - 1, &clean, bar_style);
-        None
+        (None, None, None)
     } else {
-        None
+        (None, None, None)
     }
 }
 
-/// Renders one pane into its clipped [`Canvas`] rectangle.
+/// Renders one pane into its clipped [`Canvas`] rectangle while optionally recording its visible hit rows.
 fn render_pane_to_canvas(
     app: &AppState,
     canvas: &mut Canvas<'_>,
     pane: &PaneLayout,
     ctx: &RenderContext<'_>,
+    record_hits: bool,
+    diff_rows_scratch: &mut Vec<crate::diff::paint::PaintedDiffRow>,
+    pane_hit: &mut PresentedPaneHit,
 ) {
-    if let Some(view) = app.view_ref(pane.kind) {
+    let mut file_details_visible = false;
+    if pane.kind == ViewKind::Diff {
+        if let Some(dv) = app.views.diff() {
+            let mut sub = canvas.sub_canvas(
+                pane.x as usize,
+                pane.y as usize,
+                pane.width as usize,
+                pane.height as usize,
+            );
+            let rec = record_hits.then_some(&mut *diff_rows_scratch);
+            file_details_visible = dv.render_to_canvas_recording(&mut sub, ctx, rec);
+        } else if record_hits {
+            diff_rows_scratch.clear();
+        }
+    } else if let Some(view) = app.view_ref(pane.kind) {
         let mut sub = canvas.sub_canvas(
             pane.x as usize,
             pane.y as usize,
@@ -226,6 +428,19 @@ fn render_pane_to_canvas(
             pane.height as usize,
         );
         view.render(&mut sub, ctx);
+    }
+    if record_hits {
+        record_pane_hits(
+            app,
+            pane,
+            if pane.kind == ViewKind::Diff {
+                diff_rows_scratch.as_slice()
+            } else {
+                &[]
+            },
+            pane_hit,
+            file_details_visible,
+        );
     }
 }
 
@@ -293,19 +508,39 @@ fn flush_rendered_frame<W: Write>(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn render_active_direct<W: Write>(
     app: &AppState,
     writer: &mut W,
     width: u16,
     height: u16,
 ) -> Result<()> {
+    match render_active_direct_buffered(app, writer, width, height) {
+        Ok(_) => {
+            let _ = app.commit_presented_hits();
+            Ok(())
+        }
+        Err(err) => {
+            app.invalidate_presented_hits();
+            Err(err)
+        }
+    }
+}
+
+pub(crate) fn render_active_direct_buffered<W: Write>(
+    app: &AppState,
+    writer: &mut W,
+    width: u16,
+    height: u16,
+) -> Result<bool> {
     if width == 0 || height == 0 {
+        app.ui.renderer.borrow_mut().invalidate_hits();
         if let Some(payload) = app.ui.pending_clipboard_yank.borrow_mut().take() {
             let mut osc = Vec::new();
             crate::canvas::write_osc52_clipboard_to_spool(&payload, &mut osc);
             writer.write_all(&osc)?;
         }
-        return Ok(());
+        return Ok(true);
     }
 
     let mut renderer_guard = app.ui.renderer.borrow_mut();
@@ -334,13 +569,23 @@ pub(crate) fn render_active_direct<W: Write>(
         }
     };
 
-    let cursor_col = {
+    let layout = app.view_layout(width, height);
+    let modal_tag = PresentedModalKind::from_modal(app.modal.as_ref());
+    let record_hits = app.config.options.mouse;
+    let prompt_fingerprint =
+        if record_hits && let Some(crate::prompt::ModalState::Prompt(ref prompt)) = app.modal {
+            Some(prompt.hit_fingerprint(w))
+        } else {
+            None
+        };
+
+    let (cursor_col, drawer_layout, context_menu_layout) = {
         let mut canvas = Canvas::new(&mut renderer.front_grid, &mut renderer.graphemes);
         if !app.config.options.no_color && palette.canvas_bg.is_some() {
             canvas.clear(base_style);
         }
 
-        match app.view_layout(width, height) {
+        match layout {
             Some(ViewLayout::Split {
                 primary,
                 secondary,
@@ -362,7 +607,16 @@ pub(crate) fn render_active_direct<W: Write>(
                     is_active_pane: active == Some(secondary.kind),
                 };
 
-                render_pane_to_canvas(app, &mut canvas, &primary, &primary_ctx);
+                let [primary_hit, secondary_hit] = &mut renderer.pending_hits.panes;
+                render_pane_to_canvas(
+                    app,
+                    &mut canvas,
+                    &primary,
+                    &primary_ctx,
+                    record_hits,
+                    &mut renderer.diff_rows_scratch,
+                    primary_hit,
+                );
 
                 if vertical {
                     let sep_char = match app.config.options.line_graphics {
@@ -384,7 +638,16 @@ pub(crate) fn render_active_direct<W: Write>(
                     }
                 }
 
-                render_pane_to_canvas(app, &mut canvas, &secondary, &secondary_ctx);
+                render_pane_to_canvas(
+                    app,
+                    &mut canvas,
+                    &secondary,
+                    &secondary_ctx,
+                    record_hits,
+                    &mut renderer.diff_rows_scratch,
+                    secondary_hit,
+                );
+                renderer.pending_hits.pane_count = if record_hits { 2 } else { 0 };
             }
             Some(ViewLayout::Single(pane)) => {
                 let ctx = RenderContext {
@@ -394,15 +657,46 @@ pub(crate) fn render_active_direct<W: Write>(
                     caps: &app.config.caps,
                     is_active_pane: true,
                 };
-                render_pane_to_canvas(app, &mut canvas, &pane, &ctx);
+                render_pane_to_canvas(
+                    app,
+                    &mut canvas,
+                    &pane,
+                    &ctx,
+                    record_hits,
+                    &mut renderer.diff_rows_scratch,
+                    &mut renderer.pending_hits.panes[0],
+                );
+                renderer.pending_hits.pane_count = usize::from(record_hits);
             }
-            None => {}
+            None => {
+                renderer.pending_hits.pane_count = 0;
+            }
         }
 
+        paint_divider_drag_guide(app, layout, &mut canvas, &palette);
         paint_overlay_to_canvas(app, &mut canvas, &palette)
     };
 
-    flush_rendered_frame(app, renderer, writer, height, cursor_col)
+    let mapping_changed = if record_hits {
+        renderer.pending_hits.drawer_layout = drawer_layout;
+        renderer.pending_hits.context_menu_layout = context_menu_layout;
+        renderer.pending_hits.prompt_fingerprint = prompt_fingerprint;
+        renderer
+            .pending_hits
+            .finalize(width, height, layout, modal_tag);
+        !renderer.presented_hits.valid
+            || renderer.pending_hits.structural_hash != renderer.presented_hits.structural_hash
+    } else {
+        let was_valid = renderer.presented_hits.valid;
+        renderer.pending_hits.invalidate();
+        was_valid
+    };
+
+    if let Err(err) = flush_rendered_frame(app, renderer, writer, height, cursor_col) {
+        renderer.invalidate_hits();
+        return Err(err);
+    }
+    Ok(mapping_changed)
 }
 
 #[cfg(test)]

@@ -41,6 +41,13 @@ pub struct MainSubjectRuleConfig {
     pub underline: bool,
 }
 
+/// Default number of lines scrolled per mouse wheel notch.
+pub const DEFAULT_MOUSE_SCROLL: u16 = 3;
+/// Minimum allowed value for `general.mouse_scroll`.
+pub const MIN_MOUSE_SCROLL: u16 = 1;
+/// Maximum allowed value for `general.mouse_scroll`.
+pub const MAX_MOUSE_SCROLL: u16 = 20;
+
 /// Primary configuration structure deserialized from `config.toml`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -69,6 +76,13 @@ pub struct Config {
     /// `--update-mode` override, so saving unrelated options does not leak the CLI flag.
     #[serde(skip)]
     pub persisted_read_only: Option<bool>,
+    /// Explicit CLI mouse override (`--mouse` = `Some(true)`, `--no-mouse` = `Some(false)`).
+    #[serde(skip)]
+    pub cli_mouse_override: Option<bool>,
+    /// On-disk `general.mouse` value captured before applying a CLI `--mouse` / `--no-mouse`
+    /// override, so saving unrelated options does not leak the CLI flag.
+    #[serde(skip)]
+    pub persisted_mouse: Option<bool>,
     /// Non-fatal warnings recorded during lenient config parsing (e.g., unknown `general.language`).
     #[serde(skip)]
     pub startup_warnings: Vec<String>,
@@ -95,8 +109,10 @@ pub struct GeneralConfig {
     pub tab_size: usize,
     /// Search case sensitivity: `no`/`false`, `yes`/`true`, or `smart-case`/`auto`.
     pub ignore_case: IgnoreCaseMode,
-    /// Mouse click and scroll support.
+    /// Mouse click and scroll support (`true` by default).
     pub mouse: bool,
+    /// Lines scrolled per vertical mouse wheel notch (`1..=20`, default `3`).
+    pub mouse_scroll: u16,
     /// Wrap-around search when reaching buffer boundaries.
     pub wrap_search: bool,
     /// Line graphics drawing mode.
@@ -124,7 +140,8 @@ impl Default for GeneralConfig {
         Self {
             tab_size: 8,
             ignore_case: IgnoreCaseMode::default(),
-            mouse: false,
+            mouse: true,
+            mouse_scroll: DEFAULT_MOUSE_SCROLL,
             wrap_search: true,
             line_graphics: LineGraphics::default(),
             horizontal_scroll: HorizontalScrollStep::Percent(50),
@@ -545,6 +562,18 @@ impl Config {
             None
         };
 
+        // Inspect signed TOML integers for `mouse_scroll` BEFORE narrow `u16` deserialization
+        // so out-of-range integers (`-1`, `0`, `21`, `256`) fall back cleanly to `3` with a
+        // startup warning while preserving unrelated settings and keeping non-integer type errors.
+        if let Some(toml::Value::Integer(n)) = raw_general.get("mouse_scroll").cloned()
+            && !(i64::from(MIN_MOUSE_SCROLL)..=i64::from(MAX_MOUSE_SCROLL)).contains(&n)
+        {
+            raw_general.remove("mouse_scroll");
+            startup_warnings.push(format!(
+                "out-of-range general.mouse_scroll '{n}' (expected {MIN_MOUSE_SCROLL}..={MAX_MOUSE_SCROLL}); falling back to {DEFAULT_MOUSE_SCROLL}"
+            ));
+        }
+
         let mut general: GeneralConfig = toml::Value::Table(raw_general)
             .try_into()
             .map_err(|e| TigError::Config(format!("Failed to deserialize configuration: {e}")))?;
@@ -686,6 +715,8 @@ impl Config {
             loaded_path: None,
             cli_read_only_override: None,
             persisted_read_only: None,
+            cli_mouse_override: None,
+            persisted_mouse: None,
             startup_warnings,
             load_failed_path: None,
         })
@@ -932,7 +963,8 @@ mod tests {
         let config = Config::parse_toml(template).expect("failed to parse template config");
 
         assert_eq!(config.general.tab_size, 8);
-        assert!(!config.general.mouse);
+        assert!(config.general.mouse);
+        assert_eq!(config.general.mouse_scroll, DEFAULT_MOUSE_SCROLL);
         assert!(config.general.wrap_search);
         assert_eq!(config.general.language, Language::Auto);
         assert!(config.startup_warnings.is_empty());
@@ -1980,5 +2012,57 @@ flag = \"preserved\"
         // toml_value_to_edit_value handles float and ignores non-scalar arrays
         assert!(toml_value_to_edit_value(&toml::Value::Float(1.5)).is_some());
         assert!(toml_value_to_edit_value(&toml::Value::Array(vec![])).is_none());
+    }
+
+    #[test]
+    fn test_mouse_default_on_explicit_false_and_mouse_scroll_validation() {
+        // Missing keys default to mouse = true, mouse_scroll = 3 with zero warnings.
+        let empty = Config::parse_toml("").expect("parse empty config");
+        assert!(empty.general.mouse);
+        assert_eq!(empty.general.mouse_scroll, DEFAULT_MOUSE_SCROLL);
+        assert!(empty.startup_warnings.is_empty());
+
+        // Explicit mouse = false overrides default-on and persists cleanly in minimal saves.
+        let disabled = Config::parse_toml("[general]\nmouse = false\n").expect("parse mouse=false");
+        assert!(!disabled.general.mouse);
+        assert_eq!(disabled.general.mouse_scroll, DEFAULT_MOUSE_SCROLL);
+        assert!(disabled.startup_warnings.is_empty());
+        let (saved_minimal, saved_count) = disabled
+            .render_merged_toml(&Config::default(), None, true)
+            .expect("render minimal");
+        assert_eq!(saved_count, 1);
+        assert!(saved_minimal.contains("mouse = false"), "{saved_minimal}");
+        assert!(!saved_minimal.contains("mouse_scroll"), "{saved_minimal}");
+
+        // Valid boundaries (1, 10, 20) parse cleanly without warnings.
+        for valid in [MIN_MOUSE_SCROLL, 10, MAX_MOUSE_SCROLL] {
+            let cfg = Config::parse_toml(&format!("[general]\nmouse_scroll = {valid}\n"))
+                .expect("valid mouse_scroll");
+            assert_eq!(cfg.general.mouse_scroll, valid);
+            assert!(cfg.startup_warnings.is_empty());
+        }
+
+        // Out-of-range signed integers (-1, 0, 21, 256) fall back to 3 with a startup warning
+        // while preserving unrelated [general] and [view] settings.
+        for invalid in [-1_i64, 0, 21, 256] {
+            let src = format!(
+                "[general]\ntab_size = 4\nmouse = false\nmouse_scroll = {invalid}\n[view]\nline_number = true\n"
+            );
+            let cfg = Config::parse_toml(&src).expect("lenient out-of-range mouse_scroll");
+            assert_eq!(cfg.general.mouse_scroll, DEFAULT_MOUSE_SCROLL);
+            assert_eq!(cfg.general.tab_size, 4);
+            assert!(!cfg.general.mouse);
+            assert!(cfg.view.line_number);
+            assert_eq!(cfg.startup_warnings.len(), 1);
+            assert!(
+                cfg.startup_warnings[0].contains("mouse_scroll"),
+                "{:?}",
+                cfg.startup_warnings
+            );
+        }
+
+        // Non-integer types remain hard deserialization errors.
+        assert!(Config::parse_toml("[general]\nmouse_scroll = \"fast\"\n").is_err());
+        assert!(Config::parse_toml("[general]\nmouse_scroll = true\n").is_err());
     }
 }

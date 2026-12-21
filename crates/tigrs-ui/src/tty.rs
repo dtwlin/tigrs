@@ -23,7 +23,7 @@ use crossterm::terminal::{
 use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, WaitOptions, getpid, kill_process, waitpid};
-use rustix::termios::{QueueSelector, isatty, tcflush, tcgetattr};
+use rustix::termios::{QueueSelector, isatty, tcflush};
 use std::io::{BufWriter, Stdout, Write, stdin, stdout};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Child, Command, ExitStatus};
@@ -31,6 +31,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use tigrs_core::error::{Result, TigError};
+
+pub(crate) mod input;
+
+pub(crate) use input::{
+    AppliedMouseCapture, MouseCaptureMode, MouseProtocolState, ReaderControl, ReaderSyncState,
+    send_interruptible, tty_fd_hung_up, write_mouse_disable_all,
+};
 
 /// Default capacity for the stdout buffered writer (64 KB).
 pub const TTY_BUF_CAPACITY: usize = 64 * 1024;
@@ -55,13 +62,35 @@ pub fn ensure_blocking_stdio() {
     }
 }
 
+/// Wrapper around `BufWriter<Stdout>` that retries `WouldBlock` on `flush` after restoring
+/// blocking stdio flags, keeping mouse protocol transitions resilient to external non-blocking
+/// stdio mutations by child processes or terminal multiplexers.
+struct BlockingStdioWriter<'a>(&'a mut BufWriter<Stdout>);
+
+impl Write for BlockingStdioWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self.0.flush() {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                ensure_blocking_stdio();
+                self.0.flush()
+            }
+            Err(err) => Err(err),
+        }
+    }
+}
+
 /// Controller managing terminal raw mode, alternate screen buffers, and batched flushing.
 pub struct TtyController {
     writer: BufWriter<Stdout>,
     is_piped: bool,
     active: bool,
     screen_generation: u64,
-    mouse_enabled: bool,
+    mouse_proto: MouseProtocolState,
 }
 
 impl TtyController {
@@ -92,24 +121,33 @@ impl TtyController {
             .map_err(|err| TigError::Terminal(format!("Failed to enable raw mode: {err}")))?;
 
         let mut writer = BufWriter::with_capacity(TTY_BUF_CAPACITY, stdout());
-        let res = if enable_mouse {
-            execute!(
-                writer,
-                EnterAlternateScreen,
-                Hide,
-                crossterm::event::EnableMouseCapture
-            )
+        let initial_mode = if enable_mouse {
+            MouseCaptureMode::ButtonsAndDrag
         } else {
-            execute!(writer, EnterAlternateScreen, Hide)
+            MouseCaptureMode::Off
         };
+        let mut mouse_proto = MouseProtocolState::new(
+            initial_mode,
+            AppliedMouseCapture::Known(MouseCaptureMode::Off),
+        );
+        let res = execute!(writer, EnterAlternateScreen, Hide).and_then(|()| {
+            if enable_mouse {
+                mouse_proto
+                    .transition_to(&mut writer, true, initial_mode)
+                    .map(|_| ())
+            } else {
+                writer.flush()
+            }
+        });
 
         if let Err(err) = res {
+            let _ = write_teardown_sequences(&mut writer, enable_mouse);
+            let _ = writer.flush();
             let _ = disable_raw_mode();
             return Err(TigError::Terminal(format!(
                 "Failed to enter alternate screen: {err}"
             )));
         }
-        let _ = writer.flush();
         TUI_ACTIVE.store(true, Ordering::Relaxed);
 
         Ok(Self {
@@ -117,7 +155,7 @@ impl TtyController {
             is_piped,
             active: true,
             screen_generation: 1,
-            mouse_enabled: enable_mouse,
+            mouse_proto,
         })
     }
 
@@ -179,12 +217,17 @@ impl TtyController {
             return Ok(());
         }
 
-        let _ = write_teardown_sequences(&mut self.writer, self.mouse_enabled);
+        let needs_disable = self.mouse_proto.needs_teardown_disable();
+        self.mouse_proto.on_suspend_or_leave();
+        let _ = write_teardown_sequences(&mut self.writer, needs_disable);
         let _ = self.writer.flush();
-        disable_raw_mode()
-            .map_err(|err| TigError::Terminal(format!("Failed to disable raw mode: {err}")))?;
+        // We already left the alternate screen and disabled mouse reporting, so mark the TUI
+        // inactive even if `disable_raw_mode()` subsequently fails (preventing error-recovery
+        // callers from re-enabling mouse tracking on the normal screen).
         self.active = false;
         TUI_ACTIVE.store(false, Ordering::Relaxed);
+        disable_raw_mode()
+            .map_err(|err| TigError::Terminal(format!("Failed to disable raw mode: {err}")))?;
         Ok(())
     }
 
@@ -240,20 +283,21 @@ impl TtyController {
                 "Failed to re-enable raw mode: {err}"
             )));
         }
-        let _ = if self.mouse_enabled {
-            execute!(
-                self.writer,
-                EnterAlternateScreen,
-                Hide,
-                crossterm::event::EnableMouseCapture
-            )
-        } else {
-            execute!(self.writer, EnterAlternateScreen, Hide)
-        };
-        let _ = self.writer.flush();
+        let enter_res =
+            execute!(self.writer, EnterAlternateScreen, Hide).and_then(|()| self.writer.flush());
+        if let Err(err) = enter_res {
+            self.mouse_proto.on_suspend_or_leave();
+            return Err(TigError::Terminal(format!(
+                "Failed to re-enter alternate screen: {err}"
+            )));
+        }
         self.active = true;
         TUI_ACTIVE.store(true, Ordering::Relaxed);
         self.screen_generation = self.screen_generation.wrapping_add(1);
+        let mut blocking_writer = BlockingStdioWriter(&mut self.writer);
+        self.mouse_proto
+            .apply_after_resume(&mut blocking_writer)
+            .map_err(|err| TigError::Terminal(format!("Failed to restore mouse capture: {err}")))?;
         Ok(())
     }
 
@@ -264,15 +308,23 @@ impl TtyController {
     /// When `SIGCONT` later wakes the process, `kill_process` returns and the TUI is
     /// immediately restored.
     pub fn suspend_for_job_control(&mut self, input_reader: &InputReader) -> Result<()> {
-        input_reader.pause();
+        self.suspend_for_job_control_with_control(input_reader)
+    }
+
+    /// Internal variant of [`Self::suspend_for_job_control`] accepting any [`ReaderControl`].
+    pub(crate) fn suspend_for_job_control_with_control(
+        &mut self,
+        input_reader: &dyn ReaderControl,
+    ) -> Result<()> {
+        input_reader.pause_reader();
         if let Err(err) = self.suspend() {
-            input_reader.resume();
+            input_reader.resume_reader();
             return Err(err);
         }
         let _ = kill_process(getpid(), Signal::STOP);
         flush_terminal_input();
         let res = self.force_resume();
-        input_reader.resume();
+        input_reader.resume_reader();
         res
     }
 
@@ -287,28 +339,32 @@ impl TtyController {
     #[inline]
     #[must_use]
     pub fn is_mouse_enabled(&self) -> bool {
-        self.mouse_enabled
+        self.mouse_proto.is_enabled(self.active)
+    }
+
+    /// Returns the last confirmed applied mouse tracking mode.
+    #[inline]
+    #[must_use]
+    pub(crate) fn applied_mouse_mode(&self) -> AppliedMouseCapture {
+        self.mouse_proto.applied()
+    }
+
+    /// Transitions terminal mouse reporting to `mode`, committing state only after write + flush.
+    pub(crate) fn set_mouse_mode(&mut self, mode: MouseCaptureMode) -> Result<bool> {
+        let mut blocking_writer = BlockingStdioWriter(&mut self.writer);
+        self.mouse_proto
+            .transition_to(&mut blocking_writer, self.active, mode)
+            .map_err(|err| TigError::Terminal(format!("Failed to update mouse capture: {err}")))
     }
 
     /// Dynamically enables or disables terminal mouse event capture.
     pub fn set_mouse_capture(&mut self, enable: bool) -> Result<()> {
-        if self.mouse_enabled == enable {
-            return Ok(());
-        }
-        self.mouse_enabled = enable;
-        if self.active {
-            if enable {
-                execute!(self.writer, crossterm::event::EnableMouseCapture).map_err(|err| {
-                    TigError::Terminal(format!("Failed to enable mouse capture: {err}"))
-                })?;
-            } else {
-                execute!(self.writer, crossterm::event::DisableMouseCapture).map_err(|err| {
-                    TigError::Terminal(format!("Failed to disable mouse capture: {err}"))
-                })?;
-            }
-            self.writer.flush().map_err(TigError::Io)?;
-        }
-        Ok(())
+        let mode = if enable {
+            MouseCaptureMode::ButtonsAndDrag
+        } else {
+            MouseCaptureMode::Off
+        };
+        self.set_mouse_mode(mode).map(|_| ())
     }
 
     /// Identifies the current contents of the alternate screen buffer.
@@ -322,7 +378,9 @@ impl TtyController {
 impl Drop for TtyController {
     fn drop(&mut self) {
         if self.active {
-            let _ = write_teardown_sequences(&mut self.writer, self.mouse_enabled);
+            let needs_disable = self.mouse_proto.needs_teardown_disable();
+            self.mouse_proto.on_suspend_or_leave();
+            let _ = write_teardown_sequences(&mut self.writer, needs_disable);
             let _ = self.writer.flush();
             let _ = disable_raw_mode();
             self.active = false;
@@ -332,20 +390,14 @@ impl Drop for TtyController {
 }
 
 /// Emits terminal teardown escape sequences, closing any active DEC 2026
-/// synchronized update and resetting SGR attributes before showing the cursor
-/// and leaving the alternate screen.
-fn write_teardown_sequences(writer: &mut impl Write, mouse_enabled: bool) -> std::io::Result<()> {
+/// synchronized update and resetting SGR attributes before disabling mouse
+/// reporting (when needed), showing the cursor, and leaving the alternate screen.
+fn write_teardown_sequences(writer: &mut impl Write, disable_mouse: bool) -> std::io::Result<()> {
     writer.write_all(b"\x1b[?2026l\x1b[0m")?;
-    if mouse_enabled {
-        execute!(
-            writer,
-            Show,
-            LeaveAlternateScreen,
-            crossterm::event::DisableMouseCapture
-        )
-    } else {
-        execute!(writer, Show, LeaveAlternateScreen)
+    if disable_mouse {
+        write_mouse_disable_all(writer, true)?;
     }
+    execute!(writer, Show, LeaveAlternateScreen)
 }
 
 /// Installs a process-wide panic hook to guarantee terminal restoration on fatal
@@ -439,13 +491,6 @@ pub fn assert_fd_hygiene() {
 #[cfg(not(all(debug_assertions, target_os = "linux")))]
 pub fn assert_fd_hygiene() {}
 
-#[derive(Default)]
-struct ReaderSyncState {
-    paused: bool,
-    is_parked: bool,
-    shutdown: bool,
-}
-
 /// Background terminal input event reader supporting cooperative pause/resume for TTY handover.
 pub struct InputReader {
     rx: Receiver<Event>,
@@ -459,33 +504,10 @@ pub struct InputReader {
 /// Returns `false` if the receiver has disconnected or the reader is shutting down.
 fn send_event_interruptible(
     tx: &crossbeam_channel::Sender<Event>,
-    mut ev: Event,
+    ev: Event,
     state: &(Mutex<ReaderSyncState>, Condvar),
 ) -> bool {
-    loop {
-        match tx.try_send(ev) {
-            Ok(()) => return true,
-            Err(crossbeam_channel::TrySendError::Disconnected(_)) => return false,
-            Err(crossbeam_channel::TrySendError::Full(returned)) => {
-                let still_active = state.0.lock().is_ok_and(|g| !g.paused && !g.shutdown);
-                if !still_active {
-                    return state.0.lock().is_ok_and(|g| !g.shutdown);
-                }
-                match tx.send_timeout(returned, Duration::from_millis(10)) {
-                    Ok(()) => return true,
-                    Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => return false,
-                    Err(crossbeam_channel::SendTimeoutError::Timeout(returned)) => {
-                        ev = returned;
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Checks whether an already-opened controlling TTY fd has hung up (`EIO`/`ENXIO`/`ENOTTY`).
-fn tty_fd_hung_up<Fd: rustix::fd::AsFd>(fd: Fd) -> bool {
-    tcgetattr(&fd).is_err_and(|e| matches!(e, Errno::IO | Errno::NXIO | Errno::NOTTY))
+    send_interruptible(tx, ev, state, false)
 }
 
 impl InputReader {
@@ -659,6 +681,16 @@ impl InputReader {
     }
 }
 
+impl ReaderControl for InputReader {
+    fn pause_reader(&self) {
+        self.pause();
+    }
+
+    fn resume_reader(&self) {
+        self.resume();
+    }
+}
+
 impl Drop for InputReader {
     fn drop(&mut self) {
         let (lock, cvar) = &*self.state;
@@ -705,7 +737,7 @@ impl Drop for InputReader {
 /// while the child owned the screen.
 pub struct TtyHandoverGuard<'a> {
     controller: &'a mut TtyController,
-    reader: Option<&'a InputReader>,
+    reader: Option<&'a dyn ReaderControl>,
     active: bool,
 }
 
@@ -716,14 +748,22 @@ impl<'a> TtyHandoverGuard<'a> {
         controller: &'a mut TtyController,
         reader: Option<&'a InputReader>,
     ) -> Result<Self> {
+        Self::enter_with_control(controller, reader.map(|r| r as &'a dyn ReaderControl))
+    }
+
+    /// Internal variant of [`Self::enter`] accepting any [`ReaderControl`] handle.
+    pub(crate) fn enter_with_control(
+        controller: &'a mut TtyController,
+        reader: Option<&'a dyn ReaderControl>,
+    ) -> Result<Self> {
         // 1. Pause input reader thread if present and drain pending events so
         //    the child, not tigrs, receives the user's keystrokes.
         if let Some(r) = reader {
-            r.pause();
+            r.pause_reader();
         }
         let reader_rollback = scopeguard::guard(reader, |opt_r| {
             if let Some(r) = opt_r {
-                r.resume();
+                r.resume_reader();
             }
         });
 
@@ -805,7 +845,7 @@ impl<'a> TtyHandoverGuard<'a> {
         // permanently wedged on its condvar.
         let resume_res = self.controller.resume();
         if let Some(r) = self.reader {
-            r.resume();
+            r.resume_reader();
         }
         if let Err(err) = resume_res {
             // When running in background test runners or non-controlling process groups,
@@ -1227,7 +1267,7 @@ mod tests {
         let mut controller = TtyController {
             active: false,
             is_piped: false,
-            mouse_enabled: false,
+            mouse_proto: MouseProtocolState::default(),
             screen_generation: 0,
             writer: std::io::BufWriter::with_capacity(64, std::io::stdout()),
         };

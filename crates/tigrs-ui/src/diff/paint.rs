@@ -427,6 +427,27 @@ pub fn paint_diff(
     let _ = paint_diff_with_top_row(canvas, doc, ctx, viewport);
 }
 
+/// Semantic identity of one physical body row emitted by [`paint_diff_recording`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PaintedDiffRow {
+    /// Filler `~` row past document EOF.
+    Empty,
+    /// Logical document row (primary or narrow unified fallback) painted at this screen row.
+    Document {
+        /// Logical row index inside the painted [`DiffDocument`].
+        row: usize,
+        /// `true` when painted from the transient narrow unified fallback document.
+        is_fallback: bool,
+    },
+    /// Adaptive sticky file/function header painted over body row 0.
+    Sticky {
+        /// 0-based index into `CommitDiff::files`.
+        file_idx: usize,
+        /// `true` when painted while `DiffView` is rendering its narrow unified fallback.
+        is_fallback: bool,
+    },
+}
+
 /// Paints the visible viewport of a `DiffDocument` directly onto `canvas` and returns
 /// `(effective_top_row, top_row_wraps_multiple_lines)`, where `effective_top_row` is the
 /// first painted document row index (which may advance past `viewport.scroll_offset` when
@@ -438,6 +459,24 @@ pub(crate) fn paint_diff_with_top_row(
     ctx: &RenderContext<'_>,
     viewport: &DiffViewport,
 ) -> (usize, bool) {
+    paint_diff_recording(canvas, doc, ctx, viewport, false, None)
+}
+
+/// Single diff painter optionally recording each painted physical body row into `recorded`.
+///
+/// Reuses `recorded`'s buffer (sized strictly to the visible body height) so hit-testing
+/// never re-runs soft-wrapping or drifts from `effective_top_row` or narrow fallback layout.
+pub(crate) fn paint_diff_recording(
+    canvas: &mut Canvas<'_>,
+    doc: &DiffDocument,
+    ctx: &RenderContext<'_>,
+    viewport: &DiffViewport,
+    is_fallback: bool,
+    mut recorded: Option<&mut Vec<PaintedDiffRow>>,
+) -> (usize, bool) {
+    if let Some(ref mut rec) = recorded {
+        rec.clear();
+    }
     let w = canvas.width().min(viewport.width as usize);
     let h = canvas.height().min(viewport.height as usize);
     if w == 0 || h == 0 {
@@ -447,6 +486,9 @@ pub(crate) fn paint_diff_with_top_row(
     let theme = ctx.diff_theme;
     let options = ctx.options;
     let visible_height = h.saturating_sub(2);
+    if let Some(ref mut rec) = recorded {
+        rec.reserve(visible_height);
+    }
     let lineno_digits = doc.max_lineno_digits.max(4);
     let base_empty = ctx.base_style();
 
@@ -499,6 +541,9 @@ pub(crate) fn paint_diff_with_top_row(
                 let y = screen_row + 1;
                 canvas.fill_row(y, base_empty);
                 canvas.put_char(0, y, '~', base_empty);
+                if let Some(ref mut rec) = recorded {
+                    rec.push(PaintedDiffRow::Empty);
+                }
                 screen_row += 1;
                 continue;
             }
@@ -543,6 +588,12 @@ pub(crate) fn paint_diff_with_top_row(
                         lineno_digits,
                         Some((chunk_idx, left_slice, right_slice)),
                     );
+                    if let Some(ref mut rec) = recorded {
+                        rec.push(PaintedDiffRow::Document {
+                            row: line_idx,
+                            is_fallback,
+                        });
+                    }
                     screen_row += 1;
                 }
             } else if is_content_row(row.row_type) {
@@ -570,6 +621,12 @@ pub(crate) fn paint_diff_with_top_row(
                         wrap_chunk: Some((chunk_idx, *char_off, chs.as_slice(), *dw)),
                     };
                     paint_unified_row(canvas, y, &params);
+                    if let Some(ref mut rec) = recorded {
+                        rec.push(PaintedDiffRow::Document {
+                            row: line_idx,
+                            is_fallback,
+                        });
+                    }
                     screen_row += 1;
                 }
             } else {
@@ -585,6 +642,12 @@ pub(crate) fn paint_diff_with_top_row(
                     wrap_chunk: None,
                 };
                 paint_unified_row(canvas, y, &params);
+                if let Some(ref mut rec) = recorded {
+                    rec.push(PaintedDiffRow::Document {
+                        row: line_idx,
+                        is_fallback,
+                    });
+                }
                 screen_row += 1;
             }
 
@@ -625,9 +688,18 @@ pub(crate) fn paint_diff_with_top_row(
                     };
                     paint_unified_row(canvas, y, &params);
                 }
+                if let Some(ref mut rec) = recorded {
+                    rec.push(PaintedDiffRow::Document {
+                        row: line_idx,
+                        is_fallback,
+                    });
+                }
             } else {
                 canvas.fill_row(y, base_empty);
                 canvas.put_char(0, y, '~', base_empty);
+                if let Some(ref mut rec) = recorded {
+                    rec.push(PaintedDiffRow::Empty);
+                }
             }
         }
         (viewport.scroll_offset, false)

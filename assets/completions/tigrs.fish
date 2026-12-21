@@ -1,6 +1,6 @@
 # Print an optspec for argparse to handle cmd's options that are independent of any subcommand.
 function __fish_tigrs_global_optspecs
-    string join \n v/version C/directory= c/config= read-only update-mode lang= debug-frame-stats h/help
+    string join \n v/version C/directory= c/config= read-only update-mode mouse no-mouse lang= debug-frame-stats h/help
 end
 
 function __fish_tigrs_needs_command
@@ -30,6 +30,8 @@ complete -c tigrs -n "__fish_tigrs_needs_command" -l lang -d 'Override UI displa
 complete -c tigrs -n "__fish_tigrs_needs_command" -s v -l version -d 'Print version'
 complete -c tigrs -n "__fish_tigrs_needs_command" -l read-only -d 'Launch in read-only mode (disables staging, reverting, editor, and shell mutations)'
 complete -c tigrs -n "__fish_tigrs_needs_command" -l update-mode -d 'Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)'
+complete -c tigrs -n "__fish_tigrs_needs_command" -l mouse -d 'Enable mouse support for this session (default; overrides general.mouse = false in config.toml)'
+complete -c tigrs -n "__fish_tigrs_needs_command" -l no-mouse -d 'Disable mouse support for this session (overrides general.mouse = true in config.toml)'
 complete -c tigrs -n "__fish_tigrs_needs_command" -l debug-frame-stats -d 'Hidden debug flag to log per-frame rendering metrics (bytes, duration µs, dirty rows)'
 complete -c tigrs -n "__fish_tigrs_needs_command" -s h -l help -d 'Print help'
 complete -c tigrs -n "__fish_tigrs_needs_command" -f -a "main" -d 'Browse commit history with DAG graph and split diff pane (default)'

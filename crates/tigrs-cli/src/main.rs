@@ -248,6 +248,11 @@ where
             "cannot pass '--read-only' and '--update-mode' together".to_string(),
         ));
     }
+    if args.mouse && args.no_mouse {
+        return Err(TigError::Argument(
+            "cannot pass '--mouse' and '--no-mouse' together".to_string(),
+        ));
+    }
 
     // Validate explicit `--lang` strictly before opening config or repository (exit 1 on invalid code).
     let cli_lang = parse_cli_lang_override(args)?;
@@ -258,7 +263,8 @@ where
         tigrs_core::Config::load_default()
     };
 
-    // Capture on-disk `general.read_only` before CLI overrides so Save does not leak `--read-only`.
+    // Capture on-disk `general.read_only` and `general.mouse` before CLI overrides so Save
+    // does not leak ephemeral flags.
     config.persisted_read_only = Some(config.general.read_only);
     if args.read_only {
         config.general.read_only = true;
@@ -266,6 +272,15 @@ where
     } else if args.update_mode {
         config.general.read_only = false;
         config.cli_read_only_override = Some(false);
+    }
+
+    config.persisted_mouse = Some(config.general.mouse);
+    if args.mouse {
+        config.general.mouse = true;
+        config.cli_mouse_override = Some(true);
+    } else if args.no_mouse {
+        config.general.mouse = false;
+        config.cli_mouse_override = Some(false);
     }
 
     let mut startup_warnings = Vec::new();
@@ -3029,5 +3044,49 @@ only/path/and/line.rs:99
             let done = lock.lock().unwrap();
             let _ = cvar.wait_timeout_while(done, Duration::from_secs(5), |finished| !*finished);
         }
+    }
+
+    #[test]
+    fn test_load_cli_config_mouse_precedence_for_repo_and_piped_modes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let off_cfg_path = dir.path().join("mouse_off.toml");
+        std::fs::write(
+            &off_cfg_path,
+            "[general]\nmouse = false\nmouse_scroll = 5\n",
+        )
+        .unwrap();
+        let off_str = off_cfg_path.to_str().unwrap();
+
+        let on_cfg_path = dir.path().join("mouse_on.toml");
+        std::fs::write(&on_cfg_path, "[general]\ntab_size = 4\n").unwrap();
+        let on_str = on_cfg_path.to_str().unwrap();
+
+        let no_env = |_k: &str| -> Option<String> { None };
+
+        // 1. Disk mouse = false wins when no CLI flag is passed.
+        let args_disk_off = CliArgs::try_parse_cli_from(["tigrs", "-c", off_str]).unwrap();
+        assert!(should_use_piped_mode(false, &args_disk_off));
+        let loaded_disk_off = load_cli_config_with_env(&args_disk_off, no_env).unwrap();
+        assert!(!loaded_disk_off.config.general.mouse);
+        assert_eq!(loaded_disk_off.config.general.mouse_scroll, 5);
+        assert_eq!(loaded_disk_off.config.persisted_mouse, Some(false));
+        assert_eq!(loaded_disk_off.config.cli_mouse_override, None);
+
+        // 2. CLI --mouse overrides disk mouse = false while preserving persisted_mouse = Some(false).
+        let args_cli_on = CliArgs::try_parse_cli_from(["tigrs", "--mouse", "-c", off_str]).unwrap();
+        assert!(should_use_piped_mode(false, &args_cli_on));
+        let loaded_cli_on = load_cli_config_with_env(&args_cli_on, no_env).unwrap();
+        assert!(loaded_cli_on.config.general.mouse);
+        assert_eq!(loaded_cli_on.config.persisted_mouse, Some(false));
+        assert_eq!(loaded_cli_on.config.cli_mouse_override, Some(true));
+
+        // 3. CLI --no-mouse overrides default/disk mouse = true while preserving persisted_mouse = Some(true).
+        let args_cli_off =
+            CliArgs::try_parse_cli_from(["tigrs", "--no-mouse", "-c", on_str]).unwrap();
+        assert!(should_use_piped_mode(false, &args_cli_off));
+        let loaded_cli_off = load_cli_config_with_env(&args_cli_off, no_env).unwrap();
+        assert!(!loaded_cli_off.config.general.mouse);
+        assert_eq!(loaded_cli_off.config.persisted_mouse, Some(true));
+        assert_eq!(loaded_cli_off.config.cli_mouse_override, Some(false));
     }
 }

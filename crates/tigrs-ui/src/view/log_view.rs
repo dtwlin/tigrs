@@ -1051,6 +1051,11 @@ impl super::View for LogView {
         self.render_to_canvas(canvas, ctx);
     }
 
+    fn is_row_selectable(&self, index: usize) -> bool {
+        self.line_at(index)
+            .is_some_and(|l| !matches!(l.kind, LogLineKind::Empty))
+    }
+
     fn matches_search(
         &self,
         index: usize,

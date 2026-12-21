@@ -88,13 +88,14 @@ pub(crate) struct Catalog {
     pub options: OptionStrings,
     pub help: HelpStrings,
     pub notices: NoticeStrings,
+    pub context_menu: ContextMenuStrings,
 }
 
 #[cfg(test)]
 impl Catalog {
     /// Exhaustively yields `(field_path, value)` for every string in this catalog.
     pub(crate) fn iter_fields(&self) -> Vec<(&'static str, &'static str)> {
-        let mut out = Vec::with_capacity(384);
+        let mut out = Vec::with_capacity(448);
         let Self {
             chrome,
             views,
@@ -102,6 +103,7 @@ impl Catalog {
             options,
             help,
             notices,
+            context_menu,
         } = self;
         chrome.push_fields(&mut out);
         views.push_fields(&mut out);
@@ -109,6 +111,7 @@ impl Catalog {
         options.push_fields(&mut out);
         help.push_fields(&mut out);
         notices.push_fields(&mut out);
+        context_menu.push_fields(&mut out);
         out
     }
 }
@@ -464,6 +467,7 @@ define_option_entries! {
         diff_indicator => DiffIndicator,
         word_diff_pairing => WordDiffPairing,
         mouse => Mouse,
+        mouse_scroll => MouseScroll,
         syntax_highlighting => SyntaxHighlighting,
         syntax_theme => SyntaxTheme,
         read_only => ReadOnly,
@@ -531,6 +535,11 @@ define_option_strings! {
         pub diff_context_full: &'static str,
         pub diff_context_lines_one: &'static str,
         pub diff_context_lines_many: &'static str,
+        pub mouse_scroll_lines_one: &'static str,
+        pub mouse_scroll_lines_many: &'static str,
+        pub mouse_disabled_notice: &'static str,
+        pub split_drag_cols: &'static str,
+        pub split_drag_rows: &'static str,
         pub lang_auto_label: &'static str,
         pub theme_family_adaptive: &'static str,
         pub theme_family_dark: &'static str,
@@ -633,6 +642,7 @@ define_catalog_section! {
         pub sec_options_config: &'static str,
         pub sec_search: &'static str,
         pub sec_prompt_commands: &'static str,
+        pub sec_mouse: &'static str,
         pub sec_custom_keybindings: &'static str,
 
         // About
@@ -721,6 +731,13 @@ define_catalog_section! {
         pub desc_cmd_save_config: &'static str,
         pub desc_cmd_goto_line: &'static str,
         pub desc_cmd_exec: &'static str,
+
+        // Mouse
+        pub desc_mouse_click: &'static str,
+        pub desc_mouse_right_click: &'static str,
+        pub desc_mouse_wheel: &'static str,
+        pub desc_mouse_split_drag: &'static str,
+        pub desc_mouse_disable: &'static str,
     }
 }
 
@@ -787,5 +804,65 @@ define_catalog_section! {
         pub sourced_config_restart_suffix: &'static str,
         pub config_warning_single: &'static str,
         pub config_warning_multi: &'static str,
+    }
+}
+
+define_catalog_section! {
+    /// Right-click context menu actions, Discard confirmation labels, and status notices.
+    pub(crate) struct ContextMenuStrings ("context_menu") {
+        pub open_diff: &'static str,
+        pub open_section: &'static str,
+        pub open_directory: &'static str,
+        pub open_submodule: &'static str,
+        pub open_blob: &'static str,
+        pub open_in_blob: &'static str,
+        pub open_commit_diff: &'static str,
+        pub open_status: &'static str,
+        pub browse_tree: &'static str,
+        pub view_blob: &'static str,
+        pub blame: &'static str,
+        pub parent_dir: &'static str,
+        pub parent_commit: &'static str,
+        pub back: &'static str,
+        pub goto_head: &'static str,
+        pub cycle_spotlight: &'static str,
+        pub fold_unfold: &'static str,
+        pub expand_context: &'static str,
+        pub change_layout: &'static str,
+        pub file_details: &'static str,
+        pub edit: &'static str,
+        pub edit_at_line: &'static str,
+        pub copy_sha: &'static str,
+        pub copy_path: &'static str,
+        pub copy_line: &'static str,
+        pub stage_file: &'static str,
+        pub unstage_file: &'static str,
+        pub stage_hunk: &'static str,
+        pub unstage_hunk: &'static str,
+        pub stage_line: &'static str,
+        pub unstage_line: &'static str,
+        pub stage_both_lines: &'static str,
+        pub unstage_both_lines: &'static str,
+        pub discard_file: &'static str,
+        pub discard_hunk: &'static str,
+        pub delete_untracked_file: &'static str,
+        pub refresh: &'static str,
+        pub search: &'static str,
+        pub maximize_pane: &'static str,
+        pub restore_split: &'static str,
+        pub close_pane: &'static str,
+        pub options: &'static str,
+        pub confirm_discard_file: &'static str,
+        pub confirm_discard_hunk: &'static str,
+        pub confirm_delete_untracked: &'static str,
+        pub btn_cancel: &'static str,
+        pub btn_discard: &'static str,
+        pub btn_delete: &'static str,
+        pub stale_selection: &'static str,
+        pub too_small_menu: &'static str,
+        pub too_small_confirm: &'static str,
+        pub copied_sha: &'static str,
+        pub copied_path: &'static str,
+        pub checking_target: &'static str,
     }
 }

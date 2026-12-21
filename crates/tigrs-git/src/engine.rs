@@ -51,6 +51,55 @@ fn configure_repo_caches(repo: &mut gix::Repository, object_bytes: usize, pack_b
     });
 }
 
+/// Bounded working-tree file classification and content identity used to verify that
+/// a mutation or discard target has not changed on disk since it was reviewed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorktreeFileState {
+    /// Path does not exist in the working tree.
+    Missing,
+    /// Regular file with exact byte length, POSIX owner-execute bit, and Git blob digest.
+    RegularFile {
+        /// Exact file length in bytes.
+        len: u64,
+        /// Whether the POSIX owner-execute bit (`0o100`, Git's `100755` rule) is set.
+        executable: bool,
+        /// Exact Git blob digest computed using the repository's object hash.
+        blob_oid: ObjectId,
+    },
+    /// Symbolic link with its raw target bytes.
+    Symlink {
+        /// Raw OS-encoded symlink target bytes.
+        target: Vec<u8>,
+    },
+    /// Plain directory (non-submodule).
+    Directory,
+    /// Checked-out submodule / nested Git repository with its resolved `HEAD` commit hex OID.
+    Submodule {
+        /// Resolved `HEAD` commit hex OID inside the submodule, or `None` if unborn/unreadable.
+        head_hex: Option<String>,
+    },
+    /// Oversized (`> MAX_VIEW_BLOB_BYTES`) or non-regular special file (FIFO, socket, device).
+    Unsupported,
+}
+
+/// Bounded snapshot of one repository path's working-tree state and Git index entries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeEntryFingerprint {
+    /// Working-tree file kind, mode, and bounded content digest.
+    pub worktree: WorktreeFileState,
+    /// All matching Git index entries `(mode_bits, oid, stage)` across stages `0..=3`.
+    pub index_entries: Vec<(u32, ObjectId, u8)>,
+}
+
+/// Bounded snapshot covering a status target's current path and optional rename source path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeTargetFingerprint {
+    /// Snapshot of the primary target path.
+    pub primary: WorktreeEntryFingerprint,
+    /// Snapshot of the rename source path, when present.
+    pub old: Option<WorktreeEntryFingerprint>,
+}
+
 /// Parsed CLI revision arguments split into unresolved revision tokens and
 /// already-normalized repo-root-relative pathspecs so history reloads re-resolve
 /// moving refs without double-prepending subdirectory prefixes or failing when
@@ -1620,6 +1669,195 @@ impl GitEngine {
         let lines = crate::tree::read_blob_raw_lines(&self.repo, oid)?;
         self.cache.insert_raw_blob_lines(oid, Arc::clone(&lines));
         Ok(lines)
+    }
+
+    /// Fast metadata-only check verifying that `path` stays within the worktree (parents only,
+    /// never dereferencing a leaf symlink) and is a regular file within [`crate::tree::MAX_VIEW_BLOB_BYTES`]
+    /// (or missing when `allow_missing_deleted` is `true`).
+    ///
+    /// Performs zero file-body reads, zero hashing, and zero `.git/index` parsing so it is safe
+    /// to call synchronously on the UI thread before spawning async preflight workers.
+    #[must_use]
+    pub fn is_worktree_regular_file_fast_os(
+        &self,
+        path: &std::ffi::OsStr,
+        allow_missing_deleted: bool,
+    ) -> bool {
+        if self.info.is_bare {
+            return false;
+        }
+        let Ok(safe_path) =
+            crate::path_security::verify_worktree_parent_os_path_safety(self.work_dir(), path)
+        else {
+            return false;
+        };
+        match std::fs::symlink_metadata(&safe_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => allow_missing_deleted,
+            Ok(meta) if meta.file_type().is_file() => {
+                meta.len() <= crate::tree::MAX_VIEW_BLOB_BYTES as u64
+            }
+            _ => false,
+        }
+    }
+
+    /// Inspects a single repository-relative OS path in the working tree and Git index
+    /// using bounded, non-blocking reads, returning its [`WorktreeEntryFingerprint`].
+    ///
+    /// Never relies on size or mtime alone: regular files are opened with `O_NOFOLLOW` and
+    /// hashed with the repository's Git blob hash up to [`crate::tree::MAX_VIEW_BLOB_BYTES`],
+    /// tracked symlinks (including out-of-worktree targets) are inspected via `read_link`,
+    /// checked-out submodules record their resolved `HEAD` OID, and all four Git index stages
+    /// (`0..=3`) are recorded after non-blocking `.git/index` verification.
+    pub fn inspect_worktree_entry_fingerprint_os(
+        &self,
+        path: &std::ffi::OsStr,
+    ) -> Result<WorktreeEntryFingerprint> {
+        use std::io::Read as _;
+
+        if self.info.is_bare {
+            return Err(TigError::Git(
+                "Cannot inspect working tree in a bare repository".to_string(),
+            ));
+        }
+        let clean_rel = crate::path_security::RepoRelOsPath::parse(path)?;
+        let safe_path = crate::path_security::verify_worktree_parent_os_path_safety(
+            self.work_dir(),
+            clean_rel.as_os_str(),
+        )?;
+
+        let worktree = match std::fs::symlink_metadata(&safe_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => WorktreeFileState::Missing,
+            Err(err) => {
+                return Err(TigError::Git(format!(
+                    "Failed to stat working-tree path '{}': {err}",
+                    safe_path.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                let target = std::fs::read_link(&safe_path).map_err(|e| {
+                    TigError::Git(format!(
+                        "Failed to read symlink '{}': {e}",
+                        safe_path.display()
+                    ))
+                })?;
+                WorktreeFileState::Symlink {
+                    target: target.into_os_string().as_encoded_bytes().to_vec(),
+                }
+            }
+            Ok(meta) if meta.is_dir() => {
+                if safe_path.join(".git").symlink_metadata().is_ok() {
+                    let head_hex =
+                        crate::path_security::resolve_nested_head_oid_locked(&safe_path).ok();
+                    WorktreeFileState::Submodule { head_hex }
+                } else {
+                    WorktreeFileState::Directory
+                }
+            }
+            Ok(meta) if meta.is_file() => {
+                let limit = crate::tree::MAX_VIEW_BLOB_BYTES as u64;
+                if meta.len() > limit {
+                    WorktreeFileState::Unsupported
+                } else {
+                    let file = crate::path_security::open_readonly_nonblocking_nofollow(&safe_path)
+                        .map_err(|e| {
+                            TigError::Git(format!(
+                                "Failed to open working-tree file '{}': {e}",
+                                safe_path.display()
+                            ))
+                        })?;
+                    let fd_meta = file.metadata().map_err(|e| {
+                        TigError::Git(format!(
+                            "Failed to inspect working-tree file '{}': {e}",
+                            safe_path.display()
+                        ))
+                    })?;
+                    if !fd_meta.is_file() || fd_meta.len() > limit {
+                        WorktreeFileState::Unsupported
+                    } else {
+                        let cap = usize::try_from(fd_meta.len()).unwrap_or(0).min(65_536);
+                        let mut data = Vec::with_capacity(cap);
+                        file.take(limit + 1).read_to_end(&mut data).map_err(|e| {
+                            TigError::Git(format!(
+                                "Failed to read working-tree file '{}': {e}",
+                                safe_path.display()
+                            ))
+                        })?;
+                        if data.len() > crate::tree::MAX_VIEW_BLOB_BYTES {
+                            WorktreeFileState::Unsupported
+                        } else {
+                            let blob_oid = gix::objs::compute_hash(
+                                self.repo.object_hash(),
+                                gix::objs::Kind::Blob,
+                                &data,
+                            )
+                            .map_err(|e| {
+                                TigError::Git(format!("Failed to hash working-tree file: {e}"))
+                            })?;
+                            #[cfg(unix)]
+                            let executable = {
+                                use std::os::unix::fs::PermissionsExt as _;
+                                (fd_meta.permissions().mode() & 0o100) != 0
+                            };
+                            #[cfg(not(unix))]
+                            let executable = false;
+                            WorktreeFileState::RegularFile {
+                                len: data.len() as u64,
+                                executable,
+                                blob_oid,
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(_) => WorktreeFileState::Unsupported,
+        };
+
+        let index_bytes = gix::path::os_str_into_bstr(clean_rel.as_os_str())
+            .map_err(|_| TigError::Security("Invalid OS path bytes for Git index".to_string()))?;
+        crate::path_security::verify_git_index_and_shared_indexes_nonblocking(self.repo.git_dir())?;
+        let mut index_entries = Vec::new();
+        match self.repo.open_index() {
+            Ok(index) => {
+                const STAGES: [(gix::index::entry::Stage, u8); 4] = [
+                    (gix::index::entry::Stage::Unconflicted, 0),
+                    (gix::index::entry::Stage::Base, 1),
+                    (gix::index::entry::Stage::Ours, 2),
+                    (gix::index::entry::Stage::Theirs, 3),
+                ];
+                for (stage, stage_num) in STAGES {
+                    if let Some(entry) = index.entry_by_path_and_stage(index_bytes, stage) {
+                        index_entries.push((entry.mode.bits(), entry.id, stage_num));
+                    }
+                }
+            }
+            Err(err) => {
+                let index_missing = std::fs::symlink_metadata(self.repo.index_path())
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+                if !index_missing {
+                    return Err(TigError::Git(format!("Failed to open Git index: {err}")));
+                }
+            }
+        }
+
+        Ok(WorktreeEntryFingerprint {
+            worktree,
+            index_entries,
+        })
+    }
+
+    /// Inspects both a primary path and an optional rename source path in the working tree
+    /// and Git index, returning a [`WorktreeTargetFingerprint`].
+    pub fn inspect_worktree_target_fingerprint_os(
+        &self,
+        path: &std::ffi::OsStr,
+        old_path: Option<&std::ffi::OsStr>,
+    ) -> Result<WorktreeTargetFingerprint> {
+        let primary = self.inspect_worktree_entry_fingerprint_os(path)?;
+        let old = match old_path {
+            Some(old_p) => Some(self.inspect_worktree_entry_fingerprint_os(old_p)?),
+            None => None,
+        };
+        Ok(WorktreeTargetFingerprint { primary, old })
     }
 
     /// Reads a working-tree file (or symlink target) after verifying path safety and returns a [`crate::tree::BlobContent`].
@@ -4786,5 +5024,157 @@ mod tests {
         assert_eq!(eng.fast_commit_count_estimate(), None);
         run(&["repack", "-ad"]);
         assert_eq!(eng.fast_commit_count_estimate(), Some(1));
+    }
+
+    #[test]
+    fn test_worktree_fingerprint_symlink_exec_bit_submodule_and_fast_regular_check() {
+        use std::ffi::OsStr;
+
+        let outside = tempfile::tempdir().unwrap();
+        let outside_target = outside.path().join("external.txt");
+        std::fs::write(&outside_target, "external payload\n").unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run_in = |cwd: &std::path::Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} in {:?} failed: {}",
+                args,
+                cwd,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_in(root, &["init", "-b", "main"]);
+        run_in(root, &["config", "user.name", "Engine Tester"]);
+        run_in(root, &["config", "user.email", "engine@example.com"]);
+        std::fs::write(root.join("script.sh"), "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::create_dir_all(root.join("subdir")).unwrap();
+        std::fs::write(root.join("subdir/nested.txt"), "nested\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                root.join("script.sh"),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+            std::os::unix::fs::symlink(&outside_target, root.join("ext_link")).unwrap();
+        }
+
+        // Create a real nested git repo registered as a gitlink (mode 160000).
+        let sub_dir = root.join("submod");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        run_in(&sub_dir, &["init", "-b", "main"]);
+        run_in(&sub_dir, &["config", "user.name", "Sub Tester"]);
+        run_in(&sub_dir, &["config", "user.email", "sub@example.com"]);
+        std::fs::write(sub_dir.join("a.txt"), "v1\n").unwrap();
+        run_in(&sub_dir, &["add", "a.txt"]);
+        run_in(&sub_dir, &["commit", "-m", "sub v1"]);
+        let sub_head_1 = run_in(&sub_dir, &["rev-parse", "HEAD"]);
+
+        run_in(root, &["add", "script.sh", "subdir/nested.txt"]);
+        #[cfg(unix)]
+        run_in(root, &["add", "ext_link"]);
+        run_in(
+            root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_head_1},submod"),
+            ],
+        );
+        run_in(root, &["commit", "-m", "initial"]);
+
+        let eng = GitEngine::open(Some(root)).expect("open");
+
+        // Fast metadata-only regular-file check accepts regular/deleted files and rejects dirs/submodules/symlinks.
+        assert!(eng.is_worktree_regular_file_fast_os(OsStr::new("script.sh"), false));
+        assert!(!eng.is_worktree_regular_file_fast_os(OsStr::new("missing.txt"), false));
+        assert!(eng.is_worktree_regular_file_fast_os(OsStr::new("missing.txt"), true));
+        assert!(!eng.is_worktree_regular_file_fast_os(OsStr::new("subdir"), false));
+        assert!(!eng.is_worktree_regular_file_fast_os(OsStr::new("submod"), false));
+
+        // Submodule HEAD advance changes WorktreeFileState::Submodule.head_hex.
+        let sub_fp1 = eng
+            .inspect_worktree_entry_fingerprint_os(OsStr::new("submod"))
+            .expect("submodule fp1");
+        assert_eq!(
+            sub_fp1.worktree,
+            WorktreeFileState::Submodule {
+                head_hex: Some(sub_head_1.clone())
+            }
+        );
+        std::fs::write(sub_dir.join("a.txt"), "v2\n").unwrap();
+        run_in(&sub_dir, &["add", "a.txt"]);
+        run_in(&sub_dir, &["commit", "-m", "sub v2"]);
+        let sub_head_2 = run_in(&sub_dir, &["rev-parse", "HEAD"]);
+        assert_ne!(sub_head_1, sub_head_2);
+        let sub_fp2 = eng
+            .inspect_worktree_entry_fingerprint_os(OsStr::new("submod"))
+            .expect("submodule fp2");
+        assert_eq!(
+            sub_fp2.worktree,
+            WorktreeFileState::Submodule {
+                head_hex: Some(sub_head_2)
+            }
+        );
+        assert_ne!(sub_fp1, sub_fp2);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            // Out-of-worktree tracked symlink must inspect as Symlink (never false Security error)
+            // while fast regular-file check still rejects it.
+            assert!(!eng.is_worktree_regular_file_fast_os(OsStr::new("ext_link"), false));
+            let link_fp = eng
+                .inspect_worktree_entry_fingerprint_os(OsStr::new("ext_link"))
+                .expect("out-of-worktree symlink must inspect cleanly");
+            assert!(matches!(
+                link_fp.worktree,
+                WorktreeFileState::Symlink { .. }
+            ));
+
+            // Git executable bit tracks user-exec `0o100` (not `0o111` group/other bits).
+            let exec_fp_755 = eng
+                .inspect_worktree_entry_fingerprint_os(OsStr::new("script.sh"))
+                .expect("fp 0755");
+            assert!(matches!(
+                exec_fp_755.worktree,
+                WorktreeFileState::RegularFile {
+                    executable: true,
+                    ..
+                }
+            ));
+            std::fs::set_permissions(
+                root.join("script.sh"),
+                std::fs::Permissions::from_mode(0o655),
+            )
+            .unwrap();
+            let exec_fp_655 = eng
+                .inspect_worktree_entry_fingerprint_os(OsStr::new("script.sh"))
+                .expect("fp 0655");
+            assert!(matches!(
+                exec_fp_655.worktree,
+                WorktreeFileState::RegularFile {
+                    executable: false,
+                    ..
+                }
+            ));
+            assert_ne!(exec_fp_755, exec_fp_655);
+        }
     }
 }

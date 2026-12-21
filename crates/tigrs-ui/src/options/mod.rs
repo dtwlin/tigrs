@@ -182,8 +182,10 @@ pub struct ViewOptions {
     pub diff_formatter: String,
     /// Maximum line count for full-file diff context expansion.
     pub diff_context_full_max_lines: usize,
-    /// Whether mouse tracking is enabled.
+    /// Whether mouse tracking is enabled (`true` by default).
     pub mouse: bool,
+    /// Lines scrolled per vertical mouse wheel notch (`1..=20`, default `3`).
+    pub mouse_scroll: u16,
     /// Code syntax highlighting enabled in diff, blob, and blame views.
     pub syntax_highlighting: bool,
     /// Syntax highlighting color theme name.
@@ -284,7 +286,8 @@ impl Default for ViewOptions {
             side_by_side_min_width: 80,
             diff_formatter: String::new(),
             diff_context_full_max_lines: 50_000,
-            mouse: false,
+            mouse: true,
+            mouse_scroll: tigrs_core::config::DEFAULT_MOUSE_SCROLL,
             syntax_highlighting: true,
             syntax_theme: crate::highlight::DEFAULT_SYNTAX_THEME.to_string(),
             ui_theme: UiThemeId::Default,
@@ -610,6 +613,14 @@ impl ViewOptions {
     pub fn apply_config(&mut self, config: &tigrs_core::Config) {
         self.apply_declarative_config(config);
         self.language = config.general.language;
+        self.mouse_scroll = if (tigrs_core::config::MIN_MOUSE_SCROLL
+            ..=tigrs_core::config::MAX_MOUSE_SCROLL)
+            .contains(&config.general.mouse_scroll)
+        {
+            config.general.mouse_scroll
+        } else {
+            tigrs_core::config::DEFAULT_MOUSE_SCROLL
+        };
 
         self.tab_size = if (1..=32).contains(&config.general.tab_size) {
             config.general.tab_size
@@ -660,6 +671,7 @@ impl ViewOptions {
     pub fn write_into_config(&self, config: &mut tigrs_core::Config) {
         self.write_declarative_config(config);
         config.general.language = self.language;
+        config.general.mouse_scroll = self.mouse_scroll;
 
         config.general.tab_size = self.tab_size;
         config.general.editor_line_number = self.editor_line_number;
@@ -878,7 +890,7 @@ mod tests {
 
     #[test]
     fn test_all_toggle_menu_items_present() {
-        assert_eq!(TOGGLE_MENU_ITEMS.len(), 45);
+        assert_eq!(TOGGLE_MENU_ITEMS.len(), 46);
 
         // Every OptionId in OPTIONS_REGISTRY must appear in TOGGLE_MENU_ITEMS.
         for desc in OPTIONS_REGISTRY {
@@ -1106,12 +1118,12 @@ mod tests {
             ":set word-diff-pairing = similarity"
         );
 
-        // 24. mouse
-        assert!(!opts.mouse);
-        assert_eq!(opts.toggle_mouse(), ":set mouse = yes");
+        // 24. mouse (enabled by default)
         assert!(opts.mouse);
         assert_eq!(opts.toggle_mouse(), ":set mouse = no");
         assert!(!opts.mouse);
+        assert_eq!(opts.toggle_mouse(), ":set mouse = yes");
+        assert!(opts.mouse);
     }
 
     #[test]
@@ -1149,7 +1161,7 @@ mod tests {
             opts.toggle_by_name("word-diff-pairing").unwrap(),
             ":set word-diff-pairing = positional"
         );
-        assert_eq!(opts.toggle_by_name("mouse").unwrap(), ":set mouse = yes");
+        assert_eq!(opts.toggle_by_name("mouse").unwrap(), ":set mouse = no");
         assert!(opts.toggle_by_name("invalid-opt").is_err());
     }
 
@@ -1286,7 +1298,7 @@ mod tests {
         assert!(reloaded_opts.line_number);
         assert_eq!(reloaded_opts.diff_layout, DiffLayout::SideBySide);
         assert_eq!(reloaded_opts.date_format, DateFormat::Short);
-        assert!(reloaded_opts.mouse);
+        assert!(!reloaded_opts.mouse);
 
         // 4. Verify OptionMenuState category tabs and panel rendering
         let mut menu = OptionMenuState::new();
@@ -1586,8 +1598,16 @@ mod tests {
                     "set_by_name round-trip drifted for {:?} value {raw:?}",
                     desc.id
                 );
-                // Non-boolean, non-Language display values must equal canonical `:set` values.
-                if desc.id != OptionId::Language && !matches!(disp.as_str(), "On" | "Off") {
+                // Non-boolean, non-Language, non-MouseScroll display values must equal canonical `:set` values.
+                // (`MouseScroll` displays localized units like `"3 lines"` while its canonical `:set` value is `"3"`.)
+                if desc.id == OptionId::MouseScroll {
+                    let expected = if raw == "1" {
+                        "1 line".to_string()
+                    } else {
+                        format!("{raw} lines")
+                    };
+                    assert_eq!(disp, expected);
+                } else if desc.id != OptionId::Language && !matches!(disp.as_str(), "On" | "Off") {
                     let mut disp_probe = ViewOptions::default();
                     disp_probe
                         .set_by_name(desc.canonical_name, &disp)

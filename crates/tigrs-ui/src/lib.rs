@@ -8,6 +8,7 @@
 
 pub mod app;
 pub mod canvas;
+pub mod context_menu;
 pub mod diff;
 pub mod editor;
 pub mod graph;

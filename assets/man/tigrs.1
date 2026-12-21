@@ -4,7 +4,7 @@
 .SH NAME
 tigrs \- Fast, memory\-safe text\-mode interface for Git written in pure Rust
 .SH SYNOPSIS
-\fBtigrs\fR [\fB\-v\fR|\fB\-\-version\fR] [\fB\-C\fR|\fB\-\-directory\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-read\-only\fR] [\fB\-\-update\-mode\fR] [\fB\-\-lang\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
+\fBtigrs\fR [\fB\-v\fR|\fB\-\-version\fR] [\fB\-C\fR|\fB\-\-directory\fR] [\fB\-c\fR|\fB\-\-config\fR] [\fB\-\-read\-only\fR] [\fB\-\-update\-mode\fR] [\fB\-\-mouse\fR] [\fB\-\-no\-mouse\fR] [\fB\-\-lang\fR] [\fB\-h\fR|\fB\-\-help\fR] [\fIsubcommands\fR]
 .SH DESCRIPTION
 Fast, memory\-safe text\-mode interface for Git written in pure Rust
 .SH OPTIONS
@@ -23,6 +23,12 @@ Launch in read\-only mode (disables staging, reverting, editor, and shell mutati
 .TP
 \fB\-\-update\-mode\fR
 Launch with repository update mode enabled (default; overrides general.read_only = true in config.toml)
+.TP
+\fB\-\-mouse\fR
+Enable mouse support for this session (default; overrides general.mouse = false in config.toml)
+.TP
+\fB\-\-no\-mouse\fR
+Disable mouse support for this session (overrides general.mouse = true in config.toml)
 .TP
 \fB\-\-lang\fR \fI<LANG>\fR
 Override UI display language for this session (auto, en, zh\-CN, zh\-TW, es, ja, fr, de, pt\-BR)

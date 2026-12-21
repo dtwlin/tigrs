@@ -119,6 +119,12 @@ impl TreeView {
         self.rows.get(self.nav.cursor())
     }
 
+    /// Returns the tree row at display row `index`, if any.
+    #[inline]
+    pub(crate) fn row_at(&self, index: usize) -> Option<&TreeRow> {
+        self.rows.get(index)
+    }
+
     /// Returns the cursor index.
     pub fn cursor(&self) -> usize {
         self.nav.cursor()

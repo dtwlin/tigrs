@@ -2123,6 +2123,7 @@ fn test_scroll_actions_ctrl_e_and_ctrl_y() {
 #[test]
 fn test_mouse_wheel_scrolling() {
     let mut app = app_with(50);
+    app.config.options.mouse = true;
     let visible = 10;
     assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
 
@@ -2205,6 +2206,7 @@ fn split_app(vertical: bool) -> AppState {
     } else {
         crate::options::VerticalSplitMode::Horizontal
     };
+    app.config.options.mouse = true;
     app
 }
 
@@ -2471,6 +2473,130 @@ fn test_mouse_wheel_without_dimensions_uses_focused_pane() {
     handle_event(&mouse_scroll_down_at(10, 12), &mut app, 22);
     assert_eq!(diff_offset(&app), 3);
     assert_eq!(main_offset(&app), 0);
+}
+
+#[test]
+fn test_mouse_step1_public_reader_api_and_event_outcome_scheduling() {
+    // Compile-time check preserving public `InputReader::receiver() -> &Receiver<Event>` signature.
+    let _: fn(&crate::tty::InputReader) -> &crossbeam_channel::Receiver<Event> =
+        crate::tty::InputReader::receiver;
+    let _: fn(&Event, &mut AppState, usize) -> Flow = handle_event;
+    let _: fn(&Event, &mut AppState, u16, u16) -> Flow = handle_event_with_dimensions;
+
+    // Mouse disabled must ignore injected mouse packets with zero repaint and zero navigation.
+    let mut app = split_app(true);
+    app.config.options.mouse = false;
+    app.ui.mouse.capture_epoch = 5;
+    let pkt =
+        crate::tty::input::InputPacket::single(mouse_scroll_down_at(10, 12), Instant::now(), 5, 1);
+    let out = handle_packet_with_dimensions(&pkt, &mut app, 100, 24, true);
+    assert_eq!(out, EventOutcome::IGNORED);
+    assert_eq!(main_offset(&app), 0);
+
+    // Stale capture epoch must be ignored even when mouse is enabled.
+    app.config.options.mouse = true;
+    let stale_pkt =
+        crate::tty::input::InputPacket::single(mouse_scroll_down_at(10, 12), Instant::now(), 4, 1);
+    assert_eq!(
+        handle_packet_with_dimensions(&stale_pkt, &mut app, 100, 24, true),
+        EventOutcome::IGNORED
+    );
+    assert_eq!(main_offset(&app), 0);
+
+    // At-boundary ScrollUp at top must produce Repaint::None and counts_as_navigation = false.
+    let up_at_top = crate::tty::input::InputPacket::single(
+        Event::Mouse(crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::ScrollUp,
+            column: 10,
+            row: 12,
+            modifiers: KeyModifiers::NONE,
+        }),
+        Instant::now(),
+        5,
+        1,
+    );
+    assert_eq!(
+        handle_packet_with_dimensions(&up_at_top, &mut app, 100, 24, true),
+        EventOutcome::IGNORED
+    );
+
+    // Effective ScrollDown produces Repaint::Paced and counts_as_navigation = true.
+    let valid_down =
+        crate::tty::input::InputPacket::single(mouse_scroll_down_at(10, 12), Instant::now(), 5, 1);
+    let down_out = handle_packet_with_dimensions(&valid_down, &mut app, 100, 24, true);
+    assert_eq!(down_out.repaint, Repaint::Paced);
+    assert!(down_out.counts_as_navigation);
+    assert_eq!(main_offset(&app), 3);
+
+    // Verify scheduling invariants: Repaint::None preserves existing owed deadlines;
+    // Repaint::Paced never slides its deadline forward on repeat events.
+    let t0 = Instant::now();
+    let last_render = t0;
+    let mut last_input_at = None;
+    let mut needs_render = false;
+    let mut pending_input_render = false;
+    let mut pointer_deadline = None;
+
+    apply_event_outcome_scheduling(
+        EventOutcome::IGNORED,
+        t0 + Duration::from_millis(2),
+        last_render,
+        &mut last_input_at,
+        &mut needs_render,
+        &mut pending_input_render,
+        &mut pointer_deadline,
+    );
+    assert!(last_input_at.is_none());
+    assert!(!needs_render);
+    assert!(!pending_input_render);
+    assert!(pointer_deadline.is_none());
+
+    apply_event_outcome_scheduling(
+        EventOutcome {
+            flow: Flow::Continue,
+            repaint: Repaint::Paced,
+            counts_as_navigation: false,
+        },
+        t0 + Duration::from_millis(4),
+        last_render,
+        &mut last_input_at,
+        &mut needs_render,
+        &mut pending_input_render,
+        &mut pointer_deadline,
+    );
+    assert_eq!(pointer_deadline, Some(last_render + FRAME_INTERVAL));
+    assert!(last_input_at.is_none());
+    assert!(!needs_render);
+
+    // A second Paced event must NOT slide the deadline forward.
+    apply_event_outcome_scheduling(
+        EventOutcome {
+            flow: Flow::Continue,
+            repaint: Repaint::Paced,
+            counts_as_navigation: false,
+        },
+        t0 + Duration::from_millis(12),
+        last_render,
+        &mut last_input_at,
+        &mut needs_render,
+        &mut pending_input_render,
+        &mut pointer_deadline,
+    );
+    assert_eq!(pointer_deadline, Some(last_render + FRAME_INTERVAL));
+
+    // Ignored event must NOT clear existing owed worker/keyboard frame or pointer deadline.
+    needs_render = true;
+    apply_event_outcome_scheduling(
+        EventOutcome::IGNORED,
+        t0 + Duration::from_millis(14),
+        last_render,
+        &mut last_input_at,
+        &mut needs_render,
+        &mut pending_input_render,
+        &mut pointer_deadline,
+    );
+    assert!(needs_render);
+    assert_eq!(pointer_deadline, Some(last_render + FRAME_INTERVAL));
 }
 
 fn status_item(path: &str, section: StatusSection, code: char) -> tigrs_git::StatusItem {
@@ -4418,6 +4544,7 @@ fn test_every_registry_option_round_trips_through_set_by_name() {
             OptionId::SyntaxTheme => "github-dark",
             OptionId::UiTheme => "catppuccin-mocha",
             OptionId::CommitTitleOverflow => "50",
+            OptionId::MouseScroll => "5",
             OptionId::Language => "en",
             _ => "yes",
         };
