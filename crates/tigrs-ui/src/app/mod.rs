@@ -5681,21 +5681,33 @@ fn handle_event_outcome_impl(
             if key.kind == KeyEventKind::Release {
                 return EventOutcome::IGNORED;
             }
-            // Plain Escape during an active split-divider drag cancels and consumes the key.
+            // Plain Escape during an active split-divider or diff-selection drag cancels and consumes the key.
             if app.modal.is_none()
                 && key.code == KeyCode::Esc
                 && key.modifiers.is_empty()
-                && let Some(drag) = app.ui.mouse.divider_drag.take()
+                && (app.ui.mouse.divider_drag.is_some()
+                    || app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved))
             {
+                let had_guide = app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis);
+                let had_sel_drag = app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved);
                 app.ui.mouse.cancel_gestures();
-                return if drag.moved_axis {
+                let cleared_sel = had_sel_drag
+                    && app
+                        .views
+                        .diff_mut()
+                        .is_some_and(crate::view::DiffView::clear_code_selection);
+                return if had_guide || cleared_sel {
                     EventOutcome::immediate(Flow::Continue)
                 } else {
                     EventOutcome::IGNORED
                 };
             }
             // Any intervening keypress cancels an in-progress pointer gesture or click pair.
+            let had_partial_sel_drag = app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved);
             app.ui.mouse.cancel_gestures();
+            if had_partial_sel_drag && let Some(dv) = app.views.diff_mut() {
+                dv.clear_code_selection();
+            }
 
             // If a modal overlay (prompt, option menu, or confirmation) is active, intercept all key events.
             if app.modal.is_some() {
@@ -5719,11 +5731,28 @@ fn handle_event_outcome_impl(
                 return EventOutcome::immediate_nav(Flow::Continue);
             }
 
+            // Plain Escape with an active DiffView code selection clears it instead of closing the view.
+            if key.code == KeyCode::Esc
+                && key.modifiers.is_empty()
+                && app.active_view() == Some(ViewKind::Diff)
+                && app
+                    .views
+                    .diff_mut()
+                    .is_some_and(crate::view::DiffView::clear_code_selection)
+            {
+                return EventOutcome::immediate(Flow::Continue);
+            }
+
             let key_entry = Key::from(*key);
             EventOutcome::immediate_nav(feed_keymap_key(app, key_entry, visible_height))
         }
 
         Event::Resize(_, _) => {
+            if app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved)
+                && let Some(dv) = app.views.diff_mut()
+            {
+                dv.clear_code_selection();
+            }
             app.ui.mouse.cancel_gestures();
             app.tasks.context_menu_task.cancel_and_invalidate();
             if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
@@ -5735,6 +5764,12 @@ fn handle_event_outcome_impl(
 
         Event::FocusLost => {
             let had_guide = app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis);
+            let had_active_diff_drag = app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved);
+            let cleared_partial_sel = had_active_diff_drag
+                && app
+                    .views
+                    .diff_mut()
+                    .is_some_and(crate::view::DiffView::clear_code_selection);
             let mut menu_visual_changed = false;
             if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
                 menu.pressed_item_id = None;
@@ -5748,7 +5783,7 @@ fn handle_event_outcome_impl(
                 }
             }
             app.ui.mouse.cancel_gestures();
-            if had_guide || menu_visual_changed {
+            if had_guide || cleared_partial_sel || menu_visual_changed {
                 EventOutcome::immediate(Flow::Continue)
             } else {
                 EventOutcome::IGNORED

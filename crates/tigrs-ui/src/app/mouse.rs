@@ -9,6 +9,7 @@
 //! newly arrived item.
 
 use super::actions::execute_action;
+use super::actions::navigation::copy_diff_selection_to_clipboard;
 use super::apply_modal_result;
 use super::dispatch::{
     NavMotion, dispatch_nav_motion_for_view, main_selection, scroll_view_down, scroll_view_left,
@@ -20,10 +21,11 @@ use super::layout::{
     compute_split_secondary,
 };
 use super::ui_session::{
-    DividerDragState, DrawerScrollbarDrag, EventOutcome, LastOptionClick, Repaint, SplitDragAxis,
+    DiffSelectionDrag, DividerDragState, DrawerScrollbarDrag, EventOutcome, LastOptionClick,
+    Repaint, SplitDragAxis,
 };
 use super::{AppState, Flow};
-use crate::diff::paint::PaintedDiffRow;
+use crate::diff::paint::{DiffCodeSelection, DiffSelectionPoint, PaintedDiffRow};
 use crate::keymap::Action;
 use crate::options::menu::{ColSpan, DrawerFooterControl, DrawerLayout};
 use crate::options::{OptionMenuMode, TOGGLE_MENU_ITEMS};
@@ -281,6 +283,8 @@ pub(crate) struct PresentedPaneHit {
     pub file_details_popover_visible: bool,
     /// Per-physical-body-row semantic identity (`len == pane.visible_height()`).
     pub row_keys: Vec<RowIdentity>,
+    /// Per-physical-body-row painted diff descriptors & text spans (populated only for `ViewKind::Diff`).
+    pub diff_rows: Vec<PaintedDiffRow>,
 }
 
 impl Default for PresentedPaneHit {
@@ -298,6 +302,7 @@ impl Default for PresentedPaneHit {
             col_offset: 0,
             file_details_popover_visible: false,
             row_keys: Vec::new(),
+            diff_rows: Vec::new(),
         }
     }
 }
@@ -393,6 +398,37 @@ impl PresentedHitMap {
             fnv_mix_u64(&mut h, pane_hit.row_keys.len() as u64);
             for &rk in &pane_hit.row_keys {
                 rk.mix_into(&mut h);
+            }
+            if pane_hit.pane.kind == ViewKind::Diff {
+                let mix_span =
+                    |hash: &mut u64, span_opt: Option<crate::diff::paint::PaintedTextSpan>| {
+                        match span_opt {
+                            None => fnv_mix_u64(hash, 0),
+                            Some(span) => {
+                                fnv_mix_u64(hash, 1);
+                                fnv_mix_u64(hash, u64::from(span.text_start_x));
+                                fnv_mix_u64(hash, u64::from(span.text_cols));
+                                fnv_mix_u64(hash, u64::from(span.char_start));
+                                fnv_mix_u64(hash, u64::from(span.char_end));
+                                fnv_mix_u64(hash, u64::from(span.reaches_eol));
+                            }
+                        }
+                    };
+                for painted in &pane_hit.diff_rows {
+                    if let PaintedDiffRow::Document {
+                        is_sbs,
+                        sbs_sep_x,
+                        left_span,
+                        right_span,
+                        ..
+                    } = *painted
+                    {
+                        fnv_mix_u64(&mut h, u64::from(is_sbs));
+                        fnv_mix_u64(&mut h, u64::from(sbs_sep_x));
+                        mix_span(&mut h, left_span);
+                        mix_span(&mut h, right_span);
+                    }
+                }
             }
         }
         if let Some(ref drawer) = self.drawer_layout {
@@ -802,6 +838,7 @@ pub(crate) fn record_pane_hits(
     slot.pane_identity = pane_identity_for_view(app, pane.kind);
     slot.file_details_popover_visible = file_details_popover_visible;
     slot.row_keys.clear();
+    slot.diff_rows.clear();
 
     let visible_height = pane.visible_height();
     slot.row_keys.reserve(visible_height);
@@ -815,6 +852,8 @@ pub(crate) fn record_pane_hits(
     slot.col_offset = view.col_offset();
 
     if pane.kind == ViewKind::Diff {
+        slot.diff_rows.reserve(diff_rows.len());
+        slot.diff_rows.extend_from_slice(diff_rows);
         if let Some(dv) = app.views.diff() {
             for painted in diff_rows {
                 let id = match *painted {
@@ -826,13 +865,16 @@ pub(crate) fn record_pane_hits(
                         file_idx,
                         is_fallback,
                     },
-                    PaintedDiffRow::Document { row, is_fallback } => dv
-                        .row_anchor_hash(row, is_fallback)
-                        .map_or(RowIdentity::Inert, |anchor_hash| RowIdentity::DiffRow {
+                    PaintedDiffRow::Document {
+                        row, is_fallback, ..
+                    } => dv.row_anchor_hash(row, is_fallback).map_or(
+                        RowIdentity::Inert,
+                        |anchor_hash| RowIdentity::DiffRow {
                             row,
                             is_fallback,
                             anchor_hash,
-                        }),
+                        },
+                    ),
                 };
                 slot.row_keys.push(id);
             }
@@ -1057,6 +1099,7 @@ struct PaneClickSnapshot {
     layout: Option<ViewLayout>,
     file_details_popover_visible: bool,
     pane_hit: Option<(PaneLayout, u64, usize, RowIdentity)>,
+    painted_diff_row: Option<PaintedDiffRow>,
 }
 
 /// Extracts only the `Copy` fields needed to resolve a pane click without cloning `PresentedHitMap`.
@@ -1066,9 +1109,13 @@ fn snapshot_pane_click(app: &AppState, col: u16, row: u16) -> PaneClickSnapshot 
     let file_details_popover_visible = hits.panes[..hits.pane_count]
         .iter()
         .any(|p| p.pane.kind == ViewKind::Diff && p.file_details_popover_visible);
+    let mut painted_diff_row = None;
     let pane_hit = hits.pane_at(col, row).map(|ph| {
         let local_y = usize::from(row.saturating_sub(ph.pane.y));
         let presented_row = if local_y >= 1 {
+            if ph.pane.kind == ViewKind::Diff {
+                painted_diff_row = ph.diff_rows.get(local_y - 1).copied();
+            }
             ph.row_keys
                 .get(local_y - 1)
                 .copied()
@@ -1087,7 +1134,55 @@ fn snapshot_pane_click(app: &AppState, col: u16, row: u16) -> PaneClickSnapshot 
         layout: hits.layout,
         file_details_popover_visible,
         pane_hit,
+        painted_diff_row,
     }
+}
+
+/// Reads the presented [`PaintedDiffRow`] at `body_idx` for the currently painted `DiffView` pane
+/// without cloning any buffers.
+fn presented_diff_row_at(app: &AppState, body_idx: usize) -> Option<PaintedDiffRow> {
+    let renderer = app.ui.renderer.borrow();
+    let hits = renderer.presented_hits();
+    if !hits.valid {
+        return None;
+    }
+    hits.panes[..hits.pane_count]
+        .iter()
+        .find(|p| p.pane.kind == ViewKind::Diff)
+        .and_then(|p| p.diff_rows.get(body_idx).copied())
+}
+
+/// Returns `(first_doc_row, last_doc_row)` visible in the painted `DiffView` pane matching `is_fallback`.
+fn presented_diff_visible_doc_bounds(
+    app: &AppState,
+    expected_fallback: bool,
+) -> (Option<usize>, Option<usize>) {
+    let renderer = app.ui.renderer.borrow();
+    let hits = renderer.presented_hits();
+    if !hits.valid {
+        return (None, None);
+    }
+    let Some(pane) = hits.panes[..hits.pane_count]
+        .iter()
+        .find(|p| p.pane.kind == ViewKind::Diff)
+    else {
+        return (None, None);
+    };
+    let mut first = None;
+    let mut last = None;
+    for r in &pane.diff_rows {
+        if let PaintedDiffRow::Document {
+            row, is_fallback, ..
+        } = *r
+            && is_fallback == expected_fallback
+        {
+            if first.is_none() {
+                first = Some(row);
+            }
+            last = Some(row);
+        }
+    }
+    (first, last)
 }
 
 /// Snaps an absolute pointer axis coordinate into a valid [`SplitSize`], preserving
@@ -1204,6 +1299,16 @@ pub(crate) fn handle_mouse_event(
     }
     if app.modal.is_some() {
         app.ui.mouse.divider_drag = None;
+        if app
+            .ui
+            .mouse
+            .diff_selection_drag
+            .take()
+            .is_some_and(|d| d.moved)
+            && let Some(dv) = app.views.diff_mut()
+        {
+            dv.clear_code_selection();
+        }
         return handle_modal_mouse_event(
             mouse,
             observed_at,
@@ -1224,16 +1329,26 @@ pub(crate) fn handle_mouse_event(
         }
         MouseEventKind::Down(MouseButton::Left) => {
             let had_guide = app.ui.mouse.divider_drag.is_some_and(|d| d.moved_axis);
+            let had_sel_drag = app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved);
             app.ui.mouse.divider_drag = None;
-            if !mouse.modifiers.is_empty() {
-                return if had_guide {
+            app.ui.mouse.diff_selection_drag = None;
+            if !mouse.modifiers.is_empty() && mouse.modifiers != KeyModifiers::SHIFT {
+                let cleared_sel = had_sel_drag
+                    && app
+                        .views
+                        .diff_mut()
+                        .is_some_and(crate::view::DiffView::clear_code_selection);
+                return if had_guide || cleared_sel {
                     EventOutcome::immediate(Flow::Continue)
                 } else {
                     EventOutcome::IGNORED
                 };
             }
             let outcome = handle_left_down(mouse, observed_at, hit_revision, app, dimensions);
-            if had_guide && outcome.repaint == Repaint::None {
+            if outcome.repaint == Repaint::None && (had_guide || had_sel_drag) {
+                if had_sel_drag && let Some(dv) = app.views.diff_mut() {
+                    dv.clear_code_selection();
+                }
                 EventOutcome::immediate(outcome.flow)
             } else {
                 outcome
@@ -1243,6 +1358,19 @@ pub(crate) fn handle_mouse_event(
             if let Some(drag) = app.ui.mouse.divider_drag.take() {
                 app.ui.mouse.last_left_click = None;
                 return if drag.moved_axis {
+                    EventOutcome::immediate(Flow::Continue)
+                } else {
+                    EventOutcome::IGNORED
+                };
+            }
+            if let Some(drag) = app.ui.mouse.diff_selection_drag.take() {
+                app.ui.mouse.last_left_click = None;
+                let cleared = drag.moved
+                    && app
+                        .views
+                        .diff_mut()
+                        .is_some_and(crate::view::DiffView::clear_code_selection);
+                return if cleared {
                     EventOutcome::immediate(Flow::Continue)
                 } else {
                     EventOutcome::IGNORED
@@ -1265,7 +1393,180 @@ pub(crate) fn handle_mouse_event(
     }
 }
 
-/// Handles a Left Drag packet while a split-divider drag is armed.
+/// Resolves a pointer coordinate `(col, row)` inside `drag.pane` against the presented `DiffView`
+/// painted rows, returning `Some(point)` when a valid document endpoint can be computed.
+fn resolve_diff_drag_point_in_body(
+    app: &AppState,
+    drag: &DiffSelectionDrag,
+    col: u16,
+    row: u16,
+) -> Option<DiffSelectionPoint> {
+    let body_top = drag.pane.y.saturating_add(1);
+    let body_bottom_excl = drag
+        .pane
+        .y
+        .saturating_add(drag.pane.height.saturating_sub(1));
+    if row < body_top || row >= body_bottom_excl {
+        return None;
+    }
+    let dv = app.views.diff()?;
+    let doc_len = dv.selection_doc_len(drag.selection.is_fallback);
+    let max_row = doc_len.saturating_sub(1);
+    let body_idx = usize::from(row - body_top);
+    let local_x = if col < drag.pane.x {
+        0
+    } else {
+        col.saturating_sub(drag.pane.x).min(drag.pane.width)
+    };
+    match presented_diff_row_at(app, body_idx) {
+        Some(p @ PaintedDiffRow::Document { is_fallback, .. })
+            if is_fallback == drag.selection.is_fallback =>
+        {
+            dv.resolve_selection_point_from_painted(
+                p,
+                local_x,
+                Some(drag.selection.side),
+                app.config.options.tab_size,
+            )
+            .map(|(_, _, _, pt)| pt)
+        }
+        Some(PaintedDiffRow::Empty) => Some(DiffSelectionPoint {
+            row: max_row,
+            char_start: 0,
+            char_end: 0,
+            past_eol: true,
+        }),
+        Some(PaintedDiffRow::Sticky { .. }) => {
+            let (first_vis, _) = presented_diff_visible_doc_bounds(app, drag.selection.is_fallback);
+            first_vis.map(|r| DiffSelectionPoint {
+                row: r.saturating_sub(1),
+                char_start: 0,
+                char_end: 0,
+                past_eol: false,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Handles a Left Drag packet while a `DiffView` code-selection drag is armed.
+fn handle_diff_selection_drag(
+    mouse: MouseEvent,
+    drag_bounds: Option<DragRunBounds>,
+    mut drag: DiffSelectionDrag,
+    app: &mut AppState,
+) -> EventOutcome {
+    let Some((doc_len, primary_len)) = app.views.diff().and_then(|dv| {
+        (dv.document_identity_hash() == drag.selection.doc_identity).then_some((
+            dv.selection_doc_len(drag.selection.is_fallback),
+            dv.document().len(),
+        ))
+    }) else {
+        let was_moved = drag.moved;
+        app.ui.mouse.diff_selection_drag = None;
+        return if was_moved {
+            EventOutcome::immediate(Flow::Continue)
+        } else {
+            EventOutcome::IGNORED
+        };
+    };
+
+    let excursed = mouse.column != drag.start_col
+        || mouse.row != drag.start_row
+        || drag_bounds.is_some_and(|b| b.left_cell(drag.start_col, drag.start_row));
+    if !drag.moved && !excursed {
+        return EventOutcome::IGNORED;
+    }
+
+    let body_top = drag.pane.y.saturating_add(1);
+    let body_bottom_excl = drag
+        .pane
+        .y
+        .saturating_add(drag.pane.height.saturating_sub(1));
+    let pane_vis = drag.pane.visible_height();
+    let max_row = doc_len.saturating_sub(1);
+    let mut scrolled = false;
+
+    let new_active = if mouse.row < body_top {
+        let (first_vis, _) = presented_diff_visible_doc_bounds(app, drag.selection.is_fallback);
+        let before = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
+        if !drag.selection.is_fallback {
+            scroll_view_up(app, ViewKind::Diff, 1, pane_vis);
+        } else if let Some(dv) = app.views.diff_mut() {
+            let cur = dv.cursor().saturating_sub(1);
+            dv.set_cursor(cur, pane_vis);
+        }
+        let after = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
+        scrolled = if drag.selection.is_fallback {
+            before.map(|b| b.0) != after.map(|a| a.0)
+        } else {
+            before.map(|b| b.1) != after.map(|a| a.1)
+        };
+        let target_row = first_vis
+            .unwrap_or(drag.selection.active.row)
+            .min(drag.selection.active.row)
+            .saturating_sub(usize::from(scrolled));
+        DiffSelectionPoint {
+            row: target_row,
+            char_start: 0,
+            char_end: 0,
+            past_eol: false,
+        }
+    } else if mouse.row >= body_bottom_excl {
+        let (_, last_vis) = presented_diff_visible_doc_bounds(app, drag.selection.is_fallback);
+        let before = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
+        if !drag.selection.is_fallback {
+            scroll_view_down(app, ViewKind::Diff, 1, pane_vis);
+        } else if let Some(dv) = app.views.diff_mut() {
+            let cur = dv
+                .cursor()
+                .saturating_add(1)
+                .min(primary_len.saturating_sub(1));
+            dv.set_cursor(cur, pane_vis);
+        }
+        let after = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
+        scrolled = if drag.selection.is_fallback {
+            before.map(|b| b.0) != after.map(|a| a.0)
+        } else {
+            before.map(|b| b.1) != after.map(|a| a.1)
+        };
+        let base_row = last_vis
+            .unwrap_or(drag.selection.active.row)
+            .max(drag.selection.active.row);
+        let target_row = base_row.saturating_add(usize::from(scrolled)).min(max_row);
+        DiffSelectionPoint {
+            row: target_row,
+            char_start: 0,
+            char_end: 0,
+            past_eol: true,
+        }
+    } else {
+        resolve_diff_drag_point_in_body(app, &drag, mouse.column, mouse.row)
+            .unwrap_or(drag.selection.active)
+    };
+
+    let changed = !drag.moved || scrolled || new_active != drag.selection.active;
+    drag.moved = true;
+    drag.selection.active = new_active;
+    let selection = drag.selection;
+    app.ui.mouse.diff_selection_drag = Some(drag);
+    app.ui.mouse.last_left_click = None;
+    if let Some(dv) = app.views.diff_mut() {
+        dv.set_code_selection(Some(selection));
+    }
+
+    if changed {
+        EventOutcome {
+            flow: Flow::Continue,
+            repaint: Repaint::Paced,
+            counts_as_navigation: false,
+        }
+    } else {
+        EventOutcome::IGNORED
+    }
+}
+
+/// Handles a Left Drag packet while a split-divider or diff code-selection drag is armed.
 fn handle_left_drag(
     mouse: MouseEvent,
     drag_bounds: Option<DragRunBounds>,
@@ -1273,6 +1574,9 @@ fn handle_left_drag(
     dimensions: Option<(u16, u16)>,
 ) -> EventOutcome {
     let Some(mut drag) = app.ui.mouse.divider_drag else {
+        if let Some(sel_drag) = app.ui.mouse.diff_selection_drag {
+            return handle_diff_selection_drag(mouse, drag_bounds, sel_drag, app);
+        }
         app.ui.mouse.last_left_click = None;
         return EventOutcome::IGNORED;
     };
@@ -1462,6 +1766,63 @@ fn handle_left_up(
             app.reconcile_split_viewports();
         }
         return EventOutcome::immediate(Flow::Continue);
+    }
+
+    if let Some(mut drag) = app.ui.mouse.diff_selection_drag.take() {
+        let fast_flick = !drag.moved
+            && (mouse.row != drag.start_row || mouse.column.abs_diff(drag.start_col) > 1);
+        if drag.moved || fast_flick {
+            app.ui.mouse.last_left_click = None;
+            let matches_live = app
+                .views
+                .diff()
+                .is_some_and(|dv| dv.document_identity_hash() == drag.selection.doc_identity);
+            if !matches_live {
+                return EventOutcome::immediate(Flow::Continue);
+            }
+            if let Some(end_pt) =
+                resolve_diff_drag_point_in_body(app, &drag, mouse.column, mouse.row)
+            {
+                drag.selection.active = end_pt;
+            } else if fast_flick {
+                let body_top = drag.pane.y.saturating_add(1);
+                let body_bottom_excl = drag
+                    .pane
+                    .y
+                    .saturating_add(drag.pane.height.saturating_sub(1));
+                let (first_vis, last_vis) =
+                    presented_diff_visible_doc_bounds(app, drag.selection.is_fallback);
+                if mouse.row < body_top {
+                    if let Some(first) = first_vis {
+                        drag.selection.active = DiffSelectionPoint {
+                            row: first,
+                            char_start: 0,
+                            char_end: 0,
+                            past_eol: false,
+                        };
+                    }
+                } else if mouse.row >= body_bottom_excl
+                    && let Some(last) = last_vis
+                {
+                    drag.selection.active = DiffSelectionPoint {
+                        row: last,
+                        char_start: 0,
+                        char_end: 0,
+                        past_eol: true,
+                    };
+                }
+            }
+            let selection = drag.selection;
+            if let Some(dv) = app.views.diff_mut() {
+                dv.set_code_selection(Some(selection));
+            }
+            if !copy_diff_selection_to_clipboard(app)
+                && let Some(dv) = app.views.diff_mut()
+            {
+                dv.clear_code_selection();
+            }
+            return EventOutcome::immediate(Flow::Continue);
+        }
     }
 
     if let Some(ref mut prev) = app.ui.mouse.last_left_click {
@@ -1736,6 +2097,7 @@ fn handle_right_down(
     let is_chrome = local_y == 0 || (pane_h >= 2 && local_y >= pane_h - 1);
 
     let mut is_fallback_diff = false;
+    let mut preserve_diff_selection = false;
     let target_logical_row = if is_chrome {
         None
     } else {
@@ -1767,6 +2129,9 @@ fn handle_right_down(
                 if dv.row_anchor_hash(painted_row, is_fallback) != Some(anchor_hash) {
                     return EventOutcome::immediate(Flow::Continue);
                 }
+                if dv.is_row_in_code_selection(painted_row, is_fallback) {
+                    preserve_diff_selection = true;
+                }
                 if is_fallback {
                     let Some(mapped) = dv.resolve_fallback_row_strict(painted_row) else {
                         return EventOutcome::immediate(Flow::Continue);
@@ -1789,6 +2154,9 @@ fn handle_right_down(
 
     app.ui.mouse.last_left_click = None;
     app.ui.clear_pending_keymap();
+    if !preserve_diff_selection && let Some(dv) = app.views.diff_mut() {
+        dv.clear_code_selection();
+    }
     let _ = focus_split_pane_if_other(app, pane_kind);
 
     let row_identity = if let Some(target_logical_row) = target_logical_row {
@@ -3511,6 +3879,47 @@ fn handle_wheel_event(
 
     if matches!(dir, WheelDir::Up | WheelDir::Down) {
         sync_split_views_after_scroll(app, target);
+        // If user scrolls the wheel while holding Left button during a DiffView code selection drag,
+        // extend the active selection endpoint along with the scrolled viewport.
+        if target == ViewKind::Diff
+            && let Some(mut drag) = app.ui.mouse.diff_selection_drag
+            && let Some(doc_len) = app.views.diff().and_then(|dv| {
+                (dv.document_identity_hash() == drag.selection.doc_identity)
+                    .then_some(dv.selection_doc_len(drag.selection.is_fallback))
+            })
+        {
+            let step = usize::from(app.config.options.mouse_scroll)
+                .max(1)
+                .saturating_mul(notches);
+            let actual_delta = if drag.selection.is_fallback {
+                step
+            } else {
+                let delta = after_scroll.abs_diff(before_scroll);
+                if delta > 0 { delta } else { step }
+            };
+            let max_row = doc_len.saturating_sub(1);
+            let new_row = if dir == WheelDir::Down {
+                drag.selection
+                    .active
+                    .row
+                    .saturating_add(actual_delta)
+                    .min(max_row)
+            } else {
+                drag.selection.active.row.saturating_sub(actual_delta)
+            };
+            drag.moved = true;
+            drag.selection.active = DiffSelectionPoint {
+                row: new_row,
+                char_start: 0,
+                char_end: 0,
+                past_eol: dir == WheelDir::Down,
+            };
+            let selection = drag.selection;
+            app.ui.mouse.diff_selection_drag = Some(drag);
+            if let Some(dv) = app.views.diff_mut() {
+                dv.set_code_selection(Some(selection));
+            }
+        }
     }
 
     EventOutcome {
@@ -3520,7 +3929,7 @@ fn handle_wheel_event(
     }
 }
 
-/// Dispatches a plain left-button press against the last-presented hit map.
+/// Dispatches a plain (or `Shift`-extended) left-button press against the last-presented hit map.
 #[allow(clippy::too_many_lines)]
 fn handle_left_down(
     mouse: MouseEvent,
@@ -3533,6 +3942,7 @@ fn handle_left_down(
         // Coordinate clicks require reliable geometry; never guess in geometry-free `handle_event`.
         return EventOutcome::IGNORED;
     };
+    let is_shift = mouse.modifiers == KeyModifiers::SHIFT;
 
     let snap = snapshot_pane_click(app, mouse.column, mouse.row);
     if !snap.valid
@@ -3564,11 +3974,12 @@ fn handle_left_down(
 
     // Check split divider hit (vertical separator `x == primary.width` or stacked lower title bar
     // `y == secondary.y`) before pane chrome/body dispatch.
-    if let Some(ViewLayout::Split {
-        primary,
-        secondary,
-        vertical,
-    }) = snap.layout
+    if !is_shift
+        && let Some(ViewLayout::Split {
+            primary,
+            secondary,
+            vertical,
+        }) = snap.layout
     {
         let vertical_hit = vertical && mouse.column == primary.width && primary.width < w;
         let horizontal_hit = !vertical && mouse.row == secondary.y && secondary.y < h;
@@ -3589,6 +4000,10 @@ fn handle_left_down(
                 app.ui.mouse.last_left_click = None;
                 return EventOutcome::immediate(Flow::Continue);
             }
+            let cleared_diff_sel = app
+                .views
+                .diff_mut()
+                .is_some_and(crate::view::DiffView::clear_code_selection);
             let (axis, origin_pos, initial_size, secondary_cells) = if vertical {
                 app.ui.mouse.last_left_click = None;
                 (
@@ -3629,7 +4044,11 @@ fn handle_left_down(
                 guide_secondary_cells: secondary_cells,
                 moved_axis: false,
             });
-            return EventOutcome::IGNORED;
+            return if cleared_diff_sel {
+                EventOutcome::immediate(Flow::Continue)
+            } else {
+                EventOutcome::IGNORED
+            };
         }
     }
 
@@ -3656,6 +4075,89 @@ fn handle_left_down(
 
     let local_y = usize::from(mouse.row.saturating_sub(pane.y));
     let pane_h = usize::from(pane.height);
+
+    // Shift+Left-Click extends (or creates from cursor) a multi-line code selection inside DiffView.
+    if is_shift {
+        if pane_kind != ViewKind::Diff
+            || local_y == 0
+            || (pane_h >= 2 && local_y >= pane_h - 1)
+            || presented_row == RowIdentity::Inert
+            || child_preview_is_stale(app, pane_kind)
+        {
+            return EventOutcome::IGNORED;
+        }
+        let Some(painted @ PaintedDiffRow::Document { is_fallback, .. }) = snap.painted_diff_row
+        else {
+            return EventOutcome::IGNORED;
+        };
+        let RowIdentity::DiffRow {
+            row: painted_row,
+            is_fallback: id_fallback,
+            anchor_hash,
+        } = presented_row
+        else {
+            return EventOutcome::IGNORED;
+        };
+        if id_fallback != is_fallback {
+            return EventOutcome::IGNORED;
+        }
+        let tab_size = app.config.options.tab_size;
+        let local_x = mouse.column.saturating_sub(pane.x);
+        let built = app.views.diff().and_then(|dv| {
+            if dv.row_anchor_hash(painted_row, is_fallback) != Some(anchor_hash) {
+                return None;
+            }
+            let doc_identity = dv.document_identity_hash();
+            let existing = dv.code_selection().filter(|s| s.is_fallback == is_fallback);
+            let locked = existing.map(|s| s.side);
+            let (side, code_only, in_gutter, active_pt) =
+                dv.resolve_selection_point_from_painted(painted, local_x, locked, tab_size)?;
+            let (anchor, effective_code_only, line_mode) = if let Some(prev) = existing {
+                (prev.anchor, prev.code_only, prev.line_mode)
+            } else {
+                let anchor_row = dv.cursor_in_selection_doc(is_fallback);
+                (
+                    DiffSelectionPoint {
+                        row: anchor_row,
+                        char_start: 0,
+                        char_end: 0,
+                        past_eol: false,
+                    },
+                    code_only,
+                    in_gutter || anchor_row != active_pt.row,
+                )
+            };
+            Some(DiffCodeSelection {
+                doc_identity,
+                is_fallback,
+                side,
+                code_only: effective_code_only,
+                line_mode,
+                anchor,
+                active: active_pt,
+            })
+        });
+        let Some(sel) = built else {
+            return EventOutcome::IGNORED;
+        };
+        let _ = focus_split_pane_if_other(app, pane_kind);
+        app.ui.mouse.last_left_click = None;
+        app.ui.clear_pending_keymap();
+        if let Some(dv) = app.views.diff_mut() {
+            dv.set_code_selection(Some(sel));
+        }
+        if !copy_diff_selection_to_clipboard(app)
+            && let Some(dv) = app.views.diff_mut()
+        {
+            dv.clear_code_selection();
+        }
+        return EventOutcome::immediate(Flow::Continue);
+    }
+
+    let cleared_diff_sel = app
+        .views
+        .diff_mut()
+        .is_some_and(crate::view::DiffView::clear_code_selection);
     let focus_changed = focus_split_pane_if_other(app, pane_kind);
 
     // Title bar (row 0): focus; double-click toggles maximize/restore only for an owned split.
@@ -3685,7 +4187,7 @@ fn handle_left_down(
             pressed_at: observed_at,
             released: false,
         });
-        return if focus_changed {
+        return if focus_changed || cleared_diff_sel {
             EventOutcome::immediate(Flow::Continue)
         } else {
             EventOutcome::IGNORED
@@ -3695,7 +4197,7 @@ fn handle_left_down(
     // Status bar (bottom row of pane): focus only, never implicit row selection.
     if pane_h >= 2 && local_y >= pane_h - 1 {
         app.ui.mouse.last_left_click = None;
-        return if focus_changed {
+        return if focus_changed || cleared_diff_sel {
             EventOutcome::immediate(Flow::Continue)
         } else {
             EventOutcome::IGNORED
@@ -3706,7 +4208,7 @@ fn handle_left_down(
     let body_idx = local_y - 1;
     if presented_row == RowIdentity::Inert {
         app.ui.mouse.last_left_click = None;
-        return if focus_changed {
+        return if focus_changed || cleared_diff_sel {
             EventOutcome::immediate(Flow::Continue)
         } else {
             EventOutcome::IGNORED
@@ -3716,7 +4218,7 @@ fn handle_left_down(
     // Reject row actions on an out-of-date split child preview until owner and child agree.
     if child_preview_is_stale(app, pane_kind) {
         app.ui.mouse.last_left_click = None;
-        return if focus_changed {
+        return if focus_changed || cleared_diff_sel {
             EventOutcome::immediate(Flow::Continue)
         } else {
             EventOutcome::IGNORED
@@ -3830,7 +4332,37 @@ fn handle_left_down(
         released: false,
     });
 
-    if focus_changed || moved_or_scrolled || selection_changed {
+    // Arm a potential multi-line code selection drag inside DiffView body rows.
+    if pane_kind == ViewKind::Diff
+        && let Some(painted @ PaintedDiffRow::Document { is_fallback, .. }) = snap.painted_diff_row
+        && let Some(dv) = app.views.diff()
+    {
+        let local_x = mouse.column.saturating_sub(pane.x);
+        if let Some((side, code_only, in_gutter, anchor)) = dv.resolve_selection_point_from_painted(
+            painted,
+            local_x,
+            None,
+            app.config.options.tab_size,
+        ) {
+            app.ui.mouse.diff_selection_drag = Some(DiffSelectionDrag {
+                pane,
+                selection: DiffCodeSelection {
+                    doc_identity: dv.document_identity_hash(),
+                    is_fallback,
+                    side,
+                    code_only,
+                    line_mode: in_gutter,
+                    anchor,
+                    active: anchor,
+                },
+                start_col: mouse.column,
+                start_row: mouse.row,
+                moved: false,
+            });
+        }
+    }
+
+    if focus_changed || moved_or_scrolled || selection_changed || cleared_diff_sel {
         EventOutcome {
             flow: Flow::Continue,
             repaint: Repaint::Immediate,
@@ -6645,5 +7177,2064 @@ mod tests {
             fr_cm.btn_discard, fr_cm.btn_cancel,
             "French ConfirmDiscard Discard and Cancel buttons must have distinct labels"
         );
+    }
+
+    fn shift_left_down(col: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::SHIFT,
+        })
+    }
+
+    /// Finds the screen coordinates `(screen_y, painted_row)` for the first painted `DiffView`
+    /// body row whose underlying text on `side` contains `needle`.
+    fn find_painted_diff_row(
+        app: &AppState,
+        needle: &str,
+        side: crate::diff::paint::DiffSelectionSide,
+    ) -> (u16, PaintedDiffRow) {
+        let renderer = app.ui.renderer.borrow();
+        let hits = renderer.presented_hits();
+        let pane_hit = hits.panes[..hits.pane_count]
+            .iter()
+            .find(|p| p.pane.kind == ViewKind::Diff)
+            .expect("DiffView pane must be presented");
+        let dv = app.views.diff().expect("DiffView must exist");
+        for (idx, painted) in pane_hit.diff_rows.iter().copied().enumerate() {
+            if let PaintedDiffRow::Document {
+                row, is_fallback, ..
+            } = painted
+            {
+                let doc = dv
+                    .selection_doc(is_fallback)
+                    .expect("selection doc must be populated");
+                let rp = &doc.rows[row];
+                let cell = match side {
+                    crate::diff::paint::DiffSelectionSide::Unified => {
+                        rp.left.as_ref().or(rp.right.as_ref())
+                    }
+                    crate::diff::paint::DiffSelectionSide::Left => rp.left.as_ref(),
+                    crate::diff::paint::DiffSelectionSide::Right => rp.right.as_ref(),
+                };
+                if let Some(c) = cell
+                    && c.text.contains(needle)
+                {
+                    let screen_y = pane_hit.pane.y + 1 + u16::try_from(idx).unwrap();
+                    return (screen_y, painted);
+                }
+            }
+        }
+        panic!("could not find painted diff row containing {needle:?}");
+    }
+
+    fn make_rich_selection_diff() -> CommitDiff {
+        CommitDiff {
+            commit_id: oid(77),
+            parent_ids: vec![oid(76)],
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Tue Nov 14 22:13:20 2023 +0000".to_string(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Tue Nov 14 22:13:20 2023 +0000".to_string(),
+            title: Arc::from("Rich diff for code selection"),
+            body: None,
+            files: vec![FileDiff {
+                path: "src/demo.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_644),
+                hunks: vec![
+                    DiffHunk {
+                        old_start: 1,
+                        old_len: 5,
+                        new_start: 1,
+                        new_len: 6,
+                        func_context: Some("fn compute()".to_string()),
+                        lines: vec![
+                            HunkLine {
+                                kind: DiffLineKind::Context,
+                                content: "fn compute() {".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Remove,
+                                content: "    let old_val = 10;".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Remove,
+                                content: "    let removed_only = 99;".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Add,
+                                content: "    let new_val = 20;".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Add,
+                                content: String::new(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Add,
+                                content: "    let 漢字 = 42;".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Context,
+                                content: "}".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                        ],
+                        raw_lines: Vec::new(),
+                    },
+                    DiffHunk {
+                        old_start: 20,
+                        old_len: 2,
+                        new_start: 21,
+                        new_len: 2,
+                        func_context: Some("fn tail()".to_string()),
+                        lines: vec![
+                            HunkLine {
+                                kind: DiffLineKind::Context,
+                                content: "fn tail() {".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                            HunkLine {
+                                kind: DiffLineKind::Add,
+                                content: "    return true;".to_string(),
+                                no_newline_at_eof: false,
+                            },
+                        ],
+                        raw_lines: Vec::new(),
+                    },
+                ],
+                additions: 4,
+                deletions: 2,
+                ..FileDiff::default()
+            }],
+            stats: DiffSummaryStats {
+                files_changed: 1,
+                insertions: 4,
+                deletions: 2,
+            },
+            synthetic_kind: None,
+            is_shallow: false,
+        }
+    }
+
+    #[test]
+    fn test_diff_code_selection_unified_multiline_partial_backward_gutter_and_osc52_copy() {
+        use crate::diff::paint::DiffSelectionSide;
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.line_number = true;
+        app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+        app.config.options.diff_sticky_header = false;
+        let diff = make_rich_selection_diff();
+        let dv = DiffView::new_with_options(diff, &app.config.options, None);
+        app.views.set_diff(dv);
+        app.push_view(ViewKind::Diff);
+
+        // Scroll slightly so all lines of both hunks are visible inside 80x24.
+        let (_, _) = render_and_rev(&app, 80, 24);
+        if let Some(dv) = app.views.diff_mut() {
+            dv.scroll_line_down(4, 22);
+        }
+        let (_, rev1) = render_and_rev(&app, 80, 24);
+
+        let (y_new, p_new) =
+            find_painted_diff_row(&app, "let new_val = 20;", DiffSelectionSide::Unified);
+        let (y_tail, p_tail) =
+            find_painted_diff_row(&app, "return true;", DiffSelectionSide::Unified);
+        let span_new = match p_new {
+            PaintedDiffRow::Document {
+                left_span: Some(s), ..
+            } => s,
+            other => panic!("expected left_span, got {other:?}"),
+        };
+        let span_tail = match p_tail {
+            PaintedDiffRow::Document {
+                left_span: Some(s), ..
+            } => s,
+            other => panic!("expected left_span, got {other:?}"),
+        };
+        assert!(
+            span_new.text_start_x >= 6,
+            "line_number + sign gutter must precede text_start_x"
+        );
+
+        let t0 = Instant::now();
+        // A. Forward partial multi-line drag: starts at "let new_val" (col offset +4) and ends
+        //    on "return" in hunk 2 (crossing blank added line, CJK line, `}`, and HunkHeader!).
+        let start_col = span_new.text_start_x + 4; // 'l' in "    let new_val = 20;"
+        let end_col = span_tail.text_start_x + 9; // 'n' in "    return true;"
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(start_col, y_new),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev1),
+            &mut app,
+            80,
+            24,
+        );
+        let drag_out = handle_event_outcome_with_dimensions(
+            &left_drag(end_col, y_tail),
+            t0 + Duration::from_millis(20),
+            1,
+            None,
+            None,
+            Some(rev1),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(drag_out.repaint, Repaint::Paced);
+        assert!(app.views.diff().unwrap().has_code_selection());
+
+        // Verify live visual highlight: gutter/sign cells must NOT carry selection bg,
+        // while selected code cells DO carry selection_style().
+        let (drag_term, _) = render_and_rev(&app, 80, 24);
+        let diff_theme = app.config.options.diff_theme(&app.config.caps);
+        let palette = app.config.options.ui_palette();
+        let ctx = crate::canvas::RenderContext {
+            options: &app.config.options,
+            palette: &palette,
+            diff_theme: &diff_theme,
+            caps: &app.config.caps,
+            is_active_pane: true,
+        };
+        let expected_sel_bg = ctx.selection_style().bg;
+        assert_ne!(
+            drag_term.cell(0, usize::from(y_new)).and_then(|c| c.bg),
+            expected_sel_bg,
+            "line-number gutter must not be highlighted as selected code"
+        );
+        assert_ne!(
+            drag_term
+                .cell(usize::from(span_new.text_start_x - 1), usize::from(y_new))
+                .and_then(|c| c.bg),
+            expected_sel_bg,
+            "diff +/- sign column must not be highlighted as selected code"
+        );
+        assert_eq!(
+            drag_term
+                .cell(usize::from(start_col), usize::from(y_new))
+                .and_then(|c| c.bg),
+            expected_sel_bg,
+            "selected code character must carry selection_style background"
+        );
+
+        // Release Left button -> auto-copies clean multi-line code via OSC 52 and keeps highlight.
+        let up_out = handle_event_outcome_with_dimensions(
+            &left_up(end_col, y_tail),
+            t0 + Duration::from_millis(40),
+            1,
+            None,
+            None,
+            Some(rev1),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(up_out.repaint, Repaint::Immediate);
+        let expected_text = "let new_val = 20;\n\n    let 漢字 = 42;\n}\nfn tail() {\n    return";
+        assert_eq!(
+            app.ui.pending_clipboard_yank.borrow().as_deref(),
+            Some(expected_text),
+            "multi-line drag must strip line numbers, +/- signs, and skipped HunkHeader while preserving blank & CJK lines"
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some("Copied 6 lines to clipboard")
+        );
+        assert!(
+            app.views.diff().unwrap().has_code_selection(),
+            "selection highlight must remain visible after mouse release"
+        );
+
+        // Right-click inside selection preserves selection and puts "Copy selection" (`y`) first.
+        *app.ui.pending_clipboard_yank.borrow_mut() = None;
+        let (_, rev_sel) = render_and_rev(&app, 80, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &right_down(start_col, y_new),
+            t0 + Duration::from_millis(60),
+            1,
+            None,
+            None,
+            Some(rev_sel),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.views.diff().unwrap().has_code_selection());
+        let menu = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .expect("context menu must open");
+        match &menu.items[0] {
+            crate::context_menu::ContextMenuItem::Action { id, label, .. } => {
+                assert_eq!(*id, crate::context_menu::ContextMenuActionId::CopyLine);
+                assert_eq!(label, "Copy selection");
+            }
+            other @ crate::context_menu::ContextMenuItem::Separator => {
+                panic!("expected Copy selection first, got {other:?}")
+            }
+        }
+        // Close menu via Esc, then press `y` to re-copy the multi-line selection.
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            t0 + Duration::from_millis(80),
+            1,
+            None,
+            None,
+            Some(rev_sel),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.modal.is_none());
+        let _ = execute_action(&mut app, &Action::YankDiffText, 22);
+        assert_eq!(
+            app.ui.pending_clipboard_yank.borrow().as_deref(),
+            Some(expected_text)
+        );
+
+        // Plain Esc clears code selection WITHOUT closing DiffView!
+        let esc_out = handle_event_outcome_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+            t0 + Duration::from_millis(100),
+            1,
+            None,
+            None,
+            Some(rev_sel),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(esc_out.flow, Flow::Continue);
+        assert_eq!(app.active_view(), Some(ViewKind::Diff));
+        assert!(!app.views.diff().unwrap().has_code_selection());
+
+        // B. Backward (bottom-to-top, right-to-left) drag produces the identical substring!
+        *app.ui.pending_clipboard_yank.borrow_mut() = None;
+        let (_, rev_b) = render_and_rev(&app, 80, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(end_col, y_tail),
+            t0 + Duration::from_millis(500),
+            1,
+            None,
+            None,
+            Some(rev_b),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(start_col, y_new),
+            t0 + Duration::from_millis(520),
+            1,
+            None,
+            None,
+            Some(rev_b),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(start_col, y_new),
+            t0 + Duration::from_millis(540),
+            1,
+            None,
+            None,
+            Some(rev_b),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.ui.pending_clipboard_yank.borrow().as_deref(),
+            Some(expected_text),
+            "backward drag must extract the exact same multi-line substring as forward drag"
+        );
+
+        // C. Gutter drag (`col = 1 < text_start_x`) selects full lines cleanly.
+        *app.ui.pending_clipboard_yank.borrow_mut() = None;
+        let (_, rev_g) = render_and_rev(&app, 80, 24);
+        let (y_cjk, _) = find_painted_diff_row(&app, "let 漢字 = 42;", DiffSelectionSide::Unified);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(1, y_new),
+            t0 + Duration::from_secs(1),
+            1,
+            None,
+            None,
+            Some(rev_g),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(1, y_cjk),
+            t0 + Duration::from_millis(1020),
+            1,
+            None,
+            None,
+            Some(rev_g),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(1, y_cjk),
+            t0 + Duration::from_millis(1040),
+            1,
+            None,
+            None,
+            Some(rev_g),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(
+            app.ui.pending_clipboard_yank.borrow().as_deref(),
+            Some("    let new_val = 20;\n\n    let 漢字 = 42;"),
+            "dragging in the line-number gutter must select complete lines"
+        );
+
+        // D. Plain single click clears previous selection without copying; double-click on FileHeader still folds.
+        *app.ui.pending_clipboard_yank.borrow_mut() = None;
+        let (_, rev_c) = render_and_rev(&app, 80, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(start_col, y_new),
+            t0 + Duration::from_millis(1600),
+            1,
+            None,
+            None,
+            Some(rev_c),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(start_col, y_new),
+            t0 + Duration::from_millis(1620),
+            1,
+            None,
+            None,
+            Some(rev_c),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(!app.views.diff().unwrap().has_code_selection());
+        assert!(app.ui.pending_clipboard_yank.borrow().is_none());
+
+        // FocusLost mid-drag clears incomplete highlight without copying.
+        let (_, rev_fl) = render_and_rev(&app, 80, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(start_col, y_new),
+            t0 + Duration::from_millis(2200),
+            1,
+            None,
+            None,
+            Some(rev_fl),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(end_col, y_tail),
+            t0 + Duration::from_millis(2220),
+            1,
+            None,
+            None,
+            Some(rev_fl),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(app.views.diff().unwrap().has_code_selection());
+        let fl_out = handle_event_outcome_with_dimensions(
+            &Event::FocusLost,
+            t0 + Duration::from_millis(2240),
+            1,
+            None,
+            None,
+            Some(rev_fl),
+            &mut app,
+            80,
+            24,
+        );
+        assert_eq!(fl_out.repaint, Repaint::Immediate);
+        assert!(!app.views.diff().unwrap().has_code_selection());
+        assert!(app.ui.pending_clipboard_yank.borrow().is_none());
+
+        // Double-click on FileHeader still folds the file cleanly.
+        let (y_hdr, _) =
+            find_painted_diff_row(&app, "─ 1/1 ─ M ─ src/demo.rs", DiffSelectionSide::Unified);
+        let (_, rev_fold) = render_and_rev(&app, 80, 24);
+        let t_fh = t0 + Duration::from_millis(2800);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, y_hdr),
+            t_fh,
+            1,
+            None,
+            None,
+            Some(rev_fold),
+            &mut app,
+            80,
+            24,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(5, y_hdr),
+            t_fh + Duration::from_millis(20),
+            1,
+            None,
+            None,
+            Some(rev_fold),
+            &mut app,
+            80,
+            24,
+        );
+        let (_, rev_fold2) = render_and_rev(&app, 80, 24);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(5, y_hdr),
+            t_fh + Duration::from_millis(80),
+            1,
+            None,
+            None,
+            Some(rev_fold2),
+            &mut app,
+            80,
+            24,
+        );
+        assert!(
+            app.views.diff().unwrap().is_file_folded(0),
+            "double-click on FileHeader must still toggle file folding"
+        );
+    }
+
+    #[test]
+    fn test_diff_code_selection_side_by_side_pane_locking_and_filler_skipping() {
+        use crate::diff::paint::DiffSelectionSide;
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.line_number = true;
+        app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+        app.config.options.side_by_side_min_width = 80;
+        app.config.options.diff_sticky_header = false;
+        let diff = make_rich_selection_diff();
+        let dv = DiffView::new_with_options(diff, &app.config.options, None);
+        assert!(dv.is_side_by_side_document());
+        app.views.set_diff(dv);
+        app.push_view(ViewKind::Diff);
+
+        let (_, _) = render_and_rev(&app, 120, 26);
+        if let Some(dv) = app.views.diff_mut() {
+            dv.scroll_line_down(4, 24);
+        }
+        let (_, rev) = render_and_rev(&app, 120, 26);
+
+        let (y_fn, p_fn) = find_painted_diff_row(&app, "fn compute() {", DiffSelectionSide::Right);
+        let (y_tail, p_tail) =
+            find_painted_diff_row(&app, "return true;", DiffSelectionSide::Right);
+        let (sep_x, r_start, r_end, l_start) = match (p_fn, p_tail) {
+            (
+                PaintedDiffRow::Document {
+                    is_sbs: true,
+                    sbs_sep_x,
+                    left_span: Some(ls),
+                    right_span: Some(rs),
+                    ..
+                },
+                PaintedDiffRow::Document {
+                    is_sbs: true,
+                    right_span: Some(re),
+                    ..
+                },
+            ) => (sbs_sep_x, rs, re, ls),
+            other => panic!("expected dual-pane SBS spans, got {other:?}"),
+        };
+        assert!(r_start.text_start_x > sep_x);
+        assert!(l_start.text_start_x < sep_x);
+
+        let t0 = Instant::now();
+        // A. Drag in Right (New) pane from "fn compute() {" through "return true;":
+        //    must skip Left-only deletions ("let removed_only = 99;") and HunkHeader,
+        //    and NEVER include `│` separators, Left code, or line numbers.
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(r_start.text_start_x, y_fn),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            120,
+            26,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(r_end.text_start_x + r_end.text_cols + 2, y_tail),
+            t0 + Duration::from_millis(20),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            120,
+            26,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(r_end.text_start_x + r_end.text_cols + 2, y_tail),
+            t0 + Duration::from_millis(40),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            120,
+            26,
+        );
+        let right_copied = app
+            .ui
+            .pending_clipboard_yank
+            .borrow()
+            .clone()
+            .expect("Right pane drag must copy");
+        assert_eq!(
+            right_copied,
+            "fn compute() {\n    let new_val = 20;\n\n    let 漢字 = 42;\n}\nfn tail() {\n    return true;"
+        );
+        assert!(!right_copied.contains("old_val"));
+        assert!(!right_copied.contains("removed_only"));
+        assert!(!right_copied.contains('│'));
+
+        // B. Drag in Left (Old) pane across the same rows: must copy ONLY Left (Old) code!
+        *app.ui.pending_clipboard_yank.borrow_mut() = None;
+        let (_, rev_l) = render_and_rev(&app, 120, 26);
+        let (y_close, _) = find_painted_diff_row(&app, "}", DiffSelectionSide::Left);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(l_start.text_start_x, y_fn),
+            t0 + Duration::from_millis(500),
+            1,
+            None,
+            None,
+            Some(rev_l),
+            &mut app,
+            120,
+            26,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(sep_x - 1, y_close),
+            t0 + Duration::from_millis(520),
+            1,
+            None,
+            None,
+            Some(rev_l),
+            &mut app,
+            120,
+            26,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(sep_x - 1, y_close),
+            t0 + Duration::from_millis(540),
+            1,
+            None,
+            None,
+            Some(rev_l),
+            &mut app,
+            120,
+            26,
+        );
+        let left_copied = app
+            .ui
+            .pending_clipboard_yank
+            .borrow()
+            .clone()
+            .expect("Left pane drag must copy");
+        assert_eq!(
+            left_copied,
+            "fn compute() {\n    let old_val = 10;\n    let removed_only = 99;\n}"
+        );
+        assert!(!left_copied.contains("new_val"));
+        assert!(!left_copied.contains('│'));
+
+        // C. WYSIWYG parity: starting a drag on unified MessageTitle in SBS mode and dragging
+        //    into dual-pane code rows must NEVER silently extract unhighlighted Left-pane code.
+        *app.ui.pending_clipboard_yank.borrow_mut() = None;
+        if let Some(dv) = app.views.diff_mut() {
+            dv.home();
+        }
+        let (_, rev_m) = render_and_rev(&app, 120, 26);
+        let (y_msg, p_msg) = find_painted_diff_row(
+            &app,
+            "Rich diff for code selection",
+            DiffSelectionSide::Unified,
+        );
+        let msg_start_x = match p_msg {
+            PaintedDiffRow::Document {
+                left_span: Some(s), ..
+            } => s.text_start_x,
+            other => panic!("expected message span, got {other:?}"),
+        };
+        let (y_code, _) = find_painted_diff_row(&app, "fn compute() {", DiffSelectionSide::Left);
+        let _ = handle_event_outcome_with_dimensions(
+            &left_down(msg_start_x + 4, y_msg),
+            t0 + Duration::from_secs(1),
+            1,
+            None,
+            None,
+            Some(rev_m),
+            &mut app,
+            120,
+            26,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_drag(20, y_code),
+            t0 + Duration::from_millis(1020),
+            1,
+            None,
+            None,
+            Some(rev_m),
+            &mut app,
+            120,
+            26,
+        );
+        let _ = handle_event_outcome_with_dimensions(
+            &left_up(20, y_code),
+            t0 + Duration::from_millis(1040),
+            1,
+            None,
+            None,
+            Some(rev_m),
+            &mut app,
+            120,
+            26,
+        );
+        let msg_copied = app
+            .ui
+            .pending_clipboard_yank
+            .borrow()
+            .clone()
+            .expect("header drag must copy unified header/message rows");
+        assert!(msg_copied.contains("Rich diff for code selection"));
+        assert!(
+            !msg_copied.contains("fn compute() {") && !msg_copied.contains("old_val"),
+            "unified header drag in SBS mode must not leak unhighlighted dual-pane code: {msg_copied:?}"
+        );
+    }
+
+    #[test]
+    fn test_diff_code_selection_soft_wrap_horizontal_scroll_auto_scroll_shift_click_fallback_and_split()
+     {
+        use crate::diff::paint::DiffSelectionSide;
+
+        let t0 = Instant::now();
+
+        // A. Soft wrap (`wrap_lines = true`): dragging across wrapped chunks copies a SINGLE
+        //    unwrapped line with NO fake newline and NO `↪` marker.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let long_line = "const LONG_WRAP_SAMPLE: &str = \"alpha_beta_gamma_delta_epsilon_zeta_eta_theta_iota_kappa\";";
+            let mut diff = make_rich_selection_diff();
+            diff.files[0].hunks[0].lines = vec![HunkLine {
+                kind: DiffLineKind::Add,
+                content: long_line.to_string(),
+                no_newline_at_eof: false,
+            }];
+            diff.files[0].hunks.truncate(1);
+            let dv = DiffView::new_with_options(diff, &app.config.options, None);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev) = render_and_rev(&app, 48, 22);
+            // Collect all physical screen rows belonging to the wrapped `long_line`.
+            let wrap_rows: Vec<(u16, crate::diff::paint::PaintedTextSpan)> = {
+                let renderer = app.ui.renderer.borrow();
+                let hits = renderer.presented_hits();
+                let ph = hits.panes[..hits.pane_count]
+                    .iter()
+                    .find(|p| p.pane.kind == ViewKind::Diff)
+                    .unwrap();
+                let doc = app.views.diff().unwrap().document();
+                ph.diff_rows
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, p)| match *p {
+                        PaintedDiffRow::Document {
+                            row,
+                            left_span: Some(sp),
+                            ..
+                        } if doc.rows[row]
+                            .left
+                            .as_ref()
+                            .is_some_and(|c| c.text.as_ref() == long_line) =>
+                        {
+                            Some((ph.pane.y + 1 + u16::try_from(idx).unwrap(), sp))
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            assert!(
+                wrap_rows.len() >= 2,
+                "long_line must wrap across at least 2 screen rows at width 48"
+            );
+            let (y0, sp0) = wrap_rows[0];
+            let (y_last, sp_last) = *wrap_rows.last().unwrap();
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(sp0.text_start_x, y0),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                48,
+                22,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(sp_last.text_start_x + sp_last.text_cols + 2, y_last),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                48,
+                22,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(sp_last.text_start_x + sp_last.text_cols + 2, y_last),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                48,
+                22,
+            );
+            let copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("wrapped drag must copy");
+            assert_eq!(copied, long_line);
+            assert!(!copied.contains('\n'));
+            assert!(!copied.contains('↪'));
+        }
+
+        // B. Horizontal scroll (`col_offset = 6`) + C. Edge auto-scroll + wheel-while-dragging + D. Shift+Left-Click.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let diff = make_diff(88, 25);
+            let mut dv = DiffView::new_with_options(diff, &app.config.options, None);
+            dv.scroll_line_down(10, 10);
+            dv.scroll_right(6);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_h) = render_and_rev(&app, 80, 12);
+            let (y0, p0) = find_painted_diff_row(&app, "diff line 0", DiffSelectionSide::Unified);
+            let (y2, p2) = find_painted_diff_row(&app, "diff line 2", DiffSelectionSide::Unified);
+            let (sp0, sp2) = match (p0, p2) {
+                (
+                    PaintedDiffRow::Document {
+                        left_span: Some(s0),
+                        ..
+                    },
+                    PaintedDiffRow::Document {
+                        left_span: Some(s2),
+                        ..
+                    },
+                ) => (s0, s2),
+                other => panic!("expected spans, got {other:?}"),
+            };
+            // `diff line 0 ...` scrolled right by 6 -> first visible char at `sp0.text_start_x` is 'i' (index 6 in "diff line 0...").
+            assert_eq!(sp0.char_start, 6);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(sp0.text_start_x, y0),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_h),
+                &mut app,
+                80,
+                12,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(sp2.text_start_x + 3, y2),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_h),
+                &mut app,
+                80,
+                12,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(sp2.text_start_x + 3, y2),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev_h),
+                &mut app,
+                80,
+                12,
+            );
+            let h_copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("horizontal scroll drag must copy");
+            let h_lines: Vec<&str> = h_copied.lines().collect();
+            assert_eq!(h_lines.len(), 3);
+            assert!(h_lines[0].starts_with("ine 0"));
+            assert_eq!(
+                h_lines[1], "diff line 1 with enough text to test wrap and scroll",
+                "intermediate horizontally scrolled line must be copied in full (including off-screen left prefix)"
+            );
+            assert_eq!(h_lines[2], "diff line ");
+
+            // Reset horizontal scroll and verify bottom-edge auto-scroll + wheel-while-dragging.
+            if let Some(dv) = app.views.diff_mut() {
+                dv.scroll_first_col();
+                dv.clear_code_selection();
+            }
+            *app.ui.pending_clipboard_yank.borrow_mut() = None;
+            let (_, rev_as) = render_and_rev(&app, 80, 12);
+            let (y_start, p_start) =
+                find_painted_diff_row(&app, "diff line 0", DiffSelectionSide::Unified);
+            let start_x = match p_start {
+                PaintedDiffRow::Document {
+                    left_span: Some(s), ..
+                } => s.text_start_x,
+                other => panic!("expected span, got {other:?}"),
+            };
+            let scroll_before = app.views.diff().unwrap().scroll_offset();
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(start_x, y_start),
+                t0 + Duration::from_millis(500),
+                1,
+                None,
+                None,
+                Some(rev_as),
+                &mut app,
+                80,
+                12,
+            );
+            // Drag onto bottom status bar (`row = 11 >= body_bottom_excl`) -> auto-scrolls down!
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(start_x, 11),
+                t0 + Duration::from_millis(520),
+                1,
+                None,
+                None,
+                Some(rev_as),
+                &mut app,
+                80,
+                12,
+            );
+            assert!(
+                app.views.diff().unwrap().scroll_offset() > scroll_before,
+                "dragging below bottom pane border must auto-scroll DiffView downward"
+            );
+            let active_after_edge = app
+                .views
+                .diff()
+                .unwrap()
+                .code_selection()
+                .unwrap()
+                .active
+                .row;
+            // Wheel down mid-drag extends selection even further!
+            let _ = handle_event_outcome_with_dimensions(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: start_x,
+                    row: y_start,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                t0 + Duration::from_millis(540),
+                1,
+                None,
+                None,
+                Some(rev_as),
+                &mut app,
+                80,
+                12,
+            );
+            let active_after_wheel = app
+                .views
+                .diff()
+                .unwrap()
+                .code_selection()
+                .unwrap()
+                .active
+                .row;
+            assert!(
+                active_after_wheel > active_after_edge,
+                "wheel scrolling while holding left button must extend active selection"
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(start_x, 11),
+                t0 + Duration::from_millis(560),
+                1,
+                None,
+                None,
+                Some(rev_as),
+                &mut app,
+                80,
+                12,
+            );
+            let scrolled_copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("auto-scrolled drag must copy");
+            assert!(
+                scrolled_copied.lines().count() >= 10,
+                "auto-scroll + wheel drag must select beyond initial 10-row viewport, got {} lines",
+                scrolled_copied.lines().count()
+            );
+
+            // Shift+Left-Click from clicked row to another row selects and copies range.
+            *app.ui.pending_clipboard_yank.borrow_mut() = None;
+            let (_, rev_shift) = render_and_rev(&app, 80, 12);
+            let (y_l5, p_l5) =
+                find_painted_diff_row(&app, "diff line 5", DiffSelectionSide::Unified);
+            let (y_l7, p_l7) =
+                find_painted_diff_row(&app, "diff line 7", DiffSelectionSide::Unified);
+            let x_l5 = match p_l5 {
+                PaintedDiffRow::Document {
+                    left_span: Some(s), ..
+                } => s.text_start_x,
+                other => panic!("expected span, got {other:?}"),
+            };
+            let x_l7 = match p_l7 {
+                PaintedDiffRow::Document {
+                    left_span: Some(s), ..
+                } => s.text_start_x + 5,
+                other => panic!("expected span, got {other:?}"),
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(x_l5, y_l5),
+                t0 + Duration::from_secs(1),
+                1,
+                None,
+                None,
+                Some(rev_shift),
+                &mut app,
+                80,
+                12,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(x_l5, y_l5),
+                t0 + Duration::from_millis(1020),
+                1,
+                None,
+                None,
+                Some(rev_shift),
+                &mut app,
+                80,
+                12,
+            );
+            let (_, rev_shift2) = render_and_rev(&app, 80, 12);
+            let _ = handle_event_outcome_with_dimensions(
+                &shift_left_down(x_l7, y_l7),
+                t0 + Duration::from_millis(1050),
+                1,
+                None,
+                None,
+                Some(rev_shift2),
+                &mut app,
+                80,
+                12,
+            );
+            let shift_copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("Shift+Left-Click must copy selected range");
+            assert_eq!(shift_copied.lines().count(), 3);
+            assert!(shift_copied.contains("diff line 5"));
+            assert!(shift_copied.contains("diff line 6"));
+            assert!(shift_copied.contains("diff line 7"));
+        }
+
+        // E. Narrow unified fallback (SideBySide at width 44 < 80) + resize invalidation.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+            app.config.options.side_by_side_min_width = 80;
+            app.config.options.diff_sticky_header = false;
+            let mut dv =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            dv.scroll_line_down(4, 22);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            // E1. Transient narrow fallback (`is_fallback == true`, before viewport layout rebuild).
+            let (_, rev_fb) = render_and_rev(&app, 44, 24);
+            let (y_old, p_old) =
+                find_painted_diff_row(&app, "let old_val = 10;", DiffSelectionSide::Unified);
+            let (y_new, p_new) =
+                find_painted_diff_row(&app, "let new_val = 20;", DiffSelectionSide::Unified);
+            let (x_old, x_new) = match (p_old, p_new) {
+                (
+                    PaintedDiffRow::Document {
+                        is_fallback: true,
+                        left_span: Some(so),
+                        ..
+                    },
+                    PaintedDiffRow::Document {
+                        is_fallback: true,
+                        left_span: Some(sn),
+                        ..
+                    },
+                ) => (so.text_start_x, sn.text_start_x + sn.text_cols + 2),
+                other => panic!("expected narrow fallback unified spans, got {other:?}"),
+            };
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: x_old,
+                    row: y_old,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_fb),
+                &mut app,
+                22,
+                Some((44, 24)),
+            );
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: x_new,
+                    row: y_new,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_fb),
+                &mut app,
+                22,
+                Some((44, 24)),
+            );
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: x_new,
+                    row: y_new,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev_fb),
+                &mut app,
+                22,
+                Some((44, 24)),
+            );
+            let fb_copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("narrow fallback drag must copy");
+            assert_eq!(
+                fb_copied,
+                "    let old_val = 10;\n    let removed_only = 99;\n    let new_val = 20;"
+            );
+            assert!(app.views.diff().unwrap().has_code_selection());
+
+            // Resizing wide (120 cols) switches out of fallback -> stale fallback selection
+            // must become inactive so `y` does not copy invisible fallback text.
+            let (_, _) = render_and_rev(&app, 120, 24);
+            assert!(
+                !app.views.diff().unwrap().has_code_selection(),
+                "fallback selection must become inactive after widening out of fallback mode"
+            );
+
+            // E2. Viewport-synced narrow SideBySide (`sync_diff_layout_for_viewport(44, 24)`).
+            *app.ui.pending_clipboard_yank.borrow_mut() = None;
+            app.sync_diff_layout_for_viewport(44, 24);
+            let (_, rev_sync) = render_and_rev(&app, 44, 24);
+            let (sync_row_old, sync_painted_old) =
+                find_painted_diff_row(&app, "let old_val = 10;", DiffSelectionSide::Unified);
+            let (sync_row_new, sync_painted_new) =
+                find_painted_diff_row(&app, "let new_val = 20;", DiffSelectionSide::Unified);
+            let (sync_col_old, sync_col_new) = match (sync_painted_old, sync_painted_new) {
+                (
+                    PaintedDiffRow::Document {
+                        is_fallback: false,
+                        left_span: Some(so),
+                        ..
+                    },
+                    PaintedDiffRow::Document {
+                        is_fallback: false,
+                        left_span: Some(sn),
+                        ..
+                    },
+                ) => (so.text_start_x, sn.text_start_x + sn.text_cols + 2),
+                other => panic!("expected synced narrow unified spans, got {other:?}"),
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(sync_col_old, sync_row_old),
+                t0 + Duration::from_millis(500),
+                1,
+                None,
+                None,
+                Some(rev_sync),
+                &mut app,
+                44,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(sync_col_new, sync_row_new),
+                t0 + Duration::from_millis(520),
+                1,
+                None,
+                None,
+                Some(rev_sync),
+                &mut app,
+                44,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(sync_col_new, sync_row_new),
+                t0 + Duration::from_millis(540),
+                1,
+                None,
+                None,
+                Some(rev_sync),
+                &mut app,
+                44,
+                24,
+            );
+            assert_eq!(
+                app.ui.pending_clipboard_yank.borrow().as_deref(),
+                Some("    let old_val = 10;\n    let removed_only = 99;\n    let new_val = 20;")
+            );
+        }
+
+        // F. External formatter (`is_external_formatter = true`): SGR codes stripped cleanly.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_sticky_header = false;
+            let ext_doc = crate::diff::DiffDocument::new(
+                vec![
+                    crate::diff::RowPair::unified(
+                        crate::diff::RowCell::new_sgr_sanitized(
+                            crate::diff::LineMarker::None,
+                            "\x1b[32mlet ext_a = 1;\x1b[0m",
+                            None,
+                        ),
+                        None,
+                        crate::diff::DiffLineType::DiffAdd,
+                    ),
+                    crate::diff::RowPair::unified(
+                        crate::diff::RowCell::new_sgr_sanitized(
+                            crate::diff::LineMarker::None,
+                            "\x1b[31mlet ext_b = 2;\x1b[0m",
+                            None,
+                        ),
+                        None,
+                        crate::diff::DiffLineType::DiffDel,
+                    ),
+                ],
+                Vec::new(),
+                Vec::new(),
+                vec![None, None],
+                vec![None, None],
+            );
+            let dv = DiffView::from_arc_and_document(
+                Arc::new(make_rich_selection_diff()),
+                Arc::new(ext_doc),
+                None,
+                true,
+                &app.config.options,
+            );
+            assert!(dv.is_external_formatter());
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_ext) = render_and_rev(&app, 80, 12);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(0, 1),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_ext),
+                &mut app,
+                80,
+                12,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(20, 2),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_ext),
+                &mut app,
+                80,
+                12,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(20, 2),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev_ext),
+                &mut app,
+                80,
+                12,
+            );
+            assert_eq!(
+                app.ui.pending_clipboard_yank.borrow().as_deref(),
+                Some("let ext_a = 1;\nlet ext_b = 2;"),
+                "external formatter selection must strip SGR escape sequences"
+            );
+        }
+
+        // G. Split view (`Main | Diff`): dragging in DiffView selects code without moving MainView,
+        //    while dragging the vertical separator still resizes the split.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut main = MainView::new("main".to_string());
+            main.append_commits(vec![make_commit(77, "Alpha"), make_commit(2, "Beta")]);
+            main.set_finished();
+            app.views.set_main(main);
+            app.push_view(ViewKind::Main);
+            let mut dv =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            dv.scroll_line_down(4, 22);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_sp) = render_and_rev(&app, 120, 24);
+            let (diff_x, sep_x) = match app.view_layout(120, 24) {
+                Some(ViewLayout::Split {
+                    primary,
+                    secondary,
+                    vertical: true,
+                }) => (secondary.x, primary.width),
+                other => panic!("expected vertical split, got {other:?}"),
+            };
+            let (y_fn, p_fn) =
+                find_painted_diff_row(&app, "fn compute() {", DiffSelectionSide::Unified);
+            let (y_old, p_old) =
+                find_painted_diff_row(&app, "let old_val = 10;", DiffSelectionSide::Unified);
+            let (sp_fn, sp_old) = match (p_fn, p_old) {
+                (
+                    PaintedDiffRow::Document {
+                        left_span: Some(s1),
+                        ..
+                    },
+                    PaintedDiffRow::Document {
+                        left_span: Some(s2),
+                        ..
+                    },
+                ) => (s1, s2),
+                other => panic!("expected spans, got {other:?}"),
+            };
+            let main_cur_before = app.views.main().unwrap().cursor_index();
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(diff_x + sp_fn.text_start_x, y_fn),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_sp),
+                &mut app,
+                120,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(diff_x + sp_old.text_start_x + sp_old.text_cols + 2, y_old),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_sp),
+                &mut app,
+                120,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(diff_x + sp_old.text_start_x + sp_old.text_cols + 2, y_old),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev_sp),
+                &mut app,
+                120,
+                24,
+            );
+            assert_eq!(app.views.main().unwrap().cursor_index(), main_cur_before);
+            assert_eq!(
+                app.ui.pending_clipboard_yank.borrow().as_deref(),
+                Some("fn compute() {\n    let old_val = 10;")
+            );
+
+            // Dragging the vertical split separator clears code selection and resizes the split.
+            let (_, rev_sp2) = render_and_rev(&app, 120, 24);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(sep_x, 5),
+                t0 + Duration::from_millis(500),
+                1,
+                None,
+                None,
+                Some(rev_sp2),
+                &mut app,
+                120,
+                24,
+            );
+            assert!(!app.views.diff().unwrap().has_code_selection());
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(sep_x - 10, 5),
+                t0 + Duration::from_millis(520),
+                1,
+                None,
+                None,
+                Some(rev_sp2),
+                &mut app,
+                120,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(sep_x - 10, 5),
+                t0 + Duration::from_millis(540),
+                1,
+                None,
+                None,
+                Some(rev_sp2),
+                &mut app,
+                120,
+                24,
+            );
+            assert!(
+                app.ui.mouse.session_split_width.is_some(),
+                "vertical split divider drag must still resize split cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn test_diff_code_selection_audit_regressions() {
+        use crate::diff::paint::DiffSelectionSide;
+
+        let t0 = Instant::now();
+
+        // 1. External formatter + CJK + horizontal scroll (`col_offset = 2` and `col_offset = 3` straddle).
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_sticky_header = false;
+            let ext_doc = crate::diff::DiffDocument::new(
+                vec![crate::diff::RowPair::unified(
+                    crate::diff::RowCell::new_sgr_sanitized(
+                        crate::diff::LineMarker::None,
+                        "\x1b[32m漢字abc\x1b[0m",
+                        None,
+                    ),
+                    None,
+                    crate::diff::DiffLineType::DiffAdd,
+                )],
+                Vec::new(),
+                Vec::new(),
+                vec![None],
+                vec![None],
+            );
+            let mut dv = DiffView::from_arc_and_document(
+                Arc::new(make_rich_selection_diff()),
+                Arc::new(ext_doc),
+                None,
+                true,
+                &app.config.options,
+            );
+            dv.scroll_right(2);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let diff_theme = app.config.options.diff_theme(&app.config.caps);
+            let palette = app.config.options.ui_palette();
+            let ctx = crate::canvas::RenderContext {
+                options: &app.config.options,
+                palette: &palette,
+                diff_theme: &diff_theme,
+                caps: &app.config.caps,
+                is_active_pane: true,
+            };
+            let expected_sel_bg = ctx.selection_style().bg;
+
+            // `col_offset = 2`: skips '漢' (width 2), '字' starts at screen col 0, char_start == 1.
+            let (_, rev_col2) = render_and_rev(&app, 80, 12);
+            let (row_col2, painted_col2) =
+                find_painted_diff_row(&app, "漢字abc", DiffSelectionSide::Unified);
+            let span_col2 = match painted_col2 {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp,
+                other => panic!("expected left_span at col_offset=2, got {other:?}"),
+            };
+            assert_eq!(span_col2.text_start_x, 0);
+            assert_eq!(span_col2.char_start, 1);
+
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(0, row_col2),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_col2),
+                &mut app,
+                80,
+                12,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(2, row_col2),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_col2),
+                &mut app,
+                80,
+                12,
+            );
+            let (term_col2, _) = render_and_rev(&app, 80, 12);
+            assert_eq!(
+                term_col2.cell(0, usize::from(row_col2)).and_then(|c| c.bg),
+                expected_sel_bg
+            );
+            assert_eq!(
+                term_col2.cell(2, usize::from(row_col2)).and_then(|c| c.bg),
+                expected_sel_bg
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(2, row_col2),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev_col2),
+                &mut app,
+                80,
+                12,
+            );
+            assert_eq!(
+                app.ui.pending_clipboard_yank.borrow().as_deref(),
+                Some("字a"),
+                "external formatter CJK col_offset=2 drag must copy \"字a\""
+            );
+
+            // `col_offset = 3`: straddles '字' (cols 2..4), emits 1-col pad at col 0, 'a' starts at col 1 (char_start == 2).
+            *app.ui.pending_clipboard_yank.borrow_mut() = None;
+            if let Some(dv_mut) = app.views.diff_mut() {
+                dv_mut.clear_code_selection();
+                dv_mut.scroll_right(1);
+            }
+            let (_, rev_straddle) = render_and_rev(&app, 80, 12);
+            let (row_straddle, painted_straddle) =
+                find_painted_diff_row(&app, "漢字abc", DiffSelectionSide::Unified);
+            let span_straddle = match painted_straddle {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp,
+                other => panic!("expected left_span at col_offset=3, got {other:?}"),
+            };
+            assert_eq!(span_straddle.text_start_x, 1);
+            assert_eq!(span_straddle.char_start, 2);
+
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(1, row_straddle),
+                t0 + Duration::from_millis(500),
+                1,
+                None,
+                None,
+                Some(rev_straddle),
+                &mut app,
+                80,
+                12,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(2, row_straddle),
+                t0 + Duration::from_millis(520),
+                1,
+                None,
+                None,
+                Some(rev_straddle),
+                &mut app,
+                80,
+                12,
+            );
+            let (term_straddle, _) = render_and_rev(&app, 80, 12);
+            assert_ne!(
+                term_straddle
+                    .cell(0, usize::from(row_straddle))
+                    .and_then(|c| c.bg),
+                expected_sel_bg,
+                "straddle lead pad column must not carry selection highlight"
+            );
+            assert_eq!(
+                term_straddle
+                    .cell(1, usize::from(row_straddle))
+                    .and_then(|c| c.bg),
+                expected_sel_bg
+            );
+            assert_eq!(
+                term_straddle
+                    .cell(2, usize::from(row_straddle))
+                    .and_then(|c| c.bg),
+                expected_sel_bg
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(2, row_straddle),
+                t0 + Duration::from_millis(540),
+                1,
+                None,
+                None,
+                Some(rev_straddle),
+                &mut app,
+                80,
+                12,
+            );
+            assert_eq!(
+                app.ui.pending_clipboard_yank.borrow().as_deref(),
+                Some("ab"),
+                "external formatter CJK straddle col_offset=3 drag must copy \"ab\""
+            );
+        }
+
+        // 2. Empty start-row WYSIWYG highlight.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            dv.scroll_line_down(4, 22);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_empty) = render_and_rev(&app, 80, 24);
+            let (row_cjk, painted_cjk) =
+                find_painted_diff_row(&app, "let 漢字 = 42;", DiffSelectionSide::Unified);
+            let span_cjk = match painted_cjk {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp,
+                other => panic!("expected left_span for CJK row, got {other:?}"),
+            };
+            let row_empty = row_cjk - 1;
+            let end_col = span_cjk.text_start_x + 10; // "    let 漢字" (4 spaces + "let " + '漢' at 8..10 + '字' at 10..12)
+            let diff_theme = app.config.options.diff_theme(&app.config.caps);
+            let palette = app.config.options.ui_palette();
+            let ctx = crate::canvas::RenderContext {
+                options: &app.config.options,
+                palette: &palette,
+                diff_theme: &diff_theme,
+                caps: &app.config.caps,
+                is_active_pane: true,
+            };
+            let expected_sel_bg = ctx.selection_style().bg;
+
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(span_cjk.text_start_x, row_empty),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_empty),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(end_col, row_cjk),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_empty),
+                &mut app,
+                80,
+                24,
+            );
+            let (term_empty, _) = render_and_rev(&app, 80, 24);
+            assert_eq!(
+                term_empty
+                    .cell(usize::from(span_cjk.text_start_x), usize::from(row_empty))
+                    .and_then(|c| c.bg),
+                expected_sel_bg,
+                "starting a multi-line drag on an empty code line must highlight that row"
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(end_col, row_cjk),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev_empty),
+                &mut app,
+                80,
+                24,
+            );
+            assert_eq!(
+                app.ui.pending_clipboard_yank.borrow().as_deref(),
+                Some("\n    let 漢字"),
+                "empty start-row drag must copy leading newline plus trailing partial line"
+            );
+        }
+
+        // 3. Unmoved lost-Up Esc does not swallow view close; active drag + Ctrl+Left-Down or F9 clears partial selection.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut main = MainView::new("main".to_string());
+            main.append_commits(vec![make_commit(77, "Alpha")]);
+            main.set_finished();
+            app.views.set_main(main);
+            app.push_view(ViewKind::Main);
+            let mut dv =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            dv.scroll_line_down(4, 22);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+            app.views.toggle_maximized();
+            assert_eq!(app.active_view(), Some(ViewKind::Diff));
+
+            let (_, rev_esc) = render_and_rev(&app, 80, 24);
+            let (row_code, painted_code) =
+                find_painted_diff_row(&app, "let new_val = 20;", DiffSelectionSide::Unified);
+            let col_code = match painted_code {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            // Press without release (moved == false).
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(col_code, row_code),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_esc),
+                &mut app,
+                80,
+                24,
+            );
+            assert!(app.ui.mouse.diff_selection_drag.is_some());
+            let _ = handle_event_outcome_with_dimensions(
+                &Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_esc),
+                &mut app,
+                80,
+                24,
+            );
+            assert_eq!(
+                app.active_view(),
+                Some(ViewKind::Main),
+                "unmoved lost-Up diff_selection_drag must not swallow Esc closing DiffView"
+            );
+
+            // Re-open DiffView, start drag (moved == true), send Ctrl+Left-Down -> clears partial selection.
+            let mut dv2 =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            dv2.scroll_line_down(4, 22);
+            app.views.set_diff(dv2);
+            app.push_view(ViewKind::Diff);
+            if !app.views.is_maximized() {
+                app.views.toggle_maximized();
+            }
+            let (_, rev_ctrl) = render_and_rev(&app, 80, 24);
+            let (row_start, painted_start) =
+                find_painted_diff_row(&app, "let new_val = 20;", DiffSelectionSide::Unified);
+            let (row_end, _) =
+                find_painted_diff_row(&app, "return true;", DiffSelectionSide::Unified);
+            let col_start = match painted_start {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(col_start, row_start),
+                t0 + Duration::from_millis(500),
+                1,
+                None,
+                None,
+                Some(rev_ctrl),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(col_start + 5, row_end),
+                t0 + Duration::from_millis(520),
+                1,
+                None,
+                None,
+                Some(rev_ctrl),
+                &mut app,
+                80,
+                24,
+            );
+            assert!(app.views.diff().unwrap().has_code_selection());
+            let ctrl_out = handle_event_outcome_with_dimensions(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: col_start,
+                    row: row_start,
+                    modifiers: KeyModifiers::CONTROL,
+                }),
+                t0 + Duration::from_millis(540),
+                1,
+                None,
+                None,
+                Some(rev_ctrl),
+                &mut app,
+                80,
+                24,
+            );
+            assert_eq!(ctrl_out.repaint, Repaint::Immediate);
+            assert!(!app.views.diff().unwrap().has_code_selection());
+            assert!(app.ui.pending_clipboard_yank.borrow().is_none());
+
+            // Start drag (moved == true), send unbound key F9 -> clears partial selection and cancels drag.
+            let (_, rev_fkey) = render_and_rev(&app, 80, 24);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(col_start, row_start),
+                t0 + Duration::from_secs(1),
+                1,
+                None,
+                None,
+                Some(rev_fkey),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(col_start + 5, row_end),
+                t0 + Duration::from_millis(1020),
+                1,
+                None,
+                None,
+                Some(rev_fkey),
+                &mut app,
+                80,
+                24,
+            );
+            assert!(app.views.diff().unwrap().has_code_selection());
+            let _ = handle_event_outcome_with_dimensions(
+                &Event::Key(KeyEvent::new(KeyCode::F(9), KeyModifiers::NONE)),
+                t0 + Duration::from_millis(1040),
+                1,
+                None,
+                None,
+                Some(rev_fkey),
+                &mut app,
+                80,
+                24,
+            );
+            assert!(app.ui.mouse.diff_selection_drag.is_none());
+            assert!(!app.views.diff().unwrap().has_code_selection());
+        }
+
+        // 4. Fast flick release directly on bottom status bar row (no Drag packet).
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv = DiffView::new_with_options(make_diff(91, 25), &app.config.options, None);
+            dv.scroll_line_down(10, 10);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_flick) = render_and_rev(&app, 80, 12);
+            let (row_anchor, painted_anchor) =
+                find_painted_diff_row(&app, "diff line 0", DiffSelectionSide::Unified);
+            let col_anchor = match painted_anchor {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(col_anchor, row_anchor),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_flick),
+                &mut app,
+                80,
+                12,
+            );
+            // Release directly on bottom status bar (`row = 11`) without any Drag packet.
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(col_anchor, 11),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_flick),
+                &mut app,
+                80,
+                12,
+            );
+            let flick_copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("fast flick release on status bar must copy");
+            let (_, last_vis_opt) = presented_diff_visible_doc_bounds(&app, false);
+            let last_vis = last_vis_opt.expect("visible doc bounds must exist");
+            let anchor_row = match painted_anchor {
+                PaintedDiffRow::Document { row, .. } => row,
+                other => panic!("expected Document row, got {other:?}"),
+            };
+            assert!(
+                flick_copied.lines().count() > last_vis.saturating_sub(anchor_row)
+                    && flick_copied.lines().count() > 1,
+                "fast flick release on status bar must copy through bottom visible row, got {flick_copied:?}"
+            );
+        }
+
+        // 5. Wheel-while-dragging near EOF uses actual scroll delta (1, not mouse_scroll=3).
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.mouse_scroll = 3;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv = DiffView::new_with_options(make_diff(92, 20), &app.config.options, None);
+            let doc_len = dv.document().len();
+            let vis_rows = 10usize;
+            // Position viewport so exactly 1 row remains below the bottom edge.
+            let target_scroll = doc_len.saturating_sub(vis_rows + 1);
+            dv.scroll_line_down(target_scroll, vis_rows);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_eof) = render_and_rev(&app, 80, 12);
+            let scroll_start = app.views.diff().unwrap().scroll_offset();
+            assert_eq!(doc_len.saturating_sub(scroll_start + vis_rows), 1);
+            let row_pick = 5u16;
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(8, row_pick),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_eof),
+                &mut app,
+                80,
+                12,
+            );
+            let anchor_doc_row = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("drag must be armed")
+                .selection
+                .anchor
+                .row;
+            let _ = handle_event_outcome_with_dimensions(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: 8,
+                    row: row_pick,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_eof),
+                &mut app,
+                80,
+                12,
+            );
+            let active_doc_row = app
+                .views
+                .diff()
+                .and_then(crate::view::DiffView::code_selection)
+                .expect("wheel mid-drag must set code selection")
+                .active
+                .row;
+            assert_eq!(
+                active_doc_row,
+                anchor_doc_row + 1,
+                "wheel-while-dragging near EOF must advance active row by actual scroll delta (1), not mouse_scroll (3)"
+            );
+        }
     }
 }

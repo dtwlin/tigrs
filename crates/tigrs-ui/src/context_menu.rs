@@ -982,6 +982,21 @@ pub(crate) fn build_context_menu(
                         });
                     }
 
+                    let has_code_sel = dv.has_code_selection();
+                    if has_code_sel {
+                        push_action(
+                            &mut items,
+                            ContextMenuActionId::CopyLine,
+                            cm.copy_selection,
+                            Some(&Action::YankDiffText),
+                            true,
+                            false,
+                            ContextMenuPayload::AppAction(Action::YankDiffText),
+                        );
+                        push_sep(&mut items);
+                    }
+
+                    let stage_start = items.len();
                     if let Some(line_op) = caps.line_toggle {
                         let hint_act = line_op.keymap_action();
                         let lbl = line_op.menu_label_localized(locale);
@@ -1021,19 +1036,21 @@ pub(crate) fn build_context_menu(
                             ContextMenuPayload::CheckedDiscard(discard_op),
                         );
                     }
-                    if !items.is_empty() {
+                    if items.len() > stage_start {
                         push_sep(&mut items);
                     }
 
-                    push_action(
-                        &mut items,
-                        ContextMenuActionId::CopyLine,
-                        cm.copy_line,
-                        Some(&Action::YankDiffText),
-                        true,
-                        false,
-                        ContextMenuPayload::AppAction(Action::YankDiffText),
-                    );
+                    if !has_code_sel {
+                        push_action(
+                            &mut items,
+                            ContextMenuActionId::CopyLine,
+                            cm.copy_line,
+                            Some(&Action::YankDiffText),
+                            true,
+                            false,
+                            ContextMenuPayload::AppAction(Action::YankDiffText),
+                        );
+                    }
                     let copy_path = if let Some(ref si) = status_item_snap {
                         exact_copyable_path_from_os(si.os_path())
                     } else {

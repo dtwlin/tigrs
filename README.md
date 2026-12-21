@@ -124,6 +124,7 @@ Mouse support is **enabled by default** (`mouse = true`, `mouse_scroll = 3`) usi
 | Gesture | Action |
 | :--- | :--- |
 | **Left-click** | Focus pane, select row, and sync an open split preview (in Options drawer: click tabs, options, `<`/`>`, or footer controls) |
+| **Drag in Diff view** | Drag across code (single or multiple lines; drag in the line-number gutter for whole lines) to highlight and auto-copy clean source code via OSC 52 without line numbers, `+`/`-` markers, wrap markers, or the opposite side-by-side pane (`y` or right-click → **Copy selection** re-copies; `Esc` clears) |
 | **Double-click** | Open commit/diff/file/directory or toggle file fold |
 | **Right-click** | Open a typed context menu (navigation, copy SHA/path/line, file/hunk/line staging, confirmation-gated discard, pane controls, and Options); clicking anywhere outside dismisses without click-through |
 | **Wheel / Shift+Wheel** | Scroll the pane under the pointer (`mouse_scroll` = `1..=20` lines per notch); Shift+wheel or horizontal wheel pans horizontally |

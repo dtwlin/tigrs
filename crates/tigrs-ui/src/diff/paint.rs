@@ -76,18 +76,21 @@ struct UnifiedRowParams<'a> {
     is_cursor: bool,
     is_external_formatter: bool,
     lineno_digits: usize,
-    wrap_chunk: Option<(usize, usize, &'a [&'a str], usize)>,
+    wrap_chunk: Option<(usize, usize, &'a [&'a str], usize, bool)>,
+    selection: Option<(usize, usize, bool)>,
 }
 
 struct CellContentParams<'a> {
     base_style: &'a DiffStyle,
     emph_style: &'a DiffStyle,
+    selection_style: DiffStyle,
+    selection_range: Option<(usize, usize, bool)>,
     theme: &'a DiffTheme,
     target_width: usize,
     col_offset: usize,
     is_cursor: bool,
     profile: ColorProfile,
-    wrap_slice: Option<WrapSliceRef<'a>>,
+    wrap_slice: Option<(WrapSliceRef<'a>, bool)>,
 }
 
 #[inline]
@@ -427,7 +430,242 @@ pub fn paint_diff(
     let _ = paint_diff_with_top_row(canvas, doc, ctx, viewport);
 }
 
-/// Semantic identity of one physical body row emitted by [`paint_diff_recording`].
+/// Side of a diff row targeted by code text selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum DiffSelectionSide {
+    /// Unified diff row (or full-width header/message row in side-by-side mode).
+    Unified,
+    /// Left (old/removed) pane of a side-by-side dual-pane row.
+    Left,
+    /// Right (new/added) pane of a side-by-side dual-pane row.
+    Right,
+}
+
+/// Logical document endpoint of a diff code selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DiffSelectionPoint {
+    /// 0-based logical row index inside the active (primary or narrow fallback) [`DiffDocument`].
+    pub row: usize,
+    /// Inclusive starting Unicode scalar (`char`) index of the targeted grapheme (or line char len when past EOL).
+    pub char_start: usize,
+    /// Exclusive ending Unicode scalar (`char`) index of the targeted grapheme (or line char len when past EOL).
+    pub char_end: usize,
+    /// `true` when the pointer landed past the final character on this row.
+    pub past_eol: bool,
+}
+
+/// Active multi-line or single-line code selection inside [`crate::view::DiffView`].
+///
+/// Stored in logical document coordinates `(row, side, char_idx)` so soft line wrapping,
+/// horizontal scrolling, and vertical scrolling preserve exact text boundaries without
+/// injecting wrap newlines, line numbers, or `+`/`-` diff markers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct DiffCodeSelection {
+    /// Document identity hash from `DiffView::document_identity_hash()` preventing stale reuse.
+    pub doc_identity: u64,
+    /// `true` when coordinates refer to `DiffView`'s transient narrow unified fallback document.
+    pub is_fallback: bool,
+    /// Locked diff side (`Unified`, `Left`, or `Right` in side-by-side mode).
+    pub side: DiffSelectionSide,
+    /// `true` when the drag began on a code line, skipping hunk/file header rows when spanning hunks.
+    pub code_only: bool,
+    /// `true` when the drag began in the line-number/sign gutter (selects whole lines).
+    pub line_mode: bool,
+    /// Fixed anchor endpoint where the drag started.
+    pub anchor: DiffSelectionPoint,
+    /// Moving active endpoint under the pointer.
+    pub active: DiffSelectionPoint,
+}
+
+impl DiffCodeSelection {
+    /// Returns ordered `(start_row, end_row)` inclusive logical row bounds.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn row_bounds(&self) -> (usize, usize) {
+        if self.anchor.row <= self.active.row {
+            (self.anchor.row, self.active.row)
+        } else {
+            (self.active.row, self.anchor.row)
+        }
+    }
+
+    /// Returns `true` if `doc_row` in document mode `is_fallback` lies inside this selection's row span.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn contains_row(&self, doc_row: usize, is_fallback: bool) -> bool {
+        let (lo, hi) = self.row_bounds();
+        self.is_fallback == is_fallback && doc_row >= lo && doc_row <= hi
+    }
+
+    /// Resolves the selected `(start_char, end_char, highlight_empty_line)` range for `(doc_row, side)`,
+    /// or `None` if this cell does not participate in the selection.
+    #[must_use]
+    pub(crate) fn row_char_range(
+        &self,
+        doc_row: usize,
+        row_type: DiffLineType,
+        side: DiffSelectionSide,
+        line_char_len: usize,
+    ) -> Option<(usize, usize, bool)> {
+        if self.side != side {
+            return None;
+        }
+        if self.code_only && !is_content_row(row_type) {
+            return None;
+        }
+        let (lo_row, hi_row) = self.row_bounds();
+        if doc_row < lo_row || doc_row > hi_row {
+            return None;
+        }
+        if self.line_mode {
+            return Some((0, line_char_len, true));
+        }
+
+        let forward = (
+            self.anchor.row,
+            self.anchor.char_start,
+            self.anchor.past_eol,
+        ) <= (
+            self.active.row,
+            self.active.char_start,
+            self.active.past_eol,
+        );
+        let (start, end) = if forward {
+            (self.anchor, self.active)
+        } else {
+            (self.active, self.anchor)
+        };
+
+        if start.row == end.row {
+            if start.past_eol && end.past_eol {
+                return None;
+            }
+            let s = start.char_start.min(line_char_len);
+            let e = if end.past_eol {
+                line_char_len
+            } else {
+                end.char_end.min(line_char_len)
+            };
+            if s >= e {
+                return None;
+            }
+            Some((s, e, false))
+        } else if doc_row == start.row {
+            let s = if start.past_eol {
+                line_char_len
+            } else {
+                start.char_start.min(line_char_len)
+            };
+            Some((s, line_char_len, line_char_len == 0))
+        } else if doc_row == end.row {
+            let e = if end.past_eol {
+                line_char_len
+            } else {
+                end.char_end.min(line_char_len)
+            };
+            if e == 0 && !end.past_eol {
+                // Pointer sits before column 0 (in gutter) on the trailing row: exclude it cleanly.
+                return None;
+            }
+            Some((0, e, line_char_len == 0 && end.past_eol))
+        } else {
+            Some((0, line_char_len, true))
+        }
+    }
+}
+
+/// Exact painted text-column span for one side of one physical diff screen row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct PaintedTextSpan {
+    /// Pane-local starting column of the rendered text (after line number, sign, and `<` indicator).
+    pub text_start_x: u16,
+    /// Number of visible terminal columns occupied by rendered text glyphs (excluding `$` and trailing pad).
+    pub text_cols: u16,
+    /// Starting Unicode scalar (`char`) index in `cell.text` for the first visible glyph.
+    pub char_start: u32,
+    /// Exclusive ending Unicode scalar (`char`) index in `cell.text` for the last visible glyph.
+    pub char_end: u32,
+    /// `true` when this screen row reaches the end of the logical line (not wrapped or `$`-truncated).
+    pub reaches_eol: bool,
+}
+
+/// Maps a pane-local terminal column `local_x` against a painted [`PaintedTextSpan`] and its
+/// underlying plain text, returning `(char_start, char_end, past_eol)` at exact grapheme bounds.
+#[must_use]
+pub(crate) fn hit_test_text_span(
+    plain_text: &str,
+    span: PaintedTextSpan,
+    local_x: u16,
+) -> (usize, usize, bool) {
+    let total_chars = plain_text.chars().count();
+    let span_start = (span.char_start as usize).min(total_chars);
+    let span_end = (span.char_end as usize).min(total_chars);
+
+    if local_x < span.text_start_x {
+        return (span_start, span_start, false);
+    }
+    let rel_target = usize::from(local_x.saturating_sub(span.text_start_x));
+    let span_cols = usize::from(span.text_cols);
+    if rel_target >= span_cols {
+        return if span.reaches_eol {
+            (total_chars, total_chars, true)
+        } else {
+            (span_end, span_end, false)
+        };
+    }
+
+    let mut col = 0usize;
+    let mut char_idx = 0usize;
+    for g in plain_text.graphemes(true) {
+        let g_chars = g.chars().count();
+        let next_char = char_idx + g_chars;
+        if next_char <= span_start {
+            char_idx = next_char;
+            continue;
+        }
+        if char_idx >= span_end {
+            break;
+        }
+        let cw = cluster_width(g);
+        if rel_target < col + cw {
+            return (char_idx, next_char.min(total_chars), false);
+        }
+        col += cw;
+        char_idx = next_char;
+    }
+
+    if span.reaches_eol {
+        (total_chars, total_chars, true)
+    } else {
+        (span_end, span_end, false)
+    }
+}
+
+/// Slices `s` by Unicode scalar (`char`) range `[start_char .. end_char)` safely.
+#[must_use]
+pub(crate) fn slice_chars(s: &str, start_char: usize, end_char: usize) -> &str {
+    if start_char >= end_char || s.is_empty() {
+        return "";
+    }
+    let mut start_byte = s.len();
+    let mut end_byte = s.len();
+    for (i, (byte_idx, _)) in s.char_indices().enumerate() {
+        if i == start_char {
+            start_byte = byte_idx;
+        }
+        if i == end_char {
+            end_byte = byte_idx;
+            break;
+        }
+    }
+    if start_byte >= end_byte {
+        ""
+    } else {
+        &s[start_byte..end_byte]
+    }
+}
+
+/// Semantic identity and painted column geometry of one physical body row emitted by [`paint_diff_recording`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum PaintedDiffRow {
     /// Filler `~` row past document EOF.
@@ -438,6 +676,14 @@ pub(crate) enum PaintedDiffRow {
         row: usize,
         /// `true` when painted from the transient narrow unified fallback document.
         is_fallback: bool,
+        /// `true` when painted as a dual-pane side-by-side row.
+        is_sbs: bool,
+        /// Pane-local column of the vertical side-by-side separator (`0` in unified rows).
+        sbs_sep_x: u16,
+        /// Painted text column span for unified rows or side-by-side left pane.
+        left_span: Option<PaintedTextSpan>,
+        /// Painted text column span for side-by-side right pane.
+        right_span: Option<PaintedTextSpan>,
     },
     /// Adaptive sticky file/function header painted over body row 0.
     Sticky {
@@ -459,10 +705,11 @@ pub(crate) fn paint_diff_with_top_row(
     ctx: &RenderContext<'_>,
     viewport: &DiffViewport,
 ) -> (usize, bool) {
-    paint_diff_recording(canvas, doc, ctx, viewport, false, None)
+    paint_diff_recording(canvas, doc, ctx, viewport, false, None, None)
 }
 
-/// Single diff painter optionally recording each painted physical body row into `recorded`.
+/// Single diff painter optionally highlighting `selection` and recording each painted
+/// physical body row (with exact text-column spans) into `recorded`.
 ///
 /// Reuses `recorded`'s buffer (sized strictly to the visible body height) so hit-testing
 /// never re-runs soft-wrapping or drifts from `effective_top_row` or narrow fallback layout.
@@ -472,6 +719,7 @@ pub(crate) fn paint_diff_recording(
     ctx: &RenderContext<'_>,
     viewport: &DiffViewport,
     is_fallback: bool,
+    selection: Option<&DiffCodeSelection>,
     mut recorded: Option<&mut Vec<PaintedDiffRow>>,
 ) -> (usize, bool) {
     if let Some(ref mut rec) = recorded {
@@ -550,6 +798,7 @@ pub(crate) fn paint_diff_recording(
 
             let row = &doc.rows[line_idx];
             let is_cursor = line_idx == viewport.cursor;
+            let active_sel = selection.filter(|s| s.is_fallback == is_fallback);
 
             if is_side_by_side && is_sbs_dual_pane_row(row) {
                 let geom = SbsGeometry::compute(w, lineno_digits, options, theme);
@@ -565,19 +814,29 @@ pub(crate) fn paint_diff_recording(
                     .map(|c| split_wrap_slices(&c.text, geom.right_content_w, geom.right_content_w))
                     .unwrap_or_default();
                 let total_chunks = left_slices.len().max(right_slices.len()).max(1);
+                let left_sel = active_sel.and_then(|s| {
+                    let len = row.left.as_ref().map_or(0, |c| c.text.chars().count());
+                    s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Left, len)
+                });
+                let right_sel = active_sel.and_then(|s| {
+                    let len = row.right.as_ref().map_or(0, |c| c.text.chars().count());
+                    s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Right, len)
+                });
 
                 for chunk_idx in 0..total_chunks {
                     if screen_row >= visible_height {
                         break;
                     }
                     let y = screen_row + 1;
+                    let left_is_last = chunk_idx + 1 >= left_slices.len();
+                    let right_is_last = chunk_idx + 1 >= right_slices.len();
                     let left_slice = left_slices
                         .get(chunk_idx)
-                        .map(|(off, chs, dw)| (*off, chs.as_slice(), *dw));
+                        .map(|(off, chs, dw)| ((*off, chs.as_slice(), *dw), left_is_last));
                     let right_slice = right_slices
                         .get(chunk_idx)
-                        .map(|(off, chs, dw)| (*off, chs.as_slice(), *dw));
-                    paint_side_by_side_row(
+                        .map(|(off, chs, dw)| ((*off, chs.as_slice(), *dw), right_is_last));
+                    let (sbs_sep_x, left_span, right_span) = paint_side_by_side_row(
                         canvas,
                         y,
                         row,
@@ -587,11 +846,17 @@ pub(crate) fn paint_diff_recording(
                         is_cursor,
                         lineno_digits,
                         Some((chunk_idx, left_slice, right_slice)),
+                        left_sel,
+                        right_sel,
                     );
                     if let Some(ref mut rec) = recorded {
                         rec.push(PaintedDiffRow::Document {
                             row: line_idx,
                             is_fallback,
+                            is_sbs: true,
+                            sbs_sep_x,
+                            left_span,
+                            right_span,
                         });
                     }
                     screen_row += 1;
@@ -604,12 +869,18 @@ pub(crate) fn paint_diff_recording(
                     || vec![(0, Vec::new(), 0)],
                     |c| split_wrap_slices(&c.text, first_w, cont_w),
                 );
+                let uni_sel = active_sel.and_then(|s| {
+                    let len = cell_opt.map_or(0, |c| c.text.chars().count());
+                    s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Unified, len)
+                });
+                let total_slices = slices.len();
 
                 for (chunk_idx, (char_off, chs, dw)) in slices.iter().enumerate() {
                     if screen_row >= visible_height {
                         break;
                     }
                     let y = screen_row + 1;
+                    let is_last_chunk = chunk_idx + 1 >= total_slices;
                     let params = UnifiedRowParams {
                         row,
                         ctx,
@@ -618,19 +889,35 @@ pub(crate) fn paint_diff_recording(
                         is_cursor,
                         is_external_formatter: false,
                         lineno_digits,
-                        wrap_chunk: Some((chunk_idx, *char_off, chs.as_slice(), *dw)),
+                        wrap_chunk: Some((
+                            chunk_idx,
+                            *char_off,
+                            chs.as_slice(),
+                            *dw,
+                            is_last_chunk,
+                        )),
+                        selection: uni_sel,
                     };
-                    paint_unified_row(canvas, y, &params);
+                    let left_span = paint_unified_row(canvas, y, &params);
                     if let Some(ref mut rec) = recorded {
                         rec.push(PaintedDiffRow::Document {
                             row: line_idx,
                             is_fallback,
+                            is_sbs: false,
+                            sbs_sep_x: 0,
+                            left_span,
+                            right_span: None,
                         });
                     }
                     screen_row += 1;
                 }
             } else {
                 let y = screen_row + 1;
+                let cell_opt = row.left.as_ref().or(row.right.as_ref());
+                let uni_sel = active_sel.and_then(|s| {
+                    let len = cell_opt.map_or(0, |c| c.text.chars().count());
+                    s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Unified, len)
+                });
                 let params = UnifiedRowParams {
                     row,
                     ctx,
@@ -640,12 +927,17 @@ pub(crate) fn paint_diff_recording(
                     is_external_formatter: false,
                     lineno_digits,
                     wrap_chunk: None,
+                    selection: uni_sel,
                 };
-                paint_unified_row(canvas, y, &params);
+                let left_span = paint_unified_row(canvas, y, &params);
                 if let Some(ref mut rec) = recorded {
                     rec.push(PaintedDiffRow::Document {
                         row: line_idx,
                         is_fallback,
+                        is_sbs: false,
+                        sbs_sep_x: 0,
+                        left_span,
+                        right_span: None,
                     });
                 }
                 screen_row += 1;
@@ -655,6 +947,7 @@ pub(crate) fn paint_diff_recording(
         }
         (effective_top_row, top_row_wraps)
     } else {
+        let active_sel = selection.filter(|s| s.is_fallback == is_fallback);
         for row_idx in 0..visible_height {
             let y = row_idx + 1;
             let line_idx = viewport.scroll_offset + row_idx;
@@ -663,8 +956,16 @@ pub(crate) fn paint_diff_recording(
                 let row = &doc.rows[line_idx];
                 let is_cursor = line_idx == viewport.cursor;
 
-                if is_side_by_side && is_sbs_dual_pane_row(row) {
-                    paint_side_by_side_row(
+                let painted = if is_side_by_side && is_sbs_dual_pane_row(row) {
+                    let left_sel = active_sel.and_then(|s| {
+                        let len = row.left.as_ref().map_or(0, |c| c.text.chars().count());
+                        s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Left, len)
+                    });
+                    let right_sel = active_sel.and_then(|s| {
+                        let len = row.right.as_ref().map_or(0, |c| c.text.chars().count());
+                        s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Right, len)
+                    });
+                    let (sbs_sep_x, left_span, right_span) = paint_side_by_side_row(
                         canvas,
                         y,
                         row,
@@ -674,8 +975,31 @@ pub(crate) fn paint_diff_recording(
                         is_cursor,
                         lineno_digits,
                         None,
+                        left_sel,
+                        right_sel,
                     );
+                    PaintedDiffRow::Document {
+                        row: line_idx,
+                        is_fallback,
+                        is_sbs: true,
+                        sbs_sep_x,
+                        left_span,
+                        right_span,
+                    }
                 } else {
+                    let cell_opt = row.left.as_ref().or(row.right.as_ref());
+                    let uni_sel = active_sel.and_then(|s| {
+                        let len = cell_opt.map_or(0, |c| {
+                            if viewport.is_external_formatter {
+                                external_formatter_plain_line(&c.text, options.tab_size)
+                                    .chars()
+                                    .count()
+                            } else {
+                                c.text.chars().count()
+                            }
+                        });
+                        s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Unified, len)
+                    });
                     let params = UnifiedRowParams {
                         row,
                         ctx,
@@ -685,14 +1009,20 @@ pub(crate) fn paint_diff_recording(
                         is_external_formatter: viewport.is_external_formatter,
                         lineno_digits,
                         wrap_chunk: None,
+                        selection: uni_sel,
                     };
-                    paint_unified_row(canvas, y, &params);
-                }
-                if let Some(ref mut rec) = recorded {
-                    rec.push(PaintedDiffRow::Document {
+                    let left_span = paint_unified_row(canvas, y, &params);
+                    PaintedDiffRow::Document {
                         row: line_idx,
                         is_fallback,
-                    });
+                        is_sbs: false,
+                        sbs_sep_x: 0,
+                        left_span,
+                        right_span: None,
+                    }
+                };
+                if let Some(ref mut rec) = recorded {
+                    rec.push(painted);
                 }
             } else {
                 canvas.fill_row(y, base_empty);
@@ -709,7 +1039,7 @@ pub(crate) fn paint_diff_recording(
 /// Returns true if `row_type` should be displayed as dual-pane in side-by-side mode.
 const NO_NEWLINE_TEXT: &str = "\\ No newline at end of file";
 
-fn is_content_row(row_type: DiffLineType) -> bool {
+pub(crate) fn is_content_row(row_type: DiffLineType) -> bool {
     matches!(
         row_type,
         DiffLineType::DiffContext | DiffLineType::DiffAdd | DiffLineType::DiffDel
@@ -729,7 +1059,7 @@ pub(crate) fn is_no_newline_row(row: &RowPair) -> bool {
 }
 
 #[inline]
-fn is_sbs_dual_pane_row(row: &RowPair) -> bool {
+pub(crate) fn is_sbs_dual_pane_row(row: &RowPair) -> bool {
     is_content_row(row.row_type) || is_no_newline_row(row)
 }
 
@@ -754,6 +1084,8 @@ fn paint_styled_clusters(
     cell: &RowCell,
     base_style: &DiffStyle,
     emph_style: &DiffStyle,
+    selection_style: DiffStyle,
+    selection_range: Option<(usize, usize)>,
     theme: &DiffTheme,
     options: &ViewOptions,
     profile: ColorProfile,
@@ -771,6 +1103,13 @@ fn paint_styled_clusters(
 
     for &g in visible_clusters {
         let g_chars = g.chars().count() as u32;
+        if selection_range.is_some_and(|(s, e)| (orig_idx as usize) >= s && (orig_idx as usize) < e)
+        {
+            let adv = canvas.put_grapheme(x, y, g, selection_style);
+            x += adv;
+            orig_idx = orig_idx.saturating_add(g_chars);
+            continue;
+        }
         let is_emph = if has_emph {
             while emph_idx < cell.emphasis.len() && cell.emphasis[emph_idx].1 <= orig_idx {
                 emph_idx += 1;
@@ -873,8 +1212,76 @@ fn slice_visible_clusters<'a>(
     (clusters, skipped_chars, dw, truncated)
 }
 
-/// Paints a single unified row directly onto `canvas` at row `y`.
-fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParams<'_>) {
+/// Strips control/ANSI sequences and expands tabs using the exact `1..=32` clamp
+/// matching [`Canvas::put_sgr_str`].
+#[must_use]
+pub(crate) fn external_formatter_plain_line(raw: &str, tab_size: usize) -> String {
+    let clean = tigrs_core::ansi::strip_control_chars(raw);
+    crate::diff::layout::expand_tabs(&clean, tab_size.clamp(1, 32))
+}
+
+/// Slices visible grapheme clusters by display-column offset (`col_offset`) up to `max_cols`,
+/// matching [`Canvas::put_sgr_str`] cell-for-cell.
+///
+/// Returns `(clusters, char_start, lead_pad_cols, display_width, truncated)`.
+fn slice_visible_clusters_by_display_col(
+    text: &str,
+    col_offset: usize,
+    max_cols: usize,
+) -> (Vec<&str>, usize, usize, usize, bool) {
+    let mut clusters: Vec<&str> = Vec::new();
+    let mut src_col = 0usize;
+    let mut char_idx = 0usize;
+    let mut first_char_idx: Option<usize> = None;
+    let mut lead_pad_cols = 0usize;
+    let mut dw = 0usize;
+    let mut truncated = false;
+
+    for g in text.graphemes(true) {
+        let g_chars = g.chars().count();
+        let gw = cluster_width(g);
+        if gw == 0 {
+            char_idx += g_chars;
+            continue;
+        }
+        if src_col + gw <= col_offset {
+            src_col += gw;
+            char_idx += g_chars;
+            continue;
+        }
+        if src_col < col_offset && src_col + gw > col_offset {
+            if max_cols == 0 {
+                truncated = true;
+                break;
+            }
+            lead_pad_cols = 1;
+            src_col += gw;
+            char_idx += g_chars;
+            continue;
+        }
+        if lead_pad_cols + dw + gw > max_cols {
+            truncated = true;
+            break;
+        }
+        if first_char_idx.is_none() {
+            first_char_idx = Some(char_idx);
+        }
+        clusters.push(g);
+        dw += gw;
+        src_col += gw;
+        char_idx += g_chars;
+    }
+    let char_start = first_char_idx.unwrap_or(char_idx);
+    (clusters, char_start, lead_pad_cols, dw, truncated)
+}
+
+/// Paints a single unified row directly onto `canvas` at row `y`, returning its
+/// exact painted text-column span for mouse code-selection hit-testing.
+fn paint_unified_row(
+    canvas: &mut Canvas<'_>,
+    y: usize,
+    params: &UnifiedRowParams<'_>,
+) -> Option<PaintedTextSpan> {
     use std::fmt::Write as _;
 
     let theme = params.ctx.diff_theme;
@@ -891,7 +1298,7 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
     let Some(cell) = params.row.left.as_ref().or(params.row.right.as_ref()) else {
         let fill = resolve_cursor_aware(base_style, params.is_cursor, params.ctx);
         canvas.fill_row(y, fill);
-        return;
+        return None;
     };
 
     if !params.is_external_formatter && !theme.custom_rules.is_empty() {
@@ -945,7 +1352,7 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
     let mut used_cols = 0usize;
     let is_continuation = params
         .wrap_chunk
-        .is_some_and(|(chunk_idx, _, _, _)| chunk_idx > 0);
+        .is_some_and(|(chunk_idx, _, _, _, _)| chunk_idx > 0);
     let cont_marker = if options.line_graphics == LineGraphics::Ascii {
         '\\'
     } else {
@@ -1021,8 +1428,16 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
 
     let max_avail = params.width.saturating_sub(used_cols);
     if max_avail == 0 {
-        return;
+        return Some(PaintedTextSpan {
+            text_start_x: u16::try_from(used_cols).unwrap_or(u16::MAX),
+            text_cols: 0,
+            char_start: 0,
+            char_end: 0,
+            reaches_eol: cell.text.is_empty(),
+        });
     }
+
+    let sel_style = params.ctx.selection_style();
 
     // External diff formatter lines contain SGR color codes: render via `Canvas::put_sgr_str`.
     if params.is_external_formatter {
@@ -1035,7 +1450,37 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
             row_paint_style,
             max_avail,
         );
-        return;
+        let expanded = external_formatter_plain_line(raw_text, options.tab_size);
+        let (clusters, skipped_chars, lead_pad_cols, dw, truncated) =
+            slice_visible_clusters_by_display_col(&expanded, params.col_offset, max_avail);
+        let text_start = used_cols + lead_pad_cols;
+        let vis_chars: usize = clusters.iter().map(|g| g.chars().count()).sum();
+        if let Some((sel_s, sel_e, show_empty)) = params.selection {
+            if clusters.is_empty() && show_empty {
+                if text_start < params.width {
+                    canvas.put_char(text_start, y, ' ', sel_style);
+                }
+            } else {
+                let mut col = 0usize;
+                let mut idx = skipped_chars;
+                for &g in &clusters {
+                    let cw = cluster_width(g);
+                    let gc = g.chars().count();
+                    if idx >= sel_s && idx < sel_e {
+                        canvas.restyle_span(text_start + col, y, cw, sel_style);
+                    }
+                    col += cw;
+                    idx += gc;
+                }
+            }
+        }
+        return Some(PaintedTextSpan {
+            text_start_x: u16::try_from(text_start).unwrap_or(u16::MAX),
+            text_cols: u16::try_from(dw).unwrap_or(u16::MAX),
+            char_start: u32::try_from(skipped_chars).unwrap_or(u32::MAX),
+            char_end: u32::try_from(skipped_chars.saturating_add(vis_chars)).unwrap_or(u32::MAX),
+            reaches_eol: !truncated,
+        });
     }
 
     let show_left_scroll = params.col_offset > 0
@@ -1058,16 +1503,23 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
     }
 
     let content_avail = params.width.saturating_sub(used_cols);
-    let (char_offset, visible_clusters) = if let Some((_, char_off, chs, _)) = params.wrap_chunk {
-        (char_off, chs.to_vec())
-    } else {
-        let (clusters, skipped_chars, _, _) =
-            slice_visible_clusters(raw_text, params.col_offset, content_avail);
-        (skipped_chars, clusters)
-    };
+    let synthetic_empty_space = cell.is_empty_line
+        && cell.text.is_empty()
+        && (params.row.row_type == DiffLineType::DiffAdd
+            || params.row.row_type == DiffLineType::DiffDel);
+    let (char_offset, visible_clusters, reaches_eol) =
+        if let Some((_, char_off, chs, _, is_last)) = params.wrap_chunk {
+            (char_off, chs.to_vec(), is_last)
+        } else {
+            let (clusters, skipped_chars, _, truncated) =
+                slice_visible_clusters(raw_text, params.col_offset, content_avail);
+            (skipped_chars, clusters, !truncated)
+        };
+    let sel_char_range = params.selection.map(|(s, e, _)| (s, e));
+    let show_empty_sel = params.selection.is_some_and(|(_, _, empty)| empty);
 
     let has_emph = options.word_diff && !cell.emphasis.is_empty();
-    if (has_syntax || has_emph) && !params.is_cursor {
+    let written = if (has_syntax || has_emph) && !params.is_cursor {
         let is_add = params.row.row_type == DiffLineType::DiffAdd;
         let mut emph_style = if is_add {
             theme.add_emphasis
@@ -1091,10 +1543,12 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
             cell,
             &base_style,
             &emph_style,
+            sel_style,
+            sel_char_range,
             theme,
             options,
             theme.profile,
-        );
+        )
     } else if params.row.row_type == DiffLineType::MessageTitle
         && options.commit_title_overflow.is_some()
         && !params.is_cursor
@@ -1109,7 +1563,9 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
         let mut col = used_cols;
         let mut orig_idx = char_offset;
         for &g in &visible_clusters {
-            let st = if orig_idx >= overflow_threshold {
+            let st = if sel_char_range.is_some_and(|(s, e)| orig_idx >= s && orig_idx < e) {
+                sel_style
+            } else if orig_idx >= overflow_threshold {
                 overflow_style
             } else {
                 base_style
@@ -1117,20 +1573,63 @@ fn paint_unified_row(canvas: &mut Canvas<'_>, y: usize, params: &UnifiedRowParam
             col += canvas.put_grapheme(col, y, g, st);
             orig_idx += g.chars().count();
         }
+        col - used_cols
     } else {
         let mut col = used_cols;
+        let mut orig_idx = char_offset;
         for &g in &visible_clusters {
-            col += canvas.put_grapheme(col, y, g, row_paint_style);
+            let st = if synthetic_empty_space {
+                if show_empty_sel {
+                    sel_style
+                } else {
+                    row_paint_style
+                }
+            } else if sel_char_range.is_some_and(|(s, e)| orig_idx >= s && orig_idx < e) {
+                sel_style
+            } else {
+                row_paint_style
+            };
+            col += canvas.put_grapheme(col, y, g, st);
+            orig_idx += g.chars().count();
         }
+        col - used_cols
+    };
+
+    if visible_clusters.is_empty() && show_empty_sel && content_avail > 0 {
+        canvas.put_char(used_cols, y, ' ', sel_style);
+    }
+
+    if synthetic_empty_space {
+        Some(PaintedTextSpan {
+            text_start_x: u16::try_from(used_cols).unwrap_or(u16::MAX),
+            text_cols: 0,
+            char_start: 0,
+            char_end: 0,
+            reaches_eol: true,
+        })
+    } else {
+        let vis_chars: usize = visible_clusters.iter().map(|g| g.chars().count()).sum();
+        Some(PaintedTextSpan {
+            text_start_x: u16::try_from(used_cols).unwrap_or(u16::MAX),
+            text_cols: u16::try_from(written).unwrap_or(u16::MAX),
+            char_start: u32::try_from(char_offset).unwrap_or(u32::MAX),
+            char_end: u32::try_from(char_offset.saturating_add(vis_chars)).unwrap_or(u32::MAX),
+            reaches_eol,
+        })
     }
 }
 
-type SbsWrapSlice<'a> = (usize, Option<WrapSliceRef<'a>>, Option<WrapSliceRef<'a>>);
+type SbsWrapSlice<'a> = (
+    usize,
+    Option<(WrapSliceRef<'a>, bool)>,
+    Option<(WrapSliceRef<'a>, bool)>,
+);
 
 struct SbsPaneParams<'a> {
     side: SbsSide,
     cell: Option<&'a RowCell>,
-    wrap_slice: Option<WrapSliceRef<'a>>,
+    wrap_slice: Option<(WrapSliceRef<'a>, bool)>,
+    selection: Option<(usize, usize, bool)>,
     geom: SbsGeometry,
     ctx: &'a RenderContext<'a>,
     col_offset: usize,
@@ -1141,8 +1640,13 @@ struct SbsPaneParams<'a> {
 }
 
 /// Paints one side (left or right) of a dual-pane side-by-side row, returning
-/// the new horizontal cursor column `x` after the pane.
-fn paint_sbs_pane(canvas: &mut Canvas<'_>, mut x: usize, y: usize, p: &SbsPaneParams<'_>) -> usize {
+/// `(next_x, painted_text_span)`.
+fn paint_sbs_pane(
+    canvas: &mut Canvas<'_>,
+    mut x: usize,
+    y: usize,
+    p: &SbsPaneParams<'_>,
+) -> (usize, Option<PaintedTextSpan>) {
     use std::fmt::Write as _;
 
     let theme = p.ctx.diff_theme;
@@ -1244,13 +1748,24 @@ fn paint_sbs_pane(canvas: &mut Canvas<'_>, mut x: usize, y: usize, p: &SbsPanePa
 
     // Pane text content
     let content_w = p.side.pane_width(p.geom).saturating_sub(sign_used);
+    let mut painted_span = None;
     if let Some(cell) = p.cell {
         if p.is_continuation && p.wrap_slice.is_none() {
             canvas.fill_rect(x, y, content_w, 1, ' ', paint_style);
+            let total_chars = u32::try_from(cell.text.chars().count()).unwrap_or(u32::MAX);
+            painted_span = Some(PaintedTextSpan {
+                text_start_x: u16::try_from(x).unwrap_or(u16::MAX),
+                text_cols: 0,
+                char_start: total_chars,
+                char_end: total_chars,
+                reaches_eol: true,
+            });
         } else {
             let params = CellContentParams {
                 base_style: &paint_style,
                 emph_style: &emph_style,
+                selection_style: p.ctx.selection_style(),
+                selection_range: p.selection,
                 theme,
                 target_width: content_w,
                 col_offset: p.col_offset,
@@ -1258,18 +1773,18 @@ fn paint_sbs_pane(canvas: &mut Canvas<'_>, mut x: usize, y: usize, p: &SbsPanePa
                 profile: theme.profile,
                 wrap_slice: p.wrap_slice,
             };
-            paint_cell_content(canvas, x, y, cell, options, &params);
+            painted_span = Some(paint_cell_content(canvas, x, y, cell, options, &params));
         }
         x += content_w;
     } else if content_w > 0 {
         canvas.fill_rect(x, y, content_w, 1, ' ', paint_style);
         x += content_w;
     }
-    x
+    (x, painted_span)
 }
 
 /// Paints a single dual-pane side-by-side row directly onto `canvas` at row `y`
-/// using Gerrit-style row background highlighting.
+/// using Gerrit-style row background highlighting, returning `(sep_x, left_span, right_span)`.
 #[allow(clippy::too_many_arguments)]
 fn paint_side_by_side_row(
     canvas: &mut Canvas<'_>,
@@ -1281,7 +1796,9 @@ fn paint_side_by_side_row(
     is_cursor: bool,
     lineno_digits: usize,
     wrap_slices: Option<SbsWrapSlice<'_>>,
-) {
+    left_selection: Option<(usize, usize, bool)>,
+    right_selection: Option<(usize, usize, bool)>,
+) -> (u16, Option<PaintedTextSpan>, Option<PaintedTextSpan>) {
     let theme = ctx.diff_theme;
     let options = ctx.options;
     let geom = SbsGeometry::compute(width, lineno_digits, options, theme);
@@ -1304,7 +1821,7 @@ fn paint_side_by_side_row(
     );
 
     // --- LEFT PANE (Old / Removed) ---
-    let mut x = paint_sbs_pane(
+    let (mut x, left_span) = paint_sbs_pane(
         canvas,
         0,
         y,
@@ -1312,6 +1829,7 @@ fn paint_side_by_side_row(
             side: SbsSide::Left,
             cell: row.left.as_ref(),
             wrap_slice: wrap_slices.and_then(|(_, l_s, _)| l_s),
+            selection: left_selection,
             geom,
             ctx,
             col_offset,
@@ -1323,6 +1841,7 @@ fn paint_side_by_side_row(
     );
 
     // --- SEPARATOR ---
+    let sep_x = u16::try_from(x).unwrap_or(u16::MAX);
     let sep_char = if options.line_graphics == LineGraphics::Ascii {
         '|'
     } else {
@@ -1336,7 +1855,7 @@ fn paint_side_by_side_row(
     x += canvas.put_char(x, y, sep_char, sep_paint_style);
 
     // --- RIGHT PANE (New / Added) ---
-    let _ = paint_sbs_pane(
+    let (_, right_span) = paint_sbs_pane(
         canvas,
         x,
         y,
@@ -1344,6 +1863,7 @@ fn paint_side_by_side_row(
             side: SbsSide::Right,
             cell: row.right.as_ref(),
             wrap_slice: wrap_slices.and_then(|(_, _, r_s)| r_s),
+            selection: right_selection,
             geom,
             ctx,
             col_offset,
@@ -1353,10 +1873,11 @@ fn paint_side_by_side_row(
             cont_marker,
         },
     );
+    (sep_x, left_span, right_span)
 }
 
 /// Helper to render a cell's text onto `canvas`, applying syntax highlighting,
-/// word emphasis, scrolling, truncation indicator (`$`), and trailing padding.
+/// word emphasis, selection highlight, scrolling, truncation indicator (`$`), and trailing padding.
 fn paint_cell_content(
     canvas: &mut Canvas<'_>,
     mut x: usize,
@@ -1364,7 +1885,7 @@ fn paint_cell_content(
     cell: &RowCell,
     options: &ViewOptions,
     params: &CellContentParams<'_>,
-) {
+) -> PaintedTextSpan {
     let show_left_scroll = params.col_offset > 0
         && params.wrap_slice.is_none()
         && !cell.text.is_empty()
@@ -1389,9 +1910,9 @@ fn paint_cell_content(
         x += canvas.put_char(x, y, scroll_char, ind_style);
     }
 
-    let (char_offset, visible_clusters, display_w, is_truncated) =
-        if let Some((off, chs, dw)) = params.wrap_slice {
-            (off, chs.to_vec(), dw, false)
+    let (char_offset, visible_clusters, display_w, is_truncated, reaches_eol) =
+        if let Some(((off, chs, dw), is_last)) = params.wrap_slice {
+            (off, chs.to_vec(), dw, false, is_last)
         } else {
             let (mut clusters, skipped_chars, mut dw, trunc) =
                 slice_visible_clusters(&cell.text, params.col_offset, avail_width);
@@ -1406,7 +1927,7 @@ fn paint_cell_content(
                     }
                 }
             }
-            (skipped_chars, clusters, dw, trunc)
+            (skipped_chars, clusters, dw, trunc, !trunc)
         };
 
     let has_syntax = options.syntax_highlighting
@@ -1414,6 +1935,8 @@ fn paint_cell_content(
         && params.profile != ColorProfile::Monochrome;
     let has_emph = (options.word_diff || options.diff_layout == DiffLayout::SideBySide)
         && !cell.emphasis.is_empty();
+    let sel_char_range = params.selection_range.map(|(s, e, _)| (s, e));
+    let show_empty_sel = params.selection_range.is_some_and(|(_, _, empty)| empty);
 
     let written = if (has_syntax || has_emph) && !params.is_cursor {
         paint_styled_clusters(
@@ -1425,14 +1948,23 @@ fn paint_cell_content(
             cell,
             params.base_style,
             params.emph_style,
+            params.selection_style,
+            sel_char_range,
             params.theme,
             options,
             params.profile,
         )
     } else {
         let mut col = x;
+        let mut orig_idx = char_offset;
         for &g in &visible_clusters {
-            col += canvas.put_grapheme(col, y, g, *params.base_style);
+            let st = if sel_char_range.is_some_and(|(s, e)| orig_idx >= s && orig_idx < e) {
+                params.selection_style
+            } else {
+                *params.base_style
+            };
+            col += canvas.put_grapheme(col, y, g, st);
+            orig_idx += g.chars().count();
         }
         col - x
     };
@@ -1450,10 +1982,25 @@ fn paint_cell_content(
             canvas.fill_rect(end_x + trunc_adv, y, pad_after, 1, ' ', *params.base_style);
         }
     } else {
-        let padding = avail_width.saturating_sub(written);
-        if padding > 0 {
-            canvas.fill_rect(end_x, y, padding, 1, ' ', *params.base_style);
+        let mut pad_start = end_x;
+        let mut padding = avail_width.saturating_sub(written);
+        if visible_clusters.is_empty() && show_empty_sel && padding > 0 {
+            canvas.put_char(pad_start, y, ' ', params.selection_style);
+            pad_start += 1;
+            padding -= 1;
         }
+        if padding > 0 {
+            canvas.fill_rect(pad_start, y, padding, 1, ' ', *params.base_style);
+        }
+    }
+
+    let vis_chars: usize = visible_clusters.iter().map(|g| g.chars().count()).sum();
+    PaintedTextSpan {
+        text_start_x: u16::try_from(x).unwrap_or(u16::MAX),
+        text_cols: u16::try_from(written).unwrap_or(u16::MAX),
+        char_start: u32::try_from(char_offset).unwrap_or(u32::MAX),
+        char_end: u32::try_from(char_offset.saturating_add(vis_chars)).unwrap_or(u32::MAX),
+        reaches_eol,
     }
 }
 

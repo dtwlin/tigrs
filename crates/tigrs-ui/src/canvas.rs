@@ -636,6 +636,43 @@ impl RenderContext<'_> {
         }
     }
 
+    /// Code text-selection highlight style (visibly distinct from [`Self::cursor_style`]
+    /// across all 14 themes and monochrome/`no_color` terminals).
+    #[inline]
+    #[must_use]
+    pub fn selection_style(&self) -> Style {
+        if self.options.no_color || self.caps.color_profile == ColorProfile::Monochrome {
+            return Style::attrs_only(CellAttrs::REVERSE | CellAttrs::UNDERLINE);
+        }
+        match self.palette.category {
+            crate::ui_theme::ThemeCategory::Adaptive => Style {
+                fg: Some(Color::White),
+                bg: Some(Color::Blue),
+                attrs: CellAttrs::empty(),
+            },
+            crate::ui_theme::ThemeCategory::Dark => Style {
+                fg: self.palette.text_fg,
+                bg: Some(Color::Rgb(0x26, 0x4f, 0x78)),
+                attrs: CellAttrs::empty(),
+            },
+            crate::ui_theme::ThemeCategory::Light => Style {
+                fg: self.palette.text_fg,
+                bg: Some(Color::Rgb(0xad, 0xd6, 0xff)),
+                attrs: CellAttrs::empty(),
+            },
+            crate::ui_theme::ThemeCategory::HighContrastDark => Style {
+                fg: Some(Color::Rgb(0x00, 0x00, 0x00)),
+                bg: Some(Color::Rgb(0x66, 0xd9, 0xff)),
+                attrs: CellAttrs::BOLD,
+            },
+            crate::ui_theme::ThemeCategory::HighContrastLight => Style {
+                fg: Some(Color::Rgb(0xff, 0xff, 0xff)),
+                bg: Some(Color::Rgb(0x00, 0x44, 0xcc)),
+                attrs: CellAttrs::BOLD,
+            },
+        }
+    }
+
     /// Returns `cursor_style()` when `is_selected`, otherwise `base_style()`.
     #[inline]
     #[must_use]
@@ -927,6 +964,32 @@ impl<'a> Canvas<'a> {
                 }
                 row[abs_start..abs_end].fill(fill_cell);
             }
+        }
+    }
+
+    /// Re-styles an already-painted horizontal cell span `(x..x+w)` on row `y` without
+    /// altering glyph characters or grapheme IDs (expanding to cover straddling wide glyphs).
+    pub fn restyle_span(&mut self, x: usize, y: usize, w: usize, style: Style) {
+        if x >= self.width || y >= self.height || w == 0 {
+            return;
+        }
+        let abs_y = self.origin_y + y;
+        let mut abs_start = self.origin_x + x;
+        let mut abs_end = self.origin_x + (x + w).min(self.width);
+        let Some(row) = self.grid.row_mut(abs_y) else {
+            return;
+        };
+        if abs_start > self.origin_x && abs_start < row.len() && row[abs_start].ch == '\0' {
+            abs_start -= 1;
+        }
+        if abs_end < self.origin_x + self.width && abs_end < row.len() && row[abs_end].ch == '\0' {
+            abs_end += 1;
+        }
+        let end = abs_end.min(row.len());
+        for cell in &mut row[abs_start..end] {
+            cell.fg = style.fg;
+            cell.bg = style.bg;
+            cell.attrs = style.attrs;
         }
     }
 

@@ -734,6 +734,7 @@ define_catalog_section! {
 
         // Mouse
         pub desc_mouse_click: &'static str,
+        pub desc_mouse_diff_select: &'static str,
         pub desc_mouse_right_click: &'static str,
         pub desc_mouse_wheel: &'static str,
         pub desc_mouse_split_drag: &'static str,
@@ -779,6 +780,8 @@ define_catalog_section! {
         pub blame_start_of_history: &'static str,
         pub copied_truncated: &'static str,
         pub copied: &'static str,
+        pub copied_lines_truncated: &'static str,
+        pub copied_lines: &'static str,
         pub revert_commit_diff_blocked: &'static str,
         pub revert_section_diff_blocked: &'static str,
         pub no_diff_hunk_selected: &'static str,
@@ -835,6 +838,7 @@ define_catalog_section! {
         pub copy_sha: &'static str,
         pub copy_path: &'static str,
         pub copy_line: &'static str,
+        pub copy_selection: &'static str,
         pub stage_file: &'static str,
         pub unstage_file: &'static str,
         pub stage_hunk: &'static str,

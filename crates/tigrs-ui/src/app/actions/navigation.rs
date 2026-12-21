@@ -555,25 +555,67 @@ pub fn handle_toggle_diff_file_details(app: &mut AppState) -> Flow {
     Flow::Continue
 }
 
-/// Handles the `YankDiffText` (`y`) action in `DiffView`, copying the canonical
-/// `diff --git` or `@@` header when on a file banner or hunk separator, and queuing
-/// a bounded (64 KiB) OSC 52 clipboard payload for emission on the next render flush.
+/// Queues `text` as a bounded (64 KiB) OSC 52 clipboard payload and sets a localized
+/// status confirmation (`Copied N lines` for multi-line selections, or single-line preview).
+pub(crate) fn queue_diff_clipboard_copy(
+    app: &mut AppState,
+    text: &str,
+    selected_line_count: Option<usize>,
+) {
+    let (bounded, truncated) = crate::canvas::bound_osc52_payload(text);
+    *app.ui.pending_clipboard_yank.borrow_mut() = Some(bounded.to_string());
+    let cat = crate::i18n::catalog(app.config.options.locale());
+    app.ui.status_message = Some(match selected_line_count {
+        Some(lines) if lines > 1 => {
+            let count_str = lines.to_string();
+            if truncated {
+                crate::i18n::fmt::fmt1(cat.notices.copied_lines_truncated, &count_str)
+            } else {
+                crate::i18n::fmt::fmt1(cat.notices.copied_lines, &count_str)
+            }
+        }
+        _ => {
+            let first_line = bounded.lines().next().unwrap_or(bounded);
+            if truncated {
+                crate::i18n::fmt::fmt1(cat.notices.copied_truncated, first_line)
+            } else {
+                crate::i18n::fmt::fmt1(cat.notices.copied, first_line)
+            }
+        }
+    });
+}
+
+/// Copies the active `DiffView` mouse code selection to the system clipboard via OSC 52.
+///
+/// Returns `true` if a non-empty selection was copied.
+pub(crate) fn copy_diff_selection_to_clipboard(app: &mut AppState) -> bool {
+    let tab_size = app.config.options.tab_size;
+    let Some((selected, lines)) = app
+        .views
+        .diff()
+        .and_then(|dv| dv.extract_selected_code(tab_size))
+    else {
+        return false;
+    };
+    queue_diff_clipboard_copy(app, &selected, Some(lines));
+    true
+}
+
+/// Handles the `YankDiffText` (`y`) action in `DiffView`, copying the active multi-line
+/// mouse code selection when present, or otherwise the canonical `diff --git` / `@@` header
+/// or current line, and queuing a bounded (64 KiB) OSC 52 clipboard payload for emission
+/// on the next render flush.
 pub fn handle_yank_diff_text(app: &mut AppState) -> Flow {
     if app.active_view() != Some(ViewKind::Diff) {
         return Flow::Continue;
     }
-    if let Some(diff_view) = app.views.diff()
-        && let Some(yanked) = diff_view.yank_text_at_cursor()
+    let tab_size = app.config.options.tab_size;
+    if let Some((yanked, line_count)) = app
+        .views
+        .diff()
+        .and_then(|dv| dv.yank_selection_or_cursor(tab_size))
     {
-        let (bounded, truncated) = crate::canvas::bound_osc52_payload(&yanked);
-        *app.ui.pending_clipboard_yank.borrow_mut() = Some(bounded.to_string());
-        let first_line = bounded.lines().next().unwrap_or(bounded);
-        let cat = crate::i18n::catalog(app.config.options.locale());
-        app.ui.status_message = Some(if truncated {
-            crate::i18n::fmt::fmt1(cat.notices.copied_truncated, first_line)
-        } else {
-            crate::i18n::fmt::fmt1(cat.notices.copied, first_line)
-        });
+        queue_diff_clipboard_copy(app, &yanked, line_count);
     }
     Flow::Continue
 }

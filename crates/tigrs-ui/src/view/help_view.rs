@@ -738,6 +738,12 @@ impl HelpView {
         );
         add_binding(
             &mut rows,
+            "Drag in diff",
+            "copy-selection",
+            cat.help.desc_mouse_diff_select,
+        );
+        add_binding(
+            &mut rows,
             "Right-click",
             "context-menu",
             cat.help.desc_mouse_right_click,

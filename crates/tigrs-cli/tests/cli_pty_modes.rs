@@ -1680,3 +1680,219 @@ fn test_pty_no_mouse_flag_live_toggle_and_piped_mode() {
         );
     }
 }
+
+/// Minimal RFC 4648 standard base64 decoder for verifying OSC 52 clipboard payloads in PTY E2E tests.
+fn decode_base64_str(input: &str) -> String {
+    fn val(b: u8) -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let bytes: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    assert_eq!(bytes.len() % 4, 0, "invalid base64 length: {input:?}");
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let mut idx = 0usize;
+    while idx + 3 < bytes.len() {
+        let b0 = val(bytes[idx]).expect("valid base64 char 0");
+        let b1 = val(bytes[idx + 1]).expect("valid base64 char 1");
+        out.push((b0 << 2) | (b1 >> 4));
+        if bytes[idx + 2] != b'=' {
+            let b2 = val(bytes[idx + 2]).expect("valid base64 char 2");
+            out.push((b1 << 4) | (b2 >> 2));
+            if bytes[idx + 3] != b'=' {
+                let b3 = val(bytes[idx + 3]).expect("valid base64 char 3");
+                out.push((b2 << 6) | b3);
+            }
+        }
+        idx += 4;
+    }
+    String::from_utf8(out).expect("valid UTF-8 base64 payload")
+}
+
+/// Finds the 1-based terminal row containing `needle` by scanning ANSI CUP (`\x1b[<row>;<col>H`)
+/// positioning sequences emitted by `tigrs` on an 80x24 PTY.
+fn find_pty_row_containing(raw: &str, needle: &str) -> Option<u16> {
+    let mut rows = vec![String::new(); 25];
+    let mut cur_row: usize = 1;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'[' {
+                i += 2;
+                let start = i;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    let final_b = bytes[i];
+                    if final_b == b'H' || final_b == b'f' {
+                        let params = &raw[start..i];
+                        let row_str = params.split(';').next().unwrap_or("1");
+                        cur_row = row_str.parse::<usize>().unwrap_or(1).clamp(1, 24);
+                    }
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i + 1] == b']' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != 0x07 {
+                    if bytes[i] == 0x1b && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                i = i.saturating_add(1);
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        let ch = raw[i..].chars().next()?;
+        if !ch.is_control() && cur_row < rows.len() {
+            rows[cur_row].push(ch);
+        }
+        i += ch.len_utf8();
+    }
+    rows.iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, line)| line.contains(needle))
+        .map(|(r, _)| u16::try_from(r).unwrap())
+}
+
+#[test]
+fn test_pty_diff_mouse_drag_selects_and_emits_osc52_clean_multiline_code() {
+    if !tool_exists("setsid") || !tool_exists("git") {
+        return;
+    }
+    let Some(pty) = open_pty() else {
+        return;
+    };
+
+    let repo_dir = tempfile::tempdir().expect("temp repo");
+    let fake_home = tempfile::tempdir().expect("temp home");
+    let run_git = |args: &[&str]| {
+        let st = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(repo_dir.path())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .expect("run git");
+        assert!(st.success(), "git {args:?} failed");
+    };
+    run_git(&["init", "-q", "."]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test User"]);
+    std::fs::write(
+        repo_dir.path().join("sample.rs"),
+        "fn alpha() {\n    let x = 10;\n    let y = 20;\n}\n",
+    )
+    .expect("write sample.rs");
+    run_git(&["add", "sample.rs"]);
+    run_git(&["commit", "-qm", "add alpha"]);
+
+    // Enable line numbers so the test proves they are stripped from the copied selection.
+    let cfg_dir = fake_home.path().join(".config").join("tigrs");
+    std::fs::create_dir_all(&cfg_dir).expect("create config dir");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "[view]\nline_number = true\ndiff_layout = \"unified\"\n",
+    )
+    .expect("write config.toml");
+
+    let mut cmd = Command::new("setsid");
+    isolate_tigrs_env(&mut cmd, fake_home.path());
+    let child = cmd
+        .arg("--wait")
+        .arg("--ctty")
+        .arg(env!("CARGO_BIN_EXE_tigrs"))
+        .args(["show", "HEAD"])
+        .current_dir(repo_dir.path())
+        .stdin(pty.slave.try_clone().expect("clone pts"))
+        .stdout(pty.slave.try_clone().expect("clone pts"))
+        .stderr(pty.slave.try_clone().expect("clone pts"))
+        .env("TERM", "xterm-256color")
+        .spawn()
+        .expect("spawn tigrs show HEAD");
+    let guard = PtyChildGuard::new(child);
+
+    drop(cmd);
+    drop(pty.slave);
+    let mut master = pty.master.try_clone().expect("clone pty master");
+    let screen = Screen::capture(pty.master);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        let raw = screen.contents();
+        let stripped = tigrs_core::ansi::strip_control_chars(&raw);
+        if stripped.contains("let y = 20;") && stripped.contains("[diff] line 1 of") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let initial_raw = screen.contents();
+    let initial_clean = tigrs_core::ansi::strip_control_chars(&initial_raw);
+    assert!(
+        initial_clean.contains("let y = 20;") && initial_clean.contains("   3 +    let y = 20;"),
+        "tigrs show HEAD did not paint sample.rs diff with line numbers; screen:\n{initial_clean}"
+    );
+    let r_alpha = find_pty_row_containing(&initial_raw, "fn alpha() {")
+        .expect("must locate 1-based row of `fn alpha() {`");
+    let r_y = find_pty_row_containing(&initial_raw, "let y = 20;")
+        .expect("must locate 1-based row of `let y = 20;`");
+    assert!(
+        r_y > r_alpha,
+        "expected let y row ({r_y}) below fn alpha row ({r_alpha})"
+    );
+
+    // Drag from the line-number gutter (col 2) of `fn alpha() {` down to col 40 of `let y = 20;`
+    // and release -> must auto-copy 3 clean code lines via OSC 52 (`\x1b]52;c;<b64>\x07`).
+    let drag_seq = format!("\x1b[<0;2;{r_alpha}M\x1b[<32;40;{r_y}M\x1b[<0;40;{r_y}m");
+    master
+        .write_all(drag_seq.as_bytes())
+        .expect("send SGR drag sequence");
+    master.flush().expect("flush drag sequence");
+
+    assert!(
+        screen.wait_for("\x1b]52;c;", 1, Duration::from_secs(5)),
+        "mouse drag release in DiffView must emit OSC 52 clipboard sequence; screen:\n{}",
+        tigrs_core::ansi::strip_control_chars(&screen.contents())
+    );
+    assert!(
+        screen.wait_for("Copied 3 lines", 1, Duration::from_secs(5)),
+        "status bar must confirm 3 copied lines; screen:\n{}",
+        tigrs_core::ansi::strip_control_chars(&screen.contents())
+    );
+
+    let after_raw = screen.contents();
+    let osc_prefix = "\x1b]52;c;";
+    let osc_start = after_raw.rfind(osc_prefix).expect("OSC 52 start") + osc_prefix.len();
+    let osc_end = after_raw[osc_start..]
+        .find('\x07')
+        .expect("OSC 52 BEL terminator")
+        + osc_start;
+    let decoded = decode_base64_str(&after_raw[osc_start..osc_end]);
+    assert_eq!(
+        decoded, "fn alpha() {\n    let x = 10;\n    let y = 20;",
+        "OSC 52 clipboard payload must contain exact clean multi-line code without line numbers or +/- signs"
+    );
+
+    // Plain Esc clears selection WITHOUT closing DiffView, then `Q` exits cleanly.
+    master.write_all(b"\x1b").expect("send Esc");
+    master.flush().expect("flush Esc");
+    std::thread::sleep(Duration::from_millis(120));
+    master.write_all(b"Q").expect("send quit");
+    master.flush().expect("flush quit");
+    let status = guard.wait_bounded(&screen, "diff code selection PTY");
+    assert!(status.success(), "diff code selection PTY exited: {status}");
+}

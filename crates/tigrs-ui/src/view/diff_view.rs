@@ -108,6 +108,10 @@ pub struct DiffView {
     untracked_dir_prefix: Option<Vec<u8>>,
     /// Cached terminal layout & wrapping key from the last rendered frame.
     last_wrap_layout: std::cell::Cell<Option<crate::diff::paint::WrapLayoutKey>>,
+    /// Whether the most recent rendered frame used the narrow unified fallback document.
+    last_rendered_is_fallback: std::cell::Cell<bool>,
+    /// Active multi-line or single-line mouse code selection for copy/paste (`None` when idle).
+    code_selection: Option<crate::diff::paint::DiffCodeSelection>,
 }
 
 impl Clone for DiffView {
@@ -140,6 +144,8 @@ impl Clone for DiffView {
             excludes_unmerged: self.excludes_unmerged,
             untracked_dir_prefix: self.untracked_dir_prefix.clone(),
             last_wrap_layout: std::cell::Cell::new(self.last_wrap_layout.get()),
+            last_rendered_is_fallback: std::cell::Cell::new(self.last_rendered_is_fallback.get()),
+            code_selection: None,
         }
     }
 }
@@ -293,6 +299,8 @@ impl DiffView {
             excludes_unmerged: false,
             untracked_dir_prefix: None,
             last_wrap_layout: std::cell::Cell::new(None),
+            last_rendered_is_fallback: std::cell::Cell::new(false),
+            code_selection: None,
         }
     }
 
@@ -345,6 +353,7 @@ impl DiffView {
     pub(crate) fn clear_cached_blobs(&mut self) {
         self.cached_blobs = std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new()));
         self.unified_fallback_document = std::sync::OnceLock::new();
+        self.code_selection = None;
     }
 
     /// Returns the repository generation at which this diff was computed, if known.
@@ -474,6 +483,8 @@ impl DiffView {
                 excludes_unmerged: false,
                 untracked_dir_prefix: None,
                 last_wrap_layout: std::cell::Cell::new(None),
+                last_rendered_is_fallback: std::cell::Cell::new(false),
+                code_selection: None,
             });
         }
         let folded_files = crate::diff::layout::default_folded_files(&diff, options);
@@ -521,6 +532,8 @@ impl DiffView {
             excludes_unmerged: false,
             untracked_dir_prefix: None,
             last_wrap_layout: std::cell::Cell::new(None),
+            last_rendered_is_fallback: std::cell::Cell::new(false),
+            code_selection: None,
         })
     }
 
@@ -650,6 +663,8 @@ impl DiffView {
             excludes_unmerged: false,
             untracked_dir_prefix: None,
             last_wrap_layout: std::cell::Cell::new(None),
+            last_rendered_is_fallback: std::cell::Cell::new(false),
+            code_selection: None,
         }
     }
 
@@ -673,6 +688,7 @@ impl DiffView {
         let new_cursor = self.document.map_cursor_to(self.nav.cursor, &new_document);
         self.document = new_document;
         self.unified_fallback_document = std::sync::OnceLock::new();
+        self.code_selection = None;
         self.is_external_formatter = is_external_formatter;
 
         if self.document.is_empty() {
@@ -1894,6 +1910,264 @@ impl DiffView {
         self.document.file_indices.get(file_idx).copied()
     }
 
+    /// Returns the active mouse code selection when it still matches the live document identity
+    /// and current primary/narrow-fallback presentation mode.
+    #[must_use]
+    pub(crate) fn code_selection(&self) -> Option<&crate::diff::paint::DiffCodeSelection> {
+        let sel = self.code_selection.as_ref()?;
+        (sel.doc_identity == self.document_identity_hash()
+            && sel.is_fallback == self.last_rendered_is_fallback.get())
+        .then_some(sel)
+    }
+
+    /// Returns the document targeted by `is_fallback` (`unified_fallback_document` or primary).
+    #[must_use]
+    pub(crate) fn selection_doc(&self, is_fallback: bool) -> Option<&DiffDocument> {
+        if is_fallback {
+            self.unified_fallback_document.get()
+        } else {
+            Some(&self.document)
+        }
+    }
+
+    /// Returns the logical row count of the document targeted by `is_fallback`.
+    #[must_use]
+    pub(crate) fn selection_doc_len(&self, is_fallback: bool) -> usize {
+        self.selection_doc(is_fallback).map_or(0, DiffDocument::len)
+    }
+
+    /// Returns the live cursor row mapped into the document targeted by `is_fallback`.
+    #[must_use]
+    pub(crate) fn cursor_in_selection_doc(&self, is_fallback: bool) -> usize {
+        if is_fallback {
+            self.unified_fallback_document
+                .get()
+                .map_or(0, |fb| self.document.map_cursor_to(self.nav.cursor, fb))
+        } else {
+            self.nav.cursor
+        }
+    }
+
+    /// Updates the active mouse code selection.
+    pub(crate) fn set_code_selection(
+        &mut self,
+        selection: Option<crate::diff::paint::DiffCodeSelection>,
+    ) {
+        self.code_selection = selection;
+    }
+
+    /// Clears any active mouse code selection, returning `true` if one was present.
+    pub(crate) fn clear_code_selection(&mut self) -> bool {
+        self.code_selection.take().is_some()
+    }
+
+    /// Returns `true` when a valid mouse code selection is currently active.
+    #[must_use]
+    pub(crate) fn has_code_selection(&self) -> bool {
+        self.code_selection().is_some()
+    }
+
+    /// Returns `true` when `doc_row` (under `is_fallback`) lies inside the active code selection.
+    #[must_use]
+    pub(crate) fn is_row_in_code_selection(&self, doc_row: usize, is_fallback: bool) -> bool {
+        self.code_selection()
+            .is_some_and(|sel| sel.contains_row(doc_row, is_fallback))
+    }
+
+    /// Resolves a pane-local terminal column `local_x` against a painted physical diff row,
+    /// returning `(side, code_only, in_gutter, point)` for starting or extending a code selection.
+    #[must_use]
+    pub(crate) fn resolve_selection_point_from_painted(
+        &self,
+        painted: crate::diff::paint::PaintedDiffRow,
+        local_x: u16,
+        locked_side: Option<crate::diff::paint::DiffSelectionSide>,
+        tab_size: usize,
+    ) -> Option<(
+        crate::diff::paint::DiffSelectionSide,
+        bool,
+        bool,
+        crate::diff::paint::DiffSelectionPoint,
+    )> {
+        use crate::diff::paint::{
+            DiffSelectionPoint, DiffSelectionSide, PaintedDiffRow, hit_test_text_span,
+            is_content_row,
+        };
+
+        let PaintedDiffRow::Document {
+            row,
+            is_fallback,
+            is_sbs,
+            sbs_sep_x,
+            left_span,
+            right_span,
+        } = painted
+        else {
+            return None;
+        };
+
+        let doc = self.selection_doc(is_fallback)?;
+        let row_pair = doc.rows.get(row)?;
+        let code_only = is_content_row(row_pair.row_type);
+
+        let side = if let Some(locked) = locked_side {
+            locked
+        } else if is_sbs {
+            if local_x == sbs_sep_x {
+                return None;
+            }
+            if local_x < sbs_sep_x {
+                DiffSelectionSide::Left
+            } else {
+                DiffSelectionSide::Right
+            }
+        } else {
+            DiffSelectionSide::Unified
+        };
+
+        let (cell_opt, span_opt) = match side {
+            DiffSelectionSide::Unified => {
+                if is_sbs {
+                    (None, None)
+                } else {
+                    (
+                        row_pair.left.as_ref().or(row_pair.right.as_ref()),
+                        left_span,
+                    )
+                }
+            }
+            DiffSelectionSide::Left => {
+                if is_sbs {
+                    (row_pair.left.as_ref(), left_span)
+                } else {
+                    (None, None)
+                }
+            }
+            DiffSelectionSide::Right => {
+                if is_sbs {
+                    (row_pair.right.as_ref(), right_span)
+                } else {
+                    (None, None)
+                }
+            }
+        };
+
+        if let (Some(cell), Some(span)) = (cell_opt, span_opt) {
+            let in_gutter = span.text_start_x > 0 && local_x < span.text_start_x;
+            let (char_start, char_end, past_eol) = if self.is_external_formatter {
+                let expanded =
+                    crate::diff::paint::external_formatter_plain_line(&cell.text, tab_size);
+                hit_test_text_span(&expanded, span, local_x)
+            } else {
+                hit_test_text_span(&cell.text, span, local_x)
+            };
+            Some((
+                side,
+                code_only,
+                in_gutter,
+                DiffSelectionPoint {
+                    row,
+                    char_start,
+                    char_end,
+                    past_eol,
+                },
+            ))
+        } else {
+            // Side-by-side empty filler cell or non-code row crossed during a side-locked drag.
+            Some((
+                side,
+                code_only,
+                false,
+                DiffSelectionPoint {
+                    row,
+                    char_start: 0,
+                    char_end: 0,
+                    past_eol: true,
+                },
+            ))
+        }
+    }
+
+    /// Extracts clean code text from the active mouse code selection (stripping line numbers,
+    /// `+`/`-` diff markers, wrap continuation markers, side-by-side separators, and external
+    /// formatter ANSI sequences).
+    ///
+    /// Returns `Some((text, line_count))` when at least one non-empty line or multi-line block
+    /// is selected.
+    #[must_use]
+    pub(crate) fn extract_selected_code(&self, tab_size: usize) -> Option<(String, usize)> {
+        use crate::diff::paint::{DiffSelectionSide, slice_chars};
+
+        let sel = self.code_selection()?;
+        let doc = self.selection_doc(sel.is_fallback)?;
+        if doc.is_empty() {
+            return None;
+        }
+        let (lo, hi) = sel.row_bounds();
+        let hi_clamped = hi.min(doc.len().saturating_sub(1));
+        if lo > hi_clamped {
+            return None;
+        }
+
+        let mut out = String::new();
+        let mut line_count = 0usize;
+        for doc_row in lo..=hi_clamped {
+            let row = &doc.rows[doc_row];
+            let row_is_sbs = !self.is_external_formatter
+                && !sel.is_fallback
+                && doc.is_side_by_side
+                && crate::diff::paint::is_sbs_dual_pane_row(row);
+            let cell = match (sel.side, row_is_sbs) {
+                (DiffSelectionSide::Unified, false) => row.left.as_ref().or(row.right.as_ref()),
+                (DiffSelectionSide::Left, true) => row.left.as_ref(),
+                (DiffSelectionSide::Right, true) => row.right.as_ref(),
+                _ => None,
+            };
+            let Some(cell) = cell else {
+                continue;
+            };
+            let plain: std::borrow::Cow<'_, str> = if self.is_external_formatter {
+                std::borrow::Cow::Owned(crate::diff::paint::external_formatter_plain_line(
+                    &cell.text, tab_size,
+                ))
+            } else {
+                std::borrow::Cow::Borrowed(cell.text.as_ref())
+            };
+            let line_char_len = plain.chars().count();
+            let Some((s, e, _)) =
+                sel.row_char_range(doc_row, row.row_type, sel.side, line_char_len)
+            else {
+                continue;
+            };
+            let piece = slice_chars(plain.as_ref(), s, e);
+            if line_count > 0 {
+                out.push('\n');
+            }
+            out.push_str(piece);
+            line_count += 1;
+        }
+
+        if line_count == 0 || (line_count == 1 && out.is_empty()) {
+            None
+        } else {
+            Some((out, line_count))
+        }
+    }
+
+    /// Returns the text to copy for `y` (`Action::YankDiffText`): the active multi-line code
+    /// selection if present (with `Some(line_count)`), otherwise the single cursor row/header
+    /// from [`Self::yank_text_at_cursor`] (`None`).
+    #[must_use]
+    pub(crate) fn yank_selection_or_cursor(
+        &self,
+        tab_size: usize,
+    ) -> Option<(String, Option<usize>)> {
+        if let Some((selected, lines)) = self.extract_selected_code(tab_size) {
+            return Some((selected, Some(lines)));
+        }
+        self.yank_text_at_cursor().map(|t| (t, None))
+    }
+
     /// Computes a deterministic 64-bit identity hash for the current diff document state
     /// (independent of cursor highlight or focus styling) without cloning any strings.
     #[must_use]
@@ -1932,11 +2206,7 @@ impl DiffView {
     /// primary document or the transient narrow unified fallback document.
     #[must_use]
     pub(crate) fn row_anchor_hash(&self, row_idx: usize, is_fallback: bool) -> Option<u64> {
-        let doc = if is_fallback {
-            self.unified_fallback_document.get()?
-        } else {
-            &self.document
-        };
+        let doc = self.selection_doc(is_fallback)?;
         let row = doc.rows.get(row_idx)?;
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mix = |h: &mut u64, v: u64| {
@@ -2147,6 +2417,7 @@ impl DiffView {
             );
             fallback_key.wrap_lines &= self.col_offset == 0;
             self.last_wrap_layout.set(Some(fallback_key));
+            self.last_rendered_is_fallback.set(true);
             let mapped_cursor = self.document.map_cursor_to(self.nav.cursor, fallback_doc);
             let screen_delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
             let mut fallback_nav = ViewportCursor::with_coordinates(
@@ -2169,12 +2440,14 @@ impl DiffView {
                 cursor: mapped_cursor,
                 is_external_formatter: false,
             };
+            let active_selection = self.code_selection().filter(|s| s.is_fallback);
             let (top_row, top_wraps) = crate::diff::paint::paint_diff_recording(
                 canvas,
                 fallback_doc,
                 ctx,
                 &viewport,
                 true,
+                active_selection,
                 recorded.as_deref_mut(),
             );
             (fallback_doc, top_row, top_wraps, mapped_cursor)
@@ -2186,6 +2459,7 @@ impl DiffView {
                 ctx.diff_theme,
             );
             self.last_wrap_layout.set(Some(layout_key));
+            self.last_rendered_is_fallback.set(false);
             let viewport = crate::diff::paint::DiffViewport {
                 width: w.min(u16::MAX as usize) as u16,
                 height: h.min(u16::MAX as usize) as u16,
@@ -2194,12 +2468,14 @@ impl DiffView {
                 cursor: self.nav.cursor,
                 is_external_formatter: self.is_external_formatter,
             };
+            let active_selection = self.code_selection().filter(|s| !s.is_fallback);
             let (top_row, top_wraps) = crate::diff::paint::paint_diff_recording(
                 canvas,
                 &self.document,
                 ctx,
                 &viewport,
                 false,
+                active_selection,
                 recorded.as_deref_mut(),
             );
             (&self.document, top_row, top_wraps, self.nav.cursor)

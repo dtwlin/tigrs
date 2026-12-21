@@ -33,6 +33,14 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
     // Flush any coalesced diff/syntax refresh before running non-option actions (e.g. navigation/staging).
     app.flush_deferred_view_refresh();
 
+    // Clear any completed DiffView mouse code selection when executing non-copy actions
+    // (preserving it for `y` copy and split maximize/restore).
+    if !matches!(action, Action::YankDiffText | Action::Maximize)
+        && let Some(dv) = app.views.diff_mut()
+    {
+        dv.clear_code_selection();
+    }
+
     // 2. Delegate view switching and lifecycle actions
     match action {
         Action::Quit => Flow::Quit,

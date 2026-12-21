@@ -110,6 +110,21 @@ pub(crate) struct DividerDragState {
     pub moved_axis: bool,
 }
 
+/// Active left-button code-selection drag gesture inside `DiffView`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DiffSelectionDrag {
+    /// On-screen pane rectangle of `DiffView` when the drag started.
+    pub pane: super::layout::PaneLayout,
+    /// Logical selection endpoints, locked side, and line/code mode flags.
+    pub selection: crate::diff::paint::DiffCodeSelection,
+    /// Terminal column of the initiating Left Down.
+    pub start_col: u16,
+    /// Terminal row of the initiating Left Down.
+    pub start_row: u16,
+    /// `true` once the drag moved off the starting cell and began highlighting code.
+    pub moved: bool,
+}
+
 /// Active Options drawer scrollbar thumb drag gesture state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct DrawerScrollbarDrag {
@@ -155,6 +170,8 @@ pub(crate) struct MouseSessionState {
     pub last_left_click: Option<super::mouse::LastLeftClick>,
     /// Active split-divider press/drag gesture.
     pub divider_drag: Option<DividerDragState>,
+    /// Active left-button code-selection drag gesture inside `DiffView`.
+    pub diff_selection_drag: Option<DiffSelectionDrag>,
     /// Active Options drawer scrollbar thumb drag gesture.
     pub drawer_scrollbar_drag: Option<DrawerScrollbarDrag>,
     /// Pending option-row click tracked for second-click suppression.
@@ -169,6 +186,7 @@ impl MouseSessionState {
     pub(crate) fn cancel_gestures(&mut self) {
         self.last_left_click = None;
         self.divider_drag = None;
+        self.diff_selection_drag = None;
         self.drawer_scrollbar_drag = None;
         self.last_option_click = None;
     }
