@@ -5772,8 +5772,10 @@ fn handle_event_outcome_impl(
                     .is_some_and(crate::view::DiffView::clear_code_selection);
             let mut menu_visual_changed = false;
             if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                let prev_hi = menu.active_highlight();
                 menu.pressed_item_id = None;
-                if menu.hovered.take().is_some() {
+                menu.hovered = None;
+                if menu.active_highlight() != prev_hi {
                     menu_visual_changed = true;
                 }
                 if let crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) =

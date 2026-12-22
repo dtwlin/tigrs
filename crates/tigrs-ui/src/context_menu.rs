@@ -301,7 +301,7 @@ pub struct ContextMenuState {
     pub(crate) pane_kind: ViewKind,
     /// Semantic target snapshot captured on open.
     pub(crate) target: ContextMenuTargetSnapshot,
-    /// Optional concise sanitized header printed above the box when space allows.
+    /// Optional concise sanitized title embedded in the top border badge when space allows.
     pub(crate) title: String,
     /// Ordered menu items and separators built once on open.
     pub(crate) items: Vec<ContextMenuItem>,
@@ -332,6 +332,30 @@ impl ContextMenuState {
         match self.hovered {
             Some(idx) => Some(idx),
             None => self.selected,
+        }
+    }
+
+    /// Updates pointer hover state during `Browse`, returning `true` if a paced repaint is needed.
+    ///
+    /// Hovering an enabled item updates both `hovered` and `selected` so moving the cursor onto a
+    /// separator, disabled row, border, or outside the menu keeps the highlight on the last
+    /// selected item instead of jumping back to the first item.
+    pub(crate) fn update_hover(&mut self, new_hover: Option<usize>) -> bool {
+        let target = new_hover.filter(|&idx| self.is_item_effectively_enabled(idx));
+        if let Some(idx) = target {
+            if self.hovered == Some(idx) && self.selected == Some(idx) {
+                return false;
+            }
+            self.hovered = Some(idx);
+            self.selected = Some(idx);
+            true
+        } else {
+            if self.hovered.is_none() {
+                return false;
+            }
+            let prev_hi = self.active_highlight();
+            self.hovered = None;
+            self.active_highlight() != prev_hi
         }
     }
 
@@ -1701,44 +1725,20 @@ impl PreparedConfirmDiscard {
         cancel_label: &str,
         browse_discard_row: Option<u16>,
     ) -> bool {
-        let w = usize::from(width);
-        let h = usize::from(height);
-        let path_w = display_width_graphemes(&self.display_path) + 2;
-        let hunk_w = self
-            .hunk_range
-            .as_deref()
-            .map_or(0, |hr| display_width_graphemes(hr) + 2);
-        let cancel_w = display_width_graphemes(cancel_label) + 4;
-        let confirm_w = display_width_graphemes(&self.confirm_label) + 4;
-        let buttons_w = 1 + cancel_w + 2 + confirm_w + 1;
-        let title_w = display_width_graphemes(&self.scope_title) + 2;
-        let box_w = title_w.max(path_w).max(hunk_w).max(buttons_w) + 2;
-        let box_h = 5 + usize::from(self.hunk_range.is_some());
-        if box_w > w || box_h > h {
-            return false;
-        }
-        let anchor_y = usize::from(anchor.1);
-        let mut box_y = if anchor_y + 1 + box_h <= h {
-            anchor_y + 1
-        } else if anchor_y >= box_h {
-            anchor_y - box_h
-        } else {
-            h.saturating_sub(box_h)
-        };
-        let btn_rel_y = box_h - 2;
-        if let Some(discard_row) = browse_discard_row
-            && box_y + btn_rel_y == usize::from(discard_row)
-        {
-            if box_y + box_h < h {
-                box_y += 1;
-            } else {
-                box_y = box_y.saturating_sub(1);
-            }
-            if box_y + btn_rel_y == usize::from(discard_row) {
-                return false;
-            }
-        }
-        true
+        compute_confirm_discard_geometry(
+            usize::from(width),
+            usize::from(height),
+            anchor,
+            &ConfirmDiscardSpec {
+                scope_title: &self.scope_title,
+                display_path: &self.display_path,
+                hunk_range: self.hunk_range.as_deref(),
+                cancel_label,
+                confirm_label: &self.confirm_label,
+                browse_discard_row,
+            },
+        )
+        .is_some()
     }
 }
 
@@ -2012,7 +2012,8 @@ pub(crate) fn revalidate_live_ui_target(
     }
 }
 
-/// Box-drawing characters for context menus (Unicode vs ASCII fallback).
+/// Box-drawing characters for context menus (thick Unicode outer border + thin
+/// internal divider, matching `srcscope`, with clean ASCII fallback).
 struct BoxGlyphs {
     tl: char,
     tr: char,
@@ -2020,6 +2021,7 @@ struct BoxGlyphs {
     br: char,
     h: char,
     v: char,
+    sep_h: char,
     scroll_up: char,
     scroll_down: char,
 }
@@ -2034,20 +2036,242 @@ impl BoxGlyphs {
                 br: '+',
                 h: '-',
                 v: '|',
+                sep_h: '-',
                 scroll_up: '^',
                 scroll_down: 'v',
             },
             LineGraphics::Utf8 => Self {
-                tl: '┌',
-                tr: '┐',
-                bl: '└',
-                br: '┘',
-                h: '─',
-                v: '│',
+                tl: '┏',
+                tr: '┓',
+                bl: '┗',
+                br: '┛',
+                h: '━',
+                v: '┃',
+                sep_h: '─',
                 scroll_up: '▲',
                 scroll_down: '▼',
             },
         }
+    }
+}
+
+/// Resolved cell styles for the context menu and `ConfirmDiscard` overlays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ContextMenuStyles {
+    /// Thick outer accent border over the popup surface.
+    border: Style,
+    /// Popup interior surface + normal text.
+    normal: Style,
+    /// Embedded top-border title badge.
+    title: Style,
+    /// Active / hovered row or focused confirmation button.
+    selected: Style,
+    /// Muted text: right-aligned shortcut hints on unselected rows, internal dividers,
+    /// and disabled items.
+    dim: Style,
+    /// Enabled unselected destructive items and unfocused destructive confirmation button.
+    destructive: Style,
+}
+
+impl ContextMenuStyles {
+    fn resolve(options: &ViewOptions, palette: &crate::ui_theme::UiPalette) -> Self {
+        if options.no_color {
+            return Self {
+                border: Style::attrs_only(CellAttrs::BOLD),
+                normal: Style::default(),
+                title: Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD),
+                selected: Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD),
+                dim: Style::attrs_only(CellAttrs::DIM),
+                destructive: Style::default(),
+            };
+        }
+        let normal = if matches!(palette.category, crate::ui_theme::ThemeCategory::Adaptive) {
+            Style::default()
+        } else {
+            palette.drawer_row_normal
+        };
+        let border = Style {
+            fg: Some(palette.split_separator_fg),
+            bg: normal.bg,
+            attrs: CellAttrs::BOLD,
+        };
+        let dim = Style {
+            fg: palette.muted_style.fg,
+            bg: normal.bg,
+            attrs: palette.muted_style.attrs,
+        };
+        let destructive = Style {
+            fg: palette.diff_del.fg,
+            bg: normal.bg,
+            attrs: CellAttrs::empty(),
+        };
+        Self {
+            border,
+            normal,
+            title: palette.title_bar_active,
+            selected: palette.drawer_row_selected,
+            dim,
+            destructive,
+        }
+    }
+}
+
+/// Inputs required to lay out a `ConfirmDiscard` overlay without truncating any safety text.
+struct ConfirmDiscardSpec<'a> {
+    scope_title: &'a str,
+    display_path: &'a str,
+    hunk_range: Option<&'a str>,
+    cancel_label: &'a str,
+    confirm_label: &'a str,
+    browse_discard_row: Option<u16>,
+}
+
+/// Exact computed cell geometry for a `ConfirmDiscard` overlay.
+struct ConfirmDiscardGeometry {
+    box_x: usize,
+    box_y: usize,
+    box_w: usize,
+    box_h: usize,
+    cancel_x: usize,
+    cancel_w: usize,
+    confirm_x: usize,
+    confirm_w: usize,
+    btn_y: usize,
+}
+
+/// Single source of truth for `ConfirmDiscard` bounds checking and layout geometry,
+/// ensuring [`PreparedConfirmDiscard::fits_terminal`] and [`render_confirm_discard_to_canvas`]
+/// never diverge.
+fn compute_confirm_discard_geometry(
+    width: usize,
+    height: usize,
+    anchor: (u16, u16),
+    spec: &ConfirmDiscardSpec<'_>,
+) -> Option<ConfirmDiscardGeometry> {
+    let path_w = display_width_graphemes(spec.display_path) + 2;
+    let hunk_w = spec
+        .hunk_range
+        .map_or(0, |hr| display_width_graphemes(hr) + 2);
+    let cancel_w = display_width_graphemes(spec.cancel_label) + 4;
+    let confirm_w = display_width_graphemes(spec.confirm_label) + 4;
+    let buttons_w = 1 + cancel_w + 2 + confirm_w + 1;
+    // Embedded top-border badge `" <title> "` plus >=1 trailing horizontal border cell before `┓`.
+    let title_w = display_width_graphemes(spec.scope_title) + 3;
+    let required_inner_w = title_w.max(path_w).max(hunk_w).max(buttons_w);
+    let box_w = required_inner_w + 2;
+    // top border (with embedded title) + path + [hunk] + buttons + bottom border
+    let box_h = 4 + usize::from(spec.hunk_range.is_some());
+
+    if box_w > width || box_h > height {
+        return None;
+    }
+
+    // Stay above the bottom status line when space permits without blocking anti-collision shift.
+    let usable_h = if height > box_h + 1 {
+        height - 1
+    } else {
+        height
+    };
+    let anchor_x = usize::from(anchor.0);
+    let anchor_y = usize::from(anchor.1);
+    let box_x = if anchor_x + box_w <= width {
+        anchor_x
+    } else {
+        width.saturating_sub(box_w)
+    };
+    let mut box_y = if anchor_y + 1 + box_h <= usable_h {
+        anchor_y + 1
+    } else if anchor_y >= box_h {
+        (anchor_y - box_h).min(usable_h.saturating_sub(box_h))
+    } else {
+        usable_h.saturating_sub(box_h)
+    };
+
+    // Never place the destructive confirmation button on the exact same row as the Browse Discard item.
+    let btn_rel_y = box_h - 2;
+    if let Some(discard_row) = spec.browse_discard_row
+        && box_y + btn_rel_y == usize::from(discard_row)
+    {
+        if box_y + box_h < usable_h {
+            box_y += 1;
+        } else {
+            box_y = box_y.saturating_sub(1);
+        }
+        if box_y + btn_rel_y == usize::from(discard_row) {
+            return None;
+        }
+    }
+
+    let cancel_x = box_x + 2;
+    let confirm_x = cancel_x + cancel_w + 2;
+    Some(ConfirmDiscardGeometry {
+        box_x,
+        box_y,
+        box_w,
+        box_h,
+        cancel_x,
+        cancel_w,
+        confirm_x,
+        confirm_w,
+        btn_y: box_y + btn_rel_y,
+    })
+}
+
+/// Paints the thick top border with an embedded `" <title> "` badge right after the top-left
+/// corner and an optional right-aligned scroll-up indicator that never collides with the badge.
+#[allow(clippy::too_many_arguments)]
+fn draw_top_border_with_title(
+    canvas: &mut Canvas<'_>,
+    box_x: usize,
+    box_y: usize,
+    box_w: usize,
+    title: &str,
+    has_scroll_up: bool,
+    glyphs: &BoxGlyphs,
+    styles: &ContextMenuStyles,
+) {
+    if box_w < 2 {
+        return;
+    }
+    canvas.put_char(box_x, box_y, glyphs.tl, styles.border);
+    for dx in 1..box_w - 1 {
+        canvas.put_char(box_x + dx, box_y, glyphs.h, styles.border);
+    }
+    canvas.put_char(box_x + box_w - 1, box_y, glyphs.tr, styles.border);
+
+    let scroll_up_x = if has_scroll_up && box_w >= 4 {
+        let x = if box_w >= 6 {
+            box_x + box_w - 3
+        } else {
+            box_x + box_w - 2
+        };
+        canvas.put_char(x, box_y, glyphs.scroll_up, styles.border);
+        Some(x)
+    } else {
+        None
+    };
+
+    if title.is_empty() {
+        return;
+    }
+    let badge_start = box_x + 1;
+    let badge_limit = match scroll_up_x {
+        Some(sx) if sx > badge_start + 1 => sx - 1,
+        Some(sx) => sx,
+        None if box_w >= 6 => box_x + box_w - 2,
+        None => box_x + box_w - 1,
+    };
+    let avail_badge_w = badge_limit.saturating_sub(badge_start);
+    if avail_badge_w < 3 {
+        return;
+    }
+    let max_text_w = avail_badge_w - 2;
+    let shown = truncate_graphemes_to_width(title, max_text_w);
+    if !shown.is_empty() {
+        let mut col = badge_start;
+        col += canvas.put_str_max(col, box_y, " ", 1, styles.title);
+        col += canvas.put_str_max(col, box_y, shown, max_text_w, styles.title);
+        canvas.put_str_max(col, box_y, " ", 1, styles.title);
     }
 }
 
@@ -2080,32 +2304,7 @@ pub(crate) fn render_context_menu_to_canvas(
     let w = canvas.width();
     let h = canvas.height();
     let glyphs = BoxGlyphs::for_graphics(options.line_graphics);
-
-    let border_style = if options.no_color {
-        Style::default()
-    } else {
-        palette.drawer_bar
-    };
-    let normal_style = if options.no_color {
-        Style::default()
-    } else {
-        palette.drawer_row_normal
-    };
-    let selected_style = if options.no_color {
-        Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
-    } else {
-        palette.drawer_row_selected
-    };
-    let disabled_style = if options.no_color {
-        Style::attrs_only(CellAttrs::DIM)
-    } else {
-        palette.drawer_row_normal.add_attrs(CellAttrs::DIM)
-    };
-    let title_style = if options.no_color {
-        Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
-    } else {
-        palette.drawer_header
-    };
+    let styles = ContextMenuStyles::resolve(options, palette);
 
     if let ContextMenuPhase::ConfirmDiscard(ref cfg) = menu.phase {
         return render_confirm_discard_to_canvas(
@@ -2114,10 +2313,7 @@ pub(crate) fn render_context_menu_to_canvas(
             cfg,
             canvas,
             &glyphs,
-            border_style,
-            normal_style,
-            selected_style,
-            title_style,
+            &styles,
         );
     }
 
@@ -2160,21 +2356,27 @@ pub(crate) fn render_context_menu_to_canvas(
         }
     }
     let header_w = display_width_graphemes(&menu.title);
-    let inner_with_shortcuts = if max_shortcut_w > 0 {
-        2 + max_label_w + 2 + max_shortcut_w + 1
+    // Cap title-driven growth so deeply nested paths never stretch the popup across the screen.
+    let header_inner_w = if header_w > 0 {
+        header_w.min(36) + 3
     } else {
-        2 + max_label_w + 1
+        0
     };
-    let desired_box_w = inner_with_shortcuts.max(header_w + 2).max(16) + 2;
+    let inner_with_shortcuts = if max_shortcut_w > 0 {
+        1 + max_label_w + 2 + max_shortcut_w + 1
+    } else {
+        1 + max_label_w + 1
+    };
+    let desired_box_w = inner_with_shortcuts.max(header_inner_w).max(16) + 2;
     let box_w = desired_box_w.min(w);
     let inner_w = box_w.saturating_sub(2);
+    let content_w = inner_w.saturating_sub(2);
 
-    // Determine whether we have room for a 1-row header bar above the box.
-    let show_title = !menu.title.is_empty() && h >= 5;
-    let avail_for_items = h.saturating_sub(2 + usize::from(show_title)).max(1);
+    // Stay above the bottom status line when space permits (matching srcscope).
+    let usable_h = if h > 3 { h - 1 } else { h };
+    let avail_for_items = usable_h.saturating_sub(2).max(1);
     let visible_items = menu.items.len().min(avail_for_items);
     let box_h = visible_items + 2;
-    let total_h = box_h + usize::from(show_title);
 
     // Flip left / up cleanly at terminal edges.
     let anchor_x = usize::from(menu.anchor.0);
@@ -2184,26 +2386,13 @@ pub(crate) fn render_context_menu_to_canvas(
     } else {
         w.saturating_sub(box_w)
     };
-    let top_y = if anchor_y + 1 + total_h <= h {
+    let box_y = if anchor_y + 1 + box_h <= usable_h {
         anchor_y + 1
-    } else if anchor_y >= total_h {
-        anchor_y - total_h
+    } else if anchor_y >= box_h {
+        (anchor_y - box_h).min(usable_h.saturating_sub(box_h))
     } else {
-        h.saturating_sub(total_h)
+        usable_h.saturating_sub(box_h)
     };
-    let box_y = top_y + usize::from(show_title);
-
-    if show_title {
-        canvas.fill_rect(box_x, top_y, box_w, 1, ' ', title_style);
-        let t_disp = truncate_graphemes_to_width(&menu.title, box_w.saturating_sub(2));
-        canvas.put_str_max(
-            box_x + 1,
-            top_y,
-            t_disp,
-            box_w.saturating_sub(2),
-            title_style,
-        );
-    }
 
     let first_vis = menu
         .first_visible
@@ -2211,31 +2400,33 @@ pub(crate) fn render_context_menu_to_canvas(
     let has_scroll_up = first_vis > 0;
     let has_scroll_down = first_vis + visible_items < menu.items.len();
 
-    // Top border (with optional scroll-up continuation cue).
-    canvas.put_char(box_x, box_y, glyphs.tl, border_style);
-    for dx in 1..box_w.saturating_sub(1) {
-        canvas.put_char(box_x + dx, box_y, glyphs.h, border_style);
-    }
-    if has_scroll_up && box_w >= 4 {
-        canvas.put_char(box_x + box_w / 2, box_y, glyphs.scroll_up, border_style);
-    }
-    canvas.put_char(box_x + box_w - 1, box_y, glyphs.tr, border_style);
+    // Thick top border with embedded title badge and optional scroll-up cue.
+    draw_top_border_with_title(
+        canvas,
+        box_x,
+        box_y,
+        box_w,
+        &menu.title,
+        has_scroll_up,
+        &glyphs,
+        &styles,
+    );
 
-    // Bottom border (with optional scroll-down continuation cue).
+    // Thick bottom border with optional right-aligned scroll-down cue.
     let bottom_y = box_y + box_h - 1;
-    canvas.put_char(box_x, bottom_y, glyphs.bl, border_style);
+    canvas.put_char(box_x, bottom_y, glyphs.bl, styles.border);
     for dx in 1..box_w.saturating_sub(1) {
-        canvas.put_char(box_x + dx, bottom_y, glyphs.h, border_style);
+        canvas.put_char(box_x + dx, bottom_y, glyphs.h, styles.border);
     }
     if has_scroll_down && box_w >= 4 {
-        canvas.put_char(
-            box_x + box_w / 2,
-            bottom_y,
-            glyphs.scroll_down,
-            border_style,
-        );
+        let scroll_down_x = if box_w >= 6 {
+            box_x + box_w - 3
+        } else {
+            box_x + box_w - 2
+        };
+        canvas.put_char(scroll_down_x, bottom_y, glyphs.scroll_down, styles.border);
     }
-    canvas.put_char(box_x + box_w - 1, bottom_y, glyphs.br, border_style);
+    canvas.put_char(box_x + box_w - 1, bottom_y, glyphs.br, styles.border);
 
     let active_hi = menu.active_highlight();
     let mut rows = Vec::with_capacity(visible_items);
@@ -2243,13 +2434,13 @@ pub(crate) fn render_context_menu_to_canvas(
     for rel in 0..visible_items {
         let item_idx = first_vis + rel;
         let y = box_y + 1 + rel;
-        canvas.put_char(box_x, y, glyphs.v, border_style);
-        canvas.put_char(box_x + box_w - 1, y, glyphs.v, border_style);
+        canvas.put_char(box_x, y, glyphs.v, styles.border);
+        canvas.put_char(box_x + box_w - 1, y, glyphs.v, styles.border);
 
         match &menu.items[item_idx] {
             ContextMenuItem::Separator => {
                 for dx in 1..box_w.saturating_sub(1) {
-                    canvas.put_char(box_x + dx, y, glyphs.h, border_style);
+                    canvas.put_char(box_x + dx, y, glyphs.sep_h, styles.dim);
                 }
             }
             ContextMenuItem::Action {
@@ -2257,33 +2448,27 @@ pub(crate) fn render_context_menu_to_canvas(
                 label,
                 shortcut,
                 enabled,
+                destructive,
                 ..
             } => {
                 let eff_enabled = menu.is_item_effectively_enabled(item_idx);
                 let is_hi = eff_enabled && active_hi == Some(item_idx);
-                let st = if !eff_enabled {
-                    disabled_style
+                let row_style = if !eff_enabled {
+                    styles.dim
                 } else if is_hi {
-                    selected_style
+                    styles.selected
+                } else if *destructive {
+                    styles.destructive
                 } else {
-                    normal_style
+                    styles.normal
                 };
-                canvas.fill_rect(box_x + 1, y, inner_w, 1, ' ', st);
+                let shortcut_style = if is_hi { styles.selected } else { styles.dim };
+                canvas.fill_rect(box_x + 1, y, inner_w, 1, ' ', row_style);
 
-                // Prefix indicator (non-color disabled/focus distinction).
-                let lead = if !eff_enabled {
-                    "-"
-                } else if is_hi {
-                    ">"
-                } else {
-                    " "
-                };
-                let mut col = box_x + 1;
-                col += canvas.put_str_max(col, y, lead, inner_w, st);
                 let label_text =
                     format_context_menu_item_label(label, *enabled, eff_enabled, ascii);
 
-                // Reserve label width first; draw shortcut right-aligned only if both fit cleanly.
+                // Reserve label width first; draw right-aligned dimmed shortcut only when both fit.
                 let label_w = display_width_graphemes(label_text.as_ref());
                 let sc_str = if eff_enabled {
                     shortcut.as_deref()
@@ -2291,19 +2476,18 @@ pub(crate) fn render_context_menu_to_canvas(
                     None
                 };
                 let sc_w = sc_str.map_or(0, display_width_graphemes);
-                let avail_after_lead = (box_x + box_w - 1).saturating_sub(col);
-                let show_shortcut = sc_w > 0 && label_w + 2 + sc_w < avail_after_lead;
+                let show_shortcut = sc_w > 0 && label_w + 2 + sc_w <= content_w;
                 let label_budget = if show_shortcut {
-                    avail_after_lead.saturating_sub(sc_w + 2)
+                    content_w.saturating_sub(sc_w + 2)
                 } else {
-                    avail_after_lead.saturating_sub(1)
+                    content_w
                 };
                 let shown_label = truncate_graphemes_to_width(label_text.as_ref(), label_budget);
-                canvas.put_str_max(col, y, shown_label, label_budget, st);
+                canvas.put_str_max(box_x + 2, y, shown_label, label_budget, row_style);
 
                 if show_shortcut && let Some(sc) = sc_str {
                     let sc_x = (box_x + box_w - 2).saturating_sub(sc_w);
-                    canvas.put_str_max(sc_x, y, sc, sc_w, st);
+                    canvas.put_str_max(sc_x, y, sc, sc_w, shortcut_style);
                 }
 
                 if phase_tag == 0 {
@@ -2322,9 +2506,9 @@ pub(crate) fn render_context_menu_to_canvas(
         menu_id: menu.menu_id,
         rect: CellRect {
             x: u16::try_from(box_x).unwrap_or(u16::MAX),
-            y: u16::try_from(top_y).unwrap_or(u16::MAX),
+            y: u16::try_from(box_y).unwrap_or(u16::MAX),
             width: u16::try_from(box_w).unwrap_or(u16::MAX),
-            height: u16::try_from(total_h).unwrap_or(u16::MAX),
+            height: u16::try_from(box_h).unwrap_or(u16::MAX),
         },
         phase_tag,
         max_visible_rows: visible_items,
@@ -2337,163 +2521,135 @@ pub(crate) fn render_context_menu_to_canvas(
 
 /// Renders the explicit typed `ConfirmDiscard` overlay, ensuring full unclipped target display
 /// and ensuring the destructive button never sits on the original Browse Discard row.
-#[allow(clippy::too_many_arguments)]
 fn render_confirm_discard_to_canvas(
     menu_id: u64,
     anchor: (u16, u16),
     cfg: &ConfirmDiscardState,
     canvas: &mut Canvas<'_>,
     glyphs: &BoxGlyphs,
-    border_style: Style,
-    normal_style: Style,
-    selected_style: Style,
-    title_style: Style,
+    styles: &ContextMenuStyles,
 ) -> ContextMenuLayout {
     let w = canvas.width();
     let h = canvas.height();
 
-    let path_line = format!(" {} ", cfg.display_path);
-    let hunk_line = cfg.hunk_range.as_ref().map(|hr| format!(" {hr} "));
-    let cancel_btn = format!("[ {} ]", cfg.cancel_label);
-    let confirm_btn = format!("[ {} ]", cfg.confirm_label);
-    let cancel_w = display_width_graphemes(&cancel_btn);
-    let confirm_w = display_width_graphemes(&confirm_btn);
-    let buttons_w = 1 + cancel_w + 2 + confirm_w + 1;
-
-    let title_w = display_width_graphemes(&cfg.scope_title) + 2;
-    let path_w = display_width_graphemes(&path_line);
-    let hunk_w = hunk_line.as_deref().map_or(0, display_width_graphemes);
-    let required_inner_w = title_w.max(path_w).max(hunk_w).max(buttons_w);
-    let box_w = required_inner_w + 2;
-    let box_h = 5 + usize::from(hunk_line.is_some()); // top + title + path + [hunk] + buttons + bottom
-
-    // Refuse to present a truncated or ambiguous confirmation target!
-    if box_w > w || box_h > h {
+    let Some(geom) = compute_confirm_discard_geometry(
+        w,
+        h,
+        anchor,
+        &ConfirmDiscardSpec {
+            scope_title: &cfg.scope_title,
+            display_path: &cfg.display_path,
+            hunk_range: cfg.hunk_range.as_deref(),
+            cancel_label: &cfg.cancel_label,
+            confirm_label: &cfg.confirm_label,
+            browse_discard_row: cfg.browse_discard_row,
+        },
+    ) else {
+        // Refuse to present a truncated or ambiguous confirmation target!
         return ContextMenuLayout {
             menu_id,
             phase_tag: 2,
             confirm_overflowed: true,
             ..ContextMenuLayout::default()
         };
-    }
-
-    let anchor_x = usize::from(anchor.0);
-    let anchor_y = usize::from(anchor.1);
-    let box_x = if anchor_x + box_w <= w {
-        anchor_x
-    } else {
-        w.saturating_sub(box_w)
-    };
-    let mut box_y = if anchor_y + 1 + box_h <= h {
-        anchor_y + 1
-    } else if anchor_y >= box_h {
-        anchor_y - box_h
-    } else {
-        h.saturating_sub(box_h)
     };
 
-    // Never place the destructive confirmation button on the exact same row as the Browse Discard item.
-    let btn_rel_y = box_h - 2;
-    if let Some(discard_row) = cfg.browse_discard_row
-        && box_y + btn_rel_y == usize::from(discard_row)
-    {
-        if box_y + box_h < h {
-            box_y += 1;
-        } else {
-            box_y = box_y.saturating_sub(1);
-        }
-        // On 5/6-row terminals where no alternate row exists, refuse to present an overlapping confirm button.
-        if box_y + btn_rel_y == usize::from(discard_row) {
-            return ContextMenuLayout {
-                menu_id,
-                phase_tag: 2,
-                confirm_overflowed: true,
-                ..ContextMenuLayout::default()
-            };
-        }
-    }
+    let path_line = format!(" {} ", cfg.display_path);
+    let hunk_line = cfg.hunk_range.as_ref().map(|hr| format!(" {hr} "));
+    let cancel_btn = format!("[ {} ]", cfg.cancel_label);
+    let confirm_btn = format!("[ {} ]", cfg.confirm_label);
+    let inner_w = geom.box_w - 2;
 
-    let inner_w = box_w - 2;
-    // Borders
-    canvas.put_char(box_x, box_y, glyphs.tl, border_style);
-    for dx in 1..box_w - 1 {
-        canvas.put_char(box_x + dx, box_y, glyphs.h, border_style);
-    }
-    canvas.put_char(box_x + box_w - 1, box_y, glyphs.tr, border_style);
-
-    let bottom_y = box_y + box_h - 1;
-    canvas.put_char(box_x, bottom_y, glyphs.bl, border_style);
-    for dx in 1..box_w - 1 {
-        canvas.put_char(box_x + dx, bottom_y, glyphs.h, border_style);
-    }
-    canvas.put_char(box_x + box_w - 1, bottom_y, glyphs.br, border_style);
-
-    for dy in 1..box_h - 1 {
-        let y = box_y + dy;
-        canvas.put_char(box_x, y, glyphs.v, border_style);
-        canvas.fill_rect(box_x + 1, y, inner_w, 1, ' ', normal_style);
-        canvas.put_char(box_x + box_w - 1, y, glyphs.v, border_style);
-    }
-
-    // Row 1: Scope header
-    let mut cur_y = box_y + 1;
-    canvas.fill_rect(box_x + 1, cur_y, inner_w, 1, ' ', title_style);
-    canvas.put_str_max(
-        box_x + 2,
-        cur_y,
+    // Thick top border with embedded unclipped scope title badge.
+    draw_top_border_with_title(
+        canvas,
+        geom.box_x,
+        geom.box_y,
+        geom.box_w,
         &cfg.scope_title,
-        inner_w.saturating_sub(1),
-        title_style,
+        false,
+        glyphs,
+        styles,
     );
 
-    // Row 2: Full unclipped path
-    cur_y += 1;
-    canvas.put_str_max(box_x + 1, cur_y, &path_line, inner_w, normal_style);
+    // Thick bottom border.
+    let bottom_y = geom.box_y + geom.box_h - 1;
+    canvas.put_char(geom.box_x, bottom_y, glyphs.bl, styles.border);
+    for dx in 1..geom.box_w - 1 {
+        canvas.put_char(geom.box_x + dx, bottom_y, glyphs.h, styles.border);
+    }
+    canvas.put_char(
+        geom.box_x + geom.box_w - 1,
+        bottom_y,
+        glyphs.br,
+        styles.border,
+    );
 
-    // Optional row 3: Full unclipped hunk range
+    // Thick side walls + popup body fill.
+    for dy in 1..geom.box_h - 1 {
+        let y = geom.box_y + dy;
+        canvas.put_char(geom.box_x, y, glyphs.v, styles.border);
+        canvas.fill_rect(geom.box_x + 1, y, inner_w, 1, ' ', styles.normal);
+        canvas.put_char(geom.box_x + geom.box_w - 1, y, glyphs.v, styles.border);
+    }
+
+    // Row 1: Full unclipped path.
+    let mut cur_y = geom.box_y + 1;
+    canvas.put_str_max(geom.box_x + 1, cur_y, &path_line, inner_w, styles.normal);
+
+    // Optional row 2: Full unclipped hunk range.
     if let Some(ref hl) = hunk_line {
         cur_y += 1;
-        canvas.put_str_max(box_x + 1, cur_y, hl, inner_w, normal_style);
+        canvas.put_str_max(geom.box_x + 1, cur_y, hl, inner_w, styles.normal);
     }
 
     // Button row: [ Cancel ]  [ Discard ]
-    let btn_y = box_y + btn_rel_y;
-    let cancel_x = box_x + 2;
-    let confirm_x = cancel_x + cancel_w + 2;
     let cancel_style = if cfg.focused_confirm {
-        normal_style
+        styles.normal
     } else {
-        selected_style
+        styles.selected
     };
     let confirm_style = if cfg.focused_confirm {
-        selected_style
+        styles.selected
     } else {
-        normal_style
+        styles.destructive
     };
-    canvas.put_str_max(cancel_x, btn_y, &cancel_btn, cancel_w, cancel_style);
-    canvas.put_str_max(confirm_x, btn_y, &confirm_btn, confirm_w, confirm_style);
+    canvas.put_str_max(
+        geom.cancel_x,
+        geom.btn_y,
+        &cancel_btn,
+        geom.cancel_w,
+        cancel_style,
+    );
+    canvas.put_str_max(
+        geom.confirm_x,
+        geom.btn_y,
+        &confirm_btn,
+        geom.confirm_w,
+        confirm_style,
+    );
 
     ContextMenuLayout {
         menu_id,
         rect: CellRect {
-            x: u16::try_from(box_x).unwrap_or(u16::MAX),
-            y: u16::try_from(box_y).unwrap_or(u16::MAX),
-            width: u16::try_from(box_w).unwrap_or(u16::MAX),
-            height: u16::try_from(box_h).unwrap_or(u16::MAX),
+            x: u16::try_from(geom.box_x).unwrap_or(u16::MAX),
+            y: u16::try_from(geom.box_y).unwrap_or(u16::MAX),
+            width: u16::try_from(geom.box_w).unwrap_or(u16::MAX),
+            height: u16::try_from(geom.box_h).unwrap_or(u16::MAX),
         },
         phase_tag: 2,
         max_visible_rows: 0,
         rows: Vec::new(),
         confirm_cancel_rect: Some(CellRect {
-            x: u16::try_from(cancel_x).unwrap_or(u16::MAX),
-            y: u16::try_from(btn_y).unwrap_or(u16::MAX),
-            width: u16::try_from(cancel_w).unwrap_or(u16::MAX),
+            x: u16::try_from(geom.cancel_x).unwrap_or(u16::MAX),
+            y: u16::try_from(geom.btn_y).unwrap_or(u16::MAX),
+            width: u16::try_from(geom.cancel_w).unwrap_or(u16::MAX),
             height: 1,
         }),
         confirm_discard_rect: Some(CellRect {
-            x: u16::try_from(confirm_x).unwrap_or(u16::MAX),
-            y: u16::try_from(btn_y).unwrap_or(u16::MAX),
-            width: u16::try_from(confirm_w).unwrap_or(u16::MAX),
+            x: u16::try_from(geom.confirm_x).unwrap_or(u16::MAX),
+            y: u16::try_from(geom.btn_y).unwrap_or(u16::MAX),
+            width: u16::try_from(geom.confirm_w).unwrap_or(u16::MAX),
             height: 1,
         }),
         confirm_overflowed: false,
@@ -2539,5 +2695,539 @@ mod tests {
         assert!(!title.contains('\n'));
         assert!(title.contains(" - "));
         assert!(!title.contains('·'));
+    }
+
+    fn dummy_target_snapshot() -> ContextMenuTargetSnapshot {
+        ContextMenuTargetSnapshot {
+            pane_kind: ViewKind::Status,
+            owner_pane: None,
+            pane_identity: 1,
+            source_generation: None,
+            row_identity: None,
+            is_chrome: false,
+            commit_id: None,
+            changes_kind: None,
+            status_item: None,
+            diff_doc_identity: None,
+            diff_cursor: None,
+            diff_row_anchor: None,
+            reviewed_diff: None,
+        }
+    }
+
+    fn make_visual_test_menu(title: &str, items: Vec<ContextMenuItem>) -> ContextMenuState {
+        ContextMenuState {
+            menu_id: 1,
+            anchor: (4, 2),
+            pane_kind: ViewKind::Status,
+            title: title.to_string(),
+            locale: tigrs_core::Locale::En,
+            target: dummy_target_snapshot(),
+            items,
+            selected: Some(0),
+            hovered: None,
+            first_visible: 0,
+            phase: ContextMenuPhase::Browse,
+            pressed_item_id: None,
+            status_baseline: StatusBaselineState::NotNeeded,
+        }
+    }
+
+    fn render_menu_grid(
+        menu: &ContextMenuState,
+        w: usize,
+        h: usize,
+        options: &ViewOptions,
+        palette: &crate::ui_theme::UiPalette,
+    ) -> (crate::canvas::ScreenGrid, ContextMenuLayout) {
+        let mut grid = crate::canvas::ScreenGrid::new(w, h);
+        let mut graphemes = crate::canvas::GraphemeTable::new();
+        let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+        let layout = render_context_menu_to_canvas(menu, &mut canvas, options, palette);
+        (grid, layout)
+    }
+
+    fn row_chars(grid: &crate::canvas::ScreenGrid, y: usize, x0: usize, width: usize) -> String {
+        (x0..x0 + width)
+            .map(|x| grid.cell(x, y).map_or(' ', |c| c.ch))
+            .collect()
+    }
+
+    #[test]
+    fn test_context_menu_srcscope_visuals_borders_embedded_title_dim_shortcuts_and_separators() {
+        use crate::canvas::Color;
+        use crate::ui_theme::UiPalette;
+        use tigrs_core::config_enums::UiThemeId;
+
+        let items = vec![
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::OpenPrimary,
+                label: "Open diff".to_string(),
+                shortcut: Some("Enter".to_string()),
+                enabled: true,
+                destructive: false,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::Enter)),
+            },
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::PrimaryMutation,
+                label: "Stage file".to_string(),
+                shortcut: Some("s".to_string()),
+                enabled: true,
+                destructive: false,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::StatusUpdate)),
+            },
+            ContextMenuItem::Separator,
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::DiscardMutation,
+                label: "Discard file…".to_string(),
+                shortcut: Some("!".to_string()),
+                enabled: true,
+                destructive: true,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::StatusRevert)),
+            },
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::DiscardMutation,
+                label: "Delete file".to_string(),
+                shortcut: Some("d".to_string()),
+                enabled: false,
+                destructive: true,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::StatusRevert)),
+            },
+        ];
+
+        // 1. Named theme (Tokyo Night): thick accent border, embedded title badge, elevated
+        //    popup surface, thin dimmed separator, dimmed unselected shortcuts, red destructive.
+        let menu = make_visual_test_menu("[status] - tracked.txt", items.clone());
+        let opts = ViewOptions::default();
+        let palette = UiPalette::for_theme(UiThemeId::TokyoNight);
+        let (grid, layout) = render_menu_grid(&menu, 80, 24, &opts, &palette);
+
+        let bx = usize::from(layout.rect.x);
+        let by = usize::from(layout.rect.y);
+        let bw = usize::from(layout.rect.width);
+        let bh = usize::from(layout.rect.height);
+        // Compact height: items + top border (embedded title) + bottom border.
+        assert_eq!(bh, 7);
+        assert_eq!(by, 3);
+
+        // Thick outer border corners + embedded title pill.
+        let top_row = row_chars(&grid, by, bx, bw);
+        assert!(
+            top_row.starts_with("┏ [status] - tracked.txt ━") && top_row.ends_with('┓'),
+            "expected thick top border with embedded title badge, got: {top_row:?}"
+        );
+        let tl_cell = grid.cell(bx, by).unwrap();
+        assert_eq!(tl_cell.fg, Some(palette.split_separator_fg));
+        assert_eq!(tl_cell.bg, palette.drawer_row_normal.bg);
+        assert_eq!(tl_cell.attrs, CellAttrs::BOLD);
+
+        let title_cell = grid.cell(bx + 2, by).unwrap();
+        assert_eq!(title_cell.fg, palette.title_bar_active.fg);
+        assert_eq!(title_cell.bg, palette.title_bar_active.bg);
+        assert_eq!(title_cell.attrs, palette.title_bar_active.attrs);
+
+        let bot_row = row_chars(&grid, by + bh - 1, bx, bw);
+        assert!(bot_row.starts_with('┗') && bot_row.ends_with('┛'));
+
+        // Row 0 (selected): clean 1-space pad (no `>` prefix), selected style across label + shortcut.
+        let r0 = row_chars(&grid, by + 1, bx, bw);
+        assert!(
+            r0.starts_with("┃ Open diff ") && r0.ends_with(" Enter ┃"),
+            "selected row must have clean 1-space margins: {r0:?}"
+        );
+        assert_eq!(
+            grid.cell(bx + 2, by + 1).unwrap().bg,
+            palette.drawer_row_selected.bg
+        );
+        assert_eq!(
+            grid.cell(bx + bw - 3, by + 1).unwrap().bg,
+            palette.drawer_row_selected.bg
+        );
+        assert_eq!(
+            grid.cell(bx + bw - 3, by + 1).unwrap().fg,
+            palette.drawer_row_selected.fg
+        );
+
+        // Row 1 (unselected normal): normal label, dimmed right-aligned shortcut.
+        let r1 = row_chars(&grid, by + 2, bx, bw);
+        assert!(
+            r1.starts_with("┃ Stage file ") && r1.ends_with(" s ┃"),
+            "unselected row layout mismatch: {r1:?}"
+        );
+        assert_eq!(
+            grid.cell(bx + 2, by + 2).unwrap().fg,
+            palette.drawer_row_normal.fg
+        );
+        assert_eq!(
+            grid.cell(bx + bw - 3, by + 2).unwrap().fg,
+            palette.muted_style.fg
+        );
+        assert_eq!(
+            grid.cell(bx + bw - 3, by + 2).unwrap().bg,
+            palette.drawer_row_normal.bg
+        );
+
+        // Row 2 (separator): thin horizontal `─` in dim style framed by thick `┃` walls.
+        let r2 = row_chars(&grid, by + 3, bx, bw);
+        assert!(
+            r2.starts_with("┃─") && r2.ends_with("─┃"),
+            "separator must use thin rule inside thick walls: {r2:?}"
+        );
+        assert_eq!(
+            grid.cell(bx + 1, by + 3).unwrap().fg,
+            palette.muted_style.fg
+        );
+        assert_eq!(
+            grid.cell(bx + 1, by + 3).unwrap().bg,
+            palette.drawer_row_normal.bg
+        );
+
+        // Row 3 (unselected destructive): red fg on popup surface, dimmed shortcut.
+        let r3 = row_chars(&grid, by + 4, bx, bw);
+        assert!(r3.starts_with("┃ Discard file… ") && r3.ends_with(" ! ┃"));
+        assert_eq!(grid.cell(bx + 2, by + 4).unwrap().fg, palette.diff_del.fg);
+        assert_eq!(
+            grid.cell(bx + 2, by + 4).unwrap().bg,
+            palette.drawer_row_normal.bg
+        );
+        assert_eq!(
+            grid.cell(bx + bw - 3, by + 4).unwrap().fg,
+            palette.muted_style.fg
+        );
+
+        // Row 4 (disabled RO): clean 1-space pad (no `-` clutter), `(RO)` suffix, dimmed, no shortcut.
+        let r4 = row_chars(&grid, by + 5, bx, bw);
+        assert!(
+            r4.starts_with("┃ Delete file (RO)") && !r4.ends_with(" d ┃"),
+            "disabled RO row mismatch: {r4:?}"
+        );
+        assert_eq!(
+            grid.cell(bx + 2, by + 5).unwrap().fg,
+            palette.muted_style.fg
+        );
+
+        // 2. Adaptive (`Default`) theme preserves terminal-native transparent popup surface (`bg: None`).
+        let adaptive = UiPalette::for_theme(UiThemeId::Default);
+        let (adaptive_grid, adaptive_layout) = render_menu_grid(&menu, 80, 24, &opts, &adaptive);
+        let abx = usize::from(adaptive_layout.rect.x);
+        let aby = usize::from(adaptive_layout.rect.y);
+        assert_eq!(adaptive_grid.cell(abx + 2, aby + 2).unwrap().bg, None);
+        assert_eq!(adaptive_grid.cell(abx + 2, aby + 2).unwrap().fg, None);
+        assert_eq!(adaptive_grid.cell(abx, aby).unwrap().fg, Some(Color::Cyan));
+        assert_eq!(adaptive_grid.cell(abx, aby).unwrap().bg, None);
+        assert_eq!(adaptive_grid.cell(abx, aby).unwrap().attrs, CellAttrs::BOLD);
+        assert_eq!(
+            adaptive_grid.cell(abx + 2, aby).unwrap().attrs,
+            CellAttrs::REVERSE | CellAttrs::BOLD
+        );
+        assert_eq!(
+            adaptive_grid.cell(abx + 2, aby + 4).unwrap().fg,
+            Some(Color::Red)
+        );
+
+        // 3. `no_color` mode emits zero foreground/background colors while preserving visual hierarchy.
+        let no_color_opts = ViewOptions {
+            no_color: true,
+            ..ViewOptions::default()
+        };
+        let (ncgrid, nclayout) = render_menu_grid(&menu, 80, 24, &no_color_opts, &palette);
+        let nbx = usize::from(nclayout.rect.x);
+        let nby = usize::from(nclayout.rect.y);
+        let nbw = usize::from(nclayout.rect.width);
+        let nbh = usize::from(nclayout.rect.height);
+        for y in nby..nby + nbh {
+            for x in nbx..nbx + nbw {
+                let c = ncgrid.cell(x, y).unwrap();
+                assert_eq!(c.fg, None, "no_color cell ({x},{y}) leaked fg");
+                assert_eq!(c.bg, None, "no_color cell ({x},{y}) leaked bg");
+            }
+        }
+        assert_eq!(ncgrid.cell(nbx, nby).unwrap().attrs, CellAttrs::BOLD);
+        assert_eq!(
+            ncgrid.cell(nbx + 2, nby).unwrap().attrs,
+            CellAttrs::REVERSE | CellAttrs::BOLD
+        );
+        assert_eq!(ncgrid.cell(nbx + 1, nby + 3).unwrap().attrs, CellAttrs::DIM);
+
+        // 4. High-contrast theme: selecting the destructive row uses `drawer_row_selected`
+        //    (guaranteed WCAG AAA contrast, never red-on-yellow clash).
+        let mut hc_menu = make_visual_test_menu("[status]", items.clone());
+        hc_menu.selected = Some(3);
+        let hc_dark = UiPalette::for_theme(UiThemeId::HighContrastDark);
+        let (hcgrid, hclayout) = render_menu_grid(&hc_menu, 80, 24, &opts, &hc_dark);
+        let hbx = usize::from(hclayout.rect.x);
+        let hby = usize::from(hclayout.rect.y);
+        assert_eq!(
+            hcgrid.cell(hbx + 2, hby + 4).unwrap().fg,
+            hc_dark.drawer_row_selected.fg
+        );
+        assert_eq!(
+            hcgrid.cell(hbx + 2, hby + 4).unwrap().bg,
+            hc_dark.drawer_row_selected.bg
+        );
+
+        // 5. ASCII fallback uses `+`, `-`, `|` and replaces Unicode ellipsis with `...`.
+        let ascii_opts = ViewOptions {
+            line_graphics: LineGraphics::Ascii,
+            ..ViewOptions::default()
+        };
+        let (ascii_grid, ascii_layout) = render_menu_grid(&menu, 80, 24, &ascii_opts, &palette);
+        let asx = usize::from(ascii_layout.rect.x);
+        let asy = usize::from(ascii_layout.rect.y);
+        let asw = usize::from(ascii_layout.rect.width);
+        assert!(row_chars(&ascii_grid, asy, asx, asw).starts_with("+ [status] - tracked.txt -"));
+        assert!(row_chars(&ascii_grid, asy + 3, asx, asw).starts_with("|--"));
+        assert!(row_chars(&ascii_grid, asy + 4, asx, asw).contains("Discard file..."));
+    }
+
+    #[test]
+    fn test_context_menu_update_hover_preserves_last_selection_on_leave_separator_and_disabled() {
+        let items = vec![
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::OpenPrimary,
+                label: "Open diff".to_string(),
+                shortcut: Some("Enter".to_string()),
+                enabled: true,
+                destructive: false,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::Enter)),
+            },
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::PrimaryMutation,
+                label: "Stage file".to_string(),
+                shortcut: Some("s".to_string()),
+                enabled: true,
+                destructive: false,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::StatusUpdate)),
+            },
+            ContextMenuItem::Separator,
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::DiscardMutation,
+                label: "Discard file…".to_string(),
+                shortcut: Some("!".to_string()),
+                enabled: true,
+                destructive: true,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::StatusRevert)),
+            },
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::DiscardMutation,
+                label: "Delete file".to_string(),
+                shortcut: Some("d".to_string()),
+                enabled: false,
+                destructive: true,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::StatusRevert)),
+            },
+        ];
+        let mut menu = make_visual_test_menu("[status]", items);
+        assert_eq!(menu.active_highlight(), Some(0));
+
+        // Hover item 1 -> updates both hovered and selected.
+        assert!(menu.update_hover(Some(1)));
+        assert_eq!(menu.hovered, Some(1));
+        assert_eq!(menu.selected, Some(1));
+        assert_eq!(menu.active_highlight(), Some(1));
+
+        // Repeated hover on same item -> no repaint.
+        assert!(!menu.update_hover(Some(1)));
+
+        // Move off onto separator / outside (`None`) -> clears hovered, keeps selected on 1, no repaint.
+        assert!(!menu.update_hover(None));
+        assert_eq!(menu.hovered, None);
+        assert_eq!(menu.selected, Some(1));
+        assert_eq!(menu.active_highlight(), Some(1));
+
+        // Hover over separator index or disabled item -> keeps selected on 1, no repaint.
+        assert!(!menu.update_hover(Some(2)));
+        assert!(!menu.update_hover(Some(4)));
+        assert_eq!(menu.active_highlight(), Some(1));
+
+        // Keyboard Down continues from last hovered item (1 -> 3, skipping separator 2).
+        assert!(menu.select_next(10));
+        assert_eq!(menu.active_highlight(), Some(3));
+    }
+
+    #[test]
+    fn test_context_menu_scroll_cues_avoid_title_collision_and_stay_above_status_bar() {
+        use crate::ui_theme::UiPalette;
+        use tigrs_core::config_enums::UiThemeId;
+
+        let items: Vec<ContextMenuItem> = (0..7)
+            .map(|i| ContextMenuItem::Action {
+                id: ContextMenuActionId::OpenPrimary,
+                label: format!("Action item {i}"),
+                shortcut: Some(format!("{i}")),
+                enabled: true,
+                destructive: false,
+                payload: Box::new(ContextMenuPayload::AppAction(Action::Enter)),
+            })
+            .collect();
+        let long_title =
+            "[status] - crates/tigrs-ui/src/nested/deeply/very_long_file_name_for_menu.rs";
+        let mut menu = make_visual_test_menu(long_title, items);
+        let opts = ViewOptions::default();
+        let palette = UiPalette::for_theme(UiThemeId::CatppuccinMocha);
+
+        // On an 80x24 screen, long title must NOT bloat popup across the whole viewport.
+        let (_, wide_layout) = render_menu_grid(&menu, 80, 24, &opts, &palette);
+        assert!(
+            wide_layout.rect.width <= 44,
+            "long title should cap menu growth, got width={}",
+            wide_layout.rect.width
+        );
+
+        // On a short 30x6 screen, popup stays strictly above row 5 (status bar) and shows `▼`.
+        let (g0, l0) = render_menu_grid(&menu, 30, 6, &opts, &palette);
+        assert!(
+            l0.rect.y + l0.rect.height <= 5,
+            "menu must stay above bottom status bar: {:?}",
+            l0.rect
+        );
+        let bx = usize::from(l0.rect.x);
+        let by = usize::from(l0.rect.y);
+        let bw = usize::from(l0.rect.width);
+        let bh = usize::from(l0.rect.height);
+        assert_eq!(g0.cell(bx + bw - 3, by + bh - 1).unwrap().ch, '▼');
+        assert_ne!(g0.cell(bx + bw - 3, by).unwrap().ch, '▲');
+
+        // Scrolled down (`first_visible = 2`): `▲` on top right must NOT collide with title badge.
+        menu.first_visible = 2;
+        let (g2, l2) = render_menu_grid(&menu, 30, 6, &opts, &palette);
+        let bx2 = usize::from(l2.rect.x);
+        let by2 = usize::from(l2.rect.y);
+        let bw2 = usize::from(l2.rect.width);
+        assert_eq!(g2.cell(bx2 + bw2 - 3, by2).unwrap().ch, '▲');
+        assert_eq!(g2.cell(bx2 + bw2 - 4, by2).unwrap().ch, '━');
+        assert_eq!(
+            g2.cell(bx2 + bw2 - 4, by2).unwrap().bg,
+            palette.drawer_row_normal.bg,
+            "gap cell before ▲ must remain border style, not title badge"
+        );
+        assert_eq!(g2.cell(bx2 + bw2 - 2, by2).unwrap().ch, '━');
+        assert_eq!(g2.cell(bx2 + bw2 - 1, by2).unwrap().ch, '┓');
+    }
+
+    #[test]
+    fn test_confirm_discard_embedded_title_thick_border_and_fits_terminal_exact_parity() {
+        use crate::ui_theme::UiPalette;
+        use tigrs_core::config_enums::UiThemeId;
+
+        let item = StatusItem::new('M', StatusSection::Unstaged, "src/lib.rs", None);
+        let fp = WorktreeTargetFingerprint {
+            primary: tigrs_git::WorktreeEntryFingerprint {
+                worktree: WorktreeFileState::Missing,
+                index_entries: Vec::new(),
+            },
+            old: None,
+        };
+        let prepared = PreparedConfirmDiscard {
+            op: CheckedMutationOp::DiscardFile {
+                status_item: item.clone(),
+                from_diff: false,
+            },
+            scope_title: "Discard file".to_string(),
+            display_path: "src/lib.rs".to_string(),
+            hunk_range: Some("@@ -10,4 +10,6 @@".to_string()),
+            confirm_label: "Discard".to_string(),
+            snapshot: fp.clone(),
+            status_item: item.clone(),
+        };
+
+        let make_confirm_menu = |focused_confirm: bool, browse_row: Option<u16>| {
+            let mut m = make_visual_test_menu("[status]", Vec::new());
+            m.phase = ContextMenuPhase::ConfirmDiscard(Box::new(ConfirmDiscardState {
+                op: prepared.op.clone(),
+                scope_title: prepared.scope_title.clone(),
+                display_path: prepared.display_path.clone(),
+                hunk_range: prepared.hunk_range.clone(),
+                confirm_label: prepared.confirm_label.clone(),
+                cancel_label: "Cancel".to_string(),
+                focused_confirm,
+                snapshot: fp.clone(),
+                status_item: item.clone(),
+                browse_discard_row: browse_row,
+                presented_at_rev: None,
+                initiating_click_at: Instant::now(),
+                pressed_button: None,
+            }));
+            m
+        };
+
+        let opts = ViewOptions::default();
+        let palette = UiPalette::for_theme(UiThemeId::TokyoNight);
+
+        // 1. Default focus (`Cancel`): embedded top-border title, unclipped path + hunk, red Discard.
+        let m_cancel = make_confirm_menu(false, Some(3));
+        let (grid, layout) = render_menu_grid(&m_cancel, 80, 24, &opts, &palette);
+        assert!(!layout.confirm_overflowed);
+        let bx = usize::from(layout.rect.x);
+        let by = usize::from(layout.rect.y);
+        let bw = usize::from(layout.rect.width);
+        let bh = usize::from(layout.rect.height);
+        assert_eq!(
+            bh, 5,
+            "hunk confirm height: top + path + hunk + buttons + bottom"
+        );
+        let top = row_chars(&grid, by, bx, bw);
+        assert!(
+            top.starts_with("┏ Discard file ━") && top.ends_with('┓'),
+            "confirm top border must embed unclipped title badge: {top:?}"
+        );
+        let cancel_rect = layout.confirm_cancel_rect.unwrap();
+        let discard_rect = layout.confirm_discard_rect.unwrap();
+        assert_eq!(
+            grid.cell(usize::from(cancel_rect.x), usize::from(cancel_rect.y))
+                .unwrap()
+                .bg,
+            palette.drawer_row_selected.bg
+        );
+        assert_eq!(
+            grid.cell(usize::from(discard_rect.x), usize::from(discard_rect.y))
+                .unwrap()
+                .fg,
+            palette.diff_del.fg
+        );
+
+        // 2. Focused destructive button (`Discard`): high-contrast selected style on Discard.
+        let m_confirm = make_confirm_menu(true, Some(3));
+        let (grid2, layout2) = render_menu_grid(&m_confirm, 80, 24, &opts, &palette);
+        let cancel_rect2 = layout2.confirm_cancel_rect.unwrap();
+        let discard_rect2 = layout2.confirm_discard_rect.unwrap();
+        assert_eq!(
+            grid2
+                .cell(usize::from(cancel_rect2.x), usize::from(cancel_rect2.y))
+                .unwrap()
+                .bg,
+            palette.drawer_row_normal.bg
+        );
+        assert_eq!(
+            grid2
+                .cell(usize::from(discard_rect2.x), usize::from(discard_rect2.y))
+                .unwrap()
+                .bg,
+            palette.drawer_row_selected.bg
+        );
+
+        // 3. Exact 1:1 parity sweep between `PreparedConfirmDiscard::fits_terminal` and
+        //    `render_context_menu_to_canvas` across narrow/short dimensions and browse rows.
+        for w in [16u16, 20, 26, 27, 28, 40] {
+            for h in [3u16, 4, 5, 6, 7, 10] {
+                for browse_row in [None, Some(0u16), Some(2), Some(3), Some(4), Some(6)] {
+                    let expected_fits = prepared.fits_terminal(w, h, (4, 2), "Cancel", browse_row);
+                    let cm = make_confirm_menu(false, browse_row);
+                    let (_, l) =
+                        render_menu_grid(&cm, usize::from(w), usize::from(h), &opts, &palette);
+                    assert_eq!(
+                        expected_fits, !l.confirm_overflowed,
+                        "fits_terminal vs render mismatch at {w}x{h} browse_row={browse_row:?}"
+                    );
+                    if expected_fits && let Some(br) = browse_row {
+                        assert_ne!(
+                            l.confirm_discard_rect.unwrap().y,
+                            br,
+                            "destructive confirm button collided with browse_discard_row at {w}x{h}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

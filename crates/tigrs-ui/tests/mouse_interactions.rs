@@ -160,7 +160,7 @@ fn test_context_menu_edges_scroll_tiny_screen_keyboard_outside_dismiss_and_remap
         "menu must reflect live remapped shortcut 's', got: {stage_row_text:?}"
     );
     assert!(
-        !stage_row_text.ends_with(" u │") && !stage_row_text.contains(" u "),
+        !stage_row_text.ends_with(" u ┃") && !stage_row_text.contains(" u "),
         "unbound 'u' must not appear on Stage file row: {stage_row_text:?}"
     );
 

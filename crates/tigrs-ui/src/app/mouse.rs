@@ -1886,10 +1886,9 @@ fn handle_modal_mouse_event(
         let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
             return EventOutcome::IGNORED;
         };
-        if menu.menu_id != layout_menu_id || menu.hovered == new_hover {
+        if menu.menu_id != layout_menu_id || !menu.update_hover(new_hover) {
             return EventOutcome::IGNORED;
         }
-        menu.hovered = new_hover;
         return EventOutcome {
             flow: Flow::Continue,
             repaint: Repaint::Paced,
@@ -2351,10 +2350,9 @@ fn handle_context_menu_mouse(
             let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
                 return EventOutcome::IGNORED;
             };
-            if menu.hovered == new_hover {
+            if !menu.update_hover(new_hover) {
                 return EventOutcome::IGNORED;
             }
-            menu.hovered = new_hover;
             EventOutcome {
                 flow: Flow::Continue,
                 repaint: Repaint::Paced,
@@ -6654,6 +6652,147 @@ mod tests {
             second_hover.repaint,
             Repaint::None,
             "hovering the same item again must not schedule another dirty frame"
+        );
+
+        // Hover a later enabled row, then move onto a border / outside the menu:
+        // selection must stay on the last hovered item instead of jumping back to item 0!
+        let last_enabled_row = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .context_menu_layout
+            .as_ref()
+            .unwrap()
+            .rows
+            .iter()
+            .rev()
+            .find(|r| r.enabled && r.item_index != 0)
+            .copied()
+            .expect("second enabled menu row");
+        let move_last = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: box_x + 2,
+            row: last_enabled_row.y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let hover_last = handle_event_outcome_with_dimensions(
+            &move_last,
+            t0,
+            1,
+            None,
+            None,
+            Some(menu_rev),
+            &mut app,
+            80,
+            20,
+        );
+        assert_eq!(hover_last.repaint, Repaint::Paced);
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap()
+                .active_highlight(),
+            Some(last_enabled_row.item_index)
+        );
+
+        // Move cursor outside the menu: highlight must remain on `last_enabled_row` with no repaint.
+        let move_outside = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 79,
+            row: 19,
+            modifiers: KeyModifiers::NONE,
+        });
+        let leave_outcome = handle_event_outcome_with_dimensions(
+            &move_outside,
+            t0,
+            1,
+            None,
+            None,
+            Some(menu_rev),
+            &mut app,
+            80,
+            20,
+        );
+        assert_eq!(
+            leave_outcome.repaint,
+            Repaint::None,
+            "leaving menu must keep highlight unchanged without a redundant repaint"
+        );
+        let cm_after_leave = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap();
+        assert_eq!(cm_after_leave.hovered, None);
+        assert_eq!(
+            cm_after_leave.active_highlight(),
+            Some(last_enabled_row.item_index),
+            "moving pointer outside menu must keep last hovered selection instead of jumping to first item"
+        );
+
+        // Move onto the menu's top border (inside rect, not on an item): still preserves selection.
+        let box_y = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .context_menu_layout
+            .as_ref()
+            .unwrap()
+            .rect
+            .y;
+        let move_border = Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: box_x + 2,
+            row: box_y,
+            modifiers: KeyModifiers::NONE,
+        });
+        let border_outcome = handle_event_outcome_with_dimensions(
+            &move_border,
+            t0,
+            1,
+            None,
+            None,
+            Some(menu_rev),
+            &mut app,
+            80,
+            20,
+        );
+        assert_eq!(border_outcome.repaint, Repaint::None);
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap()
+                .active_highlight(),
+            Some(last_enabled_row.item_index)
+        );
+
+        // Keyboard Up after leaving must step back from `last_enabled_row`, not wrap from item 0!
+        let _ = handle_event_outcome_with_dimensions(
+            &Event::Key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE)),
+            t0,
+            1,
+            None,
+            None,
+            Some(menu_rev),
+            &mut app,
+            80,
+            20,
+        );
+        let after_up = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap()
+            .active_highlight();
+        assert_ne!(after_up, Some(last_enabled_row.item_index));
+        assert!(
+            after_up.is_some_and(|idx| idx < last_enabled_row.item_index),
+            "Up after leaving menu must step backward from last hovered item ({}), got {after_up:?}",
+            last_enabled_row.item_index
         );
 
         // Close menu while validation/baseline could be in-flight, reopen a new menu, and deliver
