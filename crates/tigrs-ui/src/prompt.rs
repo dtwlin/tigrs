@@ -568,8 +568,11 @@ impl ParsedCommand {
             return Self::Empty;
         }
 
-        // 1. Line number jump: e.g. "42", ":42"
-        let s = trimmed.strip_prefix(':').unwrap_or(trimmed);
+        // 1. Line number jump: e.g. "42", ":42", ": 42"
+        let s = trimmed.strip_prefix(':').map_or(trimmed, str::trim_start);
+        if s.is_empty() {
+            return Self::Empty;
+        }
         if let Ok(lineno) = s.parse::<usize>() {
             return Self::LineNumber(lineno);
         }
@@ -602,7 +605,10 @@ impl ParsedCommand {
             };
         }
 
-        // 4. Echo command: e.g. "echo hello"
+        // 4. Echo command: e.g. "echo hello" or bare "echo"
+        if s == "echo" {
+            return Self::Echo(String::new());
+        }
         if let Some(msg) = s.strip_prefix("echo ") {
             return Self::Echo(msg.to_string());
         }
@@ -771,6 +777,11 @@ impl ParsedCommand {
             return Self::Grep(arg.trim().to_string());
         }
 
+        // Bare keyword commands missing required arguments must not fall through to Git `Goto`.
+        if matches!(s, "source" | "goto" | "grep" | "set" | "toggle") {
+            return Self::Unknown(trimmed.to_string());
+        }
+
         // 7. Built-in action parsing (e.g. "view-main", ":toggle line-number")
 
         if let Ok(action) = Action::parse(s) {
@@ -779,13 +790,14 @@ impl ParsedCommand {
 
         // 8. Hex SHA or Git ref pattern (7-40 hex chars or ref like HEAD~1, main)
         let is_hex_sha = s.len() >= 7 && s.len() <= 64 && s.chars().all(|c| c.is_ascii_hexdigit());
-        let is_ref = s.starts_with("HEAD")
-            || s.contains('~')
-            || s.contains('^')
-            || s.contains('/')
-            || (!s.contains(' ')
-                && s.chars()
-                    .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.'));
+        let is_ref = !s.is_empty()
+            && (s.starts_with("HEAD")
+                || s.contains('~')
+                || s.contains('^')
+                || s.contains('/')
+                || (!s.contains(' ')
+                    && s.chars()
+                        .all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == '.')));
 
         if is_hex_sha || is_ref {
             return Self::Goto(s.to_string());
@@ -847,45 +859,82 @@ impl PromptState {
         self.buffer.chars().count()
     }
 
+    /// Returns the starting Unicode scalar index of the grapheme cluster immediately preceding `self.cursor`.
+    fn prev_grapheme_char_idx(&self) -> usize {
+        use unicode_segmentation::UnicodeSegmentation as _;
+        if self.cursor == 0 {
+            return 0;
+        }
+        let mut char_pos = 0usize;
+        let mut prev_start = 0usize;
+        for g in self.buffer.graphemes(true) {
+            let g_chars = g.chars().count();
+            let next_pos = char_pos + g_chars;
+            if next_pos >= self.cursor {
+                return if char_pos < self.cursor {
+                    char_pos
+                } else {
+                    prev_start
+                };
+            }
+            prev_start = char_pos;
+            char_pos = next_pos;
+        }
+        prev_start
+    }
+
+    /// Returns the ending Unicode scalar index of the grapheme cluster at or enclosing `self.cursor`.
+    fn next_grapheme_char_idx(&self) -> usize {
+        use unicode_segmentation::UnicodeSegmentation as _;
+        let mut char_pos = 0usize;
+        for g in self.buffer.graphemes(true) {
+            let next_pos = char_pos + g.chars().count();
+            if next_pos > self.cursor {
+                return next_pos;
+            }
+            char_pos = next_pos;
+        }
+        char_pos
+    }
+
+    /// Maps a Unicode scalar offset in `self.buffer` to its UTF-8 byte offset.
+    fn byte_offset_for_char(&self, char_idx: usize) -> usize {
+        self.buffer
+            .char_indices()
+            .nth(char_idx)
+            .map_or(self.buffer.len(), |(idx, _)| idx)
+    }
+
     /// Inserts a character at the current cursor position.
     pub fn insert_char(&mut self, c: char) {
         if c.is_control() && c != '\t' {
             return;
         }
-        let byte_idx = self
-            .buffer
-            .char_indices()
-            .nth(self.cursor)
-            .map_or(self.buffer.len(), |(idx, _)| idx);
+        let byte_idx = self.byte_offset_for_char(self.cursor);
         self.buffer.insert(byte_idx, c);
         self.cursor += 1;
     }
 
-    /// Deletes the character immediately preceding the cursor (Backspace).
+    /// Deletes the extended grapheme cluster immediately preceding the cursor (Backspace).
     pub fn delete_char_before_cursor(&mut self) {
         if self.cursor > 0 {
-            let target_char = self.cursor - 1;
-            let byte_idx = self
-                .buffer
-                .char_indices()
-                .nth(target_char)
-                .map(|(idx, _)| idx);
-            if let Some(idx) = byte_idx {
-                self.buffer.remove(idx);
-                self.cursor -= 1;
+            let new_cursor = self.prev_grapheme_char_idx();
+            let start_byte = self.byte_offset_for_char(new_cursor);
+            let end_byte = self.byte_offset_for_char(self.cursor);
+            if start_byte < end_byte {
+                self.buffer.drain(start_byte..end_byte);
+                self.cursor = new_cursor;
             }
         }
     }
 
-    /// Deletes the character directly under the cursor (Delete).
+    /// Deletes the extended grapheme cluster directly under the cursor (Delete).
     pub fn delete_char_at_cursor(&mut self) {
-        let byte_idx = self
-            .buffer
-            .char_indices()
-            .nth(self.cursor)
-            .map(|(idx, _)| idx);
-        if let Some(idx) = byte_idx {
-            self.buffer.remove(idx);
+        let next_cursor = self.next_grapheme_char_idx();
+        let start_byte = self.byte_offset_for_char(self.cursor);
+        let end_byte = self.byte_offset_for_char(next_cursor);
+        if start_byte < end_byte {
+            self.buffer.drain(start_byte..end_byte);
         }
     }
 
@@ -974,12 +1023,13 @@ impl PromptState {
 
             KeyCode::Left => {
                 if self.cursor > 0 {
-                    self.cursor -= 1;
+                    self.cursor = self.prev_grapheme_char_idx();
                 }
             }
             KeyCode::Right => {
-                if self.cursor < self.char_count() {
-                    self.cursor += 1;
+                let total = self.char_count();
+                if self.cursor < total {
+                    self.cursor = self.next_grapheme_char_idx().min(total);
                 }
             }
             KeyCode::Home => {
@@ -2089,5 +2139,54 @@ mod tests {
             fp1, fp2,
             "prompt hit_fingerprint must change when buffer/window mutates"
         );
+    }
+
+    #[test]
+    fn test_round1_d7_d12_grapheme_cursor_editing_and_command_edge_parsing() {
+        let mut hist = HistoryManager::new(10);
+
+        // D7: Left/Right/Backspace/Delete step across whole extended grapheme clusters (ZWJ + NFD).
+        let mut p = PromptState::with_initial_text(
+            PromptKind::Command,
+            "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}e\u{0301}b",
+        );
+        assert_eq!(p.cursor, p.buffer.chars().count());
+        // Left from end jumps over 'b' -> before 'b'
+        p.handle_key(&key(KeyCode::Left), &mut hist);
+        assert_eq!(p.cursor, p.buffer.chars().count() - 1);
+        // Left jumps over whole NFD `e\u{0301}` (2 scalars) in one step
+        let before_e_accent = p.cursor - 2;
+        p.handle_key(&key(KeyCode::Left), &mut hist);
+        assert_eq!(p.cursor, before_e_accent);
+        // Delete removes whole NFD `e\u{0301}` atomically
+        p.handle_key(&key(KeyCode::Delete), &mut hist);
+        assert_eq!(p.buffer, "a\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}b");
+        // Backspace removes whole ZWJ family emoji atomically
+        p.handle_key(&key(KeyCode::Backspace), &mut hist);
+        assert_eq!(p.buffer, "ab");
+        assert_eq!(p.cursor, 1);
+        // Right steps over 'b' to end
+        p.handle_key(&key(KeyCode::Right), &mut hist);
+        assert_eq!(p.cursor, 2);
+
+        // D12: Bare colon, colon-space-number, bare echo, and bare argument-requiring verbs.
+        assert_eq!(ParsedCommand::parse(":"), ParsedCommand::Empty);
+        assert_eq!(ParsedCommand::parse(":   "), ParsedCommand::Empty);
+        assert_eq!(ParsedCommand::parse(": 42"), ParsedCommand::LineNumber(42));
+        assert_eq!(
+            ParsedCommand::parse("echo"),
+            ParsedCommand::Echo(String::new())
+        );
+        assert_eq!(
+            ParsedCommand::parse(":echo"),
+            ParsedCommand::Echo(String::new())
+        );
+        for bare in ["source", "goto", "grep", "set", "toggle"] {
+            assert!(
+                matches!(ParsedCommand::parse(bare), ParsedCommand::Unknown(_)),
+                "bare `{bare}` must return Unknown, got {:?}",
+                ParsedCommand::parse(bare)
+            );
+        }
     }
 }

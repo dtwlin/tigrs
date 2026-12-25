@@ -11,9 +11,10 @@ use crate::Color;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
-use syntect::easy::HighlightLines;
-use syntect::highlighting::{FontStyle, Theme, ThemeSet};
-use syntect::parsing::SyntaxSet;
+use syntect::highlighting::{
+    FontStyle, HighlightIterator, HighlightState, Highlighter, Theme, ThemeSet,
+};
+use syntect::parsing::{ParseState, ScopeStack, SyntaxSet};
 use syntect::util::as_24_bit_terminal_escaped;
 
 static CORE_SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(SyntaxSet::load_defaults_newlines);
@@ -270,9 +271,25 @@ fn find_core_diff_syntax(
 
 /// Context for incremental, streaming syntax highlighting across sequential lines.
 pub struct IncrementalHighlighter {
-    highlighter: HighlightLines<'static>,
+    theme: &'static Theme,
+    highlighter: Highlighter<'static>,
+    parse_state: ParseState,
+    highlight_state: HighlightState,
     syntax_set: &'static SyntaxSet,
     line_buf: String,
+}
+
+impl Clone for IncrementalHighlighter {
+    fn clone(&self) -> Self {
+        Self {
+            theme: self.theme,
+            highlighter: Highlighter::new(self.theme),
+            parse_state: self.parse_state.clone(),
+            highlight_state: self.highlight_state.clone(),
+            syntax_set: self.syntax_set,
+            line_buf: String::new(),
+        }
+    }
 }
 
 impl std::fmt::Debug for IncrementalHighlighter {
@@ -282,6 +299,24 @@ impl std::fmt::Debug for IncrementalHighlighter {
 }
 
 impl IncrementalHighlighter {
+    fn from_syntax_and_theme(
+        syntax: &'static syntect::parsing::SyntaxReference,
+        syntax_set: &'static SyntaxSet,
+        theme: &'static Theme,
+    ) -> Self {
+        let highlighter = Highlighter::new(theme);
+        let parse_state = ParseState::new(syntax);
+        let highlight_state = HighlightState::new(&highlighter, ScopeStack::new());
+        Self {
+            theme,
+            highlighter,
+            parse_state,
+            highlight_state,
+            syntax_set,
+            line_buf: String::new(),
+        }
+    }
+
     /// Creates a new incremental highlighter for the specified file path using the default theme.
     #[must_use]
     pub fn new(path: &str) -> Self {
@@ -296,13 +331,7 @@ impl IncrementalHighlighter {
             let core = &*CORE_SYNTAX_SET;
             (core.find_syntax_plain_text(), core)
         });
-
-        let highlighter = HighlightLines::new(syntax, theme);
-        Self {
-            highlighter,
-            syntax_set: ss,
-            line_buf: String::new(),
-        }
+        Self::from_syntax_and_theme(syntax, ss, theme)
     }
 
     /// Creates a new incremental highlighter for diff views if `path` matches a supported language grammar.
@@ -313,11 +342,7 @@ impl IncrementalHighlighter {
     pub fn with_theme_if_supported(path: &str, theme_name: &str) -> Option<Self> {
         let (syntax, ss) = find_core_diff_syntax(path)?;
         let theme = get_theme(theme_name);
-        Some(Self {
-            highlighter: HighlightLines::new(syntax, theme),
-            syntax_set: ss,
-            line_buf: String::new(),
-        })
+        Some(Self::from_syntax_and_theme(syntax, ss, theme))
     }
 
     /// Highlights the next line in the sequence, returning structured `SyntaxSpan` tokens.
@@ -331,9 +356,16 @@ impl IncrementalHighlighter {
             &self.line_buf
         };
 
-        let Ok(ranges) = self.highlighter.highlight_line(line_str, self.syntax_set) else {
+        let Ok(ops) = self.parse_state.parse_line(line_str, self.syntax_set) else {
             return Vec::new();
         };
+        let ranges: Vec<_> = HighlightIterator::new(
+            &mut self.highlight_state,
+            &ops[..],
+            line_str,
+            &self.highlighter,
+        )
+        .collect();
 
         let mut spans = Vec::with_capacity(ranges.len());
         let mut char_offset: u32 = 0;
@@ -368,20 +400,25 @@ impl IncrementalHighlighter {
             &self.line_buf
         };
 
-        match self.highlighter.highlight_line(line_str, self.syntax_set) {
-            Ok(ranges) => {
-                let mut escaped = as_24_bit_terminal_escaped(&ranges[..], false);
-                if escaped.ends_with('\n') {
-                    escaped.pop();
-                    if escaped.ends_with('\r') {
-                        escaped.pop();
-                    }
-                }
-                escaped.push_str("\x1b[0m");
-                escaped
+        let Ok(ops) = self.parse_state.parse_line(line_str, self.syntax_set) else {
+            return line.to_string();
+        };
+        let ranges: Vec<_> = HighlightIterator::new(
+            &mut self.highlight_state,
+            &ops[..],
+            line_str,
+            &self.highlighter,
+        )
+        .collect();
+        let mut escaped = as_24_bit_terminal_escaped(&ranges[..], false);
+        if escaped.ends_with('\n') {
+            escaped.pop();
+            if escaped.ends_with('\r') {
+                escaped.pop();
             }
-            Err(_) => line.to_string(),
         }
+        escaped.push_str("\x1b[0m");
+        escaped
     }
 }
 

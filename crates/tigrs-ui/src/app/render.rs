@@ -444,10 +444,13 @@ fn render_pane_to_canvas(
     }
 }
 
-/// Presents the composed `front_grid`: reduces it to the terminal's color gamut,
-/// appends only rows that differ from the previous frame into `renderer.frame_spool`,
-/// and promotes `front_grid` to `back_grid`.
-fn present_frame_to_spool(renderer: &mut TerminalRenderer, profile: ColorProfile) {
+/// Prepares the composed `front_grid` into `renderer.frame_spool` by reducing it to
+/// the terminal's color gamut and emitting only rows that differ from `back_grid`.
+///
+/// Does NOT swap `front_grid` into `back_grid` or mark `has_valid_back_grid` until the
+/// caller verifies `writer.write_all` succeeded, preventing write failures from corrupting
+/// damage tracking on subsequent retries.
+fn prepare_frame_to_spool(renderer: &mut TerminalRenderer, profile: ColorProfile) {
     renderer.front_grid.downsample(profile);
     let prev = renderer.has_valid_back_grid.then_some(&renderer.back_grid);
     write_screen_grid_to_spool(
@@ -456,6 +459,11 @@ fn present_frame_to_spool(renderer: &mut TerminalRenderer, profile: ColorProfile
         &renderer.graphemes,
         &mut renderer.frame_spool,
     );
+}
+
+#[cfg(test)]
+fn present_frame_to_spool(renderer: &mut TerminalRenderer, profile: ColorProfile) {
+    prepare_frame_to_spool(renderer, profile);
     std::mem::swap(&mut renderer.front_grid, &mut renderer.back_grid);
     renderer.has_valid_back_grid = true;
 }
@@ -478,18 +486,20 @@ fn flush_rendered_frame<W: Write>(
     } else {
         app.config.caps.color_profile
     };
-    present_frame_to_spool(renderer, effective_profile);
-    if let Some(col_1based) = cursor_col {
+    prepare_frame_to_spool(renderer, effective_profile);
+    let next_cursor_visible = if let Some(col_1based) = cursor_col {
         let _ = write!(renderer.frame_spool, "\x1b[{height};{col_1based}H");
         if renderer.cursor_visible != Some(true) {
             renderer.frame_spool.extend_from_slice(b"\x1b[?25h");
-            renderer.cursor_visible = Some(true);
         }
-    } else if renderer.cursor_visible != Some(false) {
-        renderer.frame_spool.extend_from_slice(b"\x1b[?25l");
-        renderer.cursor_visible = Some(false);
-    }
-    let pending_yank = app.ui.pending_clipboard_yank.borrow_mut().take();
+        Some(true)
+    } else {
+        if renderer.cursor_visible != Some(false) {
+            renderer.frame_spool.extend_from_slice(b"\x1b[?25l");
+        }
+        Some(false)
+    };
+    let pending_yank = app.ui.pending_clipboard_yank.borrow().clone();
     if renderer.frame_spool.len() > prefix_len {
         if sync {
             renderer.frame_spool.extend_from_slice(b"\x1b[?2026l");
@@ -504,6 +514,12 @@ fn flush_rendered_frame<W: Write>(
         writer.write_all(&renderer.frame_spool)?;
     } else {
         renderer.frame_spool.clear();
+    }
+    std::mem::swap(&mut renderer.front_grid, &mut renderer.back_grid);
+    renderer.has_valid_back_grid = true;
+    renderer.cursor_visible = next_cursor_visible;
+    if pending_yank.is_some() {
+        *app.ui.pending_clipboard_yank.borrow_mut() = None;
     }
     Ok(())
 }
@@ -693,6 +709,7 @@ pub(crate) fn render_active_direct_buffered<W: Write>(
     };
 
     if let Err(err) = flush_rendered_frame(app, renderer, writer, height, cursor_col) {
+        renderer.invalidate();
         renderer.invalidate_hits();
         return Err(err);
     }
@@ -1066,5 +1083,49 @@ mod tests {
             frame_idle.is_empty(),
             "unchanged frame after cursor hide must emit 0 bytes"
         );
+    }
+
+    #[test]
+    fn test_round2_b6_failed_write_preserves_redraw_and_pending_clipboard_yank() {
+        struct FailOnceWriter;
+        impl Write for FailOnceWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated transient write failure",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut app = AppState::default();
+        app.views.open_help(crate::view::HelpView::new());
+        *app.ui.pending_clipboard_yank.borrow_mut() = Some("copied_payload".to_string());
+
+        let mut failing = FailOnceWriter;
+        assert!(render_active(&app, &mut failing, 80, 12).is_err());
+        assert!(
+            !app.ui.renderer.borrow().has_valid_back_grid,
+            "failed write must invalidate back_grid so retry redraws cleanly"
+        );
+        assert_eq!(
+            app.ui.pending_clipboard_yank.borrow().as_deref(),
+            Some("copied_payload"),
+            "failed write must preserve pending_clipboard_yank for retry"
+        );
+
+        let mut recovered = Vec::new();
+        render_active(&app, &mut recovered, 80, 12).expect("recovered write succeeds");
+        assert!(
+            !recovered.is_empty(),
+            "retry after failed write must emit the full frame"
+        );
+        assert!(
+            String::from_utf8_lossy(&recovered).contains("\x1b]52;c;"),
+            "retry after failed write must emit preserved OSC 52 clipboard yank"
+        );
+        assert!(app.ui.pending_clipboard_yank.borrow().is_none());
     }
 }

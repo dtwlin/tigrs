@@ -1550,3 +1550,199 @@ fn test_main_view_ref_names_other_kind_author_colors_ascii_and_off_formats() {
     view.render_with_options(&mut term, 100, 8, &opts).unwrap();
     assert!(term.line_text(1).contains("Alice Bot"));
 }
+
+#[test]
+fn test_round1_d5_d22_d23_d24_relative_time_unpushed_sha_changes_scroll_and_initial_line() {
+    use crate::options::{AuthorFormat, DateFormat, ViewOptions};
+
+    let oid1 = ObjectId::from_bytes_or_panic(&[0x11; 20]);
+    let oid2 = ObjectId::from_bytes_or_panic(&[0x22; 20]);
+    let mut view = MainView::new("main".to_string());
+
+    // D5: `clear_for_reload()` refreshes `now_secs` so relative timestamps never stay frozen.
+    view.now_secs = 100;
+    view.clear_for_reload();
+    assert!(
+        view.now_secs > 1_000_000_000,
+        "clear_for_reload must refresh now_secs"
+    );
+
+    // D22: With `show_id = true` and `main_push_status = true`, `↑` + 7-char SHA must keep a
+    // trailing space before the Date column.
+    view.set_head_and_upstream(Some(oid1), Some(oid2));
+    view.append_commits(vec![
+        CommitSummary {
+            id: oid1,
+            parents: tigrs_git::ParentIds::from_slice(&[oid2]),
+            author_name: Arc::from("Alice"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("unpushed commit"),
+        },
+        CommitSummary {
+            id: oid2,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Alice"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("pushed commit"),
+        },
+    ]);
+    view.set_finished();
+    let opts = ViewOptions {
+        commit_id: true,
+        main_push_status: true,
+        date_format: DateFormat::Short,
+        author_format: AuthorFormat::Off,
+        ..Default::default()
+    };
+    let mut term = crate::headless::HeadlessTerminal::new(80, 6);
+    view.render_with_options(&mut term, 80, 6, &opts).unwrap();
+    let row1 = term.line_text(1);
+    assert!(
+        row1.contains("↑1111111 2023-"),
+        "unpushed SHA must have separating space before date column, got: {row1:?}"
+    );
+
+    // D23: Vanished Changes row (`Unstaged` replaced by `Staged` + `Untracked`) must clamp scroll
+    // instead of adding `new_cursor - old_cursor` and scrolling surviving changes rows off top.
+    let mut mv_changes = MainView::new("main".to_string());
+    mv_changes.append_commits(
+        (0..10)
+            .map(|i| CommitSummary {
+                id: ObjectId::from_bytes_or_panic(&[i as u8 + 1; 20]),
+                parents: tigrs_git::ParentIds::new(),
+                author_name: Arc::from("Alice"),
+                author_time_secs: 1_700_000_000,
+                summary: Box::from(format!("commit {i}")),
+            })
+            .collect(),
+    );
+    mv_changes.set_finished();
+    mv_changes.set_changes_preserving_selection(
+        vec![ChangesRow {
+            kind: ChangesKind::Unstaged,
+            file_count: 1,
+        }],
+        false,
+    );
+    mv_changes.set_cursor(0, 5);
+    assert_eq!(mv_changes.scroll_offset(), 0);
+    // Unstaged vanishes while Staged + Untracked appear; cursor falls through to first commit (2),
+    // scroll_offset must stay 0 so Staged (0) and Untracked (1) stay visible.
+    mv_changes.set_changes_preserving_selection(
+        vec![
+            ChangesRow {
+                kind: ChangesKind::Staged,
+                file_count: 1,
+            },
+            ChangesRow {
+                kind: ChangesKind::Untracked,
+                file_count: 1,
+            },
+        ],
+        false,
+    );
+    assert_eq!(mv_changes.cursor_index(), 2);
+    assert_eq!(mv_changes.scroll_offset(), 0);
+
+    // D24: `set_initial_target_line_with_height` scrolls viewport so target row is visible on
+    // short panes (`visible_height == 5`).
+    let mut mv_init = MainView::new("main".to_string());
+    mv_init.set_initial_target_line_with_height(15, 5);
+    mv_init.append_commits(
+        (0..20)
+            .map(|i| CommitSummary {
+                id: ObjectId::from_bytes_or_panic(&[i as u8 + 10; 20]),
+                parents: tigrs_git::ParentIds::new(),
+                author_name: Arc::from("Alice"),
+                author_time_secs: 1_700_000_000,
+                summary: Box::from(format!("commit {i}")),
+            })
+            .collect(),
+    );
+    mv_init.set_finished();
+    assert_eq!(mv_init.cursor_index(), 15);
+    assert!(mv_init.cursor_index() >= mv_init.scroll_offset());
+    assert!(mv_init.cursor_index() < mv_init.scroll_offset() + 5);
+}
+
+#[test]
+fn test_round3_changes_row_does_not_inherit_first_commit_author_color() {
+    use crate::canvas::{Canvas, GraphemeTable, RenderContext, ScreenGrid};
+    use crate::options::{AuthorFormat, DateFormat, ViewOptions};
+
+    let render_changes_author_fg =
+        |first_commit_author: &str, mode: tigrs_core::MainAuthorColor| {
+            let mut view = MainView::new("main".to_string());
+            view.set_current_user("Alice", "alice@example.com");
+            view.set_changes(vec![ChangesRow {
+                kind: ChangesKind::Unstaged,
+                file_count: 1,
+            }]);
+            view.append_commits(vec![CommitSummary {
+                id: ObjectId::from_bytes_or_panic(&[0x44; 20]),
+                parents: tigrs_git::ParentIds::new(),
+                author_name: Arc::from(first_commit_author),
+                author_time_secs: 1_700_000_000,
+                summary: Box::from("first commit"),
+            }]);
+            view.set_finished();
+            // Put cursor on row 1 (the commit) so row 0 ("Not Committed Yet") renders unfocused with its real author color.
+            view.set_cursor(1, 10);
+
+            let opts = ViewOptions {
+                date_format: DateFormat::Off,
+                author_format: AuthorFormat::Full,
+                main_author_color: mode,
+                ..Default::default()
+            };
+            let caps = crate::term_cap::TerminalCapabilities::default();
+            let palette = opts.ui_palette();
+            let theme = crate::diff::theme::DiffTheme::from_options(&opts, &caps);
+            let ctx = RenderContext {
+                options: &opts,
+                palette: &palette,
+                diff_theme: &theme,
+                caps: &caps,
+                is_active_pane: true,
+            };
+            let mut grid = ScreenGrid::new(90, 6);
+            let mut graphemes = GraphemeTable::new();
+            {
+                let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+                view.render_to_canvas(&mut canvas, &ctx);
+            }
+            // Row 1 on screen is document row 0 ("Not Committed Yet").
+            let row = grid.row(1).expect("row 1");
+            let n_pos = row
+                .iter()
+                .position(|c| c.ch == 'N')
+                .expect("find 'Not Committed Yet'");
+            (row[n_pos].fg, row[n_pos].attrs, Some(palette.author_fg))
+        };
+
+    for mode in [
+        tigrs_core::MainAuthorColor::Me,
+        tigrs_core::MainAuthorColor::Hash,
+    ] {
+        let (fg_when_alice_head, attrs_alice, neutral_fg) = render_changes_author_fg("Alice", mode);
+        let (fg_when_bob_head, attrs_bob, _) = render_changes_author_fg("Bob", mode);
+        assert_eq!(
+            fg_when_alice_head, fg_when_bob_head,
+            "Not Committed Yet author color must not depend on commits[0]'s author (mode={mode:?})"
+        );
+        assert_eq!(
+            attrs_alice, attrs_bob,
+            "Not Committed Yet author attrs must not depend on commits[0]'s author (mode={mode:?})"
+        );
+        if mode == tigrs_core::MainAuthorColor::Me {
+            assert_ne!(
+                fg_when_alice_head, neutral_fg,
+                "Not Committed Yet must not inherit commits[0]'s author_me highlight color"
+            );
+            assert!(
+                !attrs_alice.contains(crate::canvas::CellAttrs::BOLD),
+                "Not Committed Yet must not be bolded as current user"
+            );
+        }
+    }
+}

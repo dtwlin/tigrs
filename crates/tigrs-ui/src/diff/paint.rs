@@ -89,6 +89,7 @@ struct CellContentParams<'a> {
     target_width: usize,
     col_offset: usize,
     is_cursor: bool,
+    is_continuation: bool,
     profile: ColorProfile,
     wrap_slice: Option<(WrapSliceRef<'a>, bool)>,
 }
@@ -524,10 +525,12 @@ impl DiffCodeSelection {
         let forward = (
             self.anchor.row,
             self.anchor.char_start,
+            self.anchor.char_end,
             self.anchor.past_eol,
         ) <= (
             self.active.row,
             self.active.char_start,
+            self.active.char_end,
             self.active.past_eol,
         );
         let (start, end) = if forward {
@@ -551,6 +554,12 @@ impl DiffCodeSelection {
             }
             Some((s, e, false))
         } else if doc_row == start.row {
+            if line_char_len > 0 && (start.past_eol || start.char_start >= line_char_len) {
+                // Drag started in empty space past EOL (or in a wrapped continuation gutter at
+                // EOL) of a non-empty line: exclude this row cleanly so visual highlight and
+                // copied text stay in sync without a spurious leading `\n`.
+                return None;
+            }
             let s = if start.past_eol {
                 line_char_len
             } else {
@@ -587,6 +596,30 @@ pub(crate) struct PaintedTextSpan {
     pub char_end: u32,
     /// `true` when this screen row reaches the end of the logical line (not wrapped or `$`-truncated).
     pub reaches_eol: bool,
+    /// `true` when this screen row is a soft-wrapped continuation chunk (`chunk_idx > 0`).
+    pub is_continuation: bool,
+}
+
+/// Returns the displayed text slice for a unified diff row cell, stripping adaptive
+/// `FileHeader` banner hints when `pane_width < 100` under `Banner` + `Auto` mode so
+/// painting, mouse hit-testing, and code-selection extraction agree on exact character bounds.
+#[must_use]
+pub(crate) fn visible_unified_cell_text<'a>(
+    row_type: DiffLineType,
+    text: &'a str,
+    options: &ViewOptions,
+    pane_width: usize,
+) -> &'a str {
+    if row_type == DiffLineType::FileHeader
+        && options.diff_presentation == crate::options::DiffPresentation::Banner
+        && options.diff_hints == tigrs_core::DiffHintsMode::Auto
+        && pane_width < 100
+    {
+        let hints = crate::i18n::catalog(options.locale()).diff.banner_hints;
+        text.strip_suffix(hints).unwrap_or(text)
+    } else {
+        text
+    }
 }
 
 /// Maps a pane-local terminal column `local_x` against a painted [`PaintedTextSpan`] and its
@@ -602,7 +635,14 @@ pub(crate) fn hit_test_text_span(
     let span_end = (span.char_end as usize).min(total_chars);
 
     if local_x < span.text_start_x {
-        return (span_start, span_start, false);
+        // On a horizontally scrolled non-continuation row, pointer in the gutter sits before
+        // logical column 0 (`(0, 0, false)`), not at `span_start` (which would silently copy
+        // unhighlighted off-screen `[0..col_offset)` text when dragging downward into the gutter).
+        return if span.is_continuation {
+            (span_start, span_start, false)
+        } else {
+            (0, 0, false)
+        };
     }
     let rel_target = usize::from(local_x.saturating_sub(span.text_start_x));
     let span_cols = usize::from(span.text_cols);
@@ -915,7 +955,11 @@ pub(crate) fn paint_diff_recording(
                 let y = screen_row + 1;
                 let cell_opt = row.left.as_ref().or(row.right.as_ref());
                 let uni_sel = active_sel.and_then(|s| {
-                    let len = cell_opt.map_or(0, |c| c.text.chars().count());
+                    let len = cell_opt.map_or(0, |c| {
+                        visible_unified_cell_text(row.row_type, &c.text, options, w)
+                            .chars()
+                            .count()
+                    });
                     s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Unified, len)
                 });
                 let params = UnifiedRowParams {
@@ -995,7 +1039,9 @@ pub(crate) fn paint_diff_recording(
                                     .chars()
                                     .count()
                             } else {
-                                c.text.chars().count()
+                                visible_unified_cell_text(row.row_type, &c.text, options, w)
+                                    .chars()
+                                    .count()
                             }
                         });
                         s.row_char_range(line_idx, row.row_type, DiffSelectionSide::Unified, len)
@@ -1310,9 +1356,10 @@ fn paint_unified_row(
             if raw
                 .get(..rule_prefix.len())
                 .is_some_and(|s| s.eq_ignore_ascii_case(rule_prefix))
-                || trimmed
-                    .get(..rule_trimmed.len())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(rule_trimmed))
+                || (!rule_trimmed.is_empty()
+                    && trimmed
+                        .get(..rule_trimmed.len())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(rule_trimmed)))
             {
                 base_style = rule.style;
                 if !options.no_color && base_style.bg.is_none() {
@@ -1415,15 +1462,8 @@ fn paint_unified_row(
         } else {
             &cell.text
         }
-    } else if params.row.row_type == DiffLineType::FileHeader
-        && options.diff_presentation == crate::options::DiffPresentation::Banner
-        && options.diff_hints == tigrs_core::DiffHintsMode::Auto
-        && params.width < 100
-    {
-        let hints = crate::i18n::catalog(options.locale()).diff.banner_hints;
-        cell.text.strip_suffix(hints).unwrap_or(&cell.text)
     } else {
-        &cell.text
+        visible_unified_cell_text(params.row.row_type, &cell.text, options, params.width)
     };
 
     let max_avail = params.width.saturating_sub(used_cols);
@@ -1434,6 +1474,7 @@ fn paint_unified_row(
             char_start: 0,
             char_end: 0,
             reaches_eol: cell.text.is_empty(),
+            is_continuation,
         });
     }
 
@@ -1480,13 +1521,14 @@ fn paint_unified_row(
             char_start: u32::try_from(skipped_chars).unwrap_or(u32::MAX),
             char_end: u32::try_from(skipped_chars.saturating_add(vis_chars)).unwrap_or(u32::MAX),
             reaches_eol: !truncated,
+            is_continuation: false,
         });
     }
 
     let show_left_scroll = params.col_offset > 0
         && params.wrap_chunk.is_none()
         && is_content_row(params.row.row_type)
-        && !raw_text.is_empty()
+        && !cell.text.is_empty()
         && max_avail >= 2;
     if show_left_scroll {
         let scroll_char = if options.line_graphics == LineGraphics::Ascii {
@@ -1519,7 +1561,7 @@ fn paint_unified_row(
     let show_empty_sel = params.selection.is_some_and(|(_, _, empty)| empty);
 
     let has_emph = options.word_diff && !cell.emphasis.is_empty();
-    let written = if (has_syntax || has_emph) && !params.is_cursor {
+    let written = if (has_syntax || has_emph) && !params.is_cursor && !synthetic_empty_space {
         let is_add = params.row.row_type == DiffLineType::DiffAdd;
         let mut emph_style = if is_add {
             theme.add_emphasis
@@ -1606,6 +1648,7 @@ fn paint_unified_row(
             char_start: 0,
             char_end: 0,
             reaches_eol: true,
+            is_continuation,
         })
     } else {
         let vis_chars: usize = visible_clusters.iter().map(|g| g.chars().count()).sum();
@@ -1615,6 +1658,7 @@ fn paint_unified_row(
             char_start: u32::try_from(char_offset).unwrap_or(u32::MAX),
             char_end: u32::try_from(char_offset.saturating_add(vis_chars)).unwrap_or(u32::MAX),
             reaches_eol,
+            is_continuation,
         })
     }
 }
@@ -1759,6 +1803,7 @@ fn paint_sbs_pane(
                 char_start: total_chars,
                 char_end: total_chars,
                 reaches_eol: true,
+                is_continuation: p.is_continuation,
             });
         } else {
             let params = CellContentParams {
@@ -1770,6 +1815,7 @@ fn paint_sbs_pane(
                 target_width: content_w,
                 col_offset: p.col_offset,
                 is_cursor: p.is_cursor,
+                is_continuation: p.is_continuation,
                 profile: theme.profile,
                 wrap_slice: p.wrap_slice,
             };
@@ -2001,6 +2047,7 @@ fn paint_cell_content(
         char_start: u32::try_from(char_offset).unwrap_or(u32::MAX),
         char_end: u32::try_from(char_offset.saturating_add(vis_chars)).unwrap_or(u32::MAX),
         reaches_eol,
+        is_continuation: params.is_continuation,
     }
 }
 
@@ -2675,5 +2722,372 @@ mod tests {
                 .expect("right 'l'");
         assert_eq!(srow[left_l].bg, theme.moved_diff_bg(LineMarker::Del));
         assert_eq!(srow[right_l].bg, theme.moved_diff_bg(LineMarker::Add));
+    }
+
+    #[test]
+    fn test_round1_c4_c5_d20_gutter_hscroll_past_eol_and_whitespace_custom_rule() {
+        // C4: Clicking/dragging in gutter of a horizontally scrolled non-continuation row must
+        // report logical column `(0, 0, false)` (excluding off-screen `[0..col_offset)`), while a
+        // soft-wrapped continuation chunk still anchors at its chunk's `char_start`.
+        let hscroll_span = PaintedTextSpan {
+            text_start_x: 8,
+            text_cols: 10,
+            char_start: 5,
+            char_end: 15,
+            reaches_eol: true,
+            is_continuation: false,
+        };
+        assert_eq!(
+            hit_test_text_span("0123456789abcde", hscroll_span, 2),
+            (0, 0, false)
+        );
+        let cont_span = PaintedTextSpan {
+            is_continuation: true,
+            ..hscroll_span
+        };
+        assert_eq!(
+            hit_test_text_span("0123456789abcde", cont_span, 2),
+            (5, 5, false)
+        );
+
+        // C5: Multi-line downward drag starting past EOL on a non-empty line excludes the start
+        // row (preventing a spurious leading `\n`), while an empty start line is still selected.
+        let sel = DiffCodeSelection {
+            doc_identity: 0,
+            side: DiffSelectionSide::Unified,
+            is_fallback: false,
+            code_only: true,
+            line_mode: false,
+            anchor: DiffSelectionPoint {
+                row: 1,
+                char_start: 10,
+                char_end: 10,
+                past_eol: true,
+            },
+            active: DiffSelectionPoint {
+                row: 2,
+                char_start: 4,
+                char_end: 5,
+                past_eol: false,
+            },
+        };
+        assert_eq!(
+            sel.row_char_range(1, DiffLineType::DiffAdd, DiffSelectionSide::Unified, 10),
+            None,
+            "start row with past_eol=true on non-empty line must be excluded"
+        );
+        assert_eq!(
+            sel.row_char_range(1, DiffLineType::DiffAdd, DiffSelectionSide::Unified, 0),
+            Some((0, 0, true)),
+            "start row that is genuinely empty must still be included"
+        );
+
+        // D20: Whitespace-only custom color rule prefix must NOT match non-indented lines via
+        // empty trimmed fallback.
+        let doc = DiffDocument::new(
+            vec![RowPair::unified(
+                RowCell::new(LineMarker::Context, "plain_code_line", Some(1)),
+                None,
+                DiffLineType::DiffContext,
+            )],
+            vec![],
+            vec![],
+            vec![None],
+            vec![None],
+        );
+        let options = ViewOptions {
+            line_number: false,
+            syntax_highlighting: false,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let mut theme = DiffTheme::from_options(&options, &caps);
+        theme.custom_rules.push(crate::diff::theme::LineColorRule {
+            prefix: "    ".to_string(),
+            style: DiffStyle::fg(Color::Magenta),
+        });
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut grid = ScreenGrid::new(30, 3);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff(
+                &mut canvas,
+                &doc,
+                &ctx,
+                &DiffViewport {
+                    width: 30,
+                    height: 3,
+                    scroll_offset: 0,
+                    col_offset: 0,
+                    cursor: 99,
+                    is_external_formatter: false,
+                },
+            );
+        }
+        let pos_p = grid
+            .row(1)
+            .unwrap()
+            .iter()
+            .position(|c| c.ch == 'p')
+            .expect("find 'p'");
+        assert_ne!(
+            grid.cell(pos_p, 1).unwrap().fg,
+            Some(Color::Magenta),
+            "whitespace-only custom color rule must not match non-indented row"
+        );
+    }
+
+    #[test]
+    fn test_round3_blank_syntax_highlighted_diff_line_paints_selection_bg() {
+        let mut blank_add = RowCell::new(LineMarker::Add, "", Some(2));
+        blank_add.is_empty_line = true;
+        blank_add.syntax_spans = std::sync::Arc::from(vec![crate::highlight::SyntaxSpan {
+            start: 0,
+            end: 0,
+            fg: Color::Cyan,
+            bold: false,
+            italic: false,
+        }]);
+        let doc = DiffDocument::new(
+            vec![
+                RowPair::unified(
+                    RowCell::new(LineMarker::Add, "fn first() {}", Some(1)),
+                    None,
+                    DiffLineType::DiffAdd,
+                ),
+                RowPair::unified(blank_add, None, DiffLineType::DiffAdd),
+                RowPair::unified(
+                    RowCell::new(LineMarker::Add, "fn second() {}", Some(3)),
+                    None,
+                    DiffLineType::DiffAdd,
+                ),
+            ],
+            vec![],
+            vec![],
+            vec![None, None, None],
+            vec![None, None, None],
+        );
+        let options = ViewOptions {
+            line_number: false,
+            syntax_highlighting: true,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let sel = DiffCodeSelection {
+            doc_identity: 0,
+            side: DiffSelectionSide::Unified,
+            is_fallback: false,
+            code_only: true,
+            line_mode: false,
+            anchor: DiffSelectionPoint {
+                row: 0,
+                char_start: 0,
+                char_end: 1,
+                past_eol: false,
+            },
+            active: DiffSelectionPoint {
+                row: 2,
+                char_start: 5,
+                char_end: 6,
+                past_eol: false,
+            },
+        };
+        let mut grid = ScreenGrid::new(40, 6);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff_recording(
+                &mut canvas,
+                &doc,
+                &ctx,
+                &DiffViewport {
+                    width: 40,
+                    height: 6,
+                    scroll_offset: 0,
+                    col_offset: 0,
+                    cursor: 99,
+                    is_external_formatter: false,
+                },
+                false,
+                Some(&sel),
+                None,
+            );
+        }
+        // Document row 1 is screen row 2 (`y = 2`); marker `+` is at x = 0, synthetic blank content at x = 1.
+        let sel_bg = ctx.selection_style().bg;
+        assert!(sel_bg.is_some(), "selection style must define a background");
+        let blank_cell = grid.cell(1, 2).expect("blank line content cell");
+        assert_eq!(
+            blank_cell.bg, sel_bg,
+            "selected blank syntax-highlighted DiffAdd line must paint selection_style bg, got: {blank_cell:?}"
+        );
+    }
+
+    #[test]
+    fn test_round4_selection_gutter_bounds_and_blank_line_hscroll() {
+        // R4-10a: Multi-line selection starting in a wrapped continuation gutter at
+        // `char_start == line_char_len` (`past_eol == false`) excludes the start row cleanly.
+        let sel_cont = DiffCodeSelection {
+            doc_identity: 0,
+            side: DiffSelectionSide::Left,
+            is_fallback: false,
+            code_only: true,
+            line_mode: false,
+            anchor: DiffSelectionPoint {
+                row: 6,
+                char_start: 2,
+                char_end: 3,
+                past_eol: false,
+            },
+            active: DiffSelectionPoint {
+                row: 5,
+                char_start: 9,
+                char_end: 9,
+                past_eol: false,
+            },
+        };
+        assert_eq!(
+            sel_cont.row_char_range(5, DiffLineType::DiffDel, DiffSelectionSide::Left, 9),
+            None,
+            "start row at char_start == line_char_len must be excluded so no leading newline is copied"
+        );
+
+        // R4-10b: Single-row leftward drag from char 0 into gutter `(0..0)` preserves char 0 (`0..1`).
+        let sel_left_gutter = DiffCodeSelection {
+            doc_identity: 0,
+            side: DiffSelectionSide::Unified,
+            is_fallback: false,
+            code_only: true,
+            line_mode: false,
+            anchor: DiffSelectionPoint {
+                row: 5,
+                char_start: 0,
+                char_end: 1,
+                past_eol: false,
+            },
+            active: DiffSelectionPoint {
+                row: 5,
+                char_start: 0,
+                char_end: 0,
+                past_eol: false,
+            },
+        };
+        assert_eq!(
+            sel_left_gutter.row_char_range(
+                5,
+                DiffLineType::DiffAdd,
+                DiffSelectionSide::Unified,
+                10
+            ),
+            Some((0, 1, false)),
+            "dragging left from char 0 into gutter must keep char 0 selected"
+        );
+
+        // R4-11: Horizontally scrolled 0-char blank `DiffAdd` must NOT paint left-scroll `‹`/`<`
+        // and must paint selection highlight aligned with blank context lines at x = 1.
+        let mut blank_add = RowCell::new(LineMarker::Add, "", Some(2));
+        blank_add.is_empty_line = true;
+        let doc = DiffDocument::new(
+            vec![
+                RowPair::unified(
+                    RowCell::new(LineMarker::Context, "0123456789abcdef", Some(1)),
+                    None,
+                    DiffLineType::DiffContext,
+                ),
+                RowPair::unified(blank_add, None, DiffLineType::DiffAdd),
+                RowPair::unified(
+                    RowCell::new(LineMarker::Context, "0123456789abcdef", Some(3)),
+                    None,
+                    DiffLineType::DiffContext,
+                ),
+            ],
+            vec![],
+            vec![],
+            vec![None, None, None],
+            vec![None, None, None],
+        );
+        let options = ViewOptions {
+            line_number: false,
+            syntax_highlighting: false,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let sel = DiffCodeSelection {
+            doc_identity: 0,
+            side: DiffSelectionSide::Unified,
+            is_fallback: false,
+            code_only: true,
+            line_mode: false,
+            anchor: DiffSelectionPoint {
+                row: 0,
+                char_start: 0,
+                char_end: 1,
+                past_eol: false,
+            },
+            active: DiffSelectionPoint {
+                row: 2,
+                char_start: 6,
+                char_end: 7,
+                past_eol: false,
+            },
+        };
+        let mut grid = ScreenGrid::new(30, 6);
+        let mut graphemes = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_diff_recording(
+                &mut canvas,
+                &doc,
+                &ctx,
+                &DiffViewport {
+                    width: 30,
+                    height: 6,
+                    scroll_offset: 0,
+                    col_offset: 4,
+                    cursor: 99,
+                    is_external_formatter: false,
+                },
+                false,
+                Some(&sel),
+                None,
+            );
+        }
+        let blank_cell = grid.cell(1, 2).expect("blank DiffAdd cell at x=1");
+        assert_ne!(
+            blank_cell.ch, '‹',
+            "0-char blank DiffAdd line must never paint left-scroll indicator"
+        );
+        assert_ne!(blank_cell.ch, '<');
+        assert_eq!(
+            blank_cell.bg,
+            ctx.selection_style().bg,
+            "horizontally scrolled blank DiffAdd line must keep selection bg aligned at x=1"
+        );
     }
 }

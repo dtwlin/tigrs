@@ -2123,6 +2123,8 @@ fn parse_unified_diff_bytes_inner(
     let mut has_file = false;
     let mut current_hunk: Option<DiffHunk> = None;
     let mut kept_lines = 0usize;
+    let mut truncated_on_header = false;
+    let mut truncated_mid_file = false;
 
     // Split strictly on b'\n' so trailing b'\r' on CRLF hunk lines is preserved verbatim.
     // Enforce `MAX_STATUS_DIFF_LINES` on non-skipped lines so skipped combined diffs (e.g. a
@@ -2249,6 +2251,12 @@ fn parse_unified_diff_bytes_inner(
                     current_is_unmerged_placeholder = false;
                 }
                 HeaderAction::Unified(parsed_path_opt) => {
+                    kept_lines += 1;
+                    if kept_lines >= MAX_STATUS_DIFF_LINES {
+                        has_file = false;
+                        truncated_on_header = true;
+                        break;
+                    }
                     has_file = true;
                     skipping_combined = false;
                     current_is_unmerged_placeholder = false;
@@ -2259,15 +2267,17 @@ fn parse_unified_diff_bytes_inner(
                         )
                         .into_owned();
                     }
-                    kept_lines += 1;
-                    if kept_lines >= MAX_STATUS_DIFF_LINES {
-                        break;
-                    }
                 }
                 HeaderAction::Combined {
                     path: parsed_b,
                     is_placeholder,
                 } => {
+                    kept_lines += 1;
+                    if kept_lines >= MAX_STATUS_DIFF_LINES {
+                        has_file = false;
+                        truncated_on_header = true;
+                        break;
+                    }
                     has_file = true;
                     skipping_combined = false;
                     current_is_unmerged_placeholder = is_placeholder;
@@ -2275,10 +2285,6 @@ fn parse_unified_diff_bytes_inner(
                     current_path =
                         tigrs_core::ansi::strip_control_chars(&String::from_utf8_lossy(&parsed_b))
                             .into_owned();
-                    kept_lines += 1;
-                    if kept_lines >= MAX_STATUS_DIFF_LINES {
-                        break;
-                    }
                 }
             }
         } else if skipping_combined {
@@ -2286,6 +2292,7 @@ fn parse_unified_diff_bytes_inner(
         } else {
             kept_lines += 1;
             if kept_lines > MAX_STATUS_DIFF_LINES {
+                truncated_mid_file = true;
                 break;
             }
             if !in_hunk && let Some(mode_bytes) = header_bytes.strip_prefix(b"new file mode ") {
@@ -2525,13 +2532,42 @@ fn parse_unified_diff_bytes_inner(
         }
     }
 
-    if let Some(hunk) = current_hunk.take() {
-        current_hunks.push(hunk);
+    if let Some(mut hunk) = current_hunk.take() {
+        // Normalize the trailing unified hunk so diffs truncated mid-hunk (by
+        // `MAX_STATUS_DIFF_LINES` or `MAX_STATUS_DIFF_OUTPUT_BYTES`) never retain
+        // stale `old_len`/`new_len` counts or empty headers that `git apply` rejects.
+        if combined_prefix_cols <= 1 {
+            if !hunk.lines.is_empty() {
+                hunk.old_len = u32::try_from(
+                    hunk.lines
+                        .iter()
+                        .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Remove))
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
+                hunk.new_len = u32::try_from(
+                    hunk.lines
+                        .iter()
+                        .filter(|l| matches!(l.kind, DiffLineKind::Context | DiffLineKind::Add))
+                        .count(),
+                )
+                .unwrap_or(u32::MAX);
+                current_hunks.push(hunk);
+            }
+        } else if !hunk.lines.is_empty() {
+            current_hunks.push(hunk);
+        }
     }
-    if has_file
-        || !current_hunks.is_empty()
-        || is_binary
-        || (files.is_empty() && !default_path_bytes.is_empty())
+    let drop_truncated_stub = truncated_on_header
+        || (truncated_mid_file
+            && current_hunks.is_empty()
+            && !is_binary
+            && !current_is_unmerged_placeholder);
+    if !drop_truncated_stub
+        && (has_file
+            || !current_hunks.is_empty()
+            || is_binary
+            || (files.is_empty() && !default_path_bytes.is_empty()))
     {
         let additions = current_hunks
             .iter()
@@ -2753,7 +2789,7 @@ mod tests {
 index 1234567..89abcde 100644
 --- a/foo.rs
 +++ b/foo.rs
-@@ -1,3 +1,4 @@ fn main()
+@@ -1,2 +1,3 @@ fn main()
  line1
 +line2
  line3
@@ -2767,9 +2803,9 @@ index 1234567..89abcde 100644
 
         let hunk = &files[0].hunks[0];
         assert_eq!(hunk.old_start, 1);
-        assert_eq!(hunk.old_len, 3);
+        assert_eq!(hunk.old_len, 2);
         assert_eq!(hunk.new_start, 1);
-        assert_eq!(hunk.new_len, 4);
+        assert_eq!(hunk.new_len, 3);
         assert_eq!(hunk.func_context.as_deref(), Some("fn main()"));
         assert_eq!(hunk.lines.len(), 3);
         assert_eq!(hunk.lines[0].kind, DiffLineKind::Context);
@@ -4388,5 +4424,136 @@ mode 100644,100644,100644..100644
             ren_diff.files[0].status,
             FileChangeStatus::Renamed { .. }
         ));
+    }
+
+    #[test]
+    fn test_round2_truncated_unified_diff_normalizes_hunk_counts_and_skips_phantom_stub() {
+        // 1. Mid-hunk truncation (e.g. byte cap) recomputes `old_len`/`new_len` from kept lines
+        //    and drops empty trailing hunks.
+        let mid_hunk = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,10 +1,12 @@
+ ctx1
+-old1
++new1
++new2
+";
+        let files = parse_unified_diff(mid_hunk, "a.txt", &FileChangeStatus::Modified);
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].hunks.len(), 1);
+        assert_eq!(files[0].hunks[0].old_len, 2);
+        assert_eq!(files[0].hunks[0].new_len, 3);
+
+        let empty_trailing_hunk = "\
+diff --git a/a.txt b/a.txt
+--- a/a.txt
++++ b/a.txt
+@@ -1,2 +1,2 @@
+-old
++new
+@@ -20,5 +20,6 @@
+";
+        let files2 = parse_unified_diff(empty_trailing_hunk, "a.txt", &FileChangeStatus::Modified);
+        assert_eq!(files2.len(), 1);
+        assert_eq!(
+            files2[0].hunks.len(),
+            1,
+            "trailing empty hunk truncated right after @@ must be dropped"
+        );
+
+        // 2. Hitting `MAX_STATUS_DIFF_LINES` exactly on a new `diff --git` header must NOT push a
+        //    phantom unparsed stub `FileDiff`.
+        let mut exact_cap = Vec::with_capacity(1_000_000);
+        exact_cap.extend_from_slice(
+            b"diff --git a/first.txt b/first.txt\n--- a/first.txt\n+++ b/first.txt\n@@ -1,1 +1,99996 @@\n",
+        );
+        // Header above consumes 4 kept lines; add 99,995 body lines -> kept_lines == 99,999.
+        for _ in 0..(MAX_STATUS_DIFF_LINES - 5) {
+            exact_cap.extend_from_slice(b"+x\n");
+        }
+        // Next `diff --git` header is kept_line 100,000 == MAX_STATUS_DIFF_LINES.
+        exact_cap.extend_from_slice(
+            b"diff --git a/unparsed_stub.bin b/unparsed_stub.bin\nnew file mode 100644\nBinary files /dev/null and b/unparsed_stub.bin differ\n",
+        );
+        let parsed =
+            parse_unified_diff_bytes_inner(&exact_cap, b"", &FileChangeStatus::Modified, false);
+        assert_eq!(
+            parsed.len(),
+            1,
+            "second file whose header hits MAX_STATUS_DIFF_LINES must not be emitted as a phantom stub"
+        );
+        assert_eq!(parsed[0].path, "first.txt");
+    }
+
+    #[test]
+    fn test_round4_truncated_mid_header_drops_phantom_stub_and_empty_combined_hunk() {
+        // 1. Binary file truncated mid-header (`Binary files` falls on line 100,001 > cap) must
+        //    NOT be emitted as a phantom non-binary 0-hunk `FileDiff`.
+        let mut mid_bin = Vec::with_capacity(1_000_000);
+        mid_bin.extend_from_slice(
+            b"diff --git a/first.txt b/first.txt\n--- a/first.txt\n+++ b/first.txt\n@@ -1,1 +1,99993 @@\n",
+        );
+        // Header (4) + 99,993 body lines = 99,997 kept lines.
+        for _ in 0..(MAX_STATUS_DIFF_LINES - 7) {
+            mid_bin.extend_from_slice(b"+x\n");
+        }
+        // File 2 consumes 99,998 (`diff --git`), 99,999 (`new file mode`), 100,000 (`index`),
+        // and breaks on 100,001 (`Binary files ...`).
+        mid_bin.extend_from_slice(
+            b"diff --git a/img.png b/img.png\nnew file mode 100644\nindex 0000000..1111111\nBinary files /dev/null and b/img.png differ\n",
+        );
+        let parsed_bin =
+            parse_unified_diff_bytes_inner(&mid_bin, b"", &FileChangeStatus::Modified, false);
+        assert_eq!(
+            parsed_bin.len(),
+            1,
+            "binary file truncated before Binary marker must not emit phantom non-binary stub: {parsed_bin:?}"
+        );
+        assert_eq!(parsed_bin[0].path, "first.txt");
+
+        // 2. Text file truncated right after `@@` at line 100,000 must NOT emit a 0-hunk stub.
+        let mut mid_txt = Vec::with_capacity(1_000_000);
+        mid_txt.extend_from_slice(
+            b"diff --git a/first.txt b/first.txt\n--- a/first.txt\n+++ b/first.txt\n@@ -1,1 +1,99991 @@\n",
+        );
+        // Header (4) + 99,991 body lines = 99,995 kept lines.
+        for _ in 0..(MAX_STATUS_DIFF_LINES - 9) {
+            mid_txt.extend_from_slice(b"+x\n");
+        }
+        // File 2 consumes 99,996..=100,000 (`diff --git`, `index`, `---`, `+++`, `@@`),
+        // and breaks on 100,001 (`+body`).
+        mid_txt.extend_from_slice(
+            b"diff --git a/second.txt b/second.txt\nindex 1111111..2222222 100644\n--- a/second.txt\n+++ b/second.txt\n@@ -1,2 +1,2 @@\n+body\n",
+        );
+        let parsed_txt =
+            parse_unified_diff_bytes_inner(&mid_txt, b"", &FileChangeStatus::Modified, false);
+        assert_eq!(
+            parsed_txt.len(),
+            1,
+            "text file truncated right after @@ must not emit 0-hunk phantom stub: {parsed_txt:?}"
+        );
+        assert_eq!(parsed_txt[0].path, "first.txt");
+
+        // 3. Empty trailing combined hunk truncated right after `@@@ ... @@@` is dropped.
+        let empty_combined = b"\
+diff --cc conflict.txt
+index 1111111,2222222..0000000
+--- a/conflict.txt
++++ b/conflict.txt
+@@@ -1,2 -1,2 +1,3 @@@
+  ctx
+++added
+@@@ -20,2 -20,2 +21,3 @@@
+";
+        let parsed_cc =
+            parse_unified_diff_bytes_inner(empty_combined, b"", &FileChangeStatus::Modified, true);
+        assert_eq!(parsed_cc.len(), 1);
+        assert_eq!(
+            parsed_cc[0].hunks.len(),
+            1,
+            "empty trailing combined hunk truncated right after @@@ must be dropped"
+        );
     }
 }

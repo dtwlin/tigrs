@@ -71,6 +71,11 @@ impl SearchPattern {
         let regex = regex::RegexBuilder::new(query)
             .case_insensitive(!is_case_sensitive)
             .build()
+            .or_else(|_| {
+                regex::RegexBuilder::new(&regex::escape(query))
+                    .case_insensitive(!is_case_sensitive)
+                    .build()
+            })
             .ok();
 
         Self {
@@ -351,11 +356,19 @@ mod tests {
         assert!(pat_regex.is_match("feat(ui): add search"));
         assert!(!pat_regex.is_match("fix: nothing"));
 
-        // Invalid regex syntax fallback to literal
+        // Invalid regex syntax falls back to escaped literal matching (supporting Unicode case-folding).
         let pat_invalid = SearchPattern::new("[unclosed", None);
-        assert!(pat_invalid.regex.is_none());
         assert!(pat_invalid.is_match("test [unclosed tag"));
+        assert!(pat_invalid.is_match("test [UNCLOSED tag"));
         assert!(!pat_invalid.is_match("test [other tag"));
+
+        // Unicode case-insensitive matching works even on invalid-regex literal fallback.
+        let pat_unicode = SearchPattern::new("[café", None);
+        assert!(pat_unicode.is_match("menu [CAFÉ item"));
+        assert_eq!(
+            pat_unicode.find_matches("menu [CAFÉ item"),
+            vec![(5, 5 + "[CAFÉ".len())]
+        );
     }
 
     #[test]
@@ -534,14 +547,19 @@ mod tests {
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
 
-        // Literal pattern (invalid regex)
+        // Literal fallback pattern (invalid regex)
         let lit_case_insensitive = SearchPattern::new("[bracket", None);
-        assert!(lit_case_insensitive.regex.is_none());
         assert_eq!(
             lit_case_insensitive
                 .find_matches("start [bracket middle [BRACKET end")
                 .len(),
             2
+        );
+        // Must not treat `[` as a regex character class.
+        assert!(
+            lit_case_insensitive
+                .find_matches("start b middle r end")
+                .is_empty()
         );
 
         let lit_case_sensitive = SearchPattern::new("[Bracket", None);

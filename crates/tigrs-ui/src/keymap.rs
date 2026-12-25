@@ -194,6 +194,7 @@ impl Key {
             "pgdown" | "pagedown" | "scrollfwd" | "sfwd" => KeyCode::PageDown,
             "hash" => KeyCode::Char('#'),
             "lessthan" | "lt" => KeyCode::Char('<'),
+            "greaterthan" | "gt" => KeyCode::Char('>'),
             "singlequote" => KeyCode::Char('\''),
             "doublequote" => KeyCode::Char('"'),
             "shiftleft" => return Ok(Key::new(KeyCode::Left, KeyModifiers::SHIFT)),
@@ -248,7 +249,12 @@ impl fmt::Display for Key {
                 write!(f, "Shift-")?;
             }
             match self.code {
-                KeyCode::Char(c) => write!(f, "{}", c.to_ascii_uppercase())?,
+                KeyCode::Char(' ') => write!(f, "Space")?,
+                KeyCode::Char('<') => write!(f, "Lt")?,
+                KeyCode::Char('>') => write!(f, "Gt")?,
+                KeyCode::Char('#') => write!(f, "Hash")?,
+                KeyCode::Char(c) if has_ctrl => write!(f, "{}", c.to_ascii_uppercase())?,
+                KeyCode::Char(c) => write!(f, "{c}")?,
                 KeyCode::Enter => write!(f, "Enter")?,
                 KeyCode::Backspace => write!(f, "Backspace")?,
                 KeyCode::Tab => write!(f, "Tab")?,
@@ -1148,7 +1154,8 @@ impl KeymapEngine {
         }
     }
 
-    /// Finds the primary key combination bound to `action` in `scope` (or `Generic`).
+    /// Finds the primary key combination bound to `action` in `scope` (or `Generic`),
+    /// skipping any `Generic` binding that is shadowed or masked (`Action::None`) in `scope`.
     pub fn get_key_for_action(&self, scope: KeymapScope, action: &Action) -> Option<KeySequence> {
         if let Some(seq) = self.reverse.get(&(scope, action.clone())) {
             return Some(seq.clone());
@@ -1160,15 +1167,20 @@ impl KeymapEngine {
             return Some(KeySequence::new(keys));
         }
         if scope != KeymapScope::Search {
-            if let Some(seq) = self.reverse.get(&(KeymapScope::Generic, action.clone())) {
+            if let Some(seq) = self.reverse.get(&(KeymapScope::Generic, action.clone()))
+                && matches!(
+                    self.lookup(scope, seq.as_slice()),
+                    KeymapLookupResult::Match(ref resolved)
+                        | KeymapLookupResult::Ambiguous(ref resolved)
+                        if resolved == action
+                )
+            {
                 return Some(seq.clone());
             }
-            path.clear();
-            if let Some(table) = self.tables.get(&KeymapScope::Generic)
-                && let Some(keys) = table.find_action_key(action, &mut path)
-            {
-                return Some(KeySequence::new(keys));
-            }
+            return self
+                .keys_for_action_in_scope(scope, action)
+                .into_iter()
+                .next();
         }
         None
     }
@@ -2062,7 +2074,9 @@ mod tests {
             (Key::new(KeyCode::Insert, KeyModifiers::NONE), "<Insert>"),
             (Key::new(KeyCode::F(5), KeyModifiers::NONE), "<F5>"),
             (Key::new(KeyCode::Char('#'), KeyModifiers::NONE), "<Hash>"),
-            (Key::new(KeyCode::Char('a'), KeyModifiers::ALT), "<Alt-A>"),
+            (Key::new(KeyCode::Char('a'), KeyModifiers::ALT), "<Alt-a>"),
+            (Key::new(KeyCode::Char('A'), KeyModifiers::ALT), "<Alt-A>"),
+            (Key::new(KeyCode::Char('>'), KeyModifiers::ALT), "<Alt-Gt>"),
             (Key::new(KeyCode::Char('b'), KeyModifiers::SHIFT), "B"),
             (Key::new(KeyCode::Up, KeyModifiers::SHIFT), "<Shift-Up>"),
             (Key::new(KeyCode::Enter, KeyModifiers::ALT), "<Alt-Enter>"),
@@ -2673,5 +2687,53 @@ mod tests {
         assert_eq!(Action::ShrinkHunkContext.name(), "shrink-hunk-context");
         assert_eq!(Action::Suspend.name(), "suspend");
         assert_eq!(Action::None.name(), "none");
+    }
+
+    #[test]
+    fn test_round1_d13_d14_alt_case_gt_roundtrip_and_shadowed_generic_binding() {
+        // D13: Alt+lower, Alt+upper, and Alt+special symbols round-trip via Display -> Key::parse.
+        for key in [
+            Key::new(KeyCode::Char('a'), KeyModifiers::ALT),
+            Key::new(KeyCode::Char('A'), KeyModifiers::ALT),
+            Key::new(KeyCode::Char('>'), KeyModifiers::ALT),
+            Key::new(KeyCode::Char('<'), KeyModifiers::ALT),
+            Key::new(KeyCode::Char(' '), KeyModifiers::ALT),
+            Key::new(KeyCode::Char('#'), KeyModifiers::ALT),
+        ] {
+            let formatted = key.to_string();
+            let reparsed = Key::parse(&formatted)
+                .unwrap_or_else(|e| panic!("failed to reparse {formatted:?}: {e}"));
+            assert_eq!(reparsed, key, "round-trip mismatch for {formatted:?}");
+        }
+        assert_eq!(
+            Key::parse("<GreaterThan>").unwrap(),
+            Key::new(KeyCode::Char('>'), KeyModifiers::NONE)
+        );
+
+        // D14: Shadowing or masking `Generic`'s `Q` in `Diff` scope must cause
+        // `get_key_for_action(Diff, Quit)` to skip `Q` and return the live `<Ctrl-C>` fallback.
+        let mut engine = KeymapEngine::default_tig();
+        engine
+            .bind_str("diff", "Q", "refresh")
+            .expect("shadow Q in diff");
+        assert_eq!(
+            engine
+                .get_key_for_action(KeymapScope::Diff, &Action::Quit)
+                .map(|s| s.to_string())
+                .as_deref(),
+            Some("<Ctrl-C>")
+        );
+
+        let mut masked = KeymapEngine::default_tig();
+        masked
+            .bind_str("diff", "Q", "none")
+            .expect("mask Q in diff");
+        assert_eq!(
+            masked
+                .get_key_for_action(KeymapScope::Diff, &Action::Quit)
+                .map(|s| s.to_string())
+                .as_deref(),
+            Some("<Ctrl-C>")
+        );
     }
 }

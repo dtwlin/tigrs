@@ -37,9 +37,15 @@ pub fn open_blame(
 
     if let Some(cached) = engine.get_cached_blame(commit_id, path) {
         app.tasks.blame_task.cancel_in_flight();
-        let mut bv = BlameView::from_result_with_options(cached, &app.config.options);
-        bv.set_cursor(cursor, visible_height);
+        let bv = BlameView::from_result_with_options(cached, &app.config.options);
         app.views.open_blame(bv);
+        let blame_vis = app.visible_height_for(ViewKind::Blame, visible_height);
+        if let Some(blame) = app.views.blame_mut() {
+            blame.set_cursor(cursor, blame_vis);
+        }
+        app.reconcile_split_viewports();
+        sync_split_commit_diff_if_open(app, ViewKind::Blame);
+        crate::app::actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Blame);
         app.invalidate_screen();
         return;
     }
@@ -47,10 +53,13 @@ pub fn open_blame(
     if app.tasks.blame_task.has_sender() {
         match engine.read_blob_at_commit_path(commit_id, path) {
             Ok(blob) => {
-                let mut bv =
-                    BlameView::from_blob_with_options(commit_id, &blob, &app.config.options);
-                bv.set_cursor(cursor, visible_height);
+                let bv = BlameView::from_blob_with_options(commit_id, &blob, &app.config.options);
                 app.views.open_blame(bv);
+                let blame_vis = app.visible_height_for(ViewKind::Blame, visible_height);
+                if let Some(blame) = app.views.blame_mut() {
+                    blame.set_cursor(cursor, blame_vis);
+                }
+                app.reconcile_split_viewports();
                 app.invalidate_screen();
 
                 if let (req_id, token, Some(tx)) = app.tasks.blame_task.begin_request() {
@@ -88,9 +97,15 @@ pub fn open_blame(
 
     match engine.blame_file(commit_id, path) {
         Ok(res) => {
-            let mut bv = BlameView::from_result_with_options(res, &app.config.options);
-            bv.set_cursor(cursor, visible_height);
+            let bv = BlameView::from_result_with_options(res, &app.config.options);
             app.views.open_blame(bv);
+            let blame_vis = app.visible_height_for(ViewKind::Blame, visible_height);
+            if let Some(blame) = app.views.blame_mut() {
+                blame.set_cursor(cursor, blame_vis);
+            }
+            app.reconcile_split_viewports();
+            sync_split_commit_diff_if_open(app, ViewKind::Blame);
+            crate::app::actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Blame);
             app.invalidate_screen();
         }
         Err(err) => {
@@ -220,9 +235,18 @@ pub fn compute_changes_diff(
     app: &AppState,
     kind: ChangesKind,
 ) -> Option<std::sync::Arc<tigrs_git::CommitDiff>> {
+    compute_changes_diff_with_force(app, kind, false)
+}
+
+fn compute_changes_diff_with_force(
+    app: &AppState,
+    kind: ChangesKind,
+    force: bool,
+) -> Option<std::sync::Arc<tigrs_git::CommitDiff>> {
     let engine = app.engine.as_ref()?;
     let generation = engine.generation();
-    if app.is_changes_report_fresh(generation)
+    if !force
+        && app.is_changes_report_fresh(generation)
         && let Some((cached_diff, _)) = app.tasks.changes_diff_cache.peek(&(kind, generation))
     {
         return Some(std::sync::Arc::clone(cached_diff));
@@ -242,16 +266,25 @@ pub fn compute_changes_diff(
 /// view is NOT cached at the newer generation and is stamped with the report's older
 /// generation so `on_changes_result` cleanly refreshes it once the scan lands.
 pub fn get_or_create_changes_diff_view(app: &mut AppState, kind: ChangesKind) -> Option<DiffView> {
+    get_or_create_changes_diff_view_with_force(app, kind, false)
+}
+
+fn get_or_create_changes_diff_view_with_force(
+    app: &mut AppState,
+    kind: ChangesKind,
+    force: bool,
+) -> Option<DiffView> {
     let generation = app.engine.as_ref()?.generation();
     let report_fresh = app.is_changes_report_fresh(generation);
-    if report_fresh
+    if !force
+        && report_fresh
         && let Some((_, cached_view)) = app.tasks.changes_diff_cache.get(&(kind, generation))
     {
         let mut view = cached_view.clone();
         view.set_excludes_unmerged(false);
         return Some(view);
     }
-    let diff_data = compute_changes_diff(app, kind)?;
+    let diff_data = compute_changes_diff_with_force(app, kind, force)?;
     let mut view = app.create_diff_view(std::sync::Arc::clone(&diff_data));
     view.set_excludes_unmerged(false);
     if report_fresh {
@@ -317,17 +350,22 @@ pub fn request_changes_diff(app: &mut AppState, kind: ChangesKind) {
     request_changes_diff_with_force(app, kind, false);
 }
 
-fn request_changes_diff_with_force(app: &mut AppState, kind: ChangesKind, force: bool) {
+pub(crate) fn request_changes_diff_with_force(app: &mut AppState, kind: ChangesKind, force: bool) {
     let Some(engine) = &app.engine else {
         return;
     };
     let generation = engine.generation();
 
     let target_kind = kind.to_synthetic_diff_kind();
-    let status_owned_unstaged_mismatch =
-        kind == ChangesKind::Unstaged && app.views.diff().is_some_and(DiffView::excludes_unmerged);
+    let status_owned_scope_mismatch = (kind == ChangesKind::Unstaged
+        && app.views.diff().is_some_and(DiffView::excludes_unmerged))
+        || (kind == ChangesKind::Untracked
+            && app
+                .views
+                .diff()
+                .is_some_and(|d| d.untracked_dir_prefix().is_some()));
     if !force
-        && !status_owned_unstaged_mismatch
+        && !status_owned_scope_mismatch
         && app.views.diff().is_some_and(|d| {
             d.diff().synthetic_kind.as_ref() == Some(&target_kind)
                 && d.source_generation() == Some(generation)
@@ -364,8 +402,9 @@ fn request_changes_diff_with_force(app: &mut AppState, kind: ChangesKind, force:
 
     app.tasks.pending_diff_target = None;
     app.tasks.pending_diff_armed_gen = None;
-    if let Some(view) = get_or_create_changes_diff_view(app, kind) {
-        app.install_diff_preserving_same_target(view, 24);
+    if let Some(view) = get_or_create_changes_diff_view_with_force(app, kind, force) {
+        let diff_vis = diff_visible_height(app);
+        app.install_diff_preserving_same_target(view, diff_vis);
     }
 }
 
@@ -388,7 +427,8 @@ fn request_commit_diff_with_force(app: &mut AppState, commit_id: tigrs_git::Obje
         && app.views.diff().is_some_and(|d| {
             d.commit_id() == commit_id
                 && d.diff().synthetic_kind.is_none()
-                && d.source_generation() == Some(generation)
+                && d.status_item().is_none()
+                && (!d.diff().is_shallow || d.source_generation() == Some(generation))
         })
     {
         app.tasks.pending_diff_target = None;
@@ -448,9 +488,14 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
     if let Some(kind) = changes_kind {
         let target_kind = kind.to_synthetic_diff_kind();
         let cur_gen = app.engine.as_ref().map(tigrs_git::GitEngine::generation);
-        let status_owned_unstaged_mismatch = kind == ChangesKind::Unstaged
-            && app.views.diff().is_some_and(DiffView::excludes_unmerged);
-        if !status_owned_unstaged_mismatch
+        let status_owned_scope_mismatch = (kind == ChangesKind::Unstaged
+            && app.views.diff().is_some_and(DiffView::excludes_unmerged))
+            || (kind == ChangesKind::Untracked
+                && app
+                    .views
+                    .diff()
+                    .is_some_and(|d| d.untracked_dir_prefix().is_some()));
+        if !status_owned_scope_mismatch
             && app.views.diff().is_some_and(|d| {
                 d.diff().synthetic_kind.as_ref() == Some(&target_kind)
                     && d.source_generation() == cur_gen
@@ -458,6 +503,7 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
         {
             app.push_view(ViewKind::Diff);
             app.views.set_maximized(maximize);
+            app.reconcile_split_viewports();
             return;
         }
         if let Some(view) = get_or_create_changes_diff_view(app, kind) {
@@ -471,10 +517,12 @@ pub fn open_diff_for_main_selection_with_mode(app: &mut AppState, maximize: bool
         if app.views.diff().is_some_and(|d| {
             d.commit_id() == commit_id
                 && d.diff().synthetic_kind.is_none()
-                && d.source_generation() == Some(cur_gen)
+                && d.status_item().is_none()
+                && (!d.diff().is_shallow || d.source_generation() == Some(cur_gen))
         }) {
             app.push_view(ViewKind::Diff);
             app.views.set_maximized(maximize);
+            app.reconcile_split_viewports();
             return;
         }
         let diff = match engine.get_cached_diff(&commit_id) {
@@ -535,13 +583,26 @@ pub(crate) fn get_or_create_status_item_diff_view_result(
     app: &mut AppState,
     item: tigrs_git::StatusItem,
 ) -> tigrs_core::error::Result<Option<DiffView>> {
+    get_or_create_status_item_diff_view_result_with_force(app, item, false)
+}
+
+fn get_or_create_status_item_diff_view_result_with_force(
+    app: &mut AppState,
+    item: tigrs_git::StatusItem,
+    force: bool,
+) -> tigrs_core::error::Result<Option<DiffView>> {
     let Some(engine) = app.engine.clone() else {
         return Ok(None);
     };
     let generation = engine.generation();
+    let is_collapsed_dir = crate::view::StatusView::is_collapsed_untracked_dir(&item);
+    let report_fresh = !is_collapsed_dir || app.is_changes_report_fresh(generation);
     let render_key = app.current_diff_render_key();
     let cache_key = (item.clone(), generation, render_key);
-    if let Some(cached_view) = app.tasks.status_item_diff_cache.get(&cache_key) {
+    if !force
+        && report_fresh
+        && let Some(cached_view) = app.tasks.status_item_diff_cache.get(&cache_key)
+    {
         return Ok(Some(cached_view.clone()));
     }
     let view = if let Some(dir_items) = untracked_dir_items(app, &item) {
@@ -549,14 +610,19 @@ pub(crate) fn get_or_create_status_item_diff_view_result(
             engine.compute_status_section_diff(tigrs_git::StatusSection::Untracked, &dir_items)?;
         let mut v = app.create_diff_view(diff_data);
         v.set_untracked_dir_prefix(Some(item.raw_path_bytes().to_vec()));
+        if !report_fresh {
+            v.set_source_generation(app.tasks.changes_report_generation);
+        }
         v
     } else {
         let diff_data = engine.compute_status_item_diff(&item)?;
         app.create_status_diff_view(diff_data, item)
     };
-    app.tasks
-        .status_item_diff_cache
-        .put(cache_key, view.clone());
+    if report_fresh {
+        app.tasks
+            .status_item_diff_cache
+            .put(cache_key, view.clone());
+    }
     Ok(Some(view))
 }
 
@@ -741,7 +807,7 @@ pub(crate) fn open_status_selection_diff(app: &mut AppState, maximize: bool) {
 /// Synchronizes the split `DiffView` pane with the current `StatusView` item selection if open,
 /// consulting `status_item_diff_cache` first and offloading cold misses to `diff_task`.
 pub fn sync_split_status_diff_if_open(app: &mut AppState) {
-    let _ = sync_split_status_diff_if_open_inner(app, false);
+    let _ = sync_split_status_diff_if_open_inner(app, false, true);
 }
 
 /// Synchronizes the split `DiffView` pane with the current `StatusView` item selection if open,
@@ -753,20 +819,23 @@ pub(crate) fn sync_split_status_diff_if_open_force(
     app: &mut AppState,
     force_recompute: bool,
 ) -> Option<String> {
-    sync_split_status_diff_if_open_inner(app, force_recompute)
+    sync_split_status_diff_if_open_inner(app, force_recompute, true)
 }
 
 fn sync_split_status_diff_if_open_inner(
     app: &mut AppState,
     force_recompute: bool,
+    preserve_maximized_section: bool,
 ) -> Option<String> {
     if app.split_views() != Some((ViewKind::Status, ViewKind::Diff)) || app.views.diff().is_none() {
         return None;
     }
-    // If a maximized synthetic section or collapsed untracked-directory diff is currently focused,
-    // refresh that exact diff scope in place rather than replacing it with `StatusView`'s hidden
-    // cursor selection.
-    if app.views.is_maximized()
+    // If a maximized synthetic section or collapsed untracked-directory diff is currently focused
+    // during a background/staging refresh, refresh that exact diff scope in place rather than
+    // replacing it with `StatusView`'s hidden cursor selection. Explicit user stepping
+    // (`preserve_maximized_section == false`) follows the newly selected item instead.
+    if preserve_maximized_section
+        && app.views.is_maximized()
         && app.active_view() == Some(ViewKind::Diff)
         && let Some((section, excludes_unmerged, dir_prefix, is_stale_diff)) =
             app.views.diff().and_then(|d| {
@@ -820,6 +889,9 @@ fn sync_split_status_diff_if_open_inner(
                 view.set_excludes_unmerged(excludes_unmerged);
                 if let Some(prefix) = dir_prefix {
                     view.set_untracked_dir_prefix(Some(prefix));
+                }
+                if !app.is_changes_report_fresh(engine.generation()) {
+                    view.set_source_generation(app.tasks.changes_report_generation);
                 }
                 app.install_diff_preserving_same_target(view, diff_vis);
             }
@@ -879,6 +951,9 @@ fn sync_split_status_diff_if_open_inner(
                     app.tasks.diff_task.cancel_in_flight();
                     let mut view = app.create_diff_view(diff_data);
                     view.set_untracked_dir_prefix(Some(prefix));
+                    if !app.is_changes_report_fresh(engine.generation()) {
+                        view.set_source_generation(app.tasks.changes_report_generation);
+                    }
                     let diff_vis = diff_visible_height(app);
                     app.install_diff_preserving_same_target(view, diff_vis);
                     return None;
@@ -917,7 +992,11 @@ fn sync_split_status_diff_if_open_inner(
                 } else {
                     app.tasks.pending_diff_target = None;
                     app.tasks.pending_diff_armed_gen = None;
-                    match get_or_create_status_item_diff_view_result(app, updated_item) {
+                    match get_or_create_status_item_diff_view_result_with_force(
+                        app,
+                        updated_item,
+                        force_recompute,
+                    ) {
                         Ok(Some(view)) => {
                             let diff_vis = diff_visible_height(app);
                             app.install_diff_preserving_same_target(view, diff_vis);
@@ -950,6 +1029,9 @@ fn sync_split_status_diff_if_open_inner(
                         if section == tigrs_git::StatusSection::Unstaged {
                             view.set_excludes_unmerged(true);
                         }
+                        if !app.is_changes_report_fresh(engine.generation()) {
+                            view.set_source_generation(app.tasks.changes_report_generation);
+                        }
                         let diff_vis = diff_visible_height(app);
                         app.install_diff_preserving_same_target(view, diff_vis);
                     }
@@ -976,8 +1058,11 @@ fn sync_split_status_diff_if_open_inner(
         app.tasks.diff_task.cancel_in_flight();
         return None;
     }
+    let is_collapsed_dir = crate::view::StatusView::is_collapsed_untracked_dir(&item);
+    let report_fresh = !is_collapsed_dir || app.is_changes_report_fresh(generation);
     let render_key = app.current_diff_render_key();
     if !force_recompute
+        && report_fresh
         && let Some(cached_view) =
             app.tasks
                 .status_item_diff_cache
@@ -1001,7 +1086,7 @@ fn sync_split_status_diff_if_open_inner(
     }
     app.tasks.pending_diff_target = None;
     app.tasks.pending_diff_armed_gen = None;
-    match get_or_create_status_item_diff_view_result(app, item) {
+    match get_or_create_status_item_diff_view_result_with_force(app, item, force_recompute) {
         Ok(Some(view)) => {
             let diff_vis = diff_visible_height(app);
             app.install_diff_preserving_same_target(view, diff_vis);
@@ -1070,6 +1155,9 @@ pub(crate) fn sync_split_status_section_header_click(app: &mut AppState) {
         Ok(Some(diff_data)) => {
             let mut view = app.create_diff_view(diff_data);
             view.set_excludes_unmerged(excludes_unmerged);
+            if !app.is_changes_report_fresh(generation) {
+                view.set_source_generation(app.tasks.changes_report_generation);
+            }
             let diff_vis = diff_visible_height(app);
             app.install_diff_preserving_same_target(view, diff_vis);
         }
@@ -1136,10 +1224,12 @@ pub(crate) fn reconcile_open_diff_after_status_refresh(
     visible_height: usize,
 ) -> Option<String> {
     app.views.diff()?;
-    if app.split_views() == Some((ViewKind::Status, ViewKind::Diff)) {
+    let maximized_focused_diff =
+        app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
+    if !maximized_focused_diff && app.split_views() == Some((ViewKind::Status, ViewKind::Diff)) {
         return sync_split_status_diff_if_open_force(app, true);
     }
-    if app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
+    if !maximized_focused_diff && app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
         refresh_diff_for_main_selection_with_force(app, true);
         return None;
     }
@@ -1326,7 +1416,7 @@ pub fn dispatch_nav_motion_for_view(
 ) {
     match kind {
         ViewKind::Main => app.tasks.pending_reload_main_selection = None,
-        ViewKind::Log => app.tasks.pending_reload_log_commit = None,
+        ViewKind::Log => app.tasks.clear_pending_reload_log(),
         _ => {}
     }
     if let Some(view) = app.view_mut(kind) {
@@ -1379,25 +1469,87 @@ pub fn scroll_view_up(app: &mut AppState, kind: ViewKind, n: usize, visible_heig
     dispatch_nav_motion_for_view(app, kind, NavMotion::ScrollUp(n), visible_height);
 }
 
-/// Scrolls `kind`'s viewport left by `n` columns.
-pub fn scroll_view_left(app: &mut AppState, kind: ViewKind, n: usize) {
+fn reconcile_diff_horizontal_wrap_transition(
+    app: &mut AppState,
+    kind: ViewKind,
+    was_zero: bool,
+    fallback_height: usize,
+) {
+    if kind != ViewKind::Diff || !app.config.options.wrap_lines {
+        return;
+    }
+    let is_zero = app.views.diff().is_some_and(|dv| dv.col_offset() == 0);
+    if is_zero == was_zero {
+        return;
+    }
+    let vh = app.visible_height_for(ViewKind::Diff, fallback_height);
+    if vh > 0
+        && let Some(dv) = app.views.diff_mut()
+    {
+        dv.adjust_scroll(vh);
+    }
+}
+
+/// Scrolls `kind`'s viewport left by `n` columns, reconciling soft-wrap scroll when
+/// `DiffView` transitions across `col_offset == 0`.
+pub(crate) fn scroll_view_left_with_height(
+    app: &mut AppState,
+    kind: ViewKind,
+    n: usize,
+    fallback_height: usize,
+) {
+    let was_zero =
+        kind == ViewKind::Diff && app.views.diff().is_some_and(|dv| dv.col_offset() == 0);
     if let Some(view) = app.view_mut(kind) {
         view.scroll_left(n);
     }
+    reconcile_diff_horizontal_wrap_transition(app, kind, was_zero, fallback_height);
+}
+
+/// Scrolls `kind`'s viewport right by `n` columns, reconciling soft-wrap scroll when
+/// `DiffView` transitions across `col_offset == 0`.
+pub(crate) fn scroll_view_right_with_height(
+    app: &mut AppState,
+    kind: ViewKind,
+    n: usize,
+    fallback_height: usize,
+) {
+    let was_zero =
+        kind == ViewKind::Diff && app.views.diff().is_some_and(|dv| dv.col_offset() == 0);
+    if let Some(view) = app.view_mut(kind) {
+        view.scroll_right(n);
+    }
+    reconcile_diff_horizontal_wrap_transition(app, kind, was_zero, fallback_height);
+}
+
+/// Resets `kind`'s horizontal scroll offset to column 0, reconciling soft-wrap scroll when
+/// `DiffView` transitions across `col_offset == 0`.
+pub(crate) fn scroll_view_first_col_with_height(
+    app: &mut AppState,
+    kind: ViewKind,
+    fallback_height: usize,
+) {
+    let was_zero =
+        kind == ViewKind::Diff && app.views.diff().is_some_and(|dv| dv.col_offset() == 0);
+    if let Some(view) = app.view_mut(kind) {
+        view.scroll_first_col();
+    }
+    reconcile_diff_horizontal_wrap_transition(app, kind, was_zero, fallback_height);
+}
+
+/// Scrolls `kind`'s viewport left by `n` columns.
+pub fn scroll_view_left(app: &mut AppState, kind: ViewKind, n: usize) {
+    scroll_view_left_with_height(app, kind, n, 0);
 }
 
 /// Scrolls `kind`'s viewport right by `n` columns.
 pub fn scroll_view_right(app: &mut AppState, kind: ViewKind, n: usize) {
-    if let Some(view) = app.view_mut(kind) {
-        view.scroll_right(n);
-    }
+    scroll_view_right_with_height(app, kind, n, 0);
 }
 
 /// Resets `kind`'s horizontal scroll offset to column 0.
 pub fn scroll_view_first_col(app: &mut AppState, kind: ViewKind) {
-    if let Some(view) = app.view_mut(kind) {
-        view.scroll_first_col();
-    }
+    scroll_view_first_col_with_height(app, kind, 0);
 }
 
 /// Refreshes the split diff or blob pane after `kind`'s selection may have moved,
@@ -1408,9 +1560,19 @@ pub fn sync_split_views_after_scroll(app: &mut AppState, kind: ViewKind) {
             sync_split_diff_if_open(app);
             schedule_speculative_diff_prefetch_if_idle(app);
         }
-        ViewKind::Status => sync_split_status_diff_if_open(app),
-        ViewKind::Refs | ViewKind::Stash | ViewKind::Reflog | ViewKind::Blame | ViewKind::Log => {
+        ViewKind::Status => {
+            let _ = sync_split_status_diff_if_open_inner(app, false, false);
+            crate::app::actions::view_switch::sync_split_file_blob_after_navigation(
+                app,
+                ViewKind::Status,
+            );
+        }
+        ViewKind::Refs | ViewKind::Stash | ViewKind::Reflog => {
             sync_split_commit_diff_if_open(app, kind);
+        }
+        ViewKind::Blame | ViewKind::Log => {
+            sync_split_commit_diff_if_open(app, kind);
+            crate::app::actions::view_switch::sync_split_file_blob_after_navigation(app, kind);
         }
         ViewKind::Tree => sync_split_tree_blob_if_open(app),
         ViewKind::Grep => sync_split_grep_blob_if_open(app),

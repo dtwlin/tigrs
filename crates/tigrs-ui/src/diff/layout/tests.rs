@@ -520,47 +520,56 @@ fn test_expand_tabs_ansi_zero_tab_size_and_wide_chars() {
 #[test]
 fn test_gitattributes_glob_and_generated_attribute_parsing() {
     // Comments, blank lines, and non-matching patterns
-    assert!(!gitattributes_line_marks_generated("", "foo.lock"));
-    assert!(!gitattributes_line_marks_generated(
-        "# *.lock linguist-generated",
-        "foo.lock"
-    ));
-    assert!(!gitattributes_line_marks_generated(
-        "*.rs linguist-generated",
-        "foo.lock"
-    ));
+    assert_eq!(gitattributes_line_marks_generated("", "foo.lock"), None);
+    assert_eq!(
+        gitattributes_line_marks_generated("# *.lock linguist-generated", "foo.lock"),
+        None
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated("*.rs linguist-generated", "foo.lock"),
+        None
+    );
 
     // Positive forms: bare, =true, =1
-    assert!(gitattributes_line_marks_generated(
-        "*.lock linguist-generated",
-        "Cargo.lock"
-    ));
-    assert!(gitattributes_line_marks_generated(
-        "/vendor/** linguist-generated=true",
-        "vendor/sub/a.rs"
-    ));
-    assert!(gitattributes_line_marks_generated(
-        "gen/* linguist-generated=1",
-        "gen/out.rs"
-    ));
-    assert!(!gitattributes_line_marks_generated(
-        "gen/* linguist-generated=1",
-        "gen/nested/out.rs"
-    ));
+    assert_eq!(
+        gitattributes_line_marks_generated("*.lock linguist-generated", "Cargo.lock"),
+        Some(true)
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated("/vendor/** linguist-generated=true", "vendor/sub/a.rs"),
+        Some(true)
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated("gen/* linguist-generated=1", "gen/out.rs"),
+        Some(true)
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated("gen/* linguist-generated=1", "gen/nested/out.rs"),
+        None
+    );
 
     // Negations override earlier positive tokens on the same line
-    assert!(!gitattributes_line_marks_generated(
-        "*.lock linguist-generated -linguist-generated",
-        "Cargo.lock"
-    ));
-    assert!(!gitattributes_line_marks_generated(
-        "*.lock linguist-generated=true !linguist-generated",
-        "Cargo.lock"
-    ));
-    assert!(!gitattributes_line_marks_generated(
-        "*.lock linguist-generated=true linguist-generated=false",
-        "Cargo.lock"
-    ));
+    assert_eq!(
+        gitattributes_line_marks_generated(
+            "*.lock linguist-generated -linguist-generated",
+            "Cargo.lock"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated(
+            "*.lock linguist-generated=true !linguist-generated",
+            "Cargo.lock"
+        ),
+        Some(false)
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated(
+            "*.lock linguist-generated=true linguist-generated=false",
+            "Cargo.lock"
+        ),
+        Some(false)
+    );
 
     // Exact path & basename matching
     assert!(simple_gitattr_glob_matches("src/gen.rs", "src/gen.rs"));
@@ -1031,4 +1040,315 @@ fn test_side_by_side_no_newline_at_eof_markers_all_positions() {
     // Long enclosing symbol truncation without parens
     let long_sym = "namespace_very_long_identifier_without_any_parentheses_at_all_12345";
     assert_eq!(format_enclosing_symbol(long_sym).chars().count(), 48);
+}
+
+#[test]
+fn test_round1_d3_d17_d18_syntax_fork_gitattributes_negation_and_zero_len_hunk_headers() {
+    use tigrs_git::{DiffSummaryStats, HunkLine};
+
+    // D3: Preceding context opens a `/*` block comment; the first deleted line inside that block
+    // comment must inherit comment state (matching the added line's comment foreground), and an
+    // unclosed `/*` on old-only must not corrupt new-side context spans in SBS mode.
+    let oid1 = ObjectId::from_bytes_or_panic(&[0x11; 20]);
+    let oid2 = ObjectId::from_bytes_or_panic(&[0x22; 20]);
+    let comment_diff = CommitDiff {
+        is_shallow: false,
+        synthetic_kind: None,
+        commit_id: oid2,
+        parent_ids: vec![oid1],
+        author_name: Arc::from("Dev"),
+        author_email: Arc::from("dev@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Dev"),
+        committer_email: Arc::from("dev@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("Block comment fork"),
+        body: None,
+        files: vec![FileDiff {
+            path: "src/comment.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            old_id: Some(oid1),
+            new_id: Some(oid2),
+            old_mode: Some(0o100_644),
+            new_mode: Some(0o100_644),
+            is_binary: false,
+            additions: 2,
+            deletions: 2,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_len: 5,
+                new_start: 1,
+                new_len: 5,
+                func_context: None,
+                lines: vec![
+                    HunkLine {
+                        kind: DiffLineKind::Context,
+                        content: "/* open comment".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content: "fn old_still_comment() {}".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "fn new_still_comment() {}".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Context,
+                        content: "*/".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content: "/* only old opens comment".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "let x = 1;".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Context,
+                        content: "fn after_diverge() -> i32 { 7 }".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        stats: DiffSummaryStats {
+            files_changed: 1,
+            insertions: 2,
+            deletions: 2,
+        },
+    };
+    let caps = TerminalCapabilities::default();
+    let sbs_opts = ViewOptions {
+        diff_layout: DiffLayout::SideBySide,
+        syntax_highlighting: true,
+        ..Default::default()
+    };
+    let sbs_doc = build_diff_document(&comment_diff, &sbs_opts, &caps, None);
+    let old_comment_row = sbs_doc
+        .rows
+        .iter()
+        .find(|r| {
+            r.left
+                .as_ref()
+                .is_some_and(|c| c.text.contains("old_still_comment"))
+        })
+        .expect("old inside comment row");
+    let new_comment_row = sbs_doc
+        .rows
+        .iter()
+        .find(|r| {
+            r.right
+                .as_ref()
+                .is_some_and(|c| c.text.contains("new_still_comment"))
+        })
+        .expect("new inside comment row");
+    let old_fg = old_comment_row
+        .left
+        .as_ref()
+        .unwrap()
+        .syntax_spans
+        .first()
+        .expect("old span")
+        .fg;
+    let new_fg = new_comment_row
+        .right
+        .as_ref()
+        .unwrap()
+        .syntax_spans
+        .first()
+        .expect("new span")
+        .fg;
+    assert_eq!(
+        old_fg, new_fg,
+        "deleted line inside block comment opened by preceding context must inherit comment syntax color"
+    );
+
+    let after_diverge_row = sbs_doc
+        .rows
+        .iter()
+        .find(|r| {
+            r.right
+                .as_ref()
+                .is_some_and(|c| c.text.contains("after_diverge"))
+        })
+        .expect("after diverge context row");
+    assert_ne!(
+        after_diverge_row.left.as_ref().unwrap().syntax_spans,
+        after_diverge_row.right.as_ref().unwrap().syntax_spans,
+        "SBS context row after old-only unclosed block comment must keep independent old/new syntax spans"
+    );
+
+    // D17: Later negation and deeper `.gitattributes` override earlier `linguist-generated=true`.
+    assert_eq!(
+        gitattributes_line_marks_generated("*.rs linguist-generated=true", "src/a.rs"),
+        Some(true)
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated("src/keep.rs -linguist-generated", "src/keep.rs"),
+        Some(false)
+    );
+    assert_eq!(
+        gitattributes_line_marks_generated("*.rs linguist-generated=false", "src/a.rs"),
+        Some(false)
+    );
+    let attr_diff = CommitDiff {
+        is_shallow: false,
+        synthetic_kind: None,
+        commit_id: oid2,
+        parent_ids: vec![],
+        author_name: Arc::from("Dev"),
+        author_email: Arc::from("dev@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Dev"),
+        committer_email: Arc::from("dev@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("Gitattributes negation precedence"),
+        body: None,
+        files: vec![
+            FileDiff {
+                path: ".gitattributes".to_string(),
+                status: FileChangeStatus::Added,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 2,
+                    lines: vec![
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "*.rs linguist-generated=true".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                        HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "keep.rs -linguist-generated".to_string(),
+                            no_newline_at_eof: false,
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "sub/.gitattributes".to_string(),
+                status: FileChangeStatus::Added,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 1,
+                    lines: vec![HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "*.rs linguist-generated=false".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "gen.rs".to_string(),
+                status: FileChangeStatus::Added,
+                ..Default::default()
+            },
+            FileDiff {
+                path: "keep.rs".to_string(),
+                status: FileChangeStatus::Added,
+                ..Default::default()
+            },
+            FileDiff {
+                path: "sub/manual.rs".to_string(),
+                status: FileChangeStatus::Added,
+                ..Default::default()
+            },
+        ],
+        stats: DiffSummaryStats::default(),
+    };
+    assert!(is_file_linguist_generated(&attr_diff.files[2], &attr_diff));
+    assert!(
+        !is_file_linguist_generated(&attr_diff.files[3], &attr_diff),
+        "later `-linguist-generated` in same file must negate earlier positive rule"
+    );
+    assert!(
+        !is_file_linguist_generated(&attr_diff.files[4], &attr_diff),
+        "deeper `sub/.gitattributes` must override parent `linguist-generated=true`"
+    );
+
+    // D18: Zero-length hunk ranges format canonical `0,0` (and `N-1,0` for mid-file empty ranges).
+    let added_hunk = DiffHunk {
+        old_start: 1,
+        old_len: 0,
+        new_start: 1,
+        new_len: 3,
+        ..Default::default()
+    };
+    assert_eq!(format_real_hunk_header(&added_hunk), "@@ -0,0 +1,3 @@");
+    let deleted_hunk = DiffHunk {
+        old_start: 1,
+        old_len: 4,
+        new_start: 1,
+        new_len: 0,
+        ..Default::default()
+    };
+    assert_eq!(format_real_hunk_header(&deleted_hunk), "@@ -1,4 +0,0 @@");
+    let mid_empty_hunk = DiffHunk {
+        old_start: 6,
+        old_len: 0,
+        new_start: 6,
+        new_len: 2,
+        ..Default::default()
+    };
+    assert_eq!(format_real_hunk_header(&mid_empty_hunk), "@@ -5,0 +6,2 @@");
+
+    let classic_opts = ViewOptions {
+        diff_presentation: crate::options::DiffPresentation::Classic,
+        ..Default::default()
+    };
+    let added_diff = CommitDiff {
+        files: vec![FileDiff {
+            path: "new.rs".to_string(),
+            status: FileChangeStatus::Added,
+            hunks: vec![added_hunk],
+            ..Default::default()
+        }],
+        ..attr_diff
+    };
+    let classic_doc = build_diff_document(&added_diff, &classic_opts, &caps, None);
+    let classic_hdr = classic_doc
+        .rows
+        .iter()
+        .find(|r| r.row_type == DiffLineType::HunkHeader)
+        .and_then(|r| r.left.as_ref())
+        .map(|c| c.text.as_ref());
+    assert_eq!(classic_hdr, Some("@@ -0,0 +1,3 @@"));
+}
+
+#[test]
+fn test_round2_c5_root_anchored_gitattributes_patterns_do_not_match_nested_dirs() {
+    assert!(simple_gitattr_glob_matches("/generated.rs", "generated.rs"));
+    assert!(
+        !simple_gitattr_glob_matches("/generated.rs", "src/generated.rs"),
+        "root-anchored `/generated.rs` must not match nested `src/generated.rs`"
+    );
+    assert!(simple_gitattr_glob_matches("/*.pb.go", "api.pb.go"));
+    assert!(
+        !simple_gitattr_glob_matches("/*.pb.go", "pkg/api.pb.go"),
+        "root-anchored `/*.pb.go` must not match nested `pkg/api.pb.go`"
+    );
+    // Unanchored patterns continue to match in subdirectories.
+    assert!(simple_gitattr_glob_matches(
+        "generated.rs",
+        "src/generated.rs"
+    ));
+    assert!(simple_gitattr_glob_matches("*.pb.go", "pkg/api.pb.go"));
 }

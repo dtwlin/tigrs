@@ -1241,22 +1241,20 @@ impl GitEngine {
             )
             && let Ok(parent_commit) = parent_obj.try_into_commit()
             && let Ok(parent_tree) = parent_commit.tree()
-            && matches!(parent_tree.lookup_entry_by_path(&clean_path), Ok(Some(_)))
+            && matches!(
+                parent_tree.lookup_entry_by_path(&clean_path),
+                Ok(Some(entry)) if entry.mode().is_blob() || entry.mode().is_link()
+            )
         {
             return clean_path;
         }
-        if let Ok(diff) = self.compute_commit_diff(commit_oid) {
-            for f in &diff.files {
-                if f.path == clean_path {
-                    match &f.status {
-                        crate::diff::FileChangeStatus::Renamed { source_path, .. }
-                        | crate::diff::FileChangeStatus::Copied { source_path, .. } => {
-                            return source_path.clone();
-                        }
-                        _ => {}
-                    }
-                }
-            }
+        if let Some(source_path) = crate::diff::resolve_rename_source_between_commits(
+            &self.repo,
+            parent_oid,
+            commit_oid,
+            &clean_path,
+        ) {
+            return source_path;
         }
         path.to_string()
     }
@@ -1406,6 +1404,31 @@ impl GitEngine {
             }
         }
         editor
+    }
+
+    /// Returns the active Git author `(name, email)` identity from `GIT_AUTHOR_NAME` /
+    /// `GIT_AUTHOR_EMAIL` environment variables, falling back to `user.name` / `user.email`
+    /// in the repository's resolved Git configuration.
+    #[must_use]
+    pub fn configured_user_identity(&self) -> (Option<String>, Option<String>) {
+        let config = self.repo.config_snapshot();
+        let resolve = |env_key: &str, cfg_key: &str| -> Option<String> {
+            if let Ok(val) = std::env::var(env_key) {
+                let clean = tigrs_core::ansi::strip_control_chars(val.trim());
+                if !clean.is_empty() {
+                    return Some(clean.into_owned());
+                }
+            }
+            config.string(cfg_key).and_then(|raw| {
+                let lossy = String::from_utf8_lossy(raw.as_ref());
+                let clean = tigrs_core::ansi::strip_control_chars(lossy.trim());
+                (!clean.is_empty()).then(|| clean.into_owned())
+            })
+        };
+        (
+            resolve("GIT_AUTHOR_NAME", "user.name"),
+            resolve("GIT_AUTHOR_EMAIL", "user.email"),
+        )
     }
 
     /// Stages an entire file (unstaged or untracked) using raw OS path bytes.
@@ -5176,5 +5199,119 @@ mod tests {
             ));
             assert_ne!(exec_fp_755, exec_fp_655);
         }
+    }
+
+    #[test]
+    fn test_configured_user_identity_reads_repo_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let st = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git");
+            assert!(st.success());
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Identity Tester"]);
+        run(&["config", "user.email", "identity@example.com"]);
+        let eng = GitEngine::open(Some(root)).expect("open");
+        let (name, email) = eng.configured_user_identity();
+        if std::env::var_os("GIT_AUTHOR_NAME").is_none() {
+            assert_eq!(name.as_deref(), Some("Identity Tester"));
+        }
+        if std::env::var_os("GIT_AUTHOR_EMAIL").is_none() {
+            assert_eq!(email.as_deref(), Some("identity@example.com"));
+        }
+    }
+
+    #[test]
+    fn test_round2_resolve_parent_blame_path_skips_dir_and_follows_second_parent_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        // Case 1: Parent has directory `foo/a.txt` and file `old.txt`; child removes dir `foo/`
+        // and renames `old.txt` -> file `foo`.
+        std::fs::create_dir_all(root.join("foo")).unwrap();
+        std::fs::write(root.join("foo/a.txt"), "dir content\n").unwrap();
+        std::fs::write(
+            root.join("old.txt"),
+            "line one\nline two\nline three\nline four\nline five\n",
+        )
+        .unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "parent with dir foo and old.txt"]);
+        let p_dir_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        run(&["rm", "-rf", "foo", "old.txt"]);
+        std::fs::write(
+            root.join("foo"),
+            "line one\nline two\nline three\nline four\nline five edited\n",
+        )
+        .unwrap();
+        run(&["add", "foo"]);
+        run(&["commit", "-m", "replace dir foo with renamed old.txt"]);
+        let c_file_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        // Case 2: Non-first merge parent rename (`old_side.txt` in P2 -> `new_side.txt` in merge M).
+        run(&["checkout", "-b", "side"]);
+        std::fs::write(root.join("old_side.txt"), "a\nb\nc\nd\ne\n").unwrap();
+        run(&["add", "old_side.txt"]);
+        run(&["commit", "-m", "side adds old_side.txt"]);
+        let p2_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        run(&["checkout", "main"]);
+        std::fs::write(root.join("main_only.txt"), "main\n").unwrap();
+        run(&["add", "main_only.txt"]);
+        run(&["commit", "-m", "main progresses"]);
+
+        run(&["merge", "--no-commit", "--no-ff", "side"]);
+        run(&["rm", "-f", "old_side.txt"]);
+        std::fs::write(root.join("new_side.txt"), "a\nb_mod\nc\nd\ne\n").unwrap();
+        run(&["add", "new_side.txt"]);
+        run(&[
+            "commit",
+            "-m",
+            "merge renaming old_side.txt to new_side.txt",
+        ]);
+        let merge_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let eng = GitEngine::open(Some(root)).expect("open");
+        assert_eq!(
+            eng.resolve_parent_blame_path(p_dir_oid, c_file_oid, "foo"),
+            "old.txt",
+            "directory entry at `foo` in parent must not short-circuit rename resolution"
+        );
+        assert_eq!(
+            eng.resolve_parent_blame_path(p2_oid, merge_oid, "new_side.txt"),
+            "old_side.txt",
+            "rename resolution must diff against `parent_oid` (P2), not only first parent (P1)"
+        );
     }
 }

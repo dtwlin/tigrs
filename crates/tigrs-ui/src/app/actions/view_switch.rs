@@ -79,22 +79,28 @@ pub fn handle_view_close(app: &mut AppState) -> Flow {
 pub fn handle_view_main(app: &mut AppState) -> Flow {
     if app.views.main().is_some() {
         app.push_view(ViewKind::Main);
-        app.views.set_maximized(true);
+        app.set_maximized(true);
     } else if let Some(engine) = &app.engine {
         let branch = engine
             .current_branch()
             .unwrap_or_else(|_| "HEAD".to_string());
         let mut main = MainView::new(branch);
+        let (user_name, user_email) = engine.configured_user_identity();
+        if user_name.is_some() || user_email.is_some() {
+            main.set_current_user(
+                user_name.unwrap_or_default(),
+                user_email.unwrap_or_default(),
+            );
+        }
         if let Some(total) = engine.fast_commit_count_estimate() {
             main.set_total_commits(total);
         }
         if app.tasks.async_history_reload {
             app.views.open_main(main);
-            app.views.set_maximized(true);
+            app.set_maximized(true);
             let _ = app.apply_changes_rows();
             app.tasks.pending_history_reload = true;
             app.tasks.pending_main_refs_reload = true;
-            app.invalidate_screen();
         } else {
             let (_cancel_src, token) = CancellationToken::new();
             if let Ok(resolved) = app.resolve_active_revwalk_spec(engine) {
@@ -114,9 +120,8 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
             }
             main.set_finished();
             app.views.open_main(main);
-            app.views.set_maximized(true);
+            app.set_maximized(true);
             let _ = app.apply_changes_rows();
-            app.invalidate_screen();
         }
     }
     Flow::Continue
@@ -126,27 +131,42 @@ pub fn handle_view_main(app: &mut AppState) -> Flow {
 pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
     if app.active_view() == Some(ViewKind::Log) {
         if !app.views.is_maximized() {
-            app.views.set_maximized(true);
+            app.set_maximized(true);
         }
     } else {
-        let target_commit_id = app
+        let explicit_target = app
             .active_view()
             .and_then(|kind| app.view_ref(kind))
-            .and_then(View::selected_commit_id)
-            .or_else(|| app.engine.as_ref().and_then(|e| e.head_commit_id().ok()));
+            .and_then(View::selected_commit_id);
 
-        if app.views.log().is_none()
-            && let Some(engine) = app.engine.clone()
-        {
+        let log_visible_height = app
+            .ui
+            .last_terminal_size
+            .map_or(visible_height, |(_, height)| {
+                (height as usize).saturating_sub(crate::app::layout::VIEW_CHROME_ROWS)
+            });
+        let cached_log_has_target = match (explicit_target, app.views.log_mut()) {
+            (Some(tid), Some(log)) => log.jump_to_commit(&tid, log_visible_height),
+            (None, Some(_)) => true,
+            (_, None) => false,
+        };
+
+        if !cached_log_has_target && let Some(engine) = app.engine.clone() {
             const MAX_LOG_VIEW_WINDOW: usize = 4096;
             const LOG_VIEW_LOOKBEHIND: usize = 512;
-            let branch = engine
+            let mut branch = engine
                 .current_branch()
                 .unwrap_or_else(|_| "HEAD".to_string());
-            let mut log = LogView::new_with_locale(branch, app.config.options.locale());
-            let commit_ids: Vec<ObjectId> = if let Some(main) = app.views.main() {
+            app.tasks.log_task.cancel_in_flight();
+            let commit_ids: Vec<ObjectId> = if let Some(main) = app.views.main()
+                && main.commit_count() > 0
+                && explicit_target.is_none_or(|tid| main.commit_index_for_id(&tid).is_some())
+            {
+                if !main.branch_name().is_empty() {
+                    branch = main.branch_name().to_string();
+                }
                 let commits = main.commits();
-                let full_target_idx = target_commit_id
+                let full_target_idx = explicit_target
                     .and_then(|tid| main.commit_index_for_id(&tid))
                     .unwrap_or(0);
                 let win_start = full_target_idx.saturating_sub(LOG_VIEW_LOOKBEHIND);
@@ -155,21 +175,35 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
             } else {
                 let (_src, token) = CancellationToken::new();
                 let mut ids = Vec::new();
-                if let Ok(iter) = app
-                    .resolve_active_revwalk_spec(&engine)
-                    .and_then(|s| engine.stream_commits_spec(s, Some(100), token))
-                {
-                    'outer: for batch in iter.flatten() {
-                        for c in batch {
-                            ids.push(c.id);
-                            if ids.len() >= MAX_LOG_VIEW_WINDOW {
-                                break 'outer;
+                if let Some(tid) = explicit_target {
+                    if let Ok(iter) = engine.stream_commits(Some(tid), Some(100), token) {
+                        'outer_tid: for batch in iter.flatten() {
+                            for c in batch {
+                                ids.push(c.id);
+                                if ids.len() >= MAX_LOG_VIEW_WINDOW {
+                                    break 'outer_tid;
+                                }
+                            }
+                        }
+                    }
+                } else if let Ok(spec) = app.resolve_active_revwalk_spec(&engine) {
+                    if !spec.display_title.is_empty() {
+                        branch.clone_from(&spec.display_title);
+                    }
+                    if let Ok(iter) = engine.stream_commits_spec(spec, Some(100), token) {
+                        'outer_spec: for batch in iter.flatten() {
+                            for c in batch {
+                                ids.push(c.id);
+                                if ids.len() >= MAX_LOG_VIEW_WINDOW {
+                                    break 'outer_spec;
+                                }
                             }
                         }
                     }
                 }
                 ids
             };
+            let mut log = LogView::new_with_locale(branch, app.config.options.locale());
 
             let refs_by_commit: std::collections::HashMap<tigrs_git::ObjectId, Vec<String>> =
                 if let Some(main) = app.views.main()
@@ -186,7 +220,7 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                     map
                 };
 
-            let target_idx = target_commit_id
+            let target_idx = explicit_target
                 .and_then(|tid| commit_ids.iter().position(|id| *id == tid))
                 .unwrap_or(0);
 
@@ -212,10 +246,9 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                     log.append_commit_placeholder(id, ref_names);
                 }
             }
-            app.tasks.pending_reload_log_commit = None;
+            app.tasks.clear_pending_reload_log();
             app.views.open_log(log);
-            app.views.set_maximized(true);
-            app.invalidate_screen();
+            app.set_maximized(true);
 
             if app.tasks.log_task.has_sender() && !commit_ids.is_empty() {
                 let after = (sync_end + 1)..commit_ids.len();
@@ -260,20 +293,14 @@ pub fn handle_view_log(app: &mut AppState, visible_height: usize) -> Flow {
                 }
             }
         } else if app.views.log().is_some() {
-            app.tasks.pending_reload_log_commit = None;
+            app.tasks.clear_pending_reload_log();
             app.push_view(ViewKind::Log);
-            app.views.set_maximized(true);
+            app.set_maximized(true);
         }
 
-        if let (Some(target_id), Some(log)) = (target_commit_id, app.views.log_mut()) {
-            let log_visible_height =
-                app.ui
-                    .last_terminal_size
-                    .map_or(visible_height, |(_, height)| {
-                        (height as usize).saturating_sub(crate::app::layout::VIEW_CHROME_ROWS)
-                    });
+        if let (Some(target_id), Some(log)) = (explicit_target, app.views.log_mut()) {
             log.jump_to_commit(&target_id, log_visible_height);
-            app.tasks.pending_reload_log_commit = None;
+            app.tasks.clear_pending_reload_log();
         }
     }
     Flow::Continue
@@ -416,7 +443,7 @@ pub fn handle_view_diff(app: &mut AppState, visible_height: usize) -> Flow {
         Some(ViewKind::Main) => open_diff_for_main_selection_with_mode(app, true),
         Some(ViewKind::Diff) => {
             if app.views.split_views().is_some() && !app.views.is_maximized() {
-                app.views.set_maximized(true);
+                app.set_maximized(true);
             }
         }
         Some(ViewKind::Status) => {
@@ -447,7 +474,7 @@ pub fn handle_view_diff(app: &mut AppState, visible_height: usize) -> Flow {
         _ => {
             if reconcile_stale_diff_before_focus(app, visible_height) {
                 app.push_view(ViewKind::Diff);
-                app.views.set_maximized(true);
+                app.set_maximized(true);
             }
         }
     }
@@ -470,6 +497,7 @@ pub fn handle_view_status(app: &mut AppState) -> Flow {
             Ok(report) => {
                 let tracked_dirs = engine.tracked_ancestor_dirs(&report.untracked);
                 app.set_changes_report(report.clone());
+                let _ = app.apply_changes_rows();
                 app.views
                     .open_status(StatusView::new_with_options_and_tracked(
                         report,
@@ -504,7 +532,7 @@ fn focus_existing_stage_diff(app: &mut AppState, visible_height: usize) {
         return;
     }
     app.push_view(ViewKind::Diff);
-    app.views.set_maximized(true);
+    app.set_maximized(true);
 }
 
 /// Handles the `ViewStage` action: opens the staging view for the active status item or diff.
@@ -526,7 +554,7 @@ pub fn handle_view_stage(app: &mut AppState, visible_height: usize) -> Flow {
         }
         Some(ViewKind::Diff) => {
             if app.views.diff().and_then(DiffView::status_item).is_some() {
-                app.views.set_maximized(true);
+                app.set_maximized(true);
             } else {
                 let cat = crate::i18n::catalog(app.config.options.locale());
                 app.ui.status_message = Some(cat.notices.no_stage_content.to_string());
@@ -575,7 +603,10 @@ pub fn handle_view_tree(app: &mut AppState) -> Flow {
         if let Some(id) = commit_id
             && let Ok(listing) = engine.read_tree(id, "")
         {
+            app.tasks.blob_preview.cancel_and_clear(true);
             app.views.open_tree(TreeView::new(listing));
+            app.reconcile_split_viewports();
+            crate::app::dispatch::sync_split_tree_blob_if_open(app);
             app.invalidate_screen();
         }
     } else if app.views.tree().is_some() {
@@ -584,7 +615,10 @@ pub fn handle_view_tree(app: &mut AppState) -> Flow {
         && let Ok(head_id) = engine.head_commit_id()
         && let Ok(listing) = engine.read_tree(head_id, "")
     {
+        app.tasks.blob_preview.cancel_and_clear(true);
         app.views.open_tree(TreeView::new(listing));
+        app.reconcile_split_viewports();
+        crate::app::dispatch::sync_split_tree_blob_if_open(app);
         app.invalidate_screen();
     }
     Flow::Continue
@@ -592,15 +626,14 @@ pub fn handle_view_tree(app: &mut AppState) -> Flow {
 
 /// Resolves and opens a `BlobView` for a [`SelectedFileTarget`] produced by `active`.
 ///
-/// Shared by `ViewBlob` (`b`) and `DiffView`'s `Enter` handler so staged, worktree,
-/// deleted, renamed/copied (`R100`/`C100`), typechanged (`T`), submodule (`0o160_000`),
-/// and unborn-HEAD targets all follow the exact same resolution rules.
-pub(crate) fn open_blob_from_target(
-    app: &mut AppState,
+/// Shared by `ViewBlob` (`b`), split-pane blob sync, and `DiffView`'s `Enter` handler so
+/// staged, worktree, deleted, renamed/copied (`R100`/`C100`), typechanged (`T`), submodule
+/// (`0o160_000`), and unborn-HEAD targets all follow the exact same resolution rules.
+pub(crate) fn build_blob_view_for_target(
+    app: &AppState,
     target: SelectedFileTarget,
     active: Option<ViewKind>,
-    visible_height: usize,
-) {
+) -> Option<(BlobView, Option<u32>)> {
     let SelectedFileTarget::File {
         path,
         commit_id,
@@ -610,11 +643,9 @@ pub(crate) fn open_blob_from_target(
         is_deleted,
     } = target
     else {
-        return;
+        return None;
     };
-    let Some(engine) = &app.engine else {
-        return;
-    };
+    let engine = app.engine.as_ref()?;
     let is_non_empty_oid = |oid: tigrs_git::ObjectId| {
         !oid.is_null() && oid != tigrs_git::ObjectId::empty_tree(oid.kind())
     };
@@ -732,7 +763,7 @@ pub(crate) fn open_blob_from_target(
             .or_else(|| effective_oid.map(|oid| tigrs_git::ObjectId::null(oid.kind()))),
     };
     if resolved_commit_opt.is_none() && !is_worktree_source && !effective_is_submodule {
-        return;
+        return None;
     }
 
     let read_commit_or_source_blob = |cid: tigrs_git::ObjectId| {
@@ -775,10 +806,9 @@ pub(crate) fn open_blob_from_target(
                 is_binary: false,
                 lines: tigrs_core::LineBuffer::from(vec![line_text]),
             }))
-        } else if let Some(cid) = resolved_commit_opt {
-            read_commit_or_source_blob(cid)
         } else {
-            return;
+            let cid = resolved_commit_opt?;
+            read_commit_or_source_blob(cid)
         }
     } else if is_worktree_source && !is_deleted {
         match engine.read_worktree_blob(&path) {
@@ -828,21 +858,107 @@ pub(crate) fn open_blob_from_target(
             }
             Err(err) => resolved_commit_opt.map_or(Err(err), read_commit_or_source_blob),
         }
-    } else if let Some(cid) = resolved_commit_opt {
-        read_commit_or_source_blob(cid)
     } else {
-        return;
+        let cid = resolved_commit_opt?;
+        read_commit_or_source_blob(cid)
     };
 
-    if let Ok(blob) = blob_res {
+    blob_res.ok().map(|blob| {
         let resolved_commit =
             resolved_commit_opt.unwrap_or_else(|| tigrs_git::ObjectId::null(blob.oid.kind()));
-        let mut bv = BlobView::new_with_options(resolved_commit, blob, &app.config.options)
+        let bv = BlobView::new_with_options(resolved_commit, blob, &app.config.options)
             .with_source(blob_source);
-        if let Some(line_num) = line {
-            bv.set_cursor(line_num.saturating_sub(1) as usize, visible_height);
-        }
+        (bv, line)
+    })
+}
+
+/// Opens `BlobView` for `target` in split mode, adjusting cursor scroll against the post-split
+/// `BlobView` pane height so the target line is never placed off-screen.
+pub(crate) fn open_blob_from_target(
+    app: &mut AppState,
+    target: SelectedFileTarget,
+    active: Option<ViewKind>,
+    visible_height: usize,
+) {
+    if let Some((bv, line)) = build_blob_view_for_target(app, target, active) {
         app.open_blob_view(bv, false);
+        if let Some(line_num) = line {
+            let blob_vis = app.visible_height_for(ViewKind::Blob, visible_height);
+            if let Some(open_bv) = app.views.blob_mut() {
+                open_bv.set_cursor(line_num.saturating_sub(1) as usize, blob_vis);
+            }
+        }
+    }
+}
+
+/// Synchronizes an open owned split `BlobView` during background/watcher/option refreshes
+/// (preserving a maximized focused `BlobView`).
+pub(crate) fn sync_split_file_blob_if_open(app: &mut AppState, owner: ViewKind) {
+    sync_split_file_blob_if_open_inner(app, owner, true);
+}
+
+/// Synchronizes an open owned split `BlobView` after explicit user navigation in `owner`
+/// (including `J`/`K`/`Ctrl-N`/`Ctrl-P` stepping while `BlobView` is maximized).
+pub(crate) fn sync_split_file_blob_after_navigation(app: &mut AppState, owner: ViewKind) {
+    sync_split_file_blob_if_open_inner(app, owner, false);
+}
+
+fn sync_split_file_blob_if_open_inner(
+    app: &mut AppState,
+    owner: ViewKind,
+    preserve_maximized_blob: bool,
+) {
+    if app.split_views() != Some((owner, ViewKind::Blob)) || app.views.blob().is_none() {
+        return;
+    }
+    if preserve_maximized_blob
+        && app.views.is_maximized()
+        && app.active_view() == Some(ViewKind::Blob)
+    {
+        return;
+    }
+    if owner == ViewKind::Status
+        && app
+            .views
+            .status()
+            .is_some_and(crate::view::StatusView::is_visibly_empty)
+    {
+        app.views.clear_view(ViewKind::Blob);
+        app.invalidate_screen();
+        return;
+    }
+    let Some(target) = app.view_ref(owner).and_then(View::selected_file_target) else {
+        return;
+    };
+    let blob_vis = app.visible_height_for(ViewKind::Blob, 24);
+    let prev_same_state = app.views.blob().map(|b| {
+        (
+            b.path().to_string(),
+            b.source(),
+            b.cursor(),
+            b.scroll_offset(),
+            b.col_offset(),
+        )
+    });
+    if let Some((mut bv, line)) = build_blob_view_for_target(app, target, Some(owner)) {
+        if let Some(line_num) = line {
+            bv.set_cursor(line_num.saturating_sub(1) as usize, blob_vis);
+        } else if let Some((prev_path, prev_source, prev_cursor, prev_scroll, prev_col)) =
+            prev_same_state
+            && prev_path == bv.path()
+            && prev_source == bv.source()
+        {
+            let last = bv.line_count().saturating_sub(1);
+            let max_scroll = bv.line_count().saturating_sub(blob_vis);
+            let nav = bv.nav_mut();
+            nav.cursor = prev_cursor.min(last);
+            nav.scroll_offset = prev_scroll.min(max_scroll);
+            nav.adjust_scroll(blob_vis);
+            if prev_col > 0 {
+                bv.scroll_right(prev_col);
+            }
+        }
+        app.views.set_blob(bv);
     }
 }
 
@@ -983,6 +1099,12 @@ pub fn handle_view_refs(app: &mut AppState) -> Flow {
         match engine.list_refs() {
             Ok(refs) => {
                 app.views.open_refs(RefsView::new(refs));
+                app.reconcile_split_viewports();
+                crate::app::dispatch::sync_split_commit_diff_if_open_force(
+                    app,
+                    ViewKind::Refs,
+                    true,
+                );
                 app.invalidate_screen();
             }
             Err(err) => {
@@ -1005,6 +1127,12 @@ pub fn handle_view_stash(app: &mut AppState) -> Flow {
         match engine.list_stashes() {
             Ok(stashes) => {
                 app.views.open_stash(StashView::new(stashes));
+                app.reconcile_split_viewports();
+                crate::app::dispatch::sync_split_commit_diff_if_open_force(
+                    app,
+                    ViewKind::Stash,
+                    true,
+                );
                 app.invalidate_screen();
             }
             Err(err) => {
@@ -1028,6 +1156,12 @@ pub fn handle_view_reflog(app: &mut AppState) -> Flow {
         match engine.read_reflog(&ref_name) {
             Ok(entries) => {
                 app.views.open_reflog(ReflogView::new(ref_name, entries));
+                app.reconcile_split_viewports();
+                crate::app::dispatch::sync_split_commit_diff_if_open_force(
+                    app,
+                    ViewKind::Reflog,
+                    true,
+                );
                 app.invalidate_screen();
             }
             Err(err) => {
@@ -1058,10 +1192,12 @@ pub fn handle_view_pager(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Pager) {
         if app.views.stack_len() > 1 {
             app.views.hide_view(ViewKind::Pager);
+            app.reconcile_split_viewports();
             app.invalidate_screen();
         }
     } else if app.views.pager().is_some() {
         app.push_view(ViewKind::Pager);
+        app.reconcile_split_viewports();
     } else {
         let cat = crate::i18n::catalog(app.config.options.locale());
         app.ui.status_message = Some(cat.notices.no_pager_content.to_string());
@@ -1072,6 +1208,7 @@ pub fn handle_view_pager(app: &mut AppState) -> Flow {
 /// Handles the `ViewNext` action: cycles active pane focus across the split panes or view stack.
 pub fn handle_view_next(app: &mut AppState) -> Flow {
     if app.views.cycle_next() {
+        app.reconcile_split_viewports();
         app.invalidate_screen();
     }
     Flow::Continue
@@ -1082,12 +1219,145 @@ pub fn handle_maximize(app: &mut AppState) -> Flow {
     let cat = crate::i18n::catalog(app.config.options.locale());
     match app.views.toggle_maximized() {
         Some(maximized) => {
+            if !maximized && let Some((owner, child)) = app.split_views() {
+                match child {
+                    ViewKind::Diff => match owner {
+                        ViewKind::Main
+                            if crate::app::dispatch::main_selection(app) == (None, None)
+                                && !app.tasks.pending_history_reload
+                                && !app.views.main().is_some_and(MainView::is_loading) =>
+                        {
+                            app.tasks.pending_diff_target = None;
+                            app.tasks.pending_diff_armed_gen = None;
+                            app.tasks.diff_task.cancel_in_flight();
+                            app.views.clear_view(ViewKind::Diff);
+                        }
+                        ViewKind::Log
+                            if app.views.log().is_some_and(LogView::is_empty)
+                                && app.tasks.pending_reload_log_commit.is_none() =>
+                        {
+                            app.tasks.pending_diff_target = None;
+                            app.tasks.pending_diff_armed_gen = None;
+                            app.tasks.diff_task.cancel_in_flight();
+                            app.views.clear_view(ViewKind::Diff);
+                        }
+                        ViewKind::Refs | ViewKind::Stash | ViewKind::Reflog | ViewKind::Blame
+                            if crate::app::dispatch::selected_commit_for_view(app, owner)
+                                .is_none()
+                                && (owner != ViewKind::Blame
+                                    || !app
+                                        .views
+                                        .blame()
+                                        .is_some_and(crate::view::BlameView::is_loading)) =>
+                        {
+                            app.tasks.pending_diff_target = None;
+                            app.tasks.pending_diff_armed_gen = None;
+                            app.tasks.diff_task.cancel_in_flight();
+                            app.views.clear_view(ViewKind::Diff);
+                        }
+                        _ => {
+                            crate::app::dispatch::sync_split_views_after_scroll(app, owner);
+                        }
+                    },
+                    ViewKind::Blob => match owner {
+                        ViewKind::Tree => {
+                            let diverged = app.views.blob().is_some_and(|bv| {
+                                app.views.tree().is_some_and(|t| {
+                                    matches!(
+                                        t.selected_row(),
+                                        Some(crate::view::TreeRow::Entry(e))
+                                            if !e.is_dir()
+                                                && (bv.commit_oid() != t.commit_oid()
+                                                    || bv.blob_oid() != e.oid
+                                                    || bv.path() != e.path)
+                                    )
+                                })
+                            });
+                            if diverged {
+                                crate::app::dispatch::sync_split_tree_blob_if_open(app);
+                            }
+                        }
+                        ViewKind::Grep => {
+                            if app
+                                .views
+                                .grep()
+                                .and_then(crate::view::GrepView::selected_match)
+                                .is_none()
+                            {
+                                app.tasks.blob_preview.cancel_and_clear(true);
+                                app.views.clear_view(ViewKind::Blob);
+                            } else {
+                                let diverged = app.views.blob().is_some_and(|bv| {
+                                    app.views
+                                        .grep()
+                                        .and_then(crate::view::GrepView::selected_match)
+                                        .is_some_and(|m| bv.path() != m.path)
+                                });
+                                if diverged {
+                                    crate::app::dispatch::sync_split_grep_blob_if_open(app);
+                                }
+                            }
+                        }
+                        ViewKind::Status => {
+                            sync_split_file_blob_if_open(app, ViewKind::Status);
+                        }
+                        ViewKind::Log => {
+                            if app.views.log().is_some_and(LogView::is_empty)
+                                && app.tasks.pending_reload_log_commit.is_none()
+                            {
+                                app.views.clear_view(ViewKind::Blob);
+                            } else {
+                                let diverged = app.views.blob().is_some_and(|bv| {
+                                    app.view_ref(ViewKind::Log)
+                                        .and_then(View::selected_file_target)
+                                        .is_some_and(|target| match target {
+                                            SelectedFileTarget::File {
+                                                commit_id, path, ..
+                                            } => {
+                                                bv.path() != path
+                                                    || commit_id
+                                                        .is_some_and(|id| bv.commit_oid() != id)
+                                            }
+                                            SelectedFileTarget::NotAFile => false,
+                                        })
+                                });
+                                if diverged {
+                                    sync_split_file_blob_if_open(app, ViewKind::Log);
+                                }
+                            }
+                        }
+                        ViewKind::Blame => {
+                            let diverged = app.views.blob().is_some_and(|bv| {
+                                app.view_ref(owner)
+                                    .and_then(View::selected_file_target)
+                                    .is_some_and(|target| match target {
+                                        SelectedFileTarget::File {
+                                            commit_id, path, ..
+                                        } => {
+                                            bv.path() != path
+                                                || commit_id.is_some_and(|id| bv.commit_oid() != id)
+                                        }
+                                        SelectedFileTarget::NotAFile => false,
+                                    })
+                            });
+                            if diverged {
+                                sync_split_file_blob_if_open(app, owner);
+                            }
+                        }
+                        _ => {}
+                    },
+                    _ => {}
+                }
+            }
+            app.reconcile_split_viewports();
             app.invalidate_screen();
-            app.ui.status_message = Some(if maximized {
-                cat.notices.view_maximized.to_string()
+            app.ui.status_message = if maximized {
+                Some(cat.notices.view_maximized.to_string())
+            } else if app.split_views().is_some() {
+                Some(cat.notices.view_split_restored.to_string())
             } else {
-                cat.notices.view_split_restored.to_string()
-            });
+                None
+            };
         }
         None => {
             app.ui.status_message = Some(cat.notices.no_split_to_maximize.to_string());

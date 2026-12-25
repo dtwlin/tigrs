@@ -228,6 +228,7 @@ pub struct ViewConfig {
     /// Code syntax highlighting enabled in diff, blob, and blame views.
     pub syntax_highlighting: bool,
     /// Syntax highlighting color theme name (e.g. "Dracula", "Nord", "Monokai Extended").
+    #[serde(alias = "syntax-theme")]
     pub syntax_theme: String,
     /// Tracks whether `view.syntax_theme` was explicitly set in config/UI rather than implied by `Default`.
     #[serde(skip)]
@@ -788,16 +789,25 @@ impl Config {
                     .get_mut(section_name)
                     .and_then(toml_edit::Item::as_table_like_mut)
             {
-                for alias in ["number", "nu", "lineno", "wrap", "line_wrap", "moved"] {
+                for alias in [
+                    "number",
+                    "nu",
+                    "lineno",
+                    "wrap",
+                    "line_wrap",
+                    "moved",
+                    "syntax-theme",
+                ] {
                     tbl.remove(alias);
                 }
             }
 
             for (k, v) in current_map {
                 let is_default = if section_name == "view" && k == "syntax_theme" {
-                    v.as_str().is_some_and(|s| {
-                        s.eq_ignore_ascii_case(self.view.ui_theme.paired_syntax_theme())
-                    })
+                    !self.view.syntax_theme_explicit
+                        || v.as_str().is_some_and(|s| {
+                            s.eq_ignore_ascii_case(self.view.ui_theme.paired_syntax_theme())
+                        })
                 } else {
                     default_map.and_then(|d| d.get(k)) == Some(v)
                 };
@@ -811,7 +821,14 @@ impl Config {
                     continue;
                 }
 
-                let Some(edit_val) = toml_value_to_edit_value(v) else {
+                let edit_val = if section_name == "view"
+                    && k == "syntax_theme"
+                    && !self.view.syntax_theme_explicit
+                {
+                    toml_edit::Value::from(self.view.ui_theme.paired_syntax_theme())
+                } else if let Some(val) = toml_value_to_edit_value(v) {
+                    val
+                } else {
                     continue;
                 };
 
@@ -2064,5 +2081,42 @@ flag = \"preserved\"
         // Non-integer types remain hard deserialization errors.
         assert!(Config::parse_toml("[general]\nmouse_scroll = \"fast\"\n").is_err());
         assert!(Config::parse_toml("[general]\nmouse_scroll = true\n").is_err());
+    }
+
+    #[test]
+    fn test_syntax_theme_hyphen_alias_and_implicit_minimal_save_preservation() {
+        // 1. Hyphenated `syntax-theme` alias deserializes properly and cleans up on save.
+        let alias_src = "[view]\nui_theme = \"nord\"\nsyntax-theme = \"Monokai Extended\"\n";
+        let alias_cfg = Config::parse_toml(alias_src).expect("parse syntax-theme alias");
+        assert_eq!(alias_cfg.view.syntax_theme, "Monokai Extended");
+        assert!(alias_cfg.view.syntax_theme_explicit);
+        let (merged, _) = alias_cfg
+            .render_merged_toml(&Config::default(), Some(alias_src), true)
+            .expect("render alias merged");
+        assert!(
+            merged.contains("syntax_theme = \"Monokai Extended\""),
+            "{merged}"
+        );
+        assert!(!merged.contains("syntax-theme"), "{merged}");
+
+        // 2. Implicit syntax_theme (not explicitly set) must NOT write stale "Dracula" on minimal save,
+        //    and non-minimal save writes the ui_theme's paired syntax theme.
+        let implicit_src = "[view]\nui_theme = \"nord\"\n";
+        let implicit_cfg = Config::parse_toml(implicit_src).expect("parse implicit syntax_theme");
+        assert!(!implicit_cfg.view.syntax_theme_explicit);
+        let (minimal_out, _) = implicit_cfg
+            .render_merged_toml(&Config::default(), Some(implicit_src), true)
+            .expect("minimal save");
+        assert!(
+            !minimal_out.contains("syntax_theme"),
+            "minimal save must not persist implicit Dracula syntax_theme: {minimal_out}"
+        );
+        let (full_out, _) = implicit_cfg
+            .render_merged_toml(&Config::default(), Some(implicit_src), false)
+            .expect("full save");
+        assert!(
+            full_out.contains("syntax_theme = \"Nord\""),
+            "full save must emit paired syntax theme for implicit config: {full_out}"
+        );
     }
 }

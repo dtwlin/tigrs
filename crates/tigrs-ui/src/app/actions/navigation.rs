@@ -118,11 +118,13 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                     Ok(blob) => {
                         let commit_id =
                             head_opt.unwrap_or_else(|| tigrs_git::ObjectId::null(blob.oid.kind()));
-                        let mut bv =
-                            BlobView::new_with_options(commit_id, blob, &app.config.options)
-                                .with_worktree_backed(is_worktree);
-                        bv.set_cursor(m.line_num.saturating_sub(1), visible_height);
+                        let bv = BlobView::new_with_options(commit_id, blob, &app.config.options)
+                            .with_worktree_backed(is_worktree);
                         app.open_blob_view(bv, false);
+                        let blob_vis = app.visible_height_for(ViewKind::Blob, visible_height);
+                        if let Some(open_bv) = app.views.blob_mut() {
+                            open_bv.set_cursor(m.line_num.saturating_sub(1), blob_vis);
+                        }
                     }
                     Err(err) => {
                         app.ui.status_message = Some(format!("Cannot open '{}': {err}", m.path));
@@ -215,6 +217,10 @@ pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
                         blame.set_cursor(cursor, visible_height);
                     }
                     crate::app::dispatch::sync_split_commit_diff_if_open(app, ViewKind::Blame);
+                    crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                        app,
+                        ViewKind::Blame,
+                    );
                     return Flow::Continue;
                 }
                 if app.tasks.blame_task.has_sender() {
@@ -270,6 +276,10 @@ pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
                                 app,
                                 ViewKind::Blame,
                             );
+                            crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                                app,
+                                ViewKind::Blame,
+                            );
                         }
                         Err(err) => {
                             if let Some(blame) = app.views.blame_mut() {
@@ -313,6 +323,10 @@ pub fn handle_back(app: &mut AppState, visible_height: usize) -> Flow {
                         );
                     }
                     crate::app::dispatch::sync_split_commit_diff_if_open(app, ViewKind::Blame);
+                    crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                        app,
+                        ViewKind::Blame,
+                    );
                     return Flow::Continue;
                 }
                 if app.tasks.blame_task.has_sender() {
@@ -367,6 +381,10 @@ pub fn handle_back(app: &mut AppState, visible_height: usize) -> Flow {
                         visible_height,
                     );
                     crate::app::dispatch::sync_split_commit_diff_if_open(app, ViewKind::Blame);
+                    crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                        app,
+                        ViewKind::Blame,
+                    );
                 }
             } else {
                 let msg = crate::i18n::catalog(app.config.options.locale())
@@ -477,7 +495,9 @@ pub fn handle_fold_all_files(app: &mut AppState, visible_height: usize) -> Flow 
         let msg = with_engine_diff_blob_source(app.engine.as_ref(), is_wt, |source| {
             diff_view.fold_all_files_with_source(&effective_opts, source, visible_height)
         });
-        app.ui.status_message = Some(msg);
+        if !msg.is_empty() {
+            app.ui.status_message = Some(msg);
+        }
     }
     Flow::Continue
 }
@@ -493,7 +513,9 @@ pub fn handle_unfold_all_files(app: &mut AppState, visible_height: usize) -> Flo
         let msg = with_engine_diff_blob_source(app.engine.as_ref(), is_wt, |source| {
             diff_view.unfold_all_files_with_source(&effective_opts, source, visible_height)
         });
-        app.ui.status_message = Some(msg);
+        if !msg.is_empty() {
+            app.ui.status_message = Some(msg);
+        }
     }
     Flow::Continue
 }
@@ -589,11 +611,10 @@ pub(crate) fn queue_diff_clipboard_copy(
 ///
 /// Returns `true` if a non-empty selection was copied.
 pub(crate) fn copy_diff_selection_to_clipboard(app: &mut AppState) -> bool {
-    let tab_size = app.config.options.tab_size;
     let Some((selected, lines)) = app
         .views
         .diff()
-        .and_then(|dv| dv.extract_selected_code(tab_size))
+        .and_then(|dv| dv.extract_selected_code(&app.config.options))
     else {
         return false;
     };
@@ -609,11 +630,10 @@ pub fn handle_yank_diff_text(app: &mut AppState) -> Flow {
     if app.active_view() != Some(ViewKind::Diff) {
         return Flow::Continue;
     }
-    let tab_size = app.config.options.tab_size;
     if let Some((yanked, line_count)) = app
         .views
         .diff()
-        .and_then(|dv| dv.yank_selection_or_cursor(tab_size))
+        .and_then(|dv| dv.yank_selection_or_cursor(&app.config.options))
     {
         queue_diff_clipboard_copy(app, &yanked, line_count);
     }

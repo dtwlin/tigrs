@@ -214,7 +214,7 @@ impl MainView {
             .and_then(|i| self.highlight_meta.get(i))
             .copied()
             .unwrap_or_default();
-        let author_entry = self.author_entry(meta.author_id);
+        let author_entry = commit_idx.and_then(|_| self.author_entry(meta.author_id));
 
         // Determine Spotlight (`P2`) and Reachability (`P5`) state for this row
         let (is_spotlight_match, is_spotlight_dimmed) = match options.main_spotlight {
@@ -333,7 +333,10 @@ impl MainView {
             } else {
                 ""
             };
-            let target_end = (col + 8).min(width);
+            // Reserve 1 extra column when push-status arrows (`↑`/`^`) are enabled so a 7-char
+            // SHA plus arrow always retains a trailing separating space before Date/Author.
+            let sha_col_w = if options.main_push_status { 9 } else { 8 };
+            let target_end = (col + sha_col_w).min(width);
             if let MainRow::Commit(commit) = main_row
                 && options.main_unique_prefix
                 && paint_columns
@@ -373,7 +376,7 @@ impl MainView {
                     std::borrow::Cow::Owned(format!("{arrow}{}", fields.short_id))
                 };
                 let sha_st = styled_fg(sha_color, CellAttrs::empty());
-                col += canvas.put_str_padded(col, y, &display_id, 8, sha_st);
+                col += canvas.put_str_padded(col, y, &display_id, sha_col_w, sha_st);
             }
         }
 

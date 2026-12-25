@@ -283,13 +283,11 @@ impl PathspecCommitMatch {
     }
 }
 
-fn eval_commit_treesame_pathspecs_with_exclusions(
+fn eval_commit_treesame_pathspecs(
     repo: &gix::Repository,
     new_tree_oid: ObjectId,
     parents: &[ObjectId],
     pathspecs: &[String],
-    has_exclusions: bool,
-    is_excluded: impl Fn(ObjectId) -> bool,
 ) -> PathspecCommitMatch {
     if parents.is_empty() {
         return if pathspecs
@@ -304,11 +302,9 @@ fn eval_commit_treesame_pathspecs_with_exclusions(
 
     // Git default history simplification (`revision.c:try_to_simplify_commit`):
     // a commit is kept iff it differs from EVERY parent on at least one pathspec.
-    // Otherwise it is TREESAME to at least one parent and collapses to a SINGLE
-    // TREESAME parent (preferring an excluded/UNINTERESTING TREESAME parent when
-    // range exclusions are active, otherwise the first TREESAME parent in parent
-    // order), pruning all other parents from traversal.
-    let mut first_treesame: Option<ObjectId> = None;
+    // Otherwise it is TREESAME to at least one parent and unconditionally collapses
+    // to its FIRST TREESAME parent in parent order (regardless of `UNINTERESTING`
+    // flags), pruning all other parents from traversal.
     for &parent_id in parents {
         let old_tree_oid =
             crate::path_security::verify_loose_object_in_repo_nonblocking(repo, parent_id)
@@ -323,45 +319,13 @@ fn eval_commit_treesame_pathspecs_with_exclusions(
             .iter()
             .any(|ps| pathspec_changed_merkle(repo, old_tree_oid, new_tree_oid, ps))
         {
-            if has_exclusions && is_excluded(parent_id) {
-                let mut one = ParentIds::new();
-                one.push(parent_id);
-                return PathspecCommitMatch::Skipped(one);
-            }
-            if first_treesame.is_none() {
-                first_treesame = Some(parent_id);
-                if !has_exclusions {
-                    let mut one = ParentIds::new();
-                    one.push(parent_id);
-                    return PathspecCommitMatch::Skipped(one);
-                }
-            }
+            let mut one = ParentIds::new();
+            one.push(parent_id);
+            return PathspecCommitMatch::Skipped(one);
         }
     }
 
-    if let Some(parent_id) = first_treesame {
-        let mut one = ParentIds::new();
-        one.push(parent_id);
-        PathspecCommitMatch::Skipped(one)
-    } else {
-        PathspecCommitMatch::Kept
-    }
-}
-
-fn eval_commit_treesame_pathspecs(
-    repo: &gix::Repository,
-    new_tree_oid: ObjectId,
-    parents: &[ObjectId],
-    pathspecs: &[String],
-) -> PathspecCommitMatch {
-    eval_commit_treesame_pathspecs_with_exclusions(
-        repo,
-        new_tree_oid,
-        parents,
-        pathspecs,
-        false,
-        |_| false,
-    )
+    PathspecCommitMatch::Kept
 }
 
 fn commit_treesame_modifies_pathspecs(
@@ -932,14 +896,7 @@ fn collect_pruned_pathspec_commits(
         let obj = load_commit_object(repo, cid)?;
         let (tree_id, parents) = parse_commit_tree_and_parents(cid, &obj.data, shallow_slice)?;
 
-        let eval = eval_commit_treesame_pathspecs_with_exclusions(
-            repo,
-            tree_id,
-            &parents,
-            &spec.pathspecs,
-            has_exclusions,
-            |p| flags.get(&p).copied().unwrap_or(0) & FLAG_UNINTERESTING != 0,
-        );
+        let eval = eval_commit_treesame_pathspecs(repo, tree_id, &parents, &spec.pathspecs);
 
         match eval {
             PathspecCommitMatch::Kept => {
@@ -3361,6 +3318,124 @@ mod tests {
             )
             .unwrap();
             assert!(matches!(it.next(), Some(Err(TigError::Cancelled))));
+        }
+    }
+
+    #[test]
+    fn test_round3_treesame_merge_with_excluded_second_parent_follows_first_treesame() {
+        use std::io::Write as _;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        // DAG where merge M has P1 (reverted foo.txt back to R's state) and P2 (untouched foo.txt):
+        // M is TREESAME to BOTH P1 and P2 on `foo.txt`.
+        // `a_older` (ts < M) and `a_newer` (ts > M) both descend from P2, testing exclusion
+        // determinism regardless of commit-timestamp ordering in the priority queue.
+        let fi = "\
+blob\nmark :1\ndata 5\nbase\n\n\
+blob\nmark :2\ndata 8\nchanged\n\n\
+blob\nmark :3\ndata 5\nside\n\n\
+blob\nmark :4\ndata 4\nold\n\n\
+blob\nmark :5\ndata 4\nnew\n\n\
+commit refs/heads/root\nmark :10\n\
+author T <t@example.com> 1700001000 +0000\ncommitter T <t@example.com> 1700001000 +0000\n\
+data 1\nR\nM 100644 :1 foo.txt\n\
+commit refs/heads/main\nmark :11\n\
+author T <t@example.com> 1700001001 +0000\ncommitter T <t@example.com> 1700001001 +0000\n\
+data 1\nK\nfrom :10\nM 100644 :2 foo.txt\n\
+commit refs/heads/main\nmark :12\n\
+author T <t@example.com> 1700001002 +0000\ncommitter T <t@example.com> 1700001002 +0000\n\
+data 2\nP1\nfrom :11\nM 100644 :1 foo.txt\n\
+commit refs/heads/side\nmark :13\n\
+author T <t@example.com> 1700001003 +0000\ncommitter T <t@example.com> 1700001003 +0000\n\
+data 2\nP2\nfrom :10\nM 100644 :3 other.txt\n\
+commit refs/heads/a_older\nmark :14\n\
+author T <t@example.com> 1700001004 +0000\ncommitter T <t@example.com> 1700001004 +0000\n\
+data 7\nA_older\nfrom :13\nM 100644 :4 a_old.txt\n\
+commit refs/heads/main\nmark :15\n\
+author T <t@example.com> 1700001005 +0000\ncommitter T <t@example.com> 1700001005 +0000\n\
+data 1\nM\nfrom :12\nmerge :13\nM 100644 :1 foo.txt\nM 100644 :3 other.txt\n\
+commit refs/heads/a_newer\nmark :16\n\
+author T <t@example.com> 1700002000 +0000\ncommitter T <t@example.com> 1700002000 +0000\n\
+data 7\nA_newer\nfrom :13\nM 100644 :5 a_new.txt\n";
+
+        let mut child = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["fast-import", "--quiet"])
+            .current_dir(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn fast-import");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(fi.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let m_oid = ObjectId::from_hex(run(&["rev-parse", "main"]).as_bytes()).unwrap();
+        let repo = gix::open(path).unwrap();
+
+        for excl_ref in ["side", "a_older", "a_newer"] {
+            let excl_oid = ObjectId::from_hex(run(&["rev-parse", excl_ref]).as_bytes()).unwrap();
+            let git_out = run(&[
+                "rev-list",
+                "--format=%s",
+                &format!("{excl_ref}..main"),
+                "--",
+                "foo.txt",
+            ]);
+            let git_subjects: Vec<&str> = git_out
+                .lines()
+                .filter(|l| !l.starts_with("commit "))
+                .collect();
+            assert_eq!(
+                git_subjects,
+                vec!["P1", "K"],
+                "sanity check git rev-list for {excl_ref}"
+            );
+
+            for order in [CommitOrder::Default, CommitOrder::Date, CommitOrder::Topo] {
+                let spec = RevwalkSpec {
+                    included: vec![m_oid],
+                    excluded: vec![excl_oid],
+                    pathspecs: vec!["foo.txt".to_string()],
+                    display_title: format!("{excl_ref}..main -- foo.txt"),
+                    order,
+                };
+                let got: Vec<String> =
+                    stream_commit_chunks_with_spec(&repo, spec, 10, CancellationToken::none())
+                        .unwrap()
+                        .flat_map(|b| b.unwrap())
+                        .map(|c| c.summary.to_string())
+                        .collect();
+                assert_eq!(
+                    got,
+                    vec!["P1".to_string(), "K".to_string()],
+                    "TREESAME merge must unconditionally follow first TREESAME parent P1 (excl={excl_ref}, order={order:?})"
+                );
+            }
         }
     }
 }

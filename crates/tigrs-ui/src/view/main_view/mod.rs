@@ -205,8 +205,8 @@ pub struct MainView {
     /// part of the app needs to react to.
     total_commits: Arc<AtomicUsize>,
     now_secs: i64,
-    /// Optional 0-based initial target line from CLI `+N` argument, applied once enough rows stream in.
-    initial_target_line: Option<usize>,
+    /// Optional `(0-based target line, initial visible_height)` from CLI `+N`, applied once enough rows stream in.
+    initial_target_line: Option<(usize, usize)>,
 }
 
 impl MainView {
@@ -253,7 +253,19 @@ impl MainView {
 
     /// Sets a 0-based initial target line (from CLI `+N`), jumped to once enough commits stream in.
     pub fn set_initial_target_line(&mut self, line: usize) {
-        self.initial_target_line = Some(line);
+        self.set_initial_target_line_with_height(line, 24);
+    }
+
+    /// Sets a 0-based initial target line (from CLI `+N`) with the terminal's initial visible height.
+    pub fn set_initial_target_line_with_height(&mut self, line: usize, visible_height: usize) {
+        self.initial_target_line = Some((line, visible_height.max(1)));
+    }
+
+    /// Refreshes the cached wall-clock timestamp used for relative dates and uncommitted change rows.
+    pub fn refresh_now(&mut self) {
+        self.now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(self.now_secs, |d| d.as_secs() as i64);
     }
 
     /// Returns the displayed branch or revision title.
@@ -290,6 +302,7 @@ impl MainView {
         self.nav = ViewportCursor::new();
         self.is_loading = true;
         self.total_commits = Arc::new(AtomicUsize::new(TOTAL_UNKNOWN));
+        self.refresh_now();
         // Re-seed streaming reachability frontiers from retained HEAD / upstream OIDs so
         // reloaded commits compute `FLAG_REACHABLE_FROM_HEAD`, `FLAG_UNPUSHED`, and
         // `FLAG_UNMERGED` identically to the initial load.
@@ -758,10 +771,10 @@ impl MainView {
         {
             self.recompute_reachability_and_push_status();
         }
-        if let Some(target_line) = self.initial_target_line {
+        if let Some((target_line, vis_h)) = self.initial_target_line {
             let len = self.changes.len() + self.commits.len();
             if len > target_line {
-                self.nav.set_cursor(target_line, len, 24);
+                self.nav.set_cursor(target_line, len, vis_h);
                 self.initial_target_line = None;
             }
         }
@@ -832,10 +845,10 @@ impl MainView {
         if needs_bfs {
             self.recompute_reachability_and_push_status();
         }
-        if let Some(target_line) = self.initial_target_line.take() {
+        if let Some((target_line, vis_h)) = self.initial_target_line.take() {
             let len = self.changes.len() + self.commits.len();
             if len > 0 {
-                self.nav.set_cursor(target_line.min(len - 1), len, 24);
+                self.nav.set_cursor(target_line.min(len - 1), len, vis_h);
             }
         }
     }
@@ -941,24 +954,31 @@ impl MainView {
         self.changes = changes;
         let new_prefix = self.changes.len();
 
-        self.nav.cursor = match anchor {
-            Some(SelectionAnchor::Commit(commit_idx)) => new_prefix + commit_idx,
-            // If the selected section disappeared, fall through to the first commit.
-            Some(SelectionAnchor::Changes(kind)) => self
-                .changes
-                .iter()
-                .position(|c| c.kind == kind)
-                .unwrap_or(new_prefix),
-            None => 0,
+        let (new_cursor, fell_through_vanished_changes) = match anchor {
+            Some(SelectionAnchor::Commit(commit_idx)) => (new_prefix + commit_idx, false),
+            // If the selected section disappeared, fall through to the first commit without
+            // scrolling surviving changes rows off the top of the viewport.
+            Some(SelectionAnchor::Changes(kind)) => {
+                match self.changes.iter().position(|c| c.kind == kind) {
+                    Some(idx) => (idx, false),
+                    None => (new_prefix, true),
+                }
+            }
+            None => (0, false),
         };
+        self.nav.cursor = new_cursor;
 
-        self.nav.scroll_offset = if self.nav.cursor >= old_cursor {
-            self.nav.scroll_offset + (self.nav.cursor - old_cursor)
+        if fell_through_vanished_changes {
+            self.nav.scroll_offset = self.nav.scroll_offset.min(new_cursor);
         } else {
-            self.nav
-                .scroll_offset
-                .saturating_sub(old_cursor - self.nav.cursor)
-        };
+            self.nav.scroll_offset = if self.nav.cursor >= old_cursor {
+                self.nav.scroll_offset + (self.nav.cursor - old_cursor)
+            } else {
+                self.nav
+                    .scroll_offset
+                    .saturating_sub(old_cursor - self.nav.cursor)
+            };
+        }
 
         self.clamp_viewport();
     }

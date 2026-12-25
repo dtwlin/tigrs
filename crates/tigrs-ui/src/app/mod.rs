@@ -221,6 +221,7 @@ impl AppState {
         self.tasks.cancels.cancel_prefetch();
         self.views.open_diff(diff_view);
         self.views.set_maximized(maximized);
+        self.reconcile_split_viewports();
         self.invalidate_screen();
     }
 
@@ -231,6 +232,7 @@ impl AppState {
         self.tasks.blob_preview.cancel_and_clear(true);
         self.views.open_blob(blob_view);
         self.views.set_maximized(maximized);
+        self.reconcile_split_viewports();
         self.invalidate_screen();
     }
 
@@ -326,11 +328,16 @@ impl AppState {
                         status.set_tracked_dirs(tracked_dirs);
                     }
                 }
+                let status_vis = self.visible_height_for(ViewKind::Status, 0);
                 let status_changed = self.views.status_mut().is_some_and(|status| {
-                    status.set_display_options(
+                    let changed = status.set_display_options(
                         self.config.options.show_untracked,
                         self.config.options.status_show_untracked_dirs,
-                    )
+                    );
+                    if status_vis > 0 {
+                        status.adjust_scroll(status_vis);
+                    }
+                    changed
                 });
                 let maximized_focused_diff =
                     self.views.is_maximized() && self.active_view() == Some(ViewKind::Diff);
@@ -339,6 +346,12 @@ impl AppState {
                     && self.split_views() == Some((ViewKind::Status, ViewKind::Diff))
                 {
                     let _ = dispatch::sync_split_status_diff_if_open_force(self, true);
+                }
+                if status_changed {
+                    crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                        self,
+                        ViewKind::Status,
+                    );
                 }
                 if self.apply_changes_rows()
                     && !maximized_focused_diff
@@ -463,6 +476,9 @@ impl AppState {
         self.tasks.log_task.cancel_in_flight();
 
         let prev_main_selection = dispatch::main_selection(self);
+        let main_vis = self.ui.last_terminal_size.map_or(24, |(_, h)| {
+            self.visible_height_for(ViewKind::Main, usize::from(h.saturating_sub(2)))
+        });
         if let Some(main) = self.views.main_mut() {
             let new_title = if resolved_spec.display_title.is_empty() {
                 engine
@@ -488,12 +504,12 @@ impl AppState {
             match prev_main_selection {
                 (Some(kind), _) => {
                     if let Some(idx) = main.changes().iter().position(|c| c.kind == kind) {
-                        main.set_cursor(idx, 24);
+                        main.set_cursor(idx, main_vis);
                     }
                 }
                 (None, Some(oid)) => {
                     if let Some(row) = main.row_for_commit_id(&oid) {
-                        main.set_cursor(row, 24);
+                        main.set_cursor(row, main_vis);
                     }
                 }
                 (None, None) => {}
@@ -518,6 +534,9 @@ impl AppState {
                 Some((ViewKind::Log, ViewKind::Diff)) => {
                     dispatch::sync_split_commit_diff_if_open_force(self, ViewKind::Log, true);
                 }
+                Some((ViewKind::Log, ViewKind::Blob)) => {
+                    actions::view_switch::sync_split_file_blob_if_open(self, ViewKind::Log);
+                }
                 _ => {}
             }
         }
@@ -533,6 +552,10 @@ impl AppState {
         const MAX_LOG_VIEW_WINDOW: usize = 4096;
 
         let prev_log_commit = self.views.log().and_then(LogView::selected_commit_id);
+        let prev_log_file = self
+            .views
+            .log()
+            .and_then(|l| l.selected_file().map(|(p, _)| p.to_string()));
         self.tasks.log_task.cancel_in_flight();
 
         let branch = if resolved_spec.display_title.is_empty() {
@@ -550,6 +573,7 @@ impl AppState {
 
         if self.tasks.log_task.has_sender() {
             self.tasks.pending_reload_log_commit = prev_log_commit;
+            self.tasks.pending_reload_log_file = prev_log_file;
             self.views.set_log(LogView::new_with_locale(
                 branch,
                 self.config.options.locale(),
@@ -636,7 +660,7 @@ impl AppState {
         }
 
         // Synchronous path (used in headless unit tests without background worker channels).
-        self.tasks.pending_reload_log_commit = None;
+        self.tasks.clear_pending_reload_log();
         let mut log = LogView::new_with_locale(branch, self.config.options.locale());
         let commit_ids: Vec<tigrs_git::ObjectId> = if let Some(main) = self.views.main()
             && main.commit_count() > 0
@@ -689,7 +713,12 @@ impl AppState {
             let log_vis = self.ui.last_terminal_size.map_or(24, |(w, h)| {
                 self.visible_height_for(ViewKind::Log, self.active_view_visible_height(w, h))
             });
-            let _ = log.jump_to_commit(&cid, log_vis);
+            let restored_file = prev_log_file
+                .as_deref()
+                .is_some_and(|path| log.jump_to_commit_file(&cid, path, log_vis));
+            if !restored_file {
+                let _ = log.jump_to_commit(&cid, log_vis);
+            }
         }
         self.views.set_log(log);
     }
@@ -741,8 +770,12 @@ impl AppState {
             .as_ref()
             .map(|e| e.tracked_ancestor_dirs(&report.untracked))
             .unwrap_or_default();
+        let status_vis = self.visible_height_for(ViewKind::Status, 0);
         if let Some(status) = self.views.status_mut() {
             status.refresh_with_tracked(report, tracked_dirs);
+            if status_vis > 0 {
+                status.adjust_scroll(status_vis);
+            }
         }
     }
 
@@ -810,6 +843,8 @@ impl AppState {
         let prev_ro = self.config.options.read_only;
         let prev_mouse = self.config.options.mouse;
         let prev_lg = self.config.options.line_graphics;
+        let prev_editor_ln = self.config.options.editor_line_number;
+        let prev_viewport_sig = self.viewport_layout_signature();
         let (msg, effect) = self.config.options.apply_menu_action(action);
         if matches!(action, MenuAction::ResetAll) {
             self.config.options =
@@ -832,10 +867,17 @@ impl AppState {
                 self.config.persisted_mouse = Some(true);
                 self.config.mouse_modified_in_session = false;
             }
+            if let Some(ff_override) = self.config.cli_file_filter_override {
+                self.config.options.file_filter = ff_override;
+            }
+            if let Some(rf_override) = self.config.cli_rev_filter_override {
+                self.config.options.rev_filter = rf_override;
+            }
             self.config.persisted_file_filter = Some(false);
             self.config.file_filter_modified_in_session = false;
             self.config.persisted_rev_filter = Some(false);
             self.config.rev_filter_modified_in_session = false;
+            self.config.editor_line_number_disabled = false;
             self.ui.mouse.session_split_width = None;
             self.ui.mouse.session_split_height = None;
             self.reconcile_split_viewports();
@@ -848,6 +890,14 @@ impl AppState {
             ) || self.config.options.read_only != prev_ro
             {
                 self.config.read_only_modified_in_session = true;
+            }
+            if self.config.options.editor_line_number != prev_editor_ln
+                && self.config.options.editor_line_number
+            {
+                self.config.editor_line_number_disabled = false;
+            }
+            if self.viewport_layout_signature() != prev_viewport_sig {
+                self.reconcile_split_viewports();
             }
             if matches!(
                 action,
@@ -1058,6 +1108,9 @@ impl AppState {
                 baseline.file_filter = sourced_file_filter;
                 baseline.rev_filter = sourced_rev_filter;
                 self.config.options = new_opts;
+                if self.config.options.editor_line_number {
+                    self.config.editor_line_number_disabled = false;
+                }
                 self.config.saved_options_baseline = baseline;
                 self.config.loaded_config = cfg;
                 self.config.persisted_read_only = Some(sourced_persisted_ro);
@@ -1122,6 +1175,7 @@ impl AppState {
         let prev_lg = self.config.options.line_graphics;
         let prev_file_filter = self.config.options.file_filter;
         let prev_rev_filter = self.config.options.rev_filter;
+        let prev_viewport_sig = self.viewport_layout_signature();
         match self.config.options.toggle_by_name_with_effect(name) {
             Ok((msg, effect)) => {
                 if self.config.options.read_only != prev_ro
@@ -1147,8 +1201,18 @@ impl AppState {
                 {
                     self.config.rev_filter_modified_in_session = true;
                 }
+                if matches!(
+                    name.trim().to_ascii_lowercase().as_str(),
+                    "editor-line-number" | "editor_line_number"
+                ) && self.config.options.editor_line_number
+                {
+                    self.config.editor_line_number_disabled = false;
+                }
                 self.sync_read_only_state();
                 self.sync_history_size();
+                if self.viewport_layout_signature() != prev_viewport_sig {
+                    self.reconcile_split_viewports();
+                }
                 self.invalidate_screen();
                 self.ui.status_message = Some(msg);
                 self.apply_option_effect(effect);
@@ -1202,6 +1266,30 @@ impl AppState {
         opts
     }
 
+    /// Snapshot of options that alter split geometry or `DiffView`'s wrapped row heights
+    /// without necessarily triggering `OptionEffect::RefreshDiff`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn viewport_layout_signature(
+        &self,
+    ) -> (
+        crate::options::VerticalSplitMode,
+        bool,
+        bool,
+        crate::options::DiffIndicator,
+        bool,
+        u16,
+    ) {
+        (
+            self.config.options.vertical_split,
+            self.config.options.wrap_lines,
+            self.config.options.line_number,
+            self.config.options.diff_indicator,
+            self.config.options.no_color,
+            self.config.options.side_by_side_min_width,
+        )
+    }
+
     /// Reconciles diff layout and visible pane scroll viewports after a split dimension change.
     pub(crate) fn reconcile_split_viewports(&mut self) {
         let Some((w, h)) = self.ui.last_terminal_size else {
@@ -1218,11 +1306,27 @@ impl AppState {
             for pane in panes.into_iter().flatten() {
                 let vh = pane.visible_height();
                 if pane.kind == ViewKind::Diff {
+                    let diff_theme = self.config.options.diff_theme(&self.config.caps);
                     if let Some(dv) = self.views.diff_mut() {
+                        let is_sbs = dv.is_side_by_side_document() && !dv.is_in_fallback_mode();
+                        let wrap_key = crate::diff::paint::WrapLayoutKey::from_context(
+                            is_sbs,
+                            usize::from(pane.width),
+                            &self.config.options,
+                            &diff_theme,
+                        );
+                        dv.set_wrap_layout_hint(wrap_key);
                         dv.adjust_scroll(vh);
                     }
-                } else if let Some(view) = self.view_mut(pane.kind) {
-                    view.nav_mut().adjust_scroll(vh);
+                } else if let Some(view) = self.view_mut(pane.kind)
+                    && vh > 0
+                {
+                    let max_scroll = view.line_count().saturating_sub(vh);
+                    let nav = view.nav_mut();
+                    if nav.scroll_offset > max_scroll {
+                        nav.scroll_offset = max_scroll;
+                    }
+                    nav.adjust_scroll(vh);
                 }
             }
         }
@@ -1535,6 +1639,28 @@ impl AppState {
             &effective_opts,
             self.config.caps.color_profile,
         );
+        let diff_vis = self.ui.last_terminal_size.map_or(0, |(_, h)| {
+            self.visible_height_for(ViewKind::Diff, usize::from(h.saturating_sub(2)))
+        });
+        let diff_width = self
+            .ui
+            .last_terminal_size
+            .map(|(w, h)| self.diff_pane_width(w, h));
+        let diff_theme = effective_opts.diff_theme(&self.config.caps);
+        let apply_wrap_and_scroll = |dv: &mut DiffView| {
+            if let Some(dw) = diff_width {
+                let is_sbs = dv.is_side_by_side_document() && !dv.is_in_fallback_mode();
+                dv.set_wrap_layout_hint(crate::diff::paint::WrapLayoutKey::from_context(
+                    is_sbs,
+                    usize::from(dw),
+                    &effective_opts,
+                    &diff_theme,
+                ));
+            }
+            if diff_vis > 0 {
+                dv.adjust_scroll(diff_vis);
+            }
+        };
         if let Some(diff_view) = self.views.diff_mut() {
             diff_view.set_caps(self.config.caps.clone());
             let is_worktree = diff_view.is_worktree_backed();
@@ -1550,6 +1676,7 @@ impl AppState {
                         source,
                     );
                 });
+                apply_wrap_and_scroll(diff_view);
                 return;
             }
 
@@ -1572,6 +1699,7 @@ impl AppState {
                     is_ext,
                     Arc::new(std::sync::Mutex::new((*cached_blobs).clone())),
                 );
+                apply_wrap_and_scroll(diff_view);
                 return;
             }
 
@@ -1607,6 +1735,7 @@ impl AppState {
             }
             diff_view.sync_default_folds(&effective_opts);
             diff_view.refresh_with_document_and_blobs(doc_arc, is_ext, cached_blobs);
+            apply_wrap_and_scroll(diff_view);
         }
     }
 
@@ -1627,6 +1756,7 @@ impl AppState {
         let Some(main) = self.views.main_mut() else {
             return false;
         };
+        main.refresh_now();
         if main.changes() == rows.as_slice() {
             return false;
         }
@@ -1634,11 +1764,20 @@ impl AppState {
         true
     }
 
+    /// Sets whether the active pane is maximized, reconciling split viewports and invalidating
+    /// the screen so layout switches and scroll clamping take effect immediately.
+    pub(crate) fn set_maximized(&mut self, maximized: bool) {
+        self.views.set_maximized(maximized);
+        self.reconcile_split_viewports();
+        self.invalidate_screen();
+    }
+
     /// Pushes a view kind onto the stack.
     pub fn push_view(&mut self, kind: ViewKind) {
         self.tasks.pending_speculative_prefetch = None;
         self.tasks.cancels.cancel_prefetch();
         self.views.push_view(kind);
+        self.reconcile_split_viewports();
         self.invalidate_screen();
     }
 
@@ -1660,6 +1799,7 @@ impl AppState {
         if let Some(p) = popped {
             self.cancel_for_view(p);
         }
+        self.reconcile_split_viewports();
         self.invalidate_screen();
         popped
     }
@@ -2294,6 +2434,7 @@ pub fn run_app(spec: AppLaunchSpec<'_>) -> Result<()> {
             never_rx
         }
         InitialView::Status(view) => {
+            app.set_changes_report(view.report().clone());
             app.views.open_status(view);
             never_rx
         }
@@ -2464,12 +2605,19 @@ fn apply_post_action_side_effects(
             .set_mode(crate::tty::MouseCaptureMode::Off);
         input_reader.gate().set_hit_revision(0);
         app.invalidate_presented_hits();
-        app.ui.mouse.on_capture_mode_changed(new_epoch);
+        cancel_pointer_gestures_for_capture_change(app, new_epoch);
         signals.begin_handover();
         if let Err(err) = tty.suspend_for_job_control_with_control(input_reader) {
+            if !tty.is_active() {
+                signals.end_handover();
+                cancel_source.cancel();
+                return Flow::Quit;
+            }
             app.ui.status_message = Some(format!("Suspend failed: {err}"));
         }
         after_handover(tty, signals, (width, height));
+        app.ui.last_terminal_size = Some((*width, *height));
+        app.reconcile_split_viewports();
         sync_input_gate_after_resume(app, tty, input_reader);
         reconcile_mouse_capture(app, tty, input_reader, needs_render);
         app.invalidate_screen();
@@ -2492,7 +2640,7 @@ fn apply_post_action_side_effects(
         if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
             app.modal = None;
         }
-        app.ui.mouse.on_capture_mode_changed(new_epoch);
+        cancel_pointer_gestures_for_capture_change(app, new_epoch);
         signals.begin_handover();
         let handover_outcome = {
             match crate::tty::TtyHandoverGuard::enter_with_control(tty, Some(input_reader)) {
@@ -2514,7 +2662,15 @@ fn apply_post_action_side_effects(
         let (res, reclaim_res) = match handover_outcome {
             Ok(pair) => pair,
             Err(err) => {
-                signals.end_handover();
+                let _ = tty.resume();
+                if !tty.is_active() {
+                    signals.end_handover();
+                    cancel_source.cancel();
+                    return Flow::Quit;
+                }
+                after_handover(tty, signals, (width, height));
+                app.ui.last_terminal_size = Some((*width, *height));
+                app.reconcile_split_viewports();
                 sync_input_gate_after_resume(app, tty, input_reader);
                 reconcile_mouse_capture(app, tty, input_reader, needs_render);
                 app.ui.status_message = Some(format!("Handover error: {err}"));
@@ -2523,15 +2679,19 @@ fn apply_post_action_side_effects(
                 return Flow::Continue;
             }
         };
-        if let Err(err) = reclaim_res {
-            if !tty.is_active() {
-                signals.end_handover();
-                cancel_source.cancel();
-                return Flow::Quit;
-            }
+        if let Err(err) = reclaim_res
+            && tty.is_active()
+        {
             app.ui.status_message = Some(format!("Terminal resume failed: {err}"));
         }
+        if !tty.is_active() {
+            signals.end_handover();
+            cancel_source.cancel();
+            return Flow::Quit;
+        }
         after_handover(tty, signals, (width, height));
+        app.ui.last_terminal_size = Some((*width, *height));
+        app.reconcile_split_viewports();
         sync_input_gate_after_resume(app, tty, input_reader);
         reconcile_mouse_capture(app, tty, input_reader, needs_render);
 
@@ -2582,7 +2742,7 @@ fn apply_post_action_side_effects(
         if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
             app.modal = None;
         }
-        app.ui.mouse.on_capture_mode_changed(new_epoch);
+        cancel_pointer_gestures_for_capture_change(app, new_epoch);
         signals.begin_handover();
         let editor_outcome = {
             match crate::tty::TtyHandoverGuard::enter_with_control(tty, Some(input_reader)) {
@@ -2604,7 +2764,15 @@ fn apply_post_action_side_effects(
         let (res, reclaim_res) = match editor_outcome {
             Ok(pair) => pair,
             Err(err) => {
-                signals.end_handover();
+                let _ = tty.resume();
+                if !tty.is_active() {
+                    signals.end_handover();
+                    cancel_source.cancel();
+                    return Flow::Quit;
+                }
+                after_handover(tty, signals, (width, height));
+                app.ui.last_terminal_size = Some((*width, *height));
+                app.reconcile_split_viewports();
                 sync_input_gate_after_resume(app, tty, input_reader);
                 reconcile_mouse_capture(app, tty, input_reader, needs_render);
                 app.ui.status_message = Some(format!("Handover error: {err}"));
@@ -2613,15 +2781,19 @@ fn apply_post_action_side_effects(
                 return Flow::Continue;
             }
         };
-        if let Err(err) = reclaim_res {
-            if !tty.is_active() {
-                signals.end_handover();
-                cancel_source.cancel();
-                return Flow::Quit;
-            }
+        if let Err(err) = reclaim_res
+            && tty.is_active()
+        {
             app.ui.status_message = Some(format!("Terminal resume failed: {err}"));
         }
+        if !tty.is_active() {
+            signals.end_handover();
+            cancel_source.cancel();
+            return Flow::Quit;
+        }
         after_handover(tty, signals, (width, height));
+        app.ui.last_terminal_size = Some((*width, *height));
+        app.reconcile_split_viewports();
         sync_input_gate_after_resume(app, tty, input_reader);
         reconcile_mouse_capture(app, tty, input_reader, needs_render);
 
@@ -2757,6 +2929,8 @@ fn refresh_history_and_secondary_views_after_handover(
     let Some(eng) = app.engine.clone() else {
         return;
     };
+    let maximized_focused_diff =
+        app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
     if app.views.refs().is_some()
         && let Ok(refs) = eng.list_refs()
     {
@@ -2764,7 +2938,9 @@ fn refresh_history_and_secondary_views_after_handover(
         let mut rv = RefsView::new(refs);
         rv.set_cursor(old_cur, app.visible_height_for(ViewKind::Refs, visible));
         app.views.set_refs(rv);
-        dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Refs, true);
+        if !maximized_focused_diff {
+            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Refs, true);
+        }
     }
     if app.views.stash().is_some()
         && let Ok(stashes) = eng.list_stashes()
@@ -2773,7 +2949,9 @@ fn refresh_history_and_secondary_views_after_handover(
         let mut sv = StashView::new(stashes);
         sv.set_cursor(old_cur, app.visible_height_for(ViewKind::Stash, visible));
         app.views.set_stash(sv);
-        dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Stash, true);
+        if !maximized_focused_diff {
+            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Stash, true);
+        }
     }
     if let Some((ref_name, old_cur)) = app
         .views
@@ -2784,7 +2962,9 @@ fn refresh_history_and_secondary_views_after_handover(
         let mut rv = ReflogView::new(ref_name, entries);
         rv.set_cursor(old_cur, app.visible_height_for(ViewKind::Reflog, visible));
         app.views.set_reflog(rv);
-        dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Reflog, true);
+        if !maximized_focused_diff {
+            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Reflog, true);
+        }
     }
 }
 
@@ -2819,6 +2999,7 @@ fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
             let cur = status.cursor_index();
             status.set_cursor(cur, status_visible);
         }
+        actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Status);
     }
 
     match app.active_view() {
@@ -2945,6 +3126,7 @@ fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
                 && let Some(blame) = app.views.blame_mut()
             {
                 blame.apply_blame_result_with_options(res, &app.config.options);
+                actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Blame);
             }
         }
         Some(ViewKind::Blob) => {
@@ -2993,13 +3175,17 @@ fn refresh_after_editor(app: &mut AppState, (width, height): (u16, u16)) {
             let mut gv = GrepView::new(pattern, matches).with_scope_to_prefix(scope_to_prefix);
             gv.set_cursor(old_cur, app.visible_height_for(ViewKind::Grep, visible));
             app.views.set_grep(gv);
-            dispatch::sync_split_grep_blob_if_open_force(app, true);
+            if !(app.views.is_maximized() && app.active_view() == Some(ViewKind::Blob)) {
+                dispatch::sync_split_grep_blob_if_open_force(app, true);
+            }
         }
     }
 
     // Reload any visible-in-split or buried worktree-backed `BlobView` as well
-    // (when `BlobView` is active, it was already reloaded above).
+    // (when `BlobView` is active, it was already reloaded above; when `Status | Blob` is open,
+    // `sync_split_file_blob_if_open` already refreshed or cleared it above).
     if app.active_view() != Some(ViewKind::Blob)
+        && app.split_views() != Some((ViewKind::Status, ViewKind::Blob))
         && let Some(eng) = app.engine.clone()
         && let Some((commit_oid, path, cursor)) = app
             .views
@@ -3552,9 +3738,9 @@ pub fn run_app_with_state(
             .map_or(&never_watcher_rx, tigrs_git::RepoWatcher::receiver);
         let panic_rx = tigrs_core::global_compute_pool().panic_receiver();
 
-        // If a repaint is still owed, wake when the frame budget expires.
+        // If a repaint is still owed (and the TTY is active), wake when the frame budget expires.
         // Otherwise block until one of the sources produces something.
-        let mut wait = if needs_render {
+        let mut wait = if needs_render && tty.is_active() {
             FRAME_INTERVAL.saturating_sub(last_render.elapsed())
         } else {
             IDLE_WAIT
@@ -3627,6 +3813,11 @@ pub fn run_app_with_state(
                             | DiffRequestTarget::StatusSection { .. } => {
                                 app.tasks.changes_report_generation
                             }
+                            DiffRequestTarget::StatusItem(item)
+                                if crate::view::StatusView::is_collapsed_untracked_dir(item) =>
+                            {
+                                app.tasks.changes_report_generation
+                            }
                             DiffRequestTarget::Commit(_) | DiffRequestTarget::StatusItem(_) => None,
                         };
                         let changes_report_snapshot = match &target {
@@ -3662,6 +3853,40 @@ pub fn run_app_with_state(
                             app.tasks.in_flight_diff_request_id = Some(req_id);
                             let token = app.tasks.diff_task.reset_cancel();
                             tigrs_core::global_compute_pool().spawn(move || {
+                                struct DiffWorkerAbortGuard {
+                                    tx: crossbeam_channel::Sender<DiffWorkerResponse>,
+                                    target: Option<DiffRequestTarget>,
+                                    generation: u64,
+                                    report_generation: Option<u64>,
+                                    request_id: u64,
+                                    sent: bool,
+                                }
+                                impl Drop for DiffWorkerAbortGuard {
+                                    fn drop(&mut self) {
+                                        if !self.sent
+                                            && let Some(target) = self.target.take()
+                                        {
+                                            let _ = self.tx.try_send(DiffWorkerResponse {
+                                                target,
+                                                render_key: None,
+                                                is_prefetch: false,
+                                                generation: self.generation,
+                                                report_generation: self.report_generation,
+                                                request_id: self.request_id,
+                                                result: Err(tigrs_core::TigError::Cancelled),
+                                                precomputed_view: None,
+                                            });
+                                        }
+                                    }
+                                }
+                                let mut abort_guard = DiffWorkerAbortGuard {
+                                    tx: worker_tx.clone(),
+                                    target: Some(target.clone()),
+                                    generation,
+                                    report_generation,
+                                    request_id: req_id,
+                                    sent: false,
+                                };
                                 if token.is_cancelled() {
                                     return;
                                 }
@@ -3789,6 +4014,7 @@ pub fn run_app_with_state(
                                 if token.is_cancelled() {
                                     return;
                                 }
+                                abort_guard.sent = true;
                                 let _ = tigrs_core::send_or_yield(
                                     &worker_tx,
                                     DiffWorkerResponse {
@@ -4120,7 +4346,15 @@ pub fn run_app_with_state(
                                 should_quit = true;
                                 break;
                             }
-                            Ok(Flow::Continue) => needs_render = true,
+                            Ok(Flow::Continue) => {
+                                needs_render = true;
+                                if matches!(sig, UiSignal::Suspend) {
+                                    // `Suspend` already ran `force_resume()`, updated terminal size,
+                                    // and drained post-fg signals under the handover barrier; skip
+                                    // any coalesced `Resume`/`Resize` in the same pending batch.
+                                    break;
+                                }
+                            }
                             Err(err) => {
                                 cancel_source.cancel();
                                 app.cancel_all();
@@ -4249,6 +4483,12 @@ fn on_diff_result_with_height(
     mut resp: DiffWorkerResponse,
     visible_height: usize,
 ) -> bool {
+    // Always clear the in-flight foreground tracker for this request ID even if we discard
+    // the payload due to a worktree generation bump, so split DiffView mouse interactions
+    // can never remain permanently blocked by a stale `in_flight_diff_request_id`.
+    if !resp.is_prefetch && app.tasks.in_flight_diff_request_id == Some(resp.request_id) {
+        app.tasks.in_flight_diff_request_id = None;
+    }
     let cur_engine_gen = app.engine.as_ref().map(GitEngine::generation);
     let is_current_foreground = resp.is_prefetch || app.tasks.diff_task.is_current(resp.request_id);
     let gen_mismatch = cur_engine_gen.is_some_and(|g| g != resp.generation);
@@ -4264,7 +4504,14 @@ fn on_diff_result_with_height(
         return false;
     }
     let changes_report_fresh = match &resp.target {
-        DiffRequestTarget::Changes(_) => {
+        DiffRequestTarget::Changes(_) | DiffRequestTarget::StatusSection { .. } => {
+            resp.report_generation
+                .is_none_or(|rg| rg == resp.generation)
+                && app.is_changes_report_fresh(resp.generation)
+        }
+        DiffRequestTarget::StatusItem(item)
+            if crate::view::StatusView::is_collapsed_untracked_dir(item) =>
+        {
             resp.report_generation
                 .is_none_or(|rg| rg == resp.generation)
                 && app.is_changes_report_fresh(resp.generation)
@@ -4319,6 +4566,7 @@ fn on_diff_result_with_height(
         }
         DiffRequestTarget::StatusItem(item) => {
             if is_current_foreground
+                && changes_report_fresh
                 && let (Some(render_key), Some(view)) = (&resp.render_key, &resp.precomputed_view)
             {
                 app.tasks.status_item_diff_cache.put(
@@ -4335,11 +4583,21 @@ fn on_diff_result_with_height(
     if resp.is_prefetch {
         return false;
     }
-    if app.tasks.in_flight_diff_request_id == Some(resp.request_id) {
-        app.tasks.in_flight_diff_request_id = None;
-    }
     if !app.views.stack_contains(ViewKind::Diff) || !app.tasks.diff_task.is_current(resp.request_id)
     {
+        return false;
+    }
+    let superseded_by_landed_report = !changes_report_fresh
+        && resp
+            .report_generation
+            .is_some_and(|rg| rg != resp.generation)
+        && app.tasks.changes_report_generation == Some(resp.generation);
+    if superseded_by_landed_report && app.tasks.diff_task.has_sender() {
+        app.tasks.diff_task.cancel_in_flight();
+        app.tasks.in_flight_diff_request_id = None;
+        let new_req_id = app.tasks.diff_task.active_request_id;
+        app.tasks.pending_diff_target = Some((resp.target, Instant::now(), new_req_id));
+        app.tasks.pending_diff_armed_gen = Some(resp.generation);
         return false;
     }
     let prev_scope = app.active_keymap_scope();
@@ -4356,17 +4614,21 @@ fn on_diff_result_with_height(
         Ok(diff_data) => {
             let view = match resp.target {
                 DiffRequestTarget::StatusItem(item) => {
-                    let v = if crate::view::StatusView::is_collapsed_untracked_dir(&item) {
+                    let mut v = if crate::view::StatusView::is_collapsed_untracked_dir(&item) {
                         let mut view = app.create_diff_view(Arc::clone(&diff_data));
                         view.set_untracked_dir_prefix(Some(item.raw_path_bytes().to_vec()));
                         view
                     } else {
                         app.create_status_diff_view(Arc::clone(&diff_data), item.clone())
                     };
-                    app.tasks.status_item_diff_cache.put(
-                        (item, resp.generation, app.current_diff_render_key()),
-                        v.clone(),
-                    );
+                    if changes_report_fresh {
+                        app.tasks.status_item_diff_cache.put(
+                            (item, resp.generation, app.current_diff_render_key()),
+                            v.clone(),
+                        );
+                    } else {
+                        v.set_source_generation(effective_source_gen);
+                    }
                     v
                 }
                 DiffRequestTarget::Changes(kind) => {
@@ -4389,6 +4651,9 @@ fn on_diff_result_with_height(
                     v.set_excludes_unmerged(excludes_unmerged);
                     if let Some(prefix) = untracked_dir_prefix {
                         v.set_untracked_dir_prefix(Some(prefix));
+                    }
+                    if !changes_report_fresh {
+                        v.set_source_generation(effective_source_gen);
                     }
                     v
                 }
@@ -4432,15 +4697,18 @@ fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
             for (diff, refs) in resp.diffs {
                 log.fill_commit_diff(&diff, refs.as_deref());
             }
-            let restored = app
-                .tasks
-                .pending_reload_log_commit
-                .is_some_and(|cid| log.jump_to_commit(&cid, log_vis));
+            let restored = app.tasks.pending_reload_log_commit.is_some_and(|cid| {
+                app.tasks
+                    .pending_reload_log_file
+                    .as_deref()
+                    .is_some_and(|path| log.jump_to_commit_file(&cid, path, log_vis))
+                    || log.jump_to_commit(&cid, log_vis)
+            });
             (was_empty, !log.is_empty(), restored)
         };
         let mut should_sync_split = false;
         if restored_target || (resp.is_final && app.tasks.pending_reload_log_commit.is_some()) {
-            app.tasks.pending_reload_log_commit = None;
+            app.tasks.clear_pending_reload_log();
             should_sync_split = true;
         } else if app.tasks.pending_reload_log_commit.is_none()
             && ((was_empty && now_non_empty) || (resp.is_final && !now_non_empty))
@@ -4454,6 +4722,9 @@ fn on_log_batch(app: &mut AppState, resp: LogWorkerResponse) -> bool {
             && app.split_views() == Some((ViewKind::Log, ViewKind::Diff))
         {
             dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Log, true);
+        }
+        if should_sync_split {
+            crate::app::actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Log);
         }
         if app.is_view_visible(ViewKind::Log) {
             return true;
@@ -4517,6 +4788,7 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                 let cur = status.cursor_index();
                 status.set_cursor(cur, visible_height);
             }
+            crate::app::actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Status);
             if let Some(err_msg) = dispatch::reconcile_open_diff_after_status_refresh(
                 app,
                 Some(&report),
@@ -4538,13 +4810,18 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                 rv.set_cursor(old_cur, visible_height);
                 app.views.set_refs(rv);
             }
-            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Refs, true);
+            let maximized_focused_diff =
+                app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
+            if !maximized_focused_diff {
+                dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Refs, true);
+            }
             if let Some(ref report) = status_report {
                 app.set_changes_report(report.clone());
                 let _ = app.apply_changes_rows();
                 app.refresh_status_view(report.clone());
             }
-            let reconcile_err = if app.split_views() != Some((ViewKind::Refs, ViewKind::Diff))
+            let reconcile_err = if (maximized_focused_diff
+                || app.split_views() != Some((ViewKind::Refs, ViewKind::Diff)))
                 && status_report.is_some()
             {
                 dispatch::reconcile_open_diff_after_status_refresh(
@@ -4553,6 +4830,9 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                     visible_height,
                 )
             } else {
+                if maximized_focused_diff {
+                    app.refresh_diff_view();
+                }
                 None
             };
             if let Some(err_msg) = reconcile_err {
@@ -4572,13 +4852,18 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                 sv.set_cursor(old_cur, visible_height);
                 app.views.set_stash(sv);
             }
-            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Stash, true);
+            let maximized_focused_diff =
+                app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
+            if !maximized_focused_diff {
+                dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Stash, true);
+            }
             if let Some(ref report) = status_report {
                 app.set_changes_report(report.clone());
                 let _ = app.apply_changes_rows();
                 app.refresh_status_view(report.clone());
             }
-            let reconcile_err = if app.split_views() != Some((ViewKind::Stash, ViewKind::Diff))
+            let reconcile_err = if (maximized_focused_diff
+                || app.split_views() != Some((ViewKind::Stash, ViewKind::Diff)))
                 && status_report.is_some()
             {
                 dispatch::reconcile_open_diff_after_status_refresh(
@@ -4587,6 +4872,9 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                     visible_height,
                 )
             } else {
+                if maximized_focused_diff {
+                    app.refresh_diff_view();
+                }
                 None
             };
             if let Some(err_msg) = reconcile_err {
@@ -4607,13 +4895,18 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                 rv.set_cursor(old_cur, visible_height);
                 app.views.set_reflog(rv);
             }
-            dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Reflog, true);
+            let maximized_focused_diff =
+                app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
+            if !maximized_focused_diff {
+                dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Reflog, true);
+            }
             if let Some(ref report) = status_report {
                 app.set_changes_report(report.clone());
                 let _ = app.apply_changes_rows();
                 app.refresh_status_view(report.clone());
             }
-            let reconcile_err = if app.split_views() != Some((ViewKind::Reflog, ViewKind::Diff))
+            let reconcile_err = if (maximized_focused_diff
+                || app.split_views() != Some((ViewKind::Reflog, ViewKind::Diff)))
                 && status_report.is_some()
             {
                 dispatch::reconcile_open_diff_after_status_refresh(
@@ -4622,6 +4915,9 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                     visible_height,
                 )
             } else {
+                if maximized_focused_diff {
+                    app.refresh_diff_view();
+                }
                 None
             };
             if let Some(err_msg) = reconcile_err {
@@ -4689,7 +4985,9 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
                 let mut gv = GrepView::new(pattern, matches).with_scope_to_prefix(scope_to_prefix);
                 gv.set_cursor(old_cur, visible_height);
                 app.views.set_grep(gv);
-                dispatch::sync_split_grep_blob_if_open_force(app, true);
+                if !(app.views.is_maximized() && app.active_view() == Some(ViewKind::Blob)) {
+                    dispatch::sync_split_grep_blob_if_open_force(app, true);
+                }
             }
             if let Some(ref report) = status_report {
                 app.set_changes_report(report.clone());
@@ -4719,25 +5017,40 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
             status_report,
             visible_height,
         } => {
+            let maximized_focused_diff =
+                app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
             let clean_path = tigrs_core::ansi::strip_control_chars(&path);
             if let Some(blame) = app.views.blame_mut()
                 && blame.commit_oid() == commit_oid
                 && blame.path() == clean_path.as_ref()
             {
                 blame.apply_blame_result_with_options(res, &app.config.options);
+                if !maximized_focused_diff {
+                    dispatch::sync_split_commit_diff_if_open_force(app, ViewKind::Blame, true);
+                }
+                crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                    app,
+                    ViewKind::Blame,
+                );
             }
             if let Some(ref report) = status_report {
                 app.set_changes_report(report.clone());
                 let _ = app.apply_changes_rows();
                 app.refresh_status_view(report.clone());
             }
-            let reconcile_err = if status_report.is_some() {
+            let reconcile_err = if (maximized_focused_diff
+                || app.split_views() != Some((ViewKind::Blame, ViewKind::Diff)))
+                && status_report.is_some()
+            {
                 dispatch::reconcile_open_diff_after_status_refresh(
                     app,
                     status_report.as_ref(),
                     visible_height,
                 )
             } else {
+                if maximized_focused_diff {
+                    app.refresh_diff_view();
+                }
                 None
             };
             if let Some(err_msg) = reconcile_err {
@@ -4930,7 +5243,8 @@ fn on_changes_result_with_gen(
             .find(|cand| cand.os_path() == open_item.os_path())
             .cloned()
     });
-    let maximized_section_emptied = app.views.is_maximized()
+    let maximized_section_emptied = app.active_view() == Some(ViewKind::Diff)
+        && app.views.is_maximized()
         && app.views.diff().is_some_and(|dv| {
             dv.status_item().is_none()
                 && match dv.diff().synthetic_kind {
@@ -4987,6 +5301,10 @@ fn on_changes_result_with_gen(
         needs_render = true;
     }
 
+    if has_status_in_stack && app.split_views() == Some((ViewKind::Status, ViewKind::Blob)) {
+        crate::app::actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Status);
+    }
+
     if focused_stage_item.is_some() {
         if let Some(updated_item) = updated_focused_item {
             dispatch::sync_active_status_diff_item(app, updated_item, diff_visible);
@@ -5007,20 +5325,39 @@ fn on_changes_result_with_gen(
     } else if has_status_in_stack && app.split_views() == Some((ViewKind::Status, ViewKind::Diff)) {
         dispatch::sync_split_status_diff_if_open(app);
     } else if app.split_views() == Some((ViewKind::Main, ViewKind::Diff)) {
-        let (changes_kind, commit_id) = dispatch::main_selection(app);
-        let diff_is_synthetic = app
-            .views
-            .diff()
-            .is_some_and(|d| d.diff().synthetic_kind.is_some());
-        let maximized_commit_diff = app.views.is_maximized()
-            && app.active_view() == Some(ViewKind::Diff)
-            && !diff_is_synthetic;
-        if !maximized_commit_diff && (changes_kind.is_some() || diff_is_synthetic) {
-            dispatch::refresh_diff_for_main_selection_with_force(
-                app,
-                changes_kind.is_none() && commit_id.is_none(),
-            );
-            needs_render = true;
+        if app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff) {
+            let synthetic_changes_kind =
+                app.views
+                    .diff()
+                    .and_then(|d| match d.diff().synthetic_kind {
+                        Some(tigrs_git::SyntheticDiffKind::StagedSection) => {
+                            Some(crate::view::ChangesKind::Staged)
+                        }
+                        Some(tigrs_git::SyntheticDiffKind::UnstagedSection) => {
+                            Some(crate::view::ChangesKind::Unstaged)
+                        }
+                        Some(tigrs_git::SyntheticDiffKind::UntrackedSection) => {
+                            Some(crate::view::ChangesKind::Untracked)
+                        }
+                        _ => None,
+                    });
+            if let Some(kind) = synthetic_changes_kind {
+                dispatch::request_changes_diff_with_force(app, kind, true);
+                needs_render = true;
+            }
+        } else {
+            let (changes_kind, commit_id) = dispatch::main_selection(app);
+            let diff_is_synthetic = app
+                .views
+                .diff()
+                .is_some_and(|d| d.diff().synthetic_kind.is_some());
+            if changes_kind.is_some() || diff_is_synthetic {
+                dispatch::refresh_diff_for_main_selection_with_force(
+                    app,
+                    changes_kind.is_none() && commit_id.is_none(),
+                );
+                needs_render = true;
+            }
         }
     } else if let Some(ref rep) = report_for_other_dynamic {
         let _ = dispatch::reconcile_open_diff_after_status_refresh(app, Some(rep), diff_visible);
@@ -5123,7 +5460,13 @@ fn on_blame_result(app: &mut AppState, resp: BlameWorkerResponse) -> bool {
                         );
                     }
                 }
-                dispatch::sync_split_commit_diff_if_open(app, ViewKind::Blame);
+                if !(app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff)) {
+                    dispatch::sync_split_commit_diff_if_open(app, ViewKind::Blame);
+                }
+                crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                    app,
+                    ViewKind::Blame,
+                );
                 return true;
             }
         }
@@ -5184,6 +5527,28 @@ fn on_watcher_event(
     }
 }
 
+/// Cancels all active pointer gestures, clearing any partial uncopied `DiffView` drag
+/// selection so aborted drags never remain stuck highlighted across signals or handovers.
+fn cancel_pointer_gestures(app: &mut AppState) -> bool {
+    let cleared_partial_sel = app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved)
+        && app
+            .views
+            .diff_mut()
+            .is_some_and(crate::view::DiffView::clear_code_selection);
+    app.ui.mouse.cancel_gestures();
+    cleared_partial_sel
+}
+
+/// Variant of [`cancel_pointer_gestures`] used when the mouse capture mode / epoch changes.
+fn cancel_pointer_gestures_for_capture_change(app: &mut AppState, new_epoch: u64) {
+    if app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved)
+        && let Some(dv) = app.views.diff_mut()
+    {
+        dv.clear_code_selection();
+    }
+    app.ui.mouse.on_capture_mode_changed(new_epoch);
+}
+
 /// Applies a POSIX signal to the terminal state.
 fn handle_signal(
     sig: UiSignal,
@@ -5196,7 +5561,7 @@ fn handle_signal(
 ) -> Result<Flow> {
     match sig {
         UiSignal::Resize => {
-            app.ui.mouse.cancel_gestures();
+            let _ = cancel_pointer_gestures(app);
             app.tasks.context_menu_task.cancel_and_invalidate();
             if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
                 app.modal = None;
@@ -5206,6 +5571,8 @@ fn handle_signal(
             if let Ok((w, h)) = tty.size() {
                 *width = w;
                 *height = h;
+                app.ui.last_terminal_size = Some((w, h));
+                app.reconcile_split_viewports();
             }
             app.invalidate_screen();
         }
@@ -5225,20 +5592,27 @@ fn handle_signal(
             }
             app.invalidate_presented_hits();
             input_reader.gate().set_hit_revision(0);
-            app.ui.mouse.on_capture_mode_changed(new_epoch);
-            if let Err(err) = tty.suspend_for_job_control_with_control(input_reader) {
+            cancel_pointer_gestures_for_capture_change(app, new_epoch);
+            signals.begin_handover();
+            let suspend_res = tty.suspend_for_job_control_with_control(input_reader);
+            signals.end_handover();
+            if let Err(err) = suspend_res {
+                if !tty.is_active() {
+                    return Ok(Flow::Quit);
+                }
                 app.ui.status_message = Some(format!("Suspend failed: {err}"));
             }
-            signals.drain();
             if let Ok((w, h)) = tty.size() {
                 *width = w;
                 *height = h;
+                app.ui.last_terminal_size = Some((w, h));
+                app.reconcile_split_viewports();
             }
             sync_input_gate_after_resume(app, tty, input_reader);
             app.invalidate_screen();
         }
         UiSignal::Resume => {
-            app.ui.mouse.cancel_gestures();
+            let _ = cancel_pointer_gestures(app);
             app.ui.mouse.capture_failed_mode = None;
             app.tasks.context_menu_task.cancel_and_invalidate();
             if matches!(app.modal, Some(ModalState::ContextMenu(_))) {
@@ -5252,6 +5626,8 @@ fn handle_signal(
             if let Ok((w, h)) = tty.size() {
                 *width = w;
                 *height = h;
+                app.ui.last_terminal_size = Some((w, h));
+                app.reconcile_split_viewports();
             }
             app.invalidate_screen();
         }
@@ -5747,7 +6123,7 @@ fn handle_event_outcome_impl(
             EventOutcome::immediate_nav(feed_keymap_key(app, key_entry, visible_height))
         }
 
-        Event::Resize(_, _) => {
+        Event::Resize(rw, rh) => {
             if app.ui.mouse.diff_selection_drag.is_some_and(|d| d.moved)
                 && let Some(dv) = app.views.diff_mut()
             {
@@ -5759,6 +6135,10 @@ fn handle_event_outcome_impl(
                 app.modal = None;
             }
             app.invalidate_presented_hits();
+            if *rw > 0 && *rh > 0 {
+                app.ui.last_terminal_size = Some((*rw, *rh));
+                app.reconcile_split_viewports();
+            }
             EventOutcome::immediate(Flow::Continue)
         }
 

@@ -119,7 +119,7 @@ struct CommitMeta {
     author: Arc<str>,
     date: Arc<str>,
     summary: Arc<str>,
-    parent_id: Option<ObjectId>,
+    parent_ids: Vec<ObjectId>,
 }
 
 /// In-process blame via `gix`.
@@ -862,7 +862,7 @@ where
         let hex = cid.to_hex().to_string();
         let short_id: Arc<str> = Arc::from(&hex[..SHORT_COMMIT_ID_LEN.min(hex.len())]);
 
-        let (author, date, summary, parent_id) =
+        let (author, date, summary, parent_ids) =
             match crate::path_security::peel_object_to_kind_bounded(
                 repo,
                 cid,
@@ -892,18 +892,18 @@ where
                     let is_shallow = shallow_commits
                         .as_ref()
                         .is_some_and(|commits| commits.binary_search(&cid).is_ok());
-                    let parent = if is_shallow {
-                        None
+                    let parent_ids = if is_shallow {
+                        Vec::new()
                     } else {
-                        commit.parent_ids().next().map(gix::Id::detach)
+                        commit.parent_ids().map(gix::Id::detach).collect()
                     };
-                    (author_name, date_str, title, parent)
+                    (author_name, date_str, title, parent_ids)
                 }
                 None => (
                     Arc::from("<unknown>"),
                     Arc::from("1970-01-01"),
                     Arc::from(""),
-                    None,
+                    Vec::new(),
                 ),
             };
 
@@ -912,10 +912,57 @@ where
             author,
             date,
             summary,
-            parent_id,
+            parent_ids,
         };
         commit_cache.insert(cid, meta.clone());
         meta
+    };
+
+    let mut merge_parent_cache: HashMap<(ObjectId, Box<[u8]>), Option<ObjectId>> = HashMap::new();
+    let mut resolve_parent_for_entry = |cid: ObjectId,
+                                        parent_ids: &[ObjectId],
+                                        effective_path: &[u8]|
+     -> Option<ObjectId> {
+        if parent_ids.len() <= 1 {
+            return parent_ids.first().copied();
+        }
+        if let Some(&cached) = merge_parent_cache.get(&(cid, effective_path.into())) {
+            return cached;
+        }
+        let mut chosen = None;
+        if !effective_path.is_empty() {
+            for &pid in parent_ids {
+                if let Ok(parent_obj) = crate::path_security::peel_object_to_kind_bounded(
+                    repo,
+                    pid,
+                    gix::objs::Kind::Commit,
+                ) && let Ok(parent_commit) = parent_obj.try_into_commit()
+                    && let Ok(parent_tree) = parent_commit.tree()
+                    && matches!(
+                        parent_tree.lookup_entry(effective_path.split(|&b| b == b'/')),
+                        Ok(Some(entry)) if entry.mode().is_blob() || entry.mode().is_link()
+                    )
+                {
+                    chosen = Some(pid);
+                    break;
+                }
+            }
+            if chosen.is_none()
+                && let Ok(path_str) = std::str::from_utf8(effective_path)
+            {
+                for &pid in parent_ids {
+                    if crate::diff::resolve_rename_source_between_commits(repo, pid, cid, path_str)
+                        .is_some()
+                    {
+                        chosen = Some(pid);
+                        break;
+                    }
+                }
+            }
+        }
+        let chosen = chosen.or_else(|| parent_ids.first().copied());
+        merge_parent_cache.insert((cid, effective_path.into()), chosen);
+        chosen
     };
 
     let mut lines = Vec::with_capacity(text_lines.len());
@@ -947,6 +994,12 @@ where
             let is_hunk_start = offset == 0;
             let source_line = (entry.start_in_source_file + offset + 1) as usize;
             let meta = get_meta(entry.commit_id);
+            let effective_path_bytes: &[u8] = entry
+                .source_file_name
+                .as_ref()
+                .map_or(clean_path.as_bytes(), |name| name.as_ref());
+            let parent_commit_id =
+                resolve_parent_for_entry(entry.commit_id, &meta.parent_ids, effective_path_bytes);
 
             lines.push(BlameLine {
                 line_number: line_idx + 1,
@@ -957,7 +1010,7 @@ where
                 summary: meta.summary,
                 content: content.to_string(),
                 is_hunk_start,
-                parent_commit_id: meta.parent_id,
+                parent_commit_id,
                 source_path: entry
                     .source_file_name
                     .as_ref()
@@ -2442,5 +2495,178 @@ filename current_file.txt\n\
         assert_eq!(parsed.lines[0].source_path.as_deref(), Some("café.txt"));
         assert_eq!(parsed.lines[0].parent_commit_id, None);
         assert_eq!(parsed.lines[0].content, "hello line");
+    }
+
+    #[test]
+    fn test_gix_blame_merge_commit_parent_selects_parent_containing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice"]);
+        run(&["config", "user.email", "alice@example.com"]);
+
+        std::fs::write(path.join("main.txt"), "main1\n").unwrap();
+        run(&["add", "main.txt"]);
+        run(&["commit", "-m", "c1"]);
+        let c1 = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        run(&["checkout", "-b", "side"]);
+        std::fs::write(path.join("side.txt"), "line1\nline2\n").unwrap();
+        run(&["add", "side.txt"]);
+        run(&["commit", "-m", "c2 add side"]);
+        let c2 = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        run(&["checkout", "main"]);
+        std::fs::write(path.join("main.txt"), "main1\nmain2\n").unwrap();
+        run(&["add", "main.txt"]);
+        run(&["commit", "-m", "c3 main"]);
+        let c3 = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        // Merge side into main and edit side.txt inside the merge commit.
+        run(&["merge", "--no-commit", "--no-ff", "side"]);
+        std::fs::write(path.join("side.txt"), "line1\nline2_edited_in_merge\n").unwrap();
+        run(&["add", "side.txt"]);
+        run(&["commit", "-m", "merge side and edit"]);
+        let merge_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        assert_ne!(c1, c3);
+
+        let repo = gix::open(path).unwrap();
+        let gix_res = compute_blame_gix(&repo, merge_oid, "side.txt").expect("gix blame");
+        let cli_res =
+            compute_blame_via_cli(Some(path), Some(merge_oid), "side.txt").expect("cli blame");
+
+        assert_eq!(gix_res.lines.len(), 2);
+        assert_eq!(gix_res.lines[1].commit_id, merge_oid);
+        assert_eq!(
+            gix_res.lines[1].parent_commit_id,
+            Some(c2),
+            "merge line must point to second parent C2 (which actually contains side.txt), not C3"
+        );
+        assert_eq!(
+            gix_res.lines[1].parent_commit_id,
+            cli_res.lines[1].parent_commit_id
+        );
+    }
+
+    #[test]
+    fn test_round2_gix_blame_merge_skips_directory_and_tracks_second_parent_rename() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Alice")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(path.join("base.txt"), "base\n").unwrap();
+        run(&["add", "base.txt"]);
+        run(&["commit", "-m", "base"]);
+
+        // Side branch adds regular file `foo` AND `old_side.txt`.
+        run(&["checkout", "-b", "side"]);
+        std::fs::write(path.join("foo"), "file line 1\nfile line 2\n").unwrap();
+        std::fs::write(
+            path.join("old_side.txt"),
+            "alpha\nbeta\ngamma\ndelta\nepsilon\n",
+        )
+        .unwrap();
+        run(&["add", "foo", "old_side.txt"]);
+        run(&["commit", "-m", "side adds foo file and old_side.txt"]);
+        let p2_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        // Main branch adds directory `foo/a.txt` (Tree entry at path `foo`).
+        run(&["checkout", "main"]);
+        std::fs::create_dir_all(path.join("foo")).unwrap();
+        std::fs::write(path.join("foo/a.txt"), "inside dir\n").unwrap();
+        run(&["add", "foo/a.txt"]);
+        run(&["commit", "-m", "main adds dir foo"]);
+
+        // Merge side into main: remove dir `foo/`, keep edited file `foo`, and rename
+        // `old_side.txt` -> `new_side.txt` with a small edit.
+        let _ = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["merge", "--no-commit", "--no-ff", "side"])
+            .current_dir(path)
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(path.join("foo"));
+        let _ = std::fs::remove_file(path.join("foo~side"));
+        run(&[
+            "rm",
+            "-rf",
+            "-f",
+            "--ignore-unmatch",
+            "foo/a.txt",
+            "foo~side",
+        ]);
+        std::fs::write(path.join("foo"), "file line 1\nfile line 2 edited\n").unwrap();
+        run(&["rm", "-f", "old_side.txt"]);
+        std::fs::write(
+            path.join("new_side.txt"),
+            "alpha\nbeta_edited\ngamma\ndelta\nepsilon\n",
+        )
+        .unwrap();
+        run(&["add", "foo", "new_side.txt"]);
+        run(&[
+            "commit",
+            "-m",
+            "merge keeping file foo and renaming old_side.txt",
+        ]);
+        let merge_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let repo = gix::open(path).unwrap();
+        let gix_foo = compute_blame_gix(&repo, merge_oid, "foo").expect("blame foo");
+        assert_eq!(
+            gix_foo.lines[1].parent_commit_id,
+            Some(p2_oid),
+            "merge blame on file `foo` must skip P1's Tree entry `foo/` and select P2"
+        );
+
+        let gix_ren =
+            compute_blame_gix(&repo, merge_oid, "new_side.txt").expect("blame new_side.txt");
+        assert_eq!(
+            gix_ren.lines[1].parent_commit_id,
+            Some(p2_oid),
+            "merge blame on second-parent renamed file must select P2"
+        );
     }
 }

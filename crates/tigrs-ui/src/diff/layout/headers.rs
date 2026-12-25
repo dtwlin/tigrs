@@ -336,18 +336,29 @@ pub fn format_real_file_header(file: &tigrs_git::FileDiff) -> String {
     lines.join("\n")
 }
 
+#[inline]
+const fn canonical_hunk_range_start(start: u32, len: u32) -> u32 {
+    if len == 0 {
+        start.saturating_sub(1)
+    } else {
+        start
+    }
+}
+
 /// Formats the canonical Git `@@ -old,len +new,len @@ func` header for copy fidelity (`y`).
 #[must_use]
 pub fn format_real_hunk_header(hunk: &tigrs_git::DiffHunk) -> String {
+    let old_start = canonical_hunk_range_start(hunk.old_start, hunk.old_len);
+    let new_start = canonical_hunk_range_start(hunk.new_start, hunk.new_len);
     if let Some(ref func) = hunk.func_context {
         format!(
             "@@ -{},{} +{},{} @@ {}",
-            hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len, func
+            old_start, hunk.old_len, new_start, hunk.new_len, func
         )
     } else {
         format!(
             "@@ -{},{} +{},{} @@",
-            hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
+            old_start, hunk.old_len, new_start, hunk.new_len
         )
     }
 }
@@ -1251,16 +1262,20 @@ pub(super) fn format_hunk_header_text(
         } else {
             format!("@ {}:{} @{}", file.path, first_changed, extra_badge)
         }
-    } else if let Some(ref func) = hunk.func_context {
-        format!(
-            "@@ -{},{} +{},{} @@ {}{}",
-            hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len, func, extra_badge
-        )
     } else {
-        format!(
-            "@@ -{},{} +{},{} @@{}",
-            hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len, extra_badge
-        )
+        let old_start = canonical_hunk_range_start(hunk.old_start, hunk.old_len);
+        let new_start = canonical_hunk_range_start(hunk.new_start, hunk.new_len);
+        if let Some(ref func) = hunk.func_context {
+            format!(
+                "@@ -{},{} +{},{} @@ {}{}",
+                old_start, hunk.old_len, new_start, hunk.new_len, func, extra_badge
+            )
+        } else {
+            format!(
+                "@@ -{},{} +{},{} @@{}",
+                old_start, hunk.old_len, new_start, hunk.new_len, extra_badge
+            )
+        }
     }
 }
 

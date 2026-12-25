@@ -53,6 +53,9 @@ enum FrameQuote {
     DoubleQuoted {
         /// Immediately after an unescaped `$` inside `"..."`.
         dollar: bool,
+        /// Immediately after `$$` (PID special parameter) inside `"..."`; a following `(` or `{`
+        /// triggers cross-shell parser divergence between Bash and Dash when quotes appear inside.
+        after_double_dollar: bool,
         /// Immediately after a literal `'` inside `"..."` (detects `"'$(` or double-quoted `'` + backtick).
         prev_single_quote: bool,
     },
@@ -182,6 +185,9 @@ impl LexerFlags {
     /// `$(...)` also desynchronizes paren depth from the enclosing subshell. Failing closed for
     /// the remainder of the command eliminates cross-shell parser-differential RCEs.
     const CASE_IN_CMDSUB: u8 = 1 << 3;
+    /// Set when `$$(` or `$${` appears inside double quotes (`"$$(...)"`), where Bash and Dash
+    /// disagree on how inner double quotes terminate the enclosing quoted string.
+    const AMBIGUOUS_DQ_DOUBLE_DOLLAR: u8 = 1 << 4;
 
     fn set(&mut self, bit: u8) {
         self.0 |= bit;
@@ -254,9 +260,11 @@ impl ShellLexer {
             }
             FrameQuote::DoubleQuoted {
                 dollar,
+                after_double_dollar,
                 prev_single_quote,
             } => {
                 *dollar = false;
+                *after_double_dollar = false;
                 *prev_single_quote = false;
             }
             FrameQuote::SingleQuoted
@@ -282,6 +290,12 @@ impl ShellLexer {
         if self.flags.contains(LexerFlags::CASE_IN_CMDSUB) {
             return Err(TigError::Command(
                 "Macro expansion is not supported with shell 'case' statements inside command substitutions ($(...)); move 'case' outside $(...)"
+                    .to_string(),
+            ));
+        }
+        if self.flags.contains(LexerFlags::AMBIGUOUS_DQ_DOUBLE_DOLLAR) {
+            return Err(TigError::Command(
+                "Macro expansion is not supported inside double-quoted '$$(...)' or '$${...}' due to shell parser ambiguity"
                     .to_string(),
             ));
         }
@@ -348,11 +362,12 @@ impl ShellLexer {
                 FrameQuote::DoubleQuoted { .. } => {
                     if ch == '\n' {
                         // POSIX line continuation inside double quotes: `\<newline>` is deleted
-                        // before tokenization, preserving pending `$` and `prev_single_quote`.
+                        // before tokenization, preserving pending `$`, `$$`, and `prev_single_quote`.
                         return;
                     }
                     self.top_mut().quote = FrameQuote::DoubleQuoted {
                         dollar: false,
+                        after_double_dollar: false,
                         prev_single_quote: ch == '\'',
                     };
                 }
@@ -426,6 +441,7 @@ impl ShellLexer {
                     frame.quote = if double_quoted {
                         FrameQuote::DoubleQuoted {
                             dollar: false,
+                            after_double_dollar: false,
                             prev_single_quote: false,
                         }
                     } else {
@@ -453,6 +469,7 @@ impl ShellLexer {
             },
             FrameQuote::DoubleQuoted {
                 dollar,
+                after_double_dollar,
                 prev_single_quote,
             } => {
                 if dollar {
@@ -463,6 +480,7 @@ impl ShellLexer {
                             }
                             self.top_mut().quote = FrameQuote::DoubleQuoted {
                                 dollar: false,
+                                after_double_dollar: false,
                                 prev_single_quote: false,
                             };
                             self.push_frame(FrameKind::CommandSub { paren_depth: 0 });
@@ -471,6 +489,7 @@ impl ShellLexer {
                         '{' => {
                             self.top_mut().quote = FrameQuote::DoubleQuoted {
                                 dollar: false,
+                                after_double_dollar: false,
                                 prev_single_quote: false,
                             };
                             self.push_frame(FrameKind::ParamExpansion);
@@ -491,8 +510,10 @@ impl ShellLexer {
                             return;
                         }
                         '$' => {
+                            // `$$` completes the POSIX PID special parameter.
                             self.top_mut().quote = FrameQuote::DoubleQuoted {
-                                dollar: true,
+                                dollar: false,
+                                after_double_dollar: true,
                                 prev_single_quote: false,
                             };
                             return;
@@ -510,6 +531,7 @@ impl ShellLexer {
                         _ => {
                             self.top_mut().quote = FrameQuote::DoubleQuoted {
                                 dollar: false,
+                                after_double_dollar: false,
                                 prev_single_quote: ch == '\'',
                             };
                             return;
@@ -517,9 +539,13 @@ impl ShellLexer {
                     }
                 }
 
+                if after_double_dollar && matches!(ch, '(' | '{') {
+                    self.flags.set(LexerFlags::AMBIGUOUS_DQ_DOUBLE_DOLLAR);
+                }
+
                 match ch {
                     '\\' => {
-                        // Preserve `prev_single_quote` in case `\n` follows (POSIX line continuation).
+                        // Preserve `after_double_dollar`/`prev_single_quote` in case `\n` follows.
                         self.top_mut().escaped = true;
                     }
                     '"' => {
@@ -533,6 +559,7 @@ impl ShellLexer {
                     '$' => {
                         self.top_mut().quote = FrameQuote::DoubleQuoted {
                             dollar: true,
+                            after_double_dollar: false,
                             prev_single_quote,
                         };
                     }
@@ -548,12 +575,14 @@ impl ShellLexer {
                     '\'' => {
                         self.top_mut().quote = FrameQuote::DoubleQuoted {
                             dollar: false,
+                            after_double_dollar: false,
                             prev_single_quote: true,
                         };
                     }
                     _ => {
                         self.top_mut().quote = FrameQuote::DoubleQuoted {
                             dollar: false,
+                            after_double_dollar: false,
                             prev_single_quote: false,
                         };
                     }
@@ -599,6 +628,7 @@ impl ShellLexer {
                             frame.mark_non_keyword_word(cmd_pos);
                             frame.quote = FrameQuote::DoubleQuoted {
                                 dollar: false,
+                                after_double_dollar: false,
                                 prev_single_quote: false,
                             };
                             return;
@@ -609,8 +639,14 @@ impl ShellLexer {
                             return;
                         }
                         '$' => {
+                            // `$$` completes the POSIX PID special parameter.
                             let frame = self.top_mut();
                             frame.mark_non_keyword_word(cmd_pos);
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos,
+                                dollar: false,
+                            };
                             return;
                         }
                         '`' => {
@@ -675,6 +711,7 @@ impl ShellLexer {
                         frame.mark_non_keyword_word(cur_cmd_pos);
                         frame.quote = FrameQuote::DoubleQuoted {
                             dollar: false,
+                            after_double_dollar: false,
                             prev_single_quote: false,
                         };
                     }
@@ -786,10 +823,19 @@ pub(crate) fn append_quoted_in_context(result: &mut String, val: &str, ctx: Macr
             result.push_str(&quoted);
         }
         MacroQuoteContext::UnquotedAfterDollar => {
-            // Separate trailing `$` from `'...'` with `""` so `$` + `'...'` cannot form
-            // an ANSI-C `$'...'` string literal in shells that interpret `\'` inside `$'...'`.
-            neutralize_trailing_backslashes(result);
-            result.push_str("\"\"");
+            // Escape the trailing literal `$` as `\$` (stripping any trailing `\<newline>`
+            // continuations between `$` and the macro) so neither ANSI-C `$'...'` nor
+            // Bash locale-translation `$""` is formed, preserving the literal `$` across
+            // both Bash and Dash.
+            while result.ends_with("\\\n") {
+                result.truncate(result.len() - 2);
+            }
+            if result.ends_with('$') {
+                result.pop();
+                result.push_str("\\$");
+            } else {
+                neutralize_trailing_backslashes(result);
+            }
             result.push_str(&quoted);
         }
         MacroQuoteContext::DoubleQuoted => {
@@ -1426,5 +1472,51 @@ mod tests {
         assert!(verify_shell_safety("echo \"$'$(id)\"").is_err());
         assert!(verify_shell_safety("echo \"'\\\n$(id)\"").is_err());
         assert!(verify_shell_safety("echo \"\\'$(id)\"").is_err());
+
+        // Regression: `$%(branch)` and `$\<newline>%(branch)` preserve the literal leading `$`
+        // across both Bash and Dash (never emitting `$""` locale quoting).
+        for (tmpl, expected_out) in [
+            ("printf '%s' $%(branch)", "$safe$(id)"),
+            ("printf '%s' $\\\n%(branch)", "$safe$(id)"),
+        ] {
+            let expanded = ctx.expand(tmpl, |_| None).expect("expand $ macro");
+            assert!(verify_shell_safety(&expanded).is_ok(), "{expanded}");
+            assert_posix_shells_output(&expanded, expected_out);
+        }
+
+        // Regression: `$$` completes the PID parameter cleanly outside and inside double quotes,
+        // while ambiguous `"$$(...)"` / `"$${...}"` fail closed.
+        for tmpl in ["printf '%s' $$%(branch)", "printf '%s' \"$$%(branch)\""] {
+            let expanded = ctx.expand(tmpl, |_| None).expect("expand $$ macro");
+            assert!(verify_shell_safety(&expanded).is_ok(), "{expanded}");
+            for shell in ["sh", "bash", "dash"] {
+                if let Ok(out) = std::process::Command::new(shell)
+                    .arg("-c")
+                    .arg(&expanded)
+                    .output()
+                {
+                    assert!(out.status.success(), "{shell} failed on {expanded}");
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    assert!(
+                        stdout.ends_with("safe$(id)")
+                            && !stdout.contains("'safe")
+                            && stdout[..stdout.len() - "safe$(id)".len()]
+                                .chars()
+                                .all(|c| c.is_ascii_digit()),
+                        "{shell} produced unexpected output {stdout:?} for {expanded}"
+                    );
+                }
+            }
+        }
+        for bad in [
+            "printf '%s' \"$$(%(branch))\"",
+            "printf '%s' \"$${%(branch)}\"",
+            "printf '%s' \"$$\\\n(%(branch))\"",
+        ] {
+            assert!(
+                ctx.expand(bad, |_| None).is_err(),
+                "ambiguous double-quoted $$ template must fail closed: {bad}"
+            );
+        }
     }
 }

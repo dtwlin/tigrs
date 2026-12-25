@@ -16,9 +16,9 @@ pub use staging::*;
 pub use view_switch::*;
 
 use super::dispatch::{
-    NavMotion, dispatch_nav_motion, move_in_parent_view, scroll_view_down, scroll_view_first_col,
-    scroll_view_left, scroll_view_right, scroll_view_up, sync_split_views_after_motion,
-    sync_split_views_after_scroll,
+    NavMotion, dispatch_nav_motion, move_in_parent_view, scroll_view_down,
+    scroll_view_first_col_with_height, scroll_view_left_with_height, scroll_view_right_with_height,
+    scroll_view_up, sync_split_views_after_motion, sync_split_views_after_scroll,
 };
 use super::{AppState, Flow};
 use crate::keymap::Action;
@@ -102,7 +102,40 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
             sync_split_views_after_motion(app);
             Flow::Continue
         }
-        Action::MoveFirstLine | Action::GotoHead => {
+        Action::MoveFirstLine => {
+            dispatch_nav_motion(app, NavMotion::FirstLine, visible_height);
+            sync_split_views_after_motion(app);
+            Flow::Continue
+        }
+        Action::GotoHead => {
+            if let Some(head_oid) = app.engine.as_ref().and_then(|e| e.head_commit_id().ok()) {
+                match app.active_view() {
+                    Some(crate::app::layout::ViewKind::Main) => {
+                        let main_vis = app
+                            .visible_height_for(crate::app::layout::ViewKind::Main, visible_height);
+                        if let Some(main) = app.views.main_mut()
+                            && let Some(row) = main.row_for_commit_id(&head_oid)
+                        {
+                            app.tasks.pending_reload_main_selection = None;
+                            main.set_cursor(row, main_vis);
+                            sync_split_views_after_scroll(app, crate::app::layout::ViewKind::Main);
+                            return Flow::Continue;
+                        }
+                    }
+                    Some(crate::app::layout::ViewKind::Log) => {
+                        let log_vis = app
+                            .visible_height_for(crate::app::layout::ViewKind::Log, visible_height);
+                        if let Some(log) = app.views.log_mut()
+                            && log.jump_to_commit(&head_oid, log_vis)
+                        {
+                            app.tasks.clear_pending_reload_log();
+                            sync_split_views_after_scroll(app, crate::app::layout::ViewKind::Log);
+                            return Flow::Continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
             dispatch_nav_motion(app, NavMotion::FirstLine, visible_height);
             sync_split_views_after_motion(app);
             Flow::Continue
@@ -145,20 +178,20 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
         Action::ScrollLeft => {
             if let Some(kind) = app.active_view() {
                 let step = app.horizontal_scroll_step(kind);
-                scroll_view_left(app, kind, step);
+                scroll_view_left_with_height(app, kind, step, visible_height);
             }
             Flow::Continue
         }
         Action::ScrollRight => {
             if let Some(kind) = app.active_view() {
                 let step = app.horizontal_scroll_step(kind);
-                scroll_view_right(app, kind, step);
+                scroll_view_right_with_height(app, kind, step, visible_height);
             }
             Flow::Continue
         }
         Action::ScrollFirstCol => {
             if let Some(kind) = app.active_view() {
-                scroll_view_first_col(app, kind);
+                scroll_view_first_col_with_height(app, kind, visible_height);
             }
             Flow::Continue
         }
@@ -252,8 +285,12 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
             Flow::Continue
         }
         Action::Refresh => {
+            let prev_gen = app.engine.as_ref().map(tigrs_git::GitEngine::generation);
             if let Some(ref mut eng) = app.engine {
                 let _ = eng.purge_caches();
+            }
+            if app.tasks.changes_report_generation.is_none() {
+                app.tasks.changes_report_generation = prev_gen;
             }
             app.tasks.changes_diff_cache.clear();
             app.tasks.status_item_diff_cache.clear();
@@ -443,7 +480,7 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
                     }
                     if !handled_dynamic {
                         if let Some(dv) = app.views.diff_mut() {
-                            dv.clear_cached_blobs();
+                            dv.clear_cached_blobs_for_refresh();
                         }
                         app.refresh_diff_view();
                         if let Some(dv) = app.views.diff_mut() {
@@ -655,6 +692,10 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
                                     let cur = status.cursor_index();
                                     status.set_cursor(cur, visible_height);
                                 }
+                                crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                                    app,
+                                    crate::app::layout::ViewKind::Status,
+                                );
                                 if let Some(err_msg) =
                                     crate::app::dispatch::reconcile_open_diff_after_status_refresh(
                                         app,
@@ -789,7 +830,12 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
                                             &app.config.options,
                                         );
                                     }
-                                    crate::app::dispatch::sync_split_commit_diff_if_open(
+                                    crate::app::dispatch::sync_split_commit_diff_if_open_force(
+                                        app,
+                                        crate::app::layout::ViewKind::Blame,
+                                        true,
+                                    );
+                                    crate::app::actions::view_switch::sync_split_file_blob_if_open(
                                         app,
                                         crate::app::layout::ViewKind::Blame,
                                     );

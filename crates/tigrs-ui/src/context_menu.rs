@@ -446,6 +446,24 @@ impl ContextMenuState {
         }
     }
 
+    /// Returns the numeric presentation phase tag matching [`ContextMenuLayout::phase_tag`].
+    #[must_use]
+    pub(crate) const fn phase_tag(&self) -> u8 {
+        match self.phase {
+            ContextMenuPhase::Browse => 0,
+            ContextMenuPhase::Preparing { .. } => 1,
+            ContextMenuPhase::ConfirmDiscard(_) => 2,
+            ContextMenuPhase::Validating { .. } => 3,
+        }
+    }
+
+    /// Returns the clamped first visible item index for a menu window of `max_visible` rows.
+    #[must_use]
+    pub(crate) fn effective_first_visible(&self, max_visible: usize) -> usize {
+        self.first_visible
+            .min(self.items.len().saturating_sub(max_visible))
+    }
+
     /// Scrolls the menu window by `delta` rows (clamped, never wrapping).
     pub(crate) fn scroll_by(&mut self, delta: isize, max_visible: usize) -> bool {
         let vis = max_visible.max(1);
@@ -453,17 +471,27 @@ impl ContextMenuState {
             return false;
         }
         let max_top = self.items.len().saturating_sub(vis);
+        let cur = self.first_visible.min(max_top);
         let next = if delta > 0 {
-            self.first_visible
-                .saturating_add(delta.unsigned_abs())
-                .min(max_top)
+            cur.saturating_add(delta.unsigned_abs()).min(max_top)
         } else {
-            self.first_visible.saturating_sub(delta.unsigned_abs())
+            cur.saturating_sub(delta.unsigned_abs())
         };
-        if next == self.first_visible {
+        if next == cur {
+            self.first_visible = cur;
             return false;
         }
         self.first_visible = next;
+        self.hovered = None;
+        let visible_end = (self.first_visible + vis).min(self.items.len());
+        if !self
+            .selected
+            .is_some_and(|idx| idx >= self.first_visible && idx < visible_end)
+        {
+            self.selected = (self.first_visible..visible_end).find(|&idx| {
+                self.is_item_effectively_enabled(idx) && !self.items[idx].is_destructive()
+            });
+        }
         true
     }
 
@@ -537,6 +565,8 @@ pub(crate) struct ContextMenuLayout {
     pub rect: CellRect,
     /// Phase tag (`0 = Browse`, `1 = Preparing`, `2 = ConfirmDiscard`, `3 = Validating`).
     pub phase_tag: u8,
+    /// First item index painted at the top of the Browse window.
+    pub first_visible: usize,
     /// Maximum visible list rows inside the box.
     pub max_visible_rows: usize,
     /// Painted action rows inside the box (in `Browse` phase).
@@ -972,7 +1002,7 @@ pub(crate) fn build_context_menu(
                 if let Some(dv) = app.views.diff() {
                     diff_doc_identity = Some(dv.document_identity_hash());
                     diff_cursor = Some(dv.cursor());
-                    diff_row_anchor = dv.row_anchor_hash(dv.cursor(), false);
+                    diff_row_anchor = dv.row_anchor_hash(dv.cursor(), dv.is_in_fallback_mode());
                     status_item_snap = dv.status_item().cloned();
                     if let Some(ref si) = status_item_snap {
                         title_detail = Some(format!(
@@ -1977,7 +2007,7 @@ pub(crate) fn revalidate_live_ui_target(
             if target.diff_cursor != Some(dv.cursor()) {
                 return false;
             }
-            if target.diff_row_anchor != dv.row_anchor_hash(dv.cursor(), false) {
+            if target.diff_row_anchor != dv.row_anchor_hash(dv.cursor(), dv.is_in_fallback_mode()) {
                 return false;
             }
             match (&target.status_item, dv.status_item()) {
@@ -2317,12 +2347,7 @@ pub(crate) fn render_context_menu_to_canvas(
         );
     }
 
-    let phase_tag = match menu.phase {
-        ContextMenuPhase::Browse => 0,
-        ContextMenuPhase::Preparing { .. } => 1,
-        ContextMenuPhase::ConfirmDiscard(_) => 2,
-        ContextMenuPhase::Validating { .. } => 3,
-    };
+    let phase_tag = menu.phase_tag();
 
     if w < usize::from(MIN_CONTEXT_MENU_WIDTH) || h < usize::from(MIN_CONTEXT_MENU_HEIGHT) {
         return ContextMenuLayout {
@@ -2394,9 +2419,7 @@ pub(crate) fn render_context_menu_to_canvas(
         usable_h.saturating_sub(box_h)
     };
 
-    let first_vis = menu
-        .first_visible
-        .min(menu.items.len().saturating_sub(visible_items));
+    let first_vis = menu.effective_first_visible(visible_items);
     let has_scroll_up = first_vis > 0;
     let has_scroll_down = first_vis + visible_items < menu.items.len();
 
@@ -2511,6 +2534,7 @@ pub(crate) fn render_context_menu_to_canvas(
             height: u16::try_from(box_h).unwrap_or(u16::MAX),
         },
         phase_tag,
+        first_visible: first_vis,
         max_visible_rows: visible_items,
         rows,
         confirm_cancel_rect: None,
@@ -2638,6 +2662,7 @@ fn render_confirm_discard_to_canvas(
             height: u16::try_from(geom.box_h).unwrap_or(u16::MAX),
         },
         phase_tag: 2,
+        first_visible: 0,
         max_visible_rows: 0,
         rows: Vec::new(),
         confirm_cancel_rect: Some(CellRect {
@@ -3229,5 +3254,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_round2_b4_scroll_by_clears_hover_and_keeps_selection_visible_non_destructive() {
+        let mut items = Vec::new();
+        for i in 0..10 {
+            items.push(ContextMenuItem::Action {
+                id: ContextMenuActionId::CopyPath,
+                label: format!("Item {i}"),
+                shortcut: None,
+                enabled: true,
+                // Make item 4 destructive so scrolling to [4..8) must pick safe item 5, not 4.
+                destructive: i == 4,
+                payload: Box::new(ContextMenuPayload::CopyText {
+                    text: "a.rs".to_string(),
+                    notice: "Copied".to_string(),
+                }),
+            });
+        }
+        let target = ContextMenuTargetSnapshot {
+            pane_kind: ViewKind::Status,
+            owner_pane: None,
+            pane_identity: 1,
+            source_generation: None,
+            row_identity: None,
+            is_chrome: false,
+            commit_id: None,
+            changes_kind: None,
+            status_item: None,
+            diff_doc_identity: None,
+            diff_cursor: None,
+            diff_row_anchor: None,
+            reviewed_diff: None,
+        };
+        let mut state = ContextMenuState {
+            menu_id: 1,
+            locale: tigrs_core::Locale::En,
+            anchor: (0, 0),
+            pane_kind: ViewKind::Status,
+            target,
+            title: "Menu".to_string(),
+            items,
+            selected: Some(0),
+            hovered: Some(1),
+            first_visible: 0,
+            phase: ContextMenuPhase::Browse,
+            pressed_item_id: None,
+            status_baseline: StatusBaselineState::NotNeeded,
+        };
+
+        assert!(state.scroll_by(4, 4));
+        assert_eq!(state.first_visible, 4);
+        assert_eq!(state.hovered, None, "scroll_by must clear stale hover");
+        assert_eq!(
+            state.selected,
+            Some(5),
+            "scroll_by must move off-screen selection to first visible safe enabled item"
+        );
     }
 }

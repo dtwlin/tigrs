@@ -139,6 +139,27 @@ fn parse_cgroup_inactive_file_bytes(stat_content: &str) -> u64 {
     0
 }
 
+/// Parses reclaimable inactive page-cache bytes from a cgroup v1 `memory.stat` content string.
+///
+/// Prefers hierarchical `total_inactive_file` (matching `memory.usage_in_bytes` which accounts
+/// hierarchically on Linux), falling back to `inactive_file` if absent.
+fn parse_cgroup_v1_inactive_file_bytes(stat_content: &str) -> u64 {
+    let mut local_inactive = 0u64;
+    for line in stat_content.lines() {
+        if let Some(rest) = line.strip_prefix("total_inactive_file ")
+            && let Ok(val) = rest.trim().parse::<u64>()
+        {
+            return val;
+        }
+        if let Some(rest) = line.strip_prefix("inactive_file ")
+            && let Ok(val) = rest.trim().parse::<u64>()
+        {
+            local_inactive = val;
+        }
+    }
+    local_inactive
+}
+
 /// Threshold above which cgroup v1 `memory.limit_in_bytes` is treated as unlimited
 /// (matching Linux's `PAGE_COUNTER_MAX` sentinel across 4 KiB–64 KiB page sizes).
 const CGROUP_V1_UNLIMITED_THRESHOLD: u64 = 1u64 << 60;
@@ -233,7 +254,12 @@ pub(crate) fn read_cgroup_memory_usage_from(
                 .ok()
                 .and_then(|s| parse_cgroup_bytes(&s))
                 .and_then(|lim| match lim {
-                    CgroupLimit::Bytes(cur) => Some(cur),
+                    CgroupLimit::Bytes(raw_cur) => {
+                        let inactive_file = fs::read_to_string(current_dir.join("memory.stat"))
+                            .ok()
+                            .map_or(0, |s| parse_cgroup_v1_inactive_file_bytes(&s));
+                        Some(raw_cur.saturating_sub(inactive_file))
+                    }
                     CgroupLimit::Unlimited => None,
                 });
             if leaf_current.is_none() {
@@ -933,5 +959,30 @@ mod tests {
         assert!(
             read_cgroup_memory_usage_from(v1_only.path(), None, None, &missing_meminfo).is_none()
         );
+
+        // Cgroup v1 subtracts reclaimable `total_inactive_file` (falling back to `inactive_file`)
+        let v1_cache_dir = tempfile::tempdir().unwrap();
+        let v1_cache_mem = v1_cache_dir.path().join("memory");
+        fs::create_dir(&v1_cache_mem).unwrap();
+        fs::write(v1_cache_mem.join("memory.usage_in_bytes"), "950000\n").unwrap();
+        fs::write(v1_cache_mem.join("memory.limit_in_bytes"), "1000000\n").unwrap();
+        fs::write(
+            v1_cache_mem.join("memory.stat"),
+            "inactive_file 100000\ntotal_inactive_file 800000\n",
+        )
+        .unwrap();
+        let v1_adj =
+            read_cgroup_memory_usage_from(v1_cache_dir.path(), None, None, &missing_meminfo)
+                .unwrap();
+        assert_eq!(v1_adj.current_bytes, 150_000);
+        assert_eq!(v1_adj.pressure_level(), MemoryPressureLevel::Normal);
+
+        // Fallback to `inactive_file` when `total_inactive_file` is absent
+        fs::write(v1_cache_mem.join("memory.stat"), "inactive_file 700000\n").unwrap();
+        let v1_fallback =
+            read_cgroup_memory_usage_from(v1_cache_dir.path(), None, None, &missing_meminfo)
+                .unwrap();
+        assert_eq!(v1_fallback.current_bytes, 250_000);
+        assert_eq!(v1_fallback.pressure_level(), MemoryPressureLevel::Normal);
     }
 }

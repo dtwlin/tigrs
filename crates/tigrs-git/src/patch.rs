@@ -103,13 +103,19 @@ fn format_file_patch(out: &mut String, file: &FileDiff, abbrev: IndexAbbrev) {
         emit_index_line(out, file, abbrev, mode_changed);
     }
 
+    // Derive side presence from semantic file status rather than `old_id`/`new_id` so synthetic
+    // working-tree diffs (untracked files, unmerged `diff --cc` entries where OIDs are absent)
+    // still emit real `a/<path>` / `b/<path>` headers instead of `/dev/null`.
+    let old_present = !matches!(file.status, FileChangeStatus::Added);
+    let new_present = !matches!(file.status, FileChangeStatus::Deleted);
+
     if file.is_binary {
         // `Binary files ... differ` never uses tab disambiguation.
         let _ = writeln!(
             out,
             "Binary files {} and {} differ",
-            side_bytes(b'a', old_bytes, file.old_id.is_some(), false),
-            side_bytes(b'b', new_bytes, file.new_id.is_some(), false)
+            side_bytes(b'a', old_bytes, old_present, false),
+            side_bytes(b'b', new_bytes, new_present, false)
         );
         return;
     }
@@ -121,12 +127,12 @@ fn format_file_patch(out: &mut String, file: &FileDiff, abbrev: IndexAbbrev) {
     let _ = writeln!(
         out,
         "--- {}",
-        side_bytes(b'a', old_bytes, file.old_id.is_some(), true)
+        side_bytes(b'a', old_bytes, old_present, true)
     );
     let _ = writeln!(
         out,
         "+++ {}",
-        side_bytes(b'b', new_bytes, file.new_id.is_some(), true)
+        side_bytes(b'b', new_bytes, new_present, true)
     );
 
     for hunk in &file.hunks {
@@ -270,8 +276,7 @@ pub(crate) fn side_bytes(prefix: u8, path: &[u8], present: bool, tab_disambiguat
     raw.push(b'/');
     raw.extend_from_slice(path);
     let quoted = quote_path_bytes(&raw);
-    let was_quoted = quoted.starts_with('"');
-    if tab_disambiguate && !was_quoted && raw.contains(&b' ') {
+    if tab_disambiguate && raw.contains(&b' ') {
         format!("{quoted}\t")
     } else {
         quoted
@@ -686,6 +691,100 @@ mod tests {
         assert_eq!(
             unquote_c_path_bytes(b"b/plain.txt\r", false),
             b"b/plain.txt"
+        );
+
+        // Git appends trailing `\t` disambiguator whenever path contains space, EVEN when C-quoted.
+        assert_eq!(
+            side_bytes(b'b', "café file.txt".as_bytes(), true, true),
+            "\"b/caf\\303\\251 file.txt\"\t"
+        );
+        // C-quoted path WITHOUT spaces does not get a trailing tab.
+        assert_eq!(
+            side_bytes(b'b', "café.txt".as_bytes(), true, true),
+            "\"b/caf\\303\\251.txt\""
+        );
+    }
+
+    #[test]
+    fn test_round4_format_patch_untracked_and_unmerged_without_oids() {
+        // 1. Untracked text file (`old_id: None, new_id: None, status: Added`) emits `+++ b/<path>`.
+        let untracked_text = FileDiff {
+            path: "new_untracked.rs".to_string(),
+            status: FileChangeStatus::Added,
+            old_id: None,
+            new_id: None,
+            new_mode: Some(0o100_644),
+            additions: 1,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_len: 0,
+                new_start: 1,
+                new_len: 1,
+                func_context: None,
+                lines: vec![HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "fn hello() {}".to_string(),
+                    no_newline_at_eof: false,
+                }],
+                raw_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let text_out = format_patch(&base_diff(vec![untracked_text]), IndexAbbrev::Chars(7));
+        assert!(
+            text_out.contains("--- /dev/null\n+++ b/new_untracked.rs\n"),
+            "untracked text patch must emit +++ b/<path>, got:\n{text_out}"
+        );
+
+        // 2. Untracked binary file (`old_id: None, new_id: None, is_binary: true`) emits `b/<path>`.
+        let untracked_bin = FileDiff {
+            path: "asset.bin".to_string(),
+            status: FileChangeStatus::Added,
+            old_id: None,
+            new_id: None,
+            new_mode: Some(0o100_644),
+            is_binary: true,
+            ..Default::default()
+        };
+        let bin_out = format_patch(&base_diff(vec![untracked_bin]), IndexAbbrev::Chars(7));
+        assert!(
+            bin_out.contains("Binary files /dev/null and b/asset.bin differ\n"),
+            "untracked binary patch must emit b/<path>, got:\n{bin_out}"
+        );
+
+        // 3. Unmerged conflict (`old_id: None, new_id: None, status: Modified`) emits both a/ and b/.
+        let unmerged = FileDiff {
+            path: "conflict.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            old_id: None,
+            new_id: None,
+            additions: 1,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_len: 1,
+                new_start: 1,
+                new_len: 2,
+                func_context: None,
+                lines: vec![
+                    HunkLine {
+                        kind: DiffLineKind::Context,
+                        content: "line1".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                    HunkLine {
+                        kind: DiffLineKind::Add,
+                        content: "merged".to_string(),
+                        no_newline_at_eof: false,
+                    },
+                ],
+                raw_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let unmerged_out = format_patch(&base_diff(vec![unmerged]), IndexAbbrev::Chars(7));
+        assert!(
+            unmerged_out.contains("--- a/conflict.rs\n+++ b/conflict.rs\n"),
+            "unmerged patch without OIDs must emit a/<path> and b/<path>, got:\n{unmerged_out}"
         );
     }
 }

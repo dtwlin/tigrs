@@ -23,10 +23,25 @@ fn refresh_status_report_and_views(app: &mut AppState, visible_height: usize) {
             let _ = app.apply_changes_rows();
             let status_visible = app.visible_height_for(ViewKind::Status, visible_height);
             let show_status = app.is_view_visible(ViewKind::Status);
-            app.refresh_status_view(report);
+            app.refresh_status_view(report.clone());
             if show_status && let Some(status) = app.views.status_mut() {
                 let cur = status.cursor_index();
                 status.set_cursor(cur, status_visible);
+            }
+            crate::app::actions::view_switch::sync_split_file_blob_if_open(app, ViewKind::Status);
+            if app.active_view() != Some(ViewKind::Diff)
+                && app.split_views() != Some((ViewKind::Status, ViewKind::Diff))
+                && app
+                    .views
+                    .diff()
+                    .is_some_and(|d| d.status_item().is_some() || d.diff().synthetic_kind.is_some())
+            {
+                let diff_vis = app.visible_height_for(ViewKind::Diff, visible_height);
+                let _ = crate::app::dispatch::reconcile_open_diff_after_status_refresh(
+                    app,
+                    Some(&report),
+                    diff_vis,
+                );
             }
         }
     }
@@ -750,6 +765,7 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
                 .as_ref()
                 .and_then(|it| crate::app::dispatch::untracked_dir_items(app, it));
             if let (Some(item), Some(engine)) = (item, &app.engine) {
+                let mut any_succeeded = false;
                 let res = match item.section {
                     StatusSection::Staged => {
                         engine.unstage_file_os(item.os_path(), item.os_old_path())
@@ -763,6 +779,7 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
                                 res = Err(err);
                                 break;
                             }
+                            any_succeeded = true;
                         }
                         res
                     }
@@ -778,6 +795,10 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
                         crate::app::dispatch::sync_split_status_diff_if_open(app);
                     }
                     Err(e) => {
+                        if any_succeeded {
+                            refresh_status_report_and_views(app, visible_height);
+                            crate::app::dispatch::sync_split_status_diff_if_open(app);
+                        }
                         app.ui.status_message = Some(format!("Staging failed: {e}"));
                     }
                 }
@@ -840,6 +861,7 @@ pub fn handle_status_update(app: &mut AppState, visible_height: usize) -> Flow {
                         apply_updated_status_diff(app, diff_data, status_item, visible_height);
                     }
                     Some(Ok(Err(e))) => {
+                        refresh_status_report_and_views(app, visible_height);
                         app.ui.status_message = Some(format!("Failed to refresh diff: {e}"));
                     }
                     Some(Err(e)) => {
@@ -908,6 +930,7 @@ pub fn handle_stage_update_line(app: &mut AppState, visible_height: usize) -> Fl
                 apply_updated_status_diff(app, diff_data, status_item, visible_height);
             }
             Some(Ok(Err(e))) => {
+                refresh_status_report_and_views(app, visible_height);
                 app.ui.status_message = Some(format!("Failed to refresh diff: {e}"));
             }
             Some(Err(e)) => {
@@ -937,6 +960,17 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
                 app.ui.status_message = Some(cat.notices.revert_submodule_blocked.to_string());
                 return Flow::Continue;
             }
+            if item.section == StatusSection::Staged {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.revert_staged_blocked.to_string());
+                return Flow::Continue;
+            }
+            if item.section == StatusSection::Unmerged {
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                app.ui.status_message = Some(cat.notices.revert_unmerged_blocked.to_string());
+                return Flow::Continue;
+            }
+            let mut any_succeeded = false;
             let res = match item.section {
                 StatusSection::Unstaged => {
                     engine.discard_file_changes_os(item.os_path(), item.os_old_path())
@@ -948,11 +982,12 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
                             res = Err(err);
                             break;
                         }
+                        any_succeeded = true;
                     }
                     res
                 }
                 StatusSection::Untracked => engine.discard_untracked_file_os(item.os_path()),
-                _ => Ok(()),
+                StatusSection::Staged | StatusSection::Unmerged => return Flow::Continue,
             };
             match res {
                 Ok(()) => {
@@ -960,6 +995,10 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
                     crate::app::dispatch::sync_split_status_diff_if_open(app);
                 }
                 Err(e) => {
+                    if any_succeeded {
+                        refresh_status_report_and_views(app, visible_height);
+                        crate::app::dispatch::sync_split_status_diff_if_open(app);
+                    }
                     app.ui.status_message = Some(format!("Revert failed: {e}"));
                 }
             }

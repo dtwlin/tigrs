@@ -271,8 +271,11 @@ impl RowPair {
         } else if let Some(ref left) = self.left {
             match left.marker {
                 LineMarker::Del => (left.lineno, None),
-                LineMarker::Add => (None, left.lineno),
-                LineMarker::Context | LineMarker::None => (left.lineno, left.lineno),
+                // Unified context cells store `new_lineno.or(old_lineno)`, not both sides;
+                // duplicating it into `old_lineno` causes cross-side false matches whenever
+                // prior hunks shift line numbers (`old_lineno != new_lineno`).
+                LineMarker::Add | LineMarker::Context => (None, left.lineno),
+                LineMarker::None => (left.lineno, left.lineno),
             }
         } else {
             (None, None)
@@ -493,8 +496,10 @@ impl DiffDocument {
             }
         }
 
-        // Tier 2: Same file & hunk with matching old_lineno or new_lineno
+        // Tier 2: Same file & hunk with matching old_lineno / new_lineno (prefer exact pair
+        // or new-side match over a single old-side fallback).
         if src_old_ln.is_some() || src_new_ln.is_some() {
+            let mut fallback_match: Option<usize> = None;
             for (idx, tgt_row) in target.rows.iter().enumerate() {
                 let tgt_file = target.line_to_file.get(idx).copied().flatten();
                 if src_file.is_some() && tgt_file != src_file {
@@ -507,11 +512,17 @@ impl DiffDocument {
                     continue;
                 }
                 let (tgt_old_ln, tgt_new_ln) = tgt_row.line_numbers();
-                if (src_old_ln.is_some() && src_old_ln == tgt_old_ln)
-                    || (src_new_ln.is_some() && src_new_ln == tgt_new_ln)
-                {
+                let old_eq = src_old_ln.is_some() && src_old_ln == tgt_old_ln;
+                let new_eq = src_new_ln.is_some() && src_new_ln == tgt_new_ln;
+                if new_eq && (old_eq || src_old_ln.is_none() || tgt_old_ln.is_none()) {
                     return idx;
                 }
+                if (old_eq || new_eq) && fallback_match.is_none() {
+                    fallback_match = Some(idx);
+                }
+            }
+            if let Some(idx) = fallback_match {
+                return idx;
             }
         }
 
@@ -529,13 +540,22 @@ impl DiffDocument {
 
         // Tier 4: First row matching same file_idx (and matching row_type if header)
         if let Some(sf) = src_file {
-            // Try matching same row_type within that file first (e.g., FileHeader -> FileHeader)
+            // Try matching same row_type within that file first (e.g., FileHeader -> FileHeader),
+            // skipping `StatFile` rows unless the source row itself was a `StatFile`.
             for (idx, tgt_row) in target.rows.iter().enumerate() {
                 if target.line_to_file.get(idx).copied().flatten() == Some(sf)
                     && tgt_row.row_type == src_row.row_type
+                    && (src_row.row_type == DiffLineType::StatFile
+                        || tgt_row.row_type != DiffLineType::StatFile)
                 {
                     return idx;
                 }
+            }
+            // Prefer the file's actual `FileHeader` section over its top diffstat `StatFile` row.
+            if src_row.row_type != DiffLineType::StatFile
+                && let Some(&header_idx) = target.file_indices.get(sf as usize)
+            {
+                return header_idx;
             }
             // Otherwise first row of that file
             for (idx, f_opt) in target.line_to_file.iter().enumerate() {
@@ -673,5 +693,133 @@ mod tests {
         // Tier 5 fallback on empty target
         let empty_doc = DiffDocument::default();
         assert_eq!(doc_a.map_cursor_to(2, &empty_doc), 0);
+    }
+
+    #[test]
+    fn test_unified_context_line_numbers_and_shifted_sbs_cursor_mapping() {
+        // Unified context row carries the new-side line number (`Some(15)`), so `line_numbers()`
+        // must report `(None, Some(15))` rather than `(Some(15), Some(15))`.
+        let unified_ctx = RowPair::unified(
+            RowCell::new(LineMarker::Context, "shared_after_insert", Some(15)),
+            None,
+            DiffLineType::DiffContext,
+        );
+        assert_eq!(unified_ctx.line_numbers(), (None, Some(15)));
+
+        // When toggling Unified -> SideBySide (without exact line_idx anchors) after 3 inserted
+        // lines, old=12 aligns with new=15 while an unrelated row further down has old=15/new=18.
+        // Tier 2 mapping must choose (old=12, new=15), NOT (old=15, new=18).
+        let hunk0 = HunkLocation {
+            file_idx: 0,
+            hunk_idx: 0,
+            line_idx: None,
+        };
+        let unified_doc = DiffDocument::new(
+            vec![RowPair::unified(
+                RowCell::new(LineMarker::Context, "target_ctx", Some(15)),
+                Some(hunk0),
+                DiffLineType::DiffContext,
+            )],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![Some(hunk0)],
+        );
+        let sbs_doc = DiffDocument::new(
+            vec![
+                RowPair::paired(
+                    Some(RowCell::new(LineMarker::Context, "wrong_old_15", Some(15))),
+                    Some(RowCell::new(LineMarker::Context, "wrong_old_15", Some(18))),
+                    Some(hunk0),
+                    DiffLineType::DiffContext,
+                ),
+                RowPair::paired(
+                    Some(RowCell::new(LineMarker::Context, "target_ctx", Some(12))),
+                    Some(RowCell::new(LineMarker::Context, "target_ctx", Some(15))),
+                    Some(hunk0),
+                    DiffLineType::DiffContext,
+                ),
+            ],
+            vec![],
+            vec![],
+            vec![Some(0), Some(0)],
+            vec![Some(hunk0), Some(hunk0)],
+        )
+        .with_side_by_side(true);
+
+        assert_eq!(unified_doc.map_cursor_to(0, &sbs_doc), 1);
+        assert_eq!(sbs_doc.map_cursor_to(1, &unified_doc), 0);
+    }
+
+    #[test]
+    fn test_round2_c2_tier4_prefers_file_header_over_stat_file_row() {
+        let hunk0 = HunkLocation {
+            file_idx: 0,
+            hunk_idx: 0,
+            line_idx: Some(0),
+        };
+        let expanded = DiffDocument::new(
+            vec![
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "commit title", None),
+                    None,
+                    DiffLineType::MessageTitle,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, " a.rs | 1 +", None),
+                    None,
+                    DiffLineType::StatFile,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "diff --git a/a.rs b/a.rs", None),
+                    None,
+                    DiffLineType::FileHeader,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::Add, "added line", Some(1)),
+                    Some(hunk0),
+                    DiffLineType::DiffAdd,
+                ),
+            ],
+            vec![2],
+            vec![],
+            vec![None, Some(0), Some(0), Some(0)],
+            vec![None, None, None, Some(hunk0)],
+        );
+        // Folded target retains StatFile (row 1) and FileHeader (row 2), dropping hunks.
+        let folded = DiffDocument::new(
+            vec![
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "commit title", None),
+                    None,
+                    DiffLineType::MessageTitle,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, " a.rs | 1 +", None),
+                    None,
+                    DiffLineType::StatFile,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "diff --git a/a.rs b/a.rs [folded]", None),
+                    None,
+                    DiffLineType::FileHeader,
+                ),
+            ],
+            vec![2],
+            vec![],
+            vec![None, Some(0), Some(0)],
+            vec![None, None, None],
+        );
+
+        assert_eq!(
+            expanded.map_cursor_to(3, &folded),
+            2,
+            "folding a file must anchor cursor to its FileHeader (row 2), not its StatFile (row 1)"
+        );
+        assert_eq!(
+            expanded.map_cursor_to(1, &folded),
+            1,
+            "cursor already on StatFile must stay on StatFile (row 1)"
+        );
     }
 }

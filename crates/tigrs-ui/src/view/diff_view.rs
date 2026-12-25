@@ -92,9 +92,9 @@ pub struct DiffView {
     cached_blobs: std::sync::Arc<std::sync::Mutex<CachedBlobMap>>,
     /// Whether the on-demand File Details popover (`i`) is currently open.
     pub show_file_details: bool,
-    /// Optional 0-based initial target line (from CLI `tigrs show +N`), applied once
-    /// the deferred `DiffDocument` is populated by [`Self::refresh_with_document`].
-    initial_target_line: Option<usize>,
+    /// Optional `(0-based target line, initial visible_height)` (from CLI `tigrs show +N`),
+    /// applied once the deferred `DiffDocument` is populated by [`Self::refresh_with_document`].
+    initial_target_line: Option<(usize, usize)>,
     /// Repository generation (`GitEngine::generation()`) at which this diff was computed,
     /// used to detect stale working-tree/synthetic diffs after `Action::Refresh` or watcher events.
     source_generation: Option<u64>,
@@ -110,6 +110,8 @@ pub struct DiffView {
     last_wrap_layout: std::cell::Cell<Option<crate::diff::paint::WrapLayoutKey>>,
     /// Whether the most recent rendered frame used the narrow unified fallback document.
     last_rendered_is_fallback: std::cell::Cell<bool>,
+    /// Active viewport cursor inside `unified_fallback_document` while rendered in narrow fallback.
+    fallback_nav: std::cell::Cell<Option<ViewportCursor>>,
     /// Active multi-line or single-line mouse code selection for copy/paste (`None` when idle).
     code_selection: Option<crate::diff::paint::DiffCodeSelection>,
 }
@@ -145,9 +147,67 @@ impl Clone for DiffView {
             untracked_dir_prefix: self.untracked_dir_prefix.clone(),
             last_wrap_layout: std::cell::Cell::new(self.last_wrap_layout.get()),
             last_rendered_is_fallback: std::cell::Cell::new(self.last_rendered_is_fallback.get()),
+            fallback_nav: std::cell::Cell::new(self.fallback_nav.get()),
             code_selection: None,
         }
     }
+}
+
+/// Resolves a surviving hunk index in `hunks` corresponding to `old_hunk`.
+///
+/// Prefers an exact `(old_start, new_start)` match, then falls back to the best match where
+/// either `old_start` or `new_start` remained invariant (handling earlier hunks staged,
+/// reverted, or edited with `old_len != new_len`). Among invariant-side candidates, prefers an
+/// exact hunk-content match (`old_len`, `new_len`, `lines`) so an earlier hunk whose net delta
+/// equals the gap between two downstream hunks never collides with a neighboring hunk; then
+/// prefers a hunk containing the cursor's surviving line number, then minimal coordinate delta.
+fn find_matching_hunk_idx(
+    hunks: &[DiffHunk],
+    old_hunk: &DiffHunk,
+    cursor_lines: Option<(Option<u32>, Option<u32>)>,
+) -> Option<usize> {
+    let old_start = old_hunk.old_start;
+    let new_start = old_hunk.new_start;
+    if let Some(exact) = hunks
+        .iter()
+        .position(|h| h.old_start == old_start && h.new_start == new_start)
+    {
+        return Some(exact);
+    }
+    let contains_cursor = |h: &DiffHunk| -> bool {
+        let Some((cur_old, cur_new)) = cursor_lines else {
+            return false;
+        };
+        let old_hit = cur_old.is_some_and(|ln| {
+            let end = h.old_start.saturating_add(h.old_len.max(1));
+            ln >= h.old_start && ln < end
+        });
+        let new_hit = cur_new.is_some_and(|ln| {
+            let end = h.new_start.saturating_add(h.new_len.max(1));
+            ln >= h.new_start && ln < end
+        });
+        old_hit || new_hit
+    };
+    let mut best_idx: Option<usize> = None;
+    let mut best_key = (false, false, std::cmp::Reverse(u32::MAX));
+    for (idx, h) in hunks.iter().enumerate() {
+        if h.old_start == old_start || h.new_start == new_start {
+            let lines_eq = h.old_len == old_hunk.old_len
+                && h.new_len == old_hunk.new_len
+                && h.lines == old_hunk.lines;
+            let hit = contains_cursor(h);
+            let dist = h
+                .old_start
+                .abs_diff(old_start)
+                .saturating_add(h.new_start.abs_diff(new_start));
+            let key = (lines_eq, hit, std::cmp::Reverse(dist));
+            if best_idx.is_none() || key > best_key {
+                best_key = key;
+                best_idx = Some(idx);
+            }
+        }
+    }
+    best_idx
 }
 
 /// Returns `true` when `row` is a `\ No newline at end of file` delimiter notice.
@@ -300,6 +360,7 @@ impl DiffView {
             untracked_dir_prefix: None,
             last_wrap_layout: std::cell::Cell::new(None),
             last_rendered_is_fallback: std::cell::Cell::new(false),
+            fallback_nav: std::cell::Cell::new(None),
             code_selection: None,
         }
     }
@@ -349,11 +410,11 @@ impl DiffView {
         std::sync::Arc::new(map)
     }
 
-    /// Clears cached blob lines and forces any lazy narrow-terminal unified fallback to rebuild.
-    pub(crate) fn clear_cached_blobs(&mut self) {
+    /// Clears cached blob lines immediately prior to an imminent document rebuild
+    /// (`refresh_diff_view`), leaving `unified_fallback_document` and `fallback_nav` intact so
+    /// `refresh_with_document` can map the live fallback cursor before discarding them.
+    pub(crate) fn clear_cached_blobs_for_refresh(&mut self) {
         self.cached_blobs = std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new()));
-        self.unified_fallback_document = std::sync::OnceLock::new();
-        self.code_selection = None;
     }
 
     /// Returns the repository generation at which this diff was computed, if known.
@@ -372,11 +433,17 @@ impl DiffView {
     /// Sets a 0-based initial target line (from CLI `+N`), jumping immediately when the
     /// diff document is already built or deferring until the first non-empty document refresh.
     pub fn set_initial_target_line(&mut self, line: usize) {
+        self.set_initial_target_line_with_height(line, 24);
+    }
+
+    /// Sets a 0-based initial target line (from CLI `+N`) with the terminal's initial visible height.
+    pub fn set_initial_target_line_with_height(&mut self, line: usize, visible_height: usize) {
+        let vis_h = visible_height.max(1);
         if self.document.is_empty() {
-            self.initial_target_line = Some(line);
+            self.initial_target_line = Some((line, vis_h));
         } else {
             self.initial_target_line = None;
-            self.set_cursor(line, 24);
+            self.set_cursor(line, vis_h);
         }
     }
 
@@ -484,6 +551,7 @@ impl DiffView {
                 untracked_dir_prefix: None,
                 last_wrap_layout: std::cell::Cell::new(None),
                 last_rendered_is_fallback: std::cell::Cell::new(false),
+                fallback_nav: std::cell::Cell::new(None),
                 code_selection: None,
             });
         }
@@ -533,6 +601,7 @@ impl DiffView {
             untracked_dir_prefix: None,
             last_wrap_layout: std::cell::Cell::new(None),
             last_rendered_is_fallback: std::cell::Cell::new(false),
+            fallback_nav: std::cell::Cell::new(None),
             code_selection: None,
         })
     }
@@ -664,6 +733,7 @@ impl DiffView {
             untracked_dir_prefix: None,
             last_wrap_layout: std::cell::Cell::new(None),
             last_rendered_is_fallback: std::cell::Cell::new(false),
+            fallback_nav: std::cell::Cell::new(None),
             code_selection: None,
         }
     }
@@ -684,19 +754,29 @@ impl DiffView {
         new_document: std::sync::Arc<DiffDocument>,
         is_external_formatter: bool,
     ) {
-        let screen_delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
-        let new_cursor = self.document.map_cursor_to(self.nav.cursor, &new_document);
+        let (src_doc, src_nav) = if self.last_rendered_is_fallback.get()
+            && let Some(fb) = self.unified_fallback_document.get()
+            && let Some(fb_nav) = self.fallback_nav.get()
+        {
+            (fb, fb_nav)
+        } else {
+            (&*self.document, self.nav)
+        };
+        let screen_delta = src_nav.cursor.saturating_sub(src_nav.scroll_offset);
+        let new_cursor = src_doc.map_cursor_to(src_nav.cursor, &new_document);
         self.document = new_document;
         self.unified_fallback_document = std::sync::OnceLock::new();
+        self.last_rendered_is_fallback.set(false);
+        self.fallback_nav.set(None);
         self.code_selection = None;
         self.is_external_formatter = is_external_formatter;
 
         if self.document.is_empty() {
             self.nav.cursor = 0;
             self.nav.scroll_offset = 0;
-        } else if let Some(target) = self.initial_target_line.take() {
+        } else if let Some((target, vis_h)) = self.initial_target_line.take() {
             self.nav.cursor = target.min(self.document.len().saturating_sub(1));
-            self.adjust_scroll(24);
+            self.adjust_scroll(vis_h);
         } else {
             self.nav.cursor = new_cursor.min(self.document.len().saturating_sub(1));
             self.nav.scroll_offset = self.nav.cursor.saturating_sub(screen_delta);
@@ -817,6 +897,31 @@ impl DiffView {
         visible_height: usize,
     ) {
         let old_diff = std::sync::Arc::clone(&self.diff);
+        let old_doc = self.active_doc();
+        let old_nav = self.active_nav();
+        let old_cursor_file_idx = old_doc
+            .line_to_file
+            .get(old_nav.cursor)
+            .copied()
+            .flatten()
+            .map(|i| i as usize);
+        let old_cursor_file_path = old_cursor_file_idx
+            .and_then(|i| old_diff.files.get(i))
+            .map(|f| f.path.as_str());
+        let old_cursor_hunk_loc = old_doc.line_to_hunk.get(old_nav.cursor).copied().flatten();
+        let old_cursor_hunk_idx = old_cursor_hunk_loc.map(|loc| loc.hunk_idx);
+        let old_cursor_line_idx = old_cursor_hunk_loc.and_then(|loc| loc.line_idx);
+        let old_cursor_hunk = old_cursor_hunk_loc.and_then(|loc| {
+            let f = old_diff.files.get(loc.file_idx)?;
+            f.hunks.get(loc.hunk_idx)
+        });
+        let old_cursor_hunk_coords = old_cursor_hunk.map(|h| (h.old_start, h.new_start));
+        let old_cursor_row_type = old_doc.rows.get(old_nav.cursor).map(|r| r.row_type);
+        let old_cursor_line_numbers = old_doc
+            .rows
+            .get(old_nav.cursor)
+            .map(crate::diff::RowPair::line_numbers);
+        let old_screen_delta = old_nav.cursor.saturating_sub(old_nav.scroll_offset);
         let prev_folded_paths: std::collections::HashSet<&str> = self
             .folded_files
             .iter()
@@ -824,17 +929,29 @@ impl DiffView {
             .collect();
         let prev_known_paths: std::collections::HashSet<&str> =
             old_diff.files.iter().map(|f| f.path.as_str()).collect();
-        let prev_hunk_ctx: Vec<(&str, u32, u32, usize)> = self
+        let prev_hunk_ctx: Vec<(&str, &DiffHunk, usize)> = self
             .hunk_extra_context
             .iter()
             .filter_map(|(&(f_idx, h_idx), &extra)| {
                 let f = old_diff.files.get(f_idx)?;
                 let h = f.hunks.get(h_idx)?;
-                Some((f.path.as_str(), h.old_start, h.new_start, extra))
+                Some((f.path.as_str(), h, extra))
             })
             .collect();
 
         let new_diff: std::sync::Arc<CommitDiff> = diff.into();
+        let new_cursor_file_idx =
+            old_cursor_file_path.and_then(|p| new_diff.files.iter().position(|f| f.path == p));
+        let new_cursor_hunk_idx =
+            new_cursor_file_idx
+                .zip(old_cursor_hunk)
+                .and_then(|(nf, old_h)| {
+                    find_matching_hunk_idx(
+                        &new_diff.files.get(nf)?.hunks,
+                        old_h,
+                        old_cursor_line_numbers,
+                    )
+                });
         let auto_folded = crate::diff::layout::default_folded_files(&new_diff, options);
         let mut new_folded = std::collections::BTreeSet::new();
         for (idx, f) in new_diff.files.iter().enumerate() {
@@ -845,17 +962,13 @@ impl DiffView {
             }
         }
         let mut new_hunk_ctx = std::collections::BTreeMap::new();
-        for (path, old_start, new_start, extra) in prev_hunk_ctx {
+        for (path, old_hunk, extra) in prev_hunk_ctx {
             if let Some((new_f_idx, new_f)) = new_diff
                 .files
                 .iter()
                 .enumerate()
                 .find(|(_, f)| f.path == path)
-                && let Some((new_h_idx, _)) = new_f
-                    .hunks
-                    .iter()
-                    .enumerate()
-                    .find(|(_, h)| h.old_start == old_start && h.new_start == new_start)
+                && let Some(new_h_idx) = find_matching_hunk_idx(&new_f.hunks, old_hunk, None)
             {
                 new_hunk_ctx.insert((new_f_idx, new_h_idx), extra);
             }
@@ -866,6 +979,105 @@ impl DiffView {
         self.folded_files = new_folded;
         self.hunk_extra_context = new_hunk_ctx;
         self.refresh_with_caps_and_source(options, caps, source);
+        if let Some(old_f) = old_cursor_file_idx
+            && (new_cursor_file_idx != Some(old_f)
+                || (new_cursor_hunk_idx.is_some() && new_cursor_hunk_idx != old_cursor_hunk_idx))
+        {
+            let remapped = if let Some(nf) = new_cursor_file_idx {
+                let nf_u32 = u32::try_from(nf).ok();
+                if old_cursor_row_type == Some(DiffLineType::StatFile) {
+                    self.document.rows.iter().enumerate().find_map(|(idx, r)| {
+                        (r.row_type == DiffLineType::StatFile
+                            && self.document.line_to_file.get(idx).copied().flatten() == nf_u32)
+                            .then_some(idx)
+                    })
+                } else {
+                    let target_h_idx = new_cursor_hunk_idx;
+                    let (old_delta, new_delta) = old_cursor_hunk_coords
+                        .zip(target_h_idx.and_then(|nh| self.diff.files.get(nf)?.hunks.get(nh)))
+                        .map_or((0i64, 0i64), |((old_os, old_ns), nhunk)| {
+                            (
+                                i64::from(nhunk.old_start) - i64::from(old_os),
+                                i64::from(nhunk.new_start) - i64::from(old_ns),
+                            )
+                        });
+                    let shifted_cursor_lines = old_cursor_line_numbers.map(|(so, sn)| {
+                        (
+                            so.and_then(|n| u32::try_from(i64::from(n) + old_delta).ok()),
+                            sn.and_then(|n| u32::try_from(i64::from(n) + new_delta).ok()),
+                        )
+                    });
+                    let mut best_in_file: Option<usize> = None;
+                    let mut best_in_hunk: Option<usize> = None;
+                    let mut line_idx_in_hunk: Option<usize> = None;
+                    let mut first_in_hunk: Option<usize> = None;
+                    for (idx, r) in self.document.rows.iter().enumerate() {
+                        if self.document.line_to_file.get(idx).copied().flatten() != nf_u32
+                            || r.row_type == DiffLineType::StatFile
+                        {
+                            continue;
+                        }
+                        let row_h_loc = self.document.line_to_hunk.get(idx).copied().flatten();
+                        let row_h_idx = row_h_loc.map(|l| l.hunk_idx);
+                        let in_target_hunk = target_h_idx.is_some() && row_h_idx == target_h_idx;
+                        if in_target_hunk && first_in_hunk.is_none() {
+                            first_in_hunk = Some(idx);
+                        }
+                        if in_target_hunk
+                            && line_idx_in_hunk.is_none()
+                            && old_cursor_line_idx.is_some()
+                            && (r.anchor.and_then(|a| a.line_idx) == old_cursor_line_idx
+                                || r.paired_anchor.and_then(|a| a.line_idx) == old_cursor_line_idx)
+                        {
+                            line_idx_in_hunk = Some(idx);
+                        }
+                        let compare_lines = if in_target_hunk {
+                            shifted_cursor_lines
+                        } else {
+                            old_cursor_line_numbers
+                        };
+                        if let Some((src_old, src_new)) = compare_lines
+                            && (src_old.is_some() || src_new.is_some())
+                        {
+                            let (tgt_old, tgt_new) = r.line_numbers();
+                            let old_eq = src_old.is_some() && src_old == tgt_old;
+                            let new_eq = src_new.is_some() && src_new == tgt_new;
+                            if (new_eq && (old_eq || src_old.is_none() || tgt_old.is_none()))
+                                || (old_eq && src_new.is_none() && tgt_new.is_none())
+                            {
+                                if in_target_hunk {
+                                    best_in_hunk = Some(idx);
+                                    break;
+                                }
+                                if best_in_file.is_none() {
+                                    best_in_file = Some(idx);
+                                }
+                            } else if (old_eq || new_eq) && in_target_hunk && best_in_hunk.is_none()
+                            {
+                                best_in_hunk = Some(idx);
+                            } else if old_eq && src_new.is_none() && best_in_file.is_none() {
+                                best_in_file = Some(idx);
+                            }
+                        }
+                    }
+                    best_in_hunk
+                        .or(line_idx_in_hunk)
+                        .or(first_in_hunk)
+                        .or(best_in_file)
+                        .or_else(|| self.document.file_indices.get(nf).copied())
+                }
+            } else if !self.document.file_indices.is_empty() {
+                let fallback_f = old_f.min(self.document.file_indices.len() - 1);
+                self.document.file_indices.get(fallback_f).copied()
+            } else {
+                Some(0)
+            };
+            if let Some(target_row) = remapped {
+                let clamped = target_row.min(self.document.len().saturating_sub(1));
+                self.nav.cursor = clamped;
+                self.nav.scroll_offset = clamped.saturating_sub(old_screen_delta);
+            }
+        }
         self.adjust_scroll(visible_height);
     }
 
@@ -948,12 +1160,7 @@ impl DiffView {
         source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> Option<String> {
-        let f_idx = self
-            .document
-            .line_to_file
-            .get(self.nav.cursor)
-            .copied()
-            .flatten()? as usize;
+        let f_idx = self.current_file_index()?;
         let path = self.diff.files.get(f_idx)?.path.clone();
         let now_folded = if self.folded_files.contains(&f_idx) {
             self.folded_files.remove(&f_idx);
@@ -999,13 +1206,10 @@ impl DiffView {
         source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> String {
-        let cur_f = self
-            .document
-            .line_to_file
-            .get(self.nav.cursor)
-            .copied()
-            .flatten()
-            .map(|i| i as usize);
+        if self.is_external_formatter {
+            return String::new();
+        }
+        let cur_f = self.current_file_index();
         self.folded_files = (0..self.diff.files.len()).collect();
         self.fold_policy.mark_custom();
         self.refresh_with_source(options, source);
@@ -1013,8 +1217,8 @@ impl DiffView {
             && let Some(&header_row) = self.document.file_indices.get(f_idx)
         {
             self.nav.cursor = header_row.min(self.document.len().saturating_sub(1));
-            self.adjust_scroll(visible_height);
         }
+        self.adjust_scroll(visible_height);
         let cat = crate::i18n::catalog(options.locale());
         crate::i18n::fmt::fmt1(
             cat.diff.toast_folded_all,
@@ -1042,6 +1246,9 @@ impl DiffView {
         source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> String {
+        if self.is_external_formatter {
+            return String::new();
+        }
         self.folded_files.clear();
         self.fold_policy.mark_custom();
         self.refresh_with_source(options, source);
@@ -1076,7 +1283,7 @@ impl DiffView {
         source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> Option<String> {
-        let loc = self.document.selected_hunk(self.nav.cursor)?;
+        let loc = self.active_doc().selected_hunk(self.active_nav().cursor)?;
         let entry = self
             .hunk_extra_context
             .entry((loc.file_idx, loc.hunk_idx))
@@ -1123,7 +1330,7 @@ impl DiffView {
         source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> Option<String> {
-        let loc = self.document.selected_hunk(self.nav.cursor)?;
+        let loc = self.active_doc().selected_hunk(self.active_nav().cursor)?;
         let key = (loc.file_idx, loc.hunk_idx);
         let cur_extra = self.hunk_extra_context.get(&key).copied().unwrap_or(0);
         let cat = crate::i18n::catalog(options.locale());
@@ -1183,23 +1390,28 @@ impl DiffView {
         source: DiffBlobSource<'_>,
         visible_height: usize,
     ) -> Option<String> {
-        let row = self.document.rows.get(self.nav.cursor)?;
-        match row.row_type {
+        let active_cursor = self.active_nav().cursor;
+        let (row_type, is_no_newline, f_idx_opt) = {
+            let doc = self.active_doc();
+            let row = doc.rows.get(active_cursor)?;
+            let f_idx = doc
+                .line_to_file
+                .get(active_cursor)
+                .copied()
+                .flatten()
+                .map(|i| i as usize);
+            (row.row_type, is_no_newline_row(row), f_idx)
+        };
+        match row_type {
             DiffLineType::StatFile => {
-                let f_idx = self
-                    .document
-                    .line_to_file
-                    .get(self.nav.cursor)
-                    .copied()
-                    .flatten()? as usize;
+                let f_idx = f_idx_opt?;
                 let path = self.diff.files.get(f_idx)?.path.clone();
                 if self.folded_files.remove(&f_idx) {
                     self.fold_policy.mark_custom();
                     self.refresh_with_source(options, source);
                 }
-                if let Some(&target_row) = self.document.file_indices.get(f_idx) {
-                    self.nav.cursor = target_row.min(self.document.len().saturating_sub(1));
-                    self.adjust_scroll(visible_height);
+                if let Some(target_row) = self.file_header_row(f_idx) {
+                    self.set_cursor_wrap(target_row, visible_height);
                     let cat = crate::i18n::catalog(options.locale());
                     return Some(crate::i18n::fmt::fmt1(cat.diff.toast_jumped_to, &path));
                 }
@@ -1209,28 +1421,14 @@ impl DiffView {
             | DiffLineType::FileOld
             | DiffLineType::FileNew
             | DiffLineType::ModeChange => {
-                if self
-                    .document
-                    .line_to_file
-                    .get(self.nav.cursor)
-                    .copied()
-                    .flatten()
-                    .is_some()
-                {
+                if f_idx_opt.is_some() {
                     self.toggle_fold_current_file_with_source(options, source, visible_height)
                 } else {
                     None
                 }
             }
-            DiffLineType::Delimiter if !is_no_newline_row(row) => {
-                if self
-                    .document
-                    .line_to_file
-                    .get(self.nav.cursor)
-                    .copied()
-                    .flatten()
-                    .is_some()
-                {
+            DiffLineType::Delimiter if !is_no_newline => {
+                if f_idx_opt.is_some() {
                     self.toggle_fold_current_file_with_source(options, source, visible_height)
                 } else {
                     None
@@ -1256,7 +1454,7 @@ impl DiffView {
 
     /// Returns the selected file diff and hunk under cursor, if cursor is within a hunk.
     pub fn selected_hunk(&self) -> Option<(&FileDiff, &DiffHunk)> {
-        let loc = self.document.selected_hunk(self.nav.cursor)?;
+        let loc = self.active_doc().selected_hunk(self.active_nav().cursor)?;
         let file = self.diff.files.get(loc.file_idx)?;
         let hunk = file.hunks.get(loc.hunk_idx)?;
         Some((file, hunk))
@@ -1264,7 +1462,8 @@ impl DiffView {
 
     /// Returns all line indices within the hunk under cursor (both old and new lines on a paired side-by-side row).
     pub fn selected_lines(&self) -> Option<(&FileDiff, &DiffHunk, Vec<usize>)> {
-        let (file_idx, hunk_idx, line_indices) = self.document.selected_lines(self.nav.cursor)?;
+        let (file_idx, hunk_idx, line_indices) =
+            self.active_doc().selected_lines(self.active_nav().cursor)?;
         let file = self.diff.files.get(file_idx)?;
         let hunk = file.hunks.get(hunk_idx)?;
         Some((file, hunk, line_indices))
@@ -1273,7 +1472,7 @@ impl DiffView {
     /// Returns the selected file diff, hunk, and 0-based line index within the hunk,
     /// if cursor is on an addition, deletion, or context line.
     pub fn selected_line(&self) -> Option<(&FileDiff, &DiffHunk, usize)> {
-        let loc = self.document.selected_line(self.nav.cursor)?;
+        let loc = self.active_doc().selected_line(self.active_nav().cursor)?;
         let line_idx = loc.line_idx?;
         let file = self.diff.files.get(loc.file_idx)?;
         let hunk = file.hunks.get(loc.hunk_idx)?;
@@ -1381,11 +1580,73 @@ impl DiffView {
             .map(|l| l.content.clone())
     }
 
+    /// Returns `true` when `DiffView` is currently rendering its lazy narrow-terminal unified
+    /// fallback document instead of `self.document`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn is_in_fallback_mode(&self) -> bool {
+        self.last_rendered_is_fallback.get() && self.unified_fallback_document.get().is_some()
+    }
+
+    /// Returns the active document being displayed (`unified_fallback_document` while rendered in
+    /// narrow fallback, otherwise `self.document`).
+    #[inline]
+    fn active_doc(&self) -> &DiffDocument {
+        if self.last_rendered_is_fallback.get()
+            && let Some(fb) = self.unified_fallback_document.get()
+        {
+            return fb;
+        }
+        &self.document
+    }
+
+    /// Returns the active viewport cursor for [`Self::active_doc`].
+    #[inline]
+    fn active_nav(&self) -> ViewportCursor {
+        if self.is_in_fallback_mode()
+            && let Some(fb_nav) = self.fallback_nav.get()
+        {
+            return fb_nav;
+        }
+        self.nav
+    }
+
+    /// Executes `f` against the active document and its viewport cursor, syncing `self.nav`
+    /// whenever mutating `fallback_nav` so exiting narrow fallback preserves cursor position.
+    fn with_active_nav_mut<R>(
+        &mut self,
+        f: impl FnOnce(
+            &DiffDocument,
+            &mut ViewportCursor,
+            Option<crate::diff::paint::WrapLayoutKey>,
+        ) -> R,
+    ) -> R {
+        let key_opt = self.effective_wrap_key();
+        if self.last_rendered_is_fallback.get()
+            && let Some(fb) = self.unified_fallback_document.get()
+        {
+            let mut fb_nav = self.fallback_nav.get().unwrap_or_else(|| {
+                let mapped = self.document.map_cursor_to(self.nav.cursor, fb);
+                let delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
+                ViewportCursor::with_coordinates(mapped, mapped.saturating_sub(delta))
+            });
+            let res = f(fb, &mut fb_nav, key_opt);
+            self.fallback_nav.set(Some(fb_nav));
+            let primary_cursor = fb.map_cursor_to(fb_nav.cursor, &self.document);
+            let delta = fb_nav.cursor.saturating_sub(fb_nav.scroll_offset);
+            self.nav.cursor = primary_cursor;
+            self.nav.scroll_offset = primary_cursor.saturating_sub(delta);
+            res
+        } else {
+            f(&self.document, &mut self.nav, key_opt)
+        }
+    }
+
     /// Returns the selected `FileDiff` and 1-based file line number when the cursor
     /// is on a diff content row (`DiffAdd`, `DiffDel`, or `DiffContext`).
     #[must_use]
     pub fn selected_file_and_lineno(&self) -> Option<(&FileDiff, u32)> {
-        let row = self.document.rows.get(self.nav.cursor)?;
+        let row = self.active_doc().rows.get(self.active_nav().cursor)?;
         if !matches!(
             row.row_type,
             DiffLineType::DiffAdd | DiffLineType::DiffDel | DiffLineType::DiffContext
@@ -1407,12 +1668,14 @@ impl DiffView {
     /// Sets the cursor position directly, clamping to valid line range (or deferring
     /// until the first non-empty document refresh when called on a deferred `DiffView`).
     pub fn set_cursor(&mut self, cursor: usize, visible_height: usize) {
-        if self.document.is_empty() {
-            self.initial_target_line = Some(cursor);
+        if self.active_doc().is_empty() {
+            self.initial_target_line = Some((cursor, visible_height.max(1)));
         } else {
             self.initial_target_line = None;
-            self.nav.cursor = cursor.min(self.document.len().saturating_sub(1));
-            self.adjust_scroll(visible_height);
+            self.with_active_nav_mut(|doc, nav, key_opt| {
+                nav.cursor = cursor.min(doc.len().saturating_sub(1));
+                Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+            });
         }
     }
 
@@ -1431,26 +1694,26 @@ impl DiffView {
     /// Returns the total number of lines in the diff view.
     #[inline]
     pub fn line_count(&self) -> usize {
-        self.document.len()
+        self.active_doc().len()
     }
 
     /// Returns the raw text of the line at index `idx`.
     #[inline]
     pub fn line_text(&self, idx: usize) -> Option<&str> {
-        self.document.row_search_text(idx)
+        self.active_doc().row_search_text(idx)
     }
 
     /// Returns the current cursor index (0-based).
     #[inline]
     pub fn cursor_index(&self) -> usize {
-        self.nav.cursor
+        self.active_nav().cursor
     }
 
     /// Returns the file path currently relevant at the cursor position, if any.
     pub fn current_file(&self) -> Option<&str> {
-        self.document
+        self.active_doc()
             .line_to_file
-            .get(self.nav.cursor)
+            .get(self.active_nav().cursor)
             .copied()
             .flatten()
             .and_then(|idx| self.diff.files.get(idx as usize))
@@ -1460,9 +1723,9 @@ impl DiffView {
     /// Returns the `FileDiff` currently relevant at the cursor position, if any.
     #[must_use]
     pub fn current_file_diff(&self) -> Option<&FileDiff> {
-        self.document
+        self.active_doc()
             .line_to_file
-            .get(self.nav.cursor)
+            .get(self.active_nav().cursor)
             .copied()
             .flatten()
             .and_then(|idx| self.diff.files.get(idx as usize))
@@ -1470,18 +1733,22 @@ impl DiffView {
 
     /// Moves the selection cursor down by `n` lines, updating the scroll viewport.
     pub fn move_down(&mut self, n: usize, visible_height: usize) {
-        let total = self.document.len();
-        if total == 0 {
-            return;
-        }
-        self.nav.cursor = self.nav.cursor.saturating_add(n).min(total - 1);
-        self.adjust_scroll(visible_height);
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            let total = doc.len();
+            if total == 0 {
+                return;
+            }
+            nav.cursor = nav.cursor.saturating_add(n).min(total - 1);
+            Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+        });
     }
 
     /// Moves the selection cursor up by `n` lines, updating the scroll viewport.
     pub fn move_up(&mut self, n: usize, visible_height: usize) {
-        self.nav.cursor = self.nav.cursor.saturating_sub(n);
-        self.adjust_scroll(visible_height);
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            nav.cursor = nav.cursor.saturating_sub(n);
+            Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+        });
     }
 
     /// Moves the cursor down by one screen page.
@@ -1498,88 +1765,109 @@ impl DiffView {
 
     /// Jumps directly to the top of the diff (line 0).
     pub fn home(&mut self) {
-        self.nav.scroll_top();
+        self.with_active_nav_mut(|_, nav, _| {
+            nav.scroll_top();
+        });
     }
 
     /// Jumps directly to the bottom of the diff.
     pub fn end(&mut self, visible_height: usize) {
-        let total = self.document.len();
-        if total == 0 {
-            return;
-        }
-        self.nav.cursor = total - 1;
-        self.adjust_scroll(visible_height);
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            let total = doc.len();
+            if total == 0 {
+                return;
+            }
+            nav.cursor = total - 1;
+            Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+        });
     }
 
     /// Jumps to the next diff hunk header after the cursor.
     pub fn next_hunk(&mut self, visible_height: usize) {
-        let next = self.document.find_next_hunk(self.nav.cursor);
-        if next != self.nav.cursor {
-            self.nav.cursor = next;
-            self.adjust_scroll(visible_height);
-        }
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            let next = doc.find_next_hunk(nav.cursor);
+            if next != nav.cursor {
+                nav.cursor = next;
+                Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+            }
+        });
     }
 
     /// Jumps to the previous diff hunk header before the cursor.
     pub fn prev_hunk(&mut self, visible_height: usize) {
-        let prev = self.document.find_prev_hunk(self.nav.cursor);
-        if prev != self.nav.cursor {
-            self.nav.cursor = prev;
-            self.adjust_scroll(visible_height);
-        }
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            let prev = doc.find_prev_hunk(nav.cursor);
+            if prev != nav.cursor {
+                nav.cursor = prev;
+                Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+            }
+        });
     }
 
     /// Jumps to the next file diff header after the cursor.
     pub fn next_file(&mut self, visible_height: usize) {
-        let next = self.document.find_next_file(self.nav.cursor);
-        if next != self.nav.cursor {
-            self.nav.cursor = next;
-            self.adjust_scroll(visible_height);
-        }
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            let next = doc.find_next_file(nav.cursor);
+            if next != nav.cursor {
+                nav.cursor = next;
+                Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+            }
+        });
     }
 
     /// Jumps to the previous file diff header before the cursor.
     pub fn prev_file(&mut self, visible_height: usize) {
-        let prev = self.document.find_prev_file(self.nav.cursor);
-        if prev != self.nav.cursor {
-            self.nav.cursor = prev;
-            self.adjust_scroll(visible_height);
-        }
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            let prev = doc.find_prev_file(nav.cursor);
+            if prev != nav.cursor {
+                nav.cursor = prev;
+                Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+            }
+        });
     }
 
     /// Returns the current vertical scroll offset.
     #[inline]
     #[must_use]
     pub fn scroll_offset(&self) -> usize {
-        self.nav.scroll_offset
+        self.active_nav().scroll_offset
     }
 
     /// Scrolls the viewport down by `n` lines, clamping to available lines
     /// and keeping the cursor within the visible viewport.
     pub fn scroll_line_down(&mut self, n: usize, visible_height: usize) {
-        if self.document.is_empty() || visible_height == 0 {
-            return;
-        }
-        let max_scroll = self.max_wrap_scroll(visible_height);
-        self.nav.scroll_offset = self.nav.scroll_offset.saturating_add(n).min(max_scroll);
-        if self.nav.cursor < self.nav.scroll_offset {
-            self.nav.cursor = self.nav.scroll_offset;
-        }
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            if doc.is_empty() || visible_height == 0 {
+                return;
+            }
+            let max_scroll = Self::max_wrap_scroll_for_doc(doc, visible_height, key_opt);
+            nav.scroll_offset = nav.scroll_offset.saturating_add(n).min(max_scroll);
+            if nav.cursor < nav.scroll_offset {
+                nav.cursor = nav.scroll_offset;
+            }
+        });
     }
 
     /// Scrolls the viewport up by `n` lines, clamping to 0
     /// and keeping the cursor within the visible viewport.
     pub fn scroll_line_up(&mut self, n: usize, visible_height: usize) {
-        if self.document.is_empty() {
-            return;
-        }
-        self.nav.scroll_offset = self.nav.scroll_offset.saturating_sub(n);
-        if visible_height > 0 {
-            let last_visible = self.last_visible_wrap_row(visible_height);
-            if self.nav.cursor > last_visible {
-                self.nav.cursor = last_visible;
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            if doc.is_empty() {
+                return;
             }
-        }
+            nav.scroll_offset = nav.scroll_offset.saturating_sub(n);
+            if visible_height > 0 {
+                let last_visible = Self::last_visible_wrap_row_for_doc(
+                    doc,
+                    nav.scroll_offset,
+                    visible_height,
+                    key_opt,
+                );
+                if nav.cursor > last_visible {
+                    nav.cursor = last_visible;
+                }
+            }
+        });
     }
 
     /// Returns the current horizontal column scroll offset.
@@ -1622,11 +1910,17 @@ impl DiffView {
         self.is_external_formatter
     }
 
+    /// Updates the cached wrap-layout hint before the next paint (e.g. after resize,
+    /// maximize/unmaximize, split changes, or `wrap-lines` toggles).
+    pub(crate) fn set_wrap_layout_hint(&mut self, key: crate::diff::paint::WrapLayoutKey) {
+        self.last_wrap_layout.set(Some(key));
+    }
+
     /// Returns the effective wrap layout key matching `paint_diff_with_top_row`'s `soft_wrap`
     /// predicate (`!is_external_formatter && options.wrap_lines && col_offset == 0`).
     fn effective_wrap_key(&self) -> Option<crate::diff::paint::WrapLayoutKey> {
         let mut key = self.last_wrap_layout.get()?;
-        key.is_side_by_side = self.document.is_side_by_side;
+        key.is_side_by_side = self.document.is_side_by_side && !self.is_in_fallback_mode();
         key.wrap_lines = key.wrap_lines && !self.is_external_formatter && self.col_offset == 0;
         Some(key)
     }
@@ -1650,11 +1944,13 @@ impl DiffView {
         if !key_opt.is_some_and(|k| k.wrap_lines) {
             return budget;
         }
-        let total = self.document.len();
+        let doc = self.active_doc();
+        let cur = self.active_nav().cursor;
+        let total = doc.len();
         let mut used = 0usize;
         let mut rows = 0usize;
-        while self.nav.cursor + rows + 1 < total {
-            let next_h = Self::doc_row_height(&self.document, self.nav.cursor + rows + 1, key_opt);
+        while cur + rows + 1 < total {
+            let next_h = Self::doc_row_height(doc, cur + rows + 1, key_opt);
             if rows > 0 && used + next_h > budget {
                 break;
             }
@@ -1673,11 +1969,13 @@ impl DiffView {
         if !key_opt.is_some_and(|k| k.wrap_lines) {
             return budget;
         }
+        let doc = self.active_doc();
+        let cur = self.active_nav().cursor;
         let mut used = 0usize;
         let mut rows = 0usize;
-        while rows < self.nav.cursor {
-            let prev_idx = self.nav.cursor - rows - 1;
-            let prev_h = Self::doc_row_height(&self.document, prev_idx, key_opt);
+        while rows < cur {
+            let prev_idx = cur - rows - 1;
+            let prev_h = Self::doc_row_height(doc, prev_idx, key_opt);
             if rows > 0 && used + prev_h > budget {
                 break;
             }
@@ -1690,19 +1988,22 @@ impl DiffView {
         rows.max(1)
     }
 
-    fn max_wrap_scroll(&self, visible_height: usize) -> usize {
-        let total = self.document.len();
+    fn max_wrap_scroll_for_doc(
+        doc: &DiffDocument,
+        visible_height: usize,
+        key_opt: Option<crate::diff::paint::WrapLayoutKey>,
+    ) -> usize {
+        let total = doc.len();
         if total == 0 || visible_height == 0 {
             return 0;
         }
-        let key_opt = self.effective_wrap_key();
         if !key_opt.is_some_and(|k| k.wrap_lines) {
             return total.saturating_sub(visible_height);
         }
         let mut min_scroll = total - 1;
-        let mut used = Self::doc_row_height(&self.document, min_scroll, key_opt);
+        let mut used = Self::doc_row_height(doc, min_scroll, key_opt);
         while min_scroll > 0 {
-            let prev_h = Self::doc_row_height(&self.document, min_scroll - 1, key_opt);
+            let prev_h = Self::doc_row_height(doc, min_scroll - 1, key_opt);
             if used + prev_h > visible_height {
                 break;
             }
@@ -1712,20 +2013,24 @@ impl DiffView {
         min_scroll
     }
 
-    fn last_visible_wrap_row(&self, visible_height: usize) -> usize {
-        let total = self.document.len();
+    fn last_visible_wrap_row_for_doc(
+        doc: &DiffDocument,
+        scroll_offset: usize,
+        visible_height: usize,
+        key_opt: Option<crate::diff::paint::WrapLayoutKey>,
+    ) -> usize {
+        let total = doc.len();
         if total == 0 || visible_height == 0 {
             return 0;
         }
-        let key_opt = self.effective_wrap_key();
         if !key_opt.is_some_and(|k| k.wrap_lines) {
-            return (self.nav.scroll_offset + visible_height).saturating_sub(1);
+            return (scroll_offset + visible_height).saturating_sub(1);
         }
         let mut used = 0usize;
-        let mut last_vis = self.nav.scroll_offset.min(total - 1);
-        for idx in self.nav.scroll_offset..total {
-            let h = Self::doc_row_height(&self.document, idx, key_opt);
-            if idx > self.nav.scroll_offset && used + h > visible_height {
+        let mut last_vis = scroll_offset.min(total - 1);
+        for idx in scroll_offset..total {
+            let h = Self::doc_row_height(doc, idx, key_opt);
+            if idx > scroll_offset && used + h > visible_height {
                 break;
             }
             used += h;
@@ -1750,8 +2055,9 @@ impl DiffView {
         if nav.cursor > last {
             nav.cursor = last;
         }
-        if nav.scroll_offset > last {
-            nav.scroll_offset = last;
+        let max_scroll = Self::max_wrap_scroll_for_doc(doc, visible_height, key_opt);
+        if nav.scroll_offset > max_scroll {
+            nav.scroll_offset = max_scroll;
         }
         if !key_opt.is_some_and(|k| k.wrap_lines) {
             nav.adjust_scroll(visible_height);
@@ -1778,32 +2084,35 @@ impl DiffView {
 
     /// Sets cursor position and adjusts viewport scroll using cached wrap heights.
     pub(crate) fn set_cursor_wrap(&mut self, pos: usize, visible_height: usize) {
-        let total = self.document.len();
-        if total == 0 {
-            self.nav.reset();
-            return;
-        }
-        self.nav.cursor = pos.min(total - 1);
-        if visible_height > 0 {
-            let max_scroll = self.max_wrap_scroll(visible_height);
-            if self.nav.scroll_offset > max_scroll {
-                self.nav.scroll_offset = max_scroll;
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            let total = doc.len();
+            if total == 0 {
+                nav.reset();
+                return;
             }
-        }
-        self.adjust_scroll(visible_height);
+            nav.cursor = pos.min(total - 1);
+            if visible_height > 0 {
+                let max_scroll = Self::max_wrap_scroll_for_doc(doc, visible_height, key_opt);
+                if nav.scroll_offset > max_scroll {
+                    nav.scroll_offset = max_scroll;
+                }
+            }
+            Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+        });
     }
 
     pub(crate) fn adjust_scroll(&mut self, visible_height: usize) {
-        let key_opt = self.effective_wrap_key();
-        Self::adjust_scroll_for_doc(&self.document, &mut self.nav, visible_height, key_opt);
+        self.with_active_nav_mut(|doc, nav, key_opt| {
+            Self::adjust_scroll_for_doc(doc, nav, visible_height, key_opt);
+        });
     }
 
     /// Returns the 0-based index of the file at or above the current cursor position.
     #[must_use]
     pub fn current_file_index(&self) -> Option<usize> {
-        self.document
+        self.active_doc()
             .line_to_file
-            .get(self.nav.cursor)
+            .get(self.active_nav().cursor)
             .copied()
             .flatten()
             .map(|idx| idx as usize)
@@ -1847,7 +2156,9 @@ impl DiffView {
                 .get(f_idx)
                 .map(crate::diff::layout::format_real_file_header);
         }
-        let row = self.document.rows.get(self.nav.cursor)?;
+        let doc = self.active_doc();
+        let cur = self.active_nav().cursor;
+        let row = doc.rows.get(cur)?;
         match row.row_type {
             DiffLineType::FileHeader | DiffLineType::ModeChange => {
                 let f_idx = self.current_file_index()?;
@@ -1864,10 +2175,9 @@ impl DiffView {
                     .map(crate::diff::layout::format_real_file_header)
             }
             DiffLineType::HunkHeader => {
-                let loc = self
-                    .document
+                let loc = doc
                     .line_to_hunk
-                    .get(self.nav.cursor)
+                    .get(cur)
                     .copied()
                     .flatten()
                     .or(row.anchor)?;
@@ -1904,10 +2214,10 @@ impl DiffView {
         crate::canvas::render_view_to_writer(self, writer, width, height, options, caps)
     }
 
-    /// Returns the primary document row index of `file_idx`'s file header, if present.
+    /// Returns the active document row index of `file_idx`'s file header, if present.
     #[must_use]
     pub(crate) fn file_header_row(&self, file_idx: usize) -> Option<usize> {
-        self.document.file_indices.get(file_idx).copied()
+        self.active_doc().file_indices.get(file_idx).copied()
     }
 
     /// Returns the active mouse code selection when it still matches the live document identity
@@ -1940,9 +2250,13 @@ impl DiffView {
     #[must_use]
     pub(crate) fn cursor_in_selection_doc(&self, is_fallback: bool) -> usize {
         if is_fallback {
-            self.unified_fallback_document
-                .get()
-                .map_or(0, |fb| self.document.map_cursor_to(self.nav.cursor, fb))
+            if let Some(fb_nav) = self.fallback_nav.get() {
+                fb_nav.cursor
+            } else {
+                self.unified_fallback_document
+                    .get()
+                    .map_or(0, |fb| self.document.map_cursor_to(self.nav.cursor, fb))
+            }
         } else {
             self.nav.cursor
         }
@@ -1982,7 +2296,7 @@ impl DiffView {
         painted: crate::diff::paint::PaintedDiffRow,
         local_x: u16,
         locked_side: Option<crate::diff::paint::DiffSelectionSide>,
-        tab_size: usize,
+        options: &ViewOptions,
     ) -> Option<(
         crate::diff::paint::DiffSelectionSide,
         bool,
@@ -2056,10 +2370,17 @@ impl DiffView {
             let in_gutter = span.text_start_x > 0 && local_x < span.text_start_x;
             let (char_start, char_end, past_eol) = if self.is_external_formatter {
                 let expanded =
-                    crate::diff::paint::external_formatter_plain_line(&cell.text, tab_size);
+                    crate::diff::paint::external_formatter_plain_line(&cell.text, options.tab_size);
                 hit_test_text_span(&expanded, span, local_x)
             } else {
-                hit_test_text_span(&cell.text, span, local_x)
+                let pane_w = self.last_wrap_layout.get().map_or(usize::MAX, |k| k.width);
+                let visible = crate::diff::paint::visible_unified_cell_text(
+                    row_pair.row_type,
+                    &cell.text,
+                    options,
+                    pane_w,
+                );
+                hit_test_text_span(visible, span, local_x)
             };
             Some((
                 side,
@@ -2095,8 +2416,8 @@ impl DiffView {
     /// Returns `Some((text, line_count))` when at least one non-empty line or multi-line block
     /// is selected.
     #[must_use]
-    pub(crate) fn extract_selected_code(&self, tab_size: usize) -> Option<(String, usize)> {
-        use crate::diff::paint::{DiffSelectionSide, slice_chars};
+    pub(crate) fn extract_selected_code(&self, options: &ViewOptions) -> Option<(String, usize)> {
+        use crate::diff::paint::{DiffSelectionSide, slice_chars, visible_unified_cell_text};
 
         let sel = self.code_selection()?;
         let doc = self.selection_doc(sel.is_fallback)?;
@@ -2109,6 +2430,7 @@ impl DiffView {
             return None;
         }
 
+        let pane_w = self.last_wrap_layout.get().map_or(usize::MAX, |k| k.width);
         let mut out = String::new();
         let mut line_count = 0usize;
         for doc_row in lo..=hi_clamped {
@@ -2128,10 +2450,16 @@ impl DiffView {
             };
             let plain: std::borrow::Cow<'_, str> = if self.is_external_formatter {
                 std::borrow::Cow::Owned(crate::diff::paint::external_formatter_plain_line(
-                    &cell.text, tab_size,
+                    &cell.text,
+                    options.tab_size,
                 ))
             } else {
-                std::borrow::Cow::Borrowed(cell.text.as_ref())
+                std::borrow::Cow::Borrowed(visible_unified_cell_text(
+                    row.row_type,
+                    cell.text.as_ref(),
+                    options,
+                    pane_w,
+                ))
             };
             let line_char_len = plain.chars().count();
             let Some((s, e, _)) =
@@ -2160,9 +2488,9 @@ impl DiffView {
     #[must_use]
     pub(crate) fn yank_selection_or_cursor(
         &self,
-        tab_size: usize,
+        options: &ViewOptions,
     ) -> Option<(String, Option<usize>)> {
-        if let Some((selected, lines)) = self.extract_selected_code(tab_size) {
+        if let Some((selected, lines)) = self.extract_selected_code(options) {
             return Some((selected, Some(lines)));
         }
         self.yank_text_at_cursor().map(|t| (t, None))
@@ -2415,21 +2743,26 @@ impl DiffView {
                 ctx.options,
                 ctx.diff_theme,
             );
-            fallback_key.wrap_lines &= self.col_offset == 0;
+            // Store raw `options.wrap_lines` before masking with `col_offset == 0` so
+            // `effective_wrap_key()` reflects `scroll_first_col()` prior to the next paint.
             self.last_wrap_layout.set(Some(fallback_key));
+            fallback_key.wrap_lines &= self.col_offset == 0;
             self.last_rendered_is_fallback.set(true);
-            let mapped_cursor = self.document.map_cursor_to(self.nav.cursor, fallback_doc);
-            let screen_delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
-            let mut fallback_nav = ViewportCursor::with_coordinates(
-                mapped_cursor,
-                mapped_cursor.saturating_sub(screen_delta),
-            );
+            let mut fallback_nav = self.fallback_nav.get().unwrap_or_else(|| {
+                let mapped_cursor = self.document.map_cursor_to(self.nav.cursor, fallback_doc);
+                let screen_delta = self.nav.cursor.saturating_sub(self.nav.scroll_offset);
+                ViewportCursor::with_coordinates(
+                    mapped_cursor,
+                    mapped_cursor.saturating_sub(screen_delta),
+                )
+            });
             Self::adjust_scroll_for_doc(
                 fallback_doc,
                 &mut fallback_nav,
                 h.saturating_sub(2),
                 Some(fallback_key),
             );
+            self.fallback_nav.set(Some(fallback_nav));
             let mapped_scroll = fallback_nav.scroll_offset;
             let mapped_cursor = fallback_nav.cursor;
             let viewport = crate::diff::paint::DiffViewport {
@@ -2460,6 +2793,7 @@ impl DiffView {
             );
             self.last_wrap_layout.set(Some(layout_key));
             self.last_rendered_is_fallback.set(false);
+            self.fallback_nav.set(None);
             let viewport = crate::diff::paint::DiffViewport {
                 width: w.min(u16::MAX as usize) as u16,
                 height: h.min(u16::MAX as usize) as u16,
@@ -2582,8 +2916,8 @@ impl DiffView {
 
         // 3. Status bar (Row height - 1)
         if h >= 2 {
-            let total = self.document.len();
-            let current = if total == 0 { 0 } else { self.nav.cursor + 1 };
+            let total = sticky_doc.len();
+            let current = if total == 0 { 0 } else { sticky_cursor + 1 };
             let pct = (current * 100).checked_div(total).unwrap_or(100);
             let file_ctx = self.current_file().unwrap_or("");
             let cur_s = current.to_string();
@@ -2609,7 +2943,7 @@ impl DiffView {
             } else {
                 crate::i18n::fmt::fmt4(cat.diff.status_bar_file, &cur_s, &tot_s, &pct_s, file_ctx)
             };
-            if options.wrap_lines && self.col_offset == 0 {
+            if !self.is_external_formatter && options.wrap_lines && self.col_offset == 0 {
                 status_left.push_str(cat.diff.status_suffix_wrap);
             } else if self.col_offset > 0 {
                 status_left.push_str(&crate::i18n::fmt::fmt1(
@@ -2617,7 +2951,7 @@ impl DiffView {
                     &self.col_offset.to_string(),
                 ));
             }
-            if !self.folded_files.is_empty() {
+            if !self.is_external_formatter && !self.folded_files.is_empty() {
                 status_left.push_str(&crate::i18n::fmt::fmt2(
                     cat.diff.status_suffix_folded,
                     &self.folded_files.len().to_string(),
@@ -2836,6 +3170,14 @@ impl super::View for DiffView {
         &mut self.nav
     }
 
+    fn cursor(&self) -> usize {
+        self.cursor_index()
+    }
+
+    fn scroll_offset(&self) -> usize {
+        self.scroll_offset()
+    }
+
     fn render(&self, canvas: &mut Canvas<'_>, ctx: &RenderContext<'_>) {
         self.render_to_canvas(canvas, ctx);
     }
@@ -2936,7 +3278,7 @@ impl super::View for DiffView {
             mode == Some(0o160_000)
         };
 
-        if let Some(row) = self.document.rows.get(self.nav.cursor)
+        if let Some(row) = self.active_doc().rows.get(self.active_nav().cursor)
             && matches!(
                 row.row_type,
                 DiffLineType::DiffAdd | DiffLineType::DiffDel | DiffLineType::DiffContext
@@ -3001,10 +3343,11 @@ impl super::View for DiffView {
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
+        let active_row = self.active_doc().rows.get(self.active_nav().cursor);
         let active_file = if let Some((file, lineno)) = self.selected_file_and_lineno() {
             ctx.file = Some(file.path.clone());
             ctx.lineno = Some(lineno as usize);
-            if let Some(row) = self.document.rows.get(self.nav.cursor) {
+            if let Some(row) = active_row {
                 ctx.lineno_old = self
                     .resolve_content_row_old_lineno(row, file)
                     .map(|n| n as usize);
@@ -3026,7 +3369,7 @@ impl super::View for DiffView {
                 _ => Some(file.path.clone()),
             };
         }
-        if let Some(row) = self.document.rows.get(self.nav.cursor)
+        if let Some(row) = active_row
             && let Some(cell) = row.right.as_ref().or(row.left.as_ref())
         {
             ctx.text = Some(if self.is_external_formatter {
@@ -4718,5 +5061,970 @@ mod tests {
                 "Empty rows must return None from resolve_fallback_row_strict"
             );
         }
+    }
+
+    #[test]
+    fn test_round1_d21_d24_external_formatter_fold_badges_and_initial_target_height() {
+        // D21: External formatter view ignores `fold_all_files` / `unfold_all_files` and hides
+        // `[wrap]` / `[M/N folded]` title badges.
+        let opts = ViewOptions {
+            wrap_lines: true,
+            ..Default::default()
+        };
+        let ext_doc = crate::diff::DiffDocument {
+            rows: vec![crate::diff::RowPair::unified(
+                crate::diff::RowCell::new(crate::diff::LineMarker::None, "formatted", None),
+                None,
+                DiffLineType::DiffContext,
+            )],
+            file_indices: Vec::new(),
+            hunk_indices: Vec::new(),
+            line_to_file: vec![None],
+            line_to_hunk: vec![None],
+            max_lineno_digits: 0,
+            is_side_by_side: false,
+        };
+        let mut ext_view = DiffView::new_with_options(make_test_diff(), &opts, None);
+        ext_view.refresh_with_document(Arc::new(ext_doc), true);
+        assert!(ext_view.fold_all_files(&opts, None, 20).is_empty());
+        assert_eq!(ext_view.folded_file_count(), 0);
+        assert!(ext_view.unfold_all_files(&opts, None, 20).is_empty());
+        let mut term = crate::headless::HeadlessTerminal::new(100, 6);
+        ext_view
+            .render_with_options(&mut term, 100, 6, &opts)
+            .unwrap();
+        let title = term.line_text(0);
+        assert!(
+            !title.contains("[wrap]"),
+            "external formatter title must hide [wrap]: {title:?}"
+        );
+        assert!(
+            !title.contains("folded"),
+            "external formatter title must hide folded badge: {title:?}"
+        );
+
+        // D24: `set_initial_target_line_with_height` scrolls viewport so target row is visible in
+        // a short pane (`visible_height == 5`).
+        let lines: Vec<HunkLine> = (1..=30)
+            .map(|i| hunk_line(DiffLineKind::Add, &format!("line {i}")))
+            .collect();
+        let mut dv = DiffView::new_with_options(
+            Arc::new(diff_with_lines(lines)),
+            &ViewOptions::default(),
+            None,
+        );
+        dv.set_initial_target_line_with_height(20, 5);
+        assert_eq!(dv.cursor_index(), 20);
+        assert!(dv.cursor_index() >= dv.scroll_offset());
+        assert!(dv.cursor_index() < dv.scroll_offset() + 5);
+    }
+
+    #[test]
+    fn test_round2_c1_c3_c4_replace_diff_file_remap_shrink_scroll_clamp_and_fallback_wrap_key() {
+        let mk_file = |path: &str, marker: &str| FileDiff {
+            path: path.to_string(),
+            status: FileChangeStatus::Modified,
+            additions: 2,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_len: 1,
+                new_start: 1,
+                new_len: 2,
+                lines: vec![
+                    hunk_line(DiffLineKind::Context, &format!("{marker}_ctx")),
+                    hunk_line(DiffLineKind::Add, &format!("{marker}_add")),
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mk_diff = |files: Vec<FileDiff>| CommitDiff {
+            files,
+            ..make_test_diff()
+        };
+
+        let opts = ViewOptions::default();
+        let caps = crate::term_cap::TerminalCapabilities::default();
+
+        // R2-C1: Removing earlier file `a.rs` or inserting `0_new.rs` must keep cursor on `b.rs`.
+        let mut dv = DiffView::new_with_options(
+            mk_diff(vec![
+                mk_file("a.rs", "AAA"),
+                mk_file("b.rs", "BBB"),
+                mk_file("c.rs", "CCC"),
+            ]),
+            &opts,
+            None,
+        );
+        let b_add_row = dv
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("BBB_add"))
+            .expect("b.rs add row");
+        dv.set_cursor(b_add_row, 20);
+        dv.replace_diff_preserving_state_with_source(
+            mk_diff(vec![mk_file("b.rs", "BBB"), mk_file("c.rs", "CCC")]),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv.document().rows[dv.cursor_index()]
+                .search_text()
+                .contains("BBB_add"),
+            "removing a.rs must keep cursor anchored on b.rs, got: {:?}",
+            dv.document().rows[dv.cursor_index()].search_text()
+        );
+
+        dv.replace_diff_preserving_state_with_source(
+            mk_diff(vec![
+                mk_file("0_new.rs", "NNN"),
+                mk_file("b.rs", "BBB"),
+                mk_file("c.rs", "CCC"),
+            ]),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv.document().rows[dv.cursor_index()]
+                .search_text()
+                .contains("BBB_add"),
+            "inserting 0_new.rs ahead must keep cursor anchored on b.rs, got: {:?}",
+            dv.document().rows[dv.cursor_index()].search_text()
+        );
+
+        // R2-C3: Folding/shrinking a DiffView scrolled near bottom must clamp `scroll_offset`
+        // to `max_wrap_scroll` (even when cursor sits on a commit header where `cur_f == None`).
+        let many_lines: Vec<HunkLine> = (1..=60)
+            .map(|i| hunk_line(DiffLineKind::Add, &format!("row {i}")))
+            .collect();
+        let mut dv_shrink =
+            DiffView::new_with_options(Arc::new(diff_with_lines(many_lines)), &opts, None);
+        dv_shrink.end(20);
+        assert!(dv_shrink.scroll_offset() > 30);
+        let _ = dv_shrink.fold_all_files(&opts, None, 20);
+        assert_eq!(
+            dv_shrink.scroll_offset(),
+            0,
+            "shrinking diff below visible_height must clamp scroll_offset to 0"
+        );
+
+        // R2-C4: Narrow unified fallback sets `effective_wrap_key().is_side_by_side == false` and
+        // preserves raw `wrap_lines == true` after horizontal scroll + `scroll_first_col()`.
+        let sbs_wrap_opts = ViewOptions {
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            side_by_side_min_width: 100,
+            wrap_lines: true,
+            ..Default::default()
+        };
+        let mut dv_fb = DiffView::new_with_options(
+            mk_diff(vec![mk_file("a.rs", "wide_line_payload_for_fallback")]),
+            &sbs_wrap_opts,
+            None,
+        );
+        dv_fb.scroll_right(4);
+        let mut sink = Vec::new();
+        dv_fb
+            .render_with_options(&mut sink, 50, 12, &sbs_wrap_opts)
+            .unwrap();
+        assert!(!dv_fb.effective_wrap_key().unwrap().is_side_by_side);
+        assert!(!dv_fb.effective_wrap_key().unwrap().wrap_lines);
+        dv_fb.scroll_first_col();
+        let key_after = dv_fb.effective_wrap_key().unwrap();
+        assert!(
+            !key_after.is_side_by_side && key_after.wrap_lines,
+            "scroll_first_col in narrow fallback must immediately re-enable unified wrap_lines: {key_after:?}"
+        );
+    }
+
+    #[test]
+    fn test_round3_replace_diff_same_file_hunk_shift_deleted_remap_and_fallback_reset() {
+        let opts = ViewOptions::default();
+        let caps = crate::term_cap::TerminalCapabilities::default();
+
+        let hunk_top = DiffHunk {
+            old_start: 1,
+            old_len: 2,
+            new_start: 1,
+            new_len: 2,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, "top_ctx"),
+                hunk_line(DiffLineKind::Remove, "top_del"),
+                hunk_line(DiffLineKind::Add, "top_add"),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let hunk_bottom = DiffHunk {
+            old_start: 100,
+            old_len: 2,
+            new_start: 100,
+            new_len: 2,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, "bot_ctx"),
+                hunk_line(DiffLineKind::Remove, "bot_del_target"),
+                hunk_line(DiffLineKind::Add, "bot_add_target"),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let mk_single_file_diff = |hunks: Vec<DiffHunk>| CommitDiff {
+            files: vec![FileDiff {
+                path: "single.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: hunks.len(),
+                deletions: hunks.len(),
+                hunks,
+                ..Default::default()
+            }],
+            ..make_test_diff()
+        };
+
+        // R3-7a: Removing an earlier hunk in the SAME file (`file_idx == 0`) must keep cursor on
+        // the surviving `bot_add_target` line in hunk 100.
+        let mut dv = DiffView::new_with_options(
+            mk_single_file_diff(vec![hunk_top.clone(), hunk_bottom.clone()]),
+            &opts,
+            None,
+        );
+        let bot_add_row = dv
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("bot_add_target"))
+            .expect("bot_add_target");
+        dv.set_cursor(bot_add_row, 20);
+        dv.replace_diff_preserving_state_with_source(
+            mk_single_file_diff(vec![hunk_bottom.clone()]),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv.document().rows[dv.cursor_index()]
+                .search_text()
+                .contains("bot_add_target"),
+            "removing earlier hunk in same file must keep cursor on bot_add_target, got: {:?}",
+            dv.document().rows[dv.cursor_index()].search_text()
+        );
+
+        // R3-7b: Cursor on a deleted line (`old_lineno = Some(101), new_lineno = None`) must remap
+        // back onto `bot_del_target` when a new hunk is inserted ahead in the same file.
+        let bot_del_row = dv
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("bot_del_target"))
+            .expect("bot_del_target");
+        dv.set_cursor(bot_del_row, 20);
+        dv.replace_diff_preserving_state_with_source(
+            mk_single_file_diff(vec![hunk_top, hunk_bottom.clone()]),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv.document().rows[dv.cursor_index()]
+                .search_text()
+                .contains("bot_del_target"),
+            "inserting earlier hunk in same file must keep cursor on deleted line bot_del_target, got: {:?}",
+            dv.document().rows[dv.cursor_index()].search_text()
+        );
+
+        // R3-8: `refresh_with_document` clears stale `last_rendered_is_fallback`.
+        let sbs_opts = ViewOptions {
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            side_by_side_min_width: 100,
+            wrap_lines: true,
+            ..Default::default()
+        };
+        let mut dv_fb =
+            DiffView::new_with_options(mk_single_file_diff(vec![hunk_bottom]), &sbs_opts, None);
+        let mut sink = Vec::new();
+        dv_fb
+            .render_with_options(&mut sink, 50, 12, &sbs_opts)
+            .unwrap();
+        assert!(
+            !dv_fb.effective_wrap_key().unwrap().is_side_by_side,
+            "narrow render must mark fallback"
+        );
+        let rebuilt = std::sync::Arc::clone(&dv_fb.document);
+        dv_fb.refresh_with_document(rebuilt, false);
+        assert!(
+            dv_fb.effective_wrap_key().unwrap().is_side_by_side,
+            "refresh_with_document must clear stale last_rendered_is_fallback flag"
+        );
+    }
+
+    #[test]
+    fn test_round4_narrow_sbs_fallback_reaches_additions_and_delta_hunk_shift_remap() {
+        let caps = crate::term_cap::TerminalCapabilities::default();
+
+        // R4-8: Narrow Side-by-Side fallback on a 30-del + 30-add replacement hunk lets
+        // navigation (`end`, `cursor_index`, `line_text`, `yank_text_at_cursor`) reach `+add_29`
+        // and paint it visibly on screen instead of capping at `-del_29`.
+        let mut repl_lines = Vec::new();
+        for i in 0..30 {
+            repl_lines.push(hunk_line(
+                DiffLineKind::Remove,
+                &format!("shared ctx line {i:02} del_line_{i:02}"),
+            ));
+        }
+        for i in 0..30 {
+            repl_lines.push(hunk_line(
+                DiffLineKind::Add,
+                &format!("shared ctx line {i:02} add_line_{i:02}"),
+            ));
+        }
+        let repl_diff = CommitDiff {
+            files: vec![FileDiff {
+                path: "replace.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: 30,
+                deletions: 30,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 30,
+                    new_start: 1,
+                    new_len: 30,
+                    func_context: None,
+                    lines: repl_lines,
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            ..make_test_diff()
+        };
+        let sbs_opts = ViewOptions {
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            side_by_side_min_width: 100,
+            diff_sticky_header: false,
+            ..Default::default()
+        };
+        let mut dv_sbs = DiffView::new_with_options(repl_diff, &sbs_opts, None);
+        let mut term = crate::headless::HeadlessTerminal::new(80, 24);
+        dv_sbs
+            .render_with_options(&mut term, 80, 24, &sbs_opts)
+            .unwrap();
+        assert!(dv_sbs.is_in_fallback_mode());
+        assert!(
+            dv_sbs.line_count() > dv_sbs.document().len() + 20,
+            "paired SBS lines must make unified fallback strictly longer than primary SBS doc"
+        );
+
+        dv_sbs.end(22);
+        let end_text = dv_sbs.line_text(dv_sbs.cursor_index()).unwrap_or("");
+        assert!(
+            end_text.contains("add_line_29"),
+            "end() in narrow SBS fallback must reach +add_line_29, got: {end_text:?}"
+        );
+        assert_eq!(
+            dv_sbs.yank_text_at_cursor().as_deref(),
+            Some("shared ctx line 29 add_line_29")
+        );
+
+        term.clear();
+        dv_sbs
+            .render_with_options(&mut term, 80, 24, &sbs_opts)
+            .unwrap();
+        let screen: String = (0..24)
+            .map(|r| term.line_text(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("add_line_29"),
+            "narrow SBS fallback viewport after end() must visibly render add_line_29"
+        );
+
+        // R4-9: `replace_diff_preserving_state_with_source` preserves cursor and
+        // `hunk_extra_context` when an earlier hunk with `old_len != new_len` (+3 lines) is
+        // staged, reverted, or newly inserted.
+        let opts = ViewOptions::default();
+        let hunk_delta = DiffHunk {
+            old_start: 1,
+            old_len: 2,
+            new_start: 1,
+            new_len: 5,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, "top_ctx"),
+                hunk_line(DiffLineKind::Add, "top_add_1"),
+                hunk_line(DiffLineKind::Add, "top_add_2"),
+                hunk_line(DiffLineKind::Add, "top_add_3"),
+                hunk_line(DiffLineKind::Context, "top_ctx_2"),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let mk_hunk = |old_s: u32, new_s: u32, tag: &str| DiffHunk {
+            old_start: old_s,
+            old_len: 2,
+            new_start: new_s,
+            new_len: 2,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, &format!("{tag}_ctx")),
+                hunk_line(DiffLineKind::Remove, &format!("{tag}_del")),
+                hunk_line(DiffLineKind::Add, &format!("{tag}_add")),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let mk_file_diff = |hunks: Vec<DiffHunk>| CommitDiff {
+            files: vec![FileDiff {
+                path: "delta.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: 5,
+                deletions: 2,
+                hunks,
+                ..Default::default()
+            }],
+            ..make_test_diff()
+        };
+
+        // Case A1 (earlier +3 hunk staged -> surviving hunks keep `new_start` invariant, `old_start` shifts +3).
+        let mut dv_stage = DiffView::new_with_options(
+            mk_file_diff(vec![
+                hunk_delta.clone(),
+                mk_hunk(50, 53, "mid"),
+                mk_hunk(100, 103, "bot"),
+            ]),
+            &opts,
+            None,
+        );
+        dv_stage.hunk_extra_context.insert((0, 2), 10);
+        let bot_row = dv_stage
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("bot_add"))
+            .expect("bot_add");
+        dv_stage.set_cursor(bot_row, 20);
+        dv_stage.replace_diff_preserving_state_with_source(
+            mk_file_diff(vec![mk_hunk(53, 53, "mid"), mk_hunk(103, 103, "bot")]),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv_stage
+                .line_text(dv_stage.cursor_index())
+                .unwrap_or("")
+                .contains("bot_add"),
+            "staging earlier +3 hunk must keep cursor on bot_add, got: {:?}",
+            dv_stage.line_text(dv_stage.cursor_index())
+        );
+        assert_eq!(
+            dv_stage.hunk_extra_context.get(&(0, 1)),
+            Some(&10),
+            "staging earlier +3 hunk must migrate hunk_extra_context to surviving hunk 1"
+        );
+
+        // Case A2 (earlier +3 hunk reverted -> surviving hunks keep `old_start` invariant, `new_start` shifts -3).
+        let mut dv_rev = DiffView::new_with_options(
+            mk_file_diff(vec![
+                hunk_delta.clone(),
+                mk_hunk(50, 53, "mid"),
+                mk_hunk(100, 103, "bot"),
+            ]),
+            &opts,
+            None,
+        );
+        dv_rev.hunk_extra_context.insert((0, 2), 10);
+        let bot_row_rev = dv_rev
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("bot_add"))
+            .expect("bot_add");
+        dv_rev.set_cursor(bot_row_rev, 20);
+        dv_rev.replace_diff_preserving_state_with_source(
+            mk_file_diff(vec![mk_hunk(50, 50, "mid"), mk_hunk(100, 100, "bot")]),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv_rev
+                .line_text(dv_rev.cursor_index())
+                .unwrap_or("")
+                .contains("bot_add"),
+            "reverting earlier +3 hunk must keep cursor on bot_add, got: {:?}",
+            dv_rev.line_text(dv_rev.cursor_index())
+        );
+        assert_eq!(
+            dv_rev.hunk_extra_context.get(&(0, 1)),
+            Some(&10),
+            "reverting earlier +3 hunk must migrate hunk_extra_context to surviving hunk 1"
+        );
+
+        // Case B (new +3 hunk inserted ahead -> old hunk 1 at (100, 100) shifts to hunk 2 at (100, 103)).
+        let mut dv_ins = DiffView::new_with_options(
+            mk_file_diff(vec![mk_hunk(1, 1, "top"), mk_hunk(100, 100, "bot")]),
+            &opts,
+            None,
+        );
+        let bot_row_ins = dv_ins
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("bot_add"))
+            .expect("bot_add");
+        dv_ins.set_cursor(bot_row_ins, 20);
+        dv_ins.replace_diff_preserving_state_with_source(
+            mk_file_diff(vec![
+                mk_hunk(1, 1, "top"),
+                DiffHunk {
+                    old_start: 50,
+                    old_len: 1,
+                    new_start: 50,
+                    new_len: 4,
+                    func_context: None,
+                    lines: vec![
+                        hunk_line(DiffLineKind::Context, "ins_ctx"),
+                        hunk_line(DiffLineKind::Add, "ins_1"),
+                        hunk_line(DiffLineKind::Add, "ins_2"),
+                        hunk_line(DiffLineKind::Add, "ins_3"),
+                    ],
+                    raw_lines: Vec::new(),
+                },
+                mk_hunk(100, 103, "bot"),
+            ]),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv_ins
+                .line_text(dv_ins.cursor_index())
+                .unwrap_or("")
+                .contains("bot_add"),
+            "inserting new +3 hunk ahead must keep cursor on bot_add, got: {:?}",
+            dv_ins.line_text(dv_ins.cursor_index())
+        );
+    }
+
+    #[test]
+    fn test_round5_fallback_status_bar_shifted_long_hunk_remap_and_clear_cached_blobs() {
+        let caps = crate::term_cap::TerminalCapabilities::default();
+
+        // R5-1 & R5-4: Narrow SBS fallback status bar uses `fallback_doc` len/cursor monotonically,
+        // `clear_cached_blobs()` resets `last_rendered_is_fallback`, and `clear_cached_blobs_for_refresh()`
+        // preserves the fallback cursor (`+add_line_29`) across `refresh_with_document`.
+        let mut repl_lines = Vec::new();
+        for i in 0..30 {
+            repl_lines.push(hunk_line(
+                DiffLineKind::Remove,
+                &format!("shared ctx line {i:02} del_line_{i:02}"),
+            ));
+        }
+        for i in 0..30 {
+            repl_lines.push(hunk_line(
+                DiffLineKind::Add,
+                &format!("shared ctx line {i:02} add_line_{i:02}"),
+            ));
+        }
+        let repl_diff = CommitDiff {
+            files: vec![FileDiff {
+                path: "replace.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: 30,
+                deletions: 30,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 30,
+                    new_start: 1,
+                    new_len: 30,
+                    func_context: None,
+                    lines: repl_lines,
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            ..make_test_diff()
+        };
+        let sbs_opts = ViewOptions {
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            side_by_side_min_width: 100,
+            diff_sticky_header: false,
+            wrap_lines: true,
+            ..Default::default()
+        };
+        let mut dv_fb = DiffView::new_with_options(repl_diff, &sbs_opts, None);
+        let mut term = crate::headless::HeadlessTerminal::new(80, 24);
+        dv_fb
+            .render_with_options(&mut term, 80, 24, &sbs_opts)
+            .unwrap();
+        let fb_len = dv_fb.line_count();
+        assert!(fb_len > dv_fb.document().len() + 20);
+
+        dv_fb.end(22);
+        term.clear();
+        dv_fb
+            .render_with_options(&mut term, 80, 24, &sbs_opts)
+            .unwrap();
+        let status_end = term.line_text(23);
+        assert!(
+            status_end.contains(&format!("line {fb_len} of {fb_len}")),
+            "narrow fallback status bar must show unified fallback count {fb_len}, got: {status_end:?}"
+        );
+
+        // `clear_cached_blobs_for_refresh()` preserves fallback cursor `+add_line_29` when rebuilt as Unified.
+        dv_fb.clear_cached_blobs_for_refresh();
+        let uni_opts = ViewOptions {
+            diff_layout: crate::options::DiffLayout::Unified,
+            ..sbs_opts.clone()
+        };
+        dv_fb.refresh_with_caps(&uni_opts, &caps, None);
+        assert!(
+            dv_fb
+                .line_text(dv_fb.cursor_index())
+                .unwrap_or("")
+                .contains("add_line_29"),
+            "clear_cached_blobs_for_refresh + refresh must keep cursor on add_line_29, got: {:?}",
+            dv_fb.line_text(dv_fb.cursor_index())
+        );
+
+        // `effective_wrap_key()` tracks `is_in_fallback_mode()` (returns SBS when fallback doc is cleared).
+        let mut dv_clear = DiffView::new_with_options(dv_fb.diff().clone(), &sbs_opts, None);
+        term.clear();
+        dv_clear
+            .render_with_options(&mut term, 80, 24, &sbs_opts)
+            .unwrap();
+        assert!(!dv_clear.effective_wrap_key().unwrap().is_side_by_side);
+        dv_clear.unified_fallback_document = std::sync::OnceLock::new();
+        assert!(
+            dv_clear.effective_wrap_key().unwrap().is_side_by_side,
+            "effective_wrap_key must check is_in_fallback_mode() rather than raw last_rendered_is_fallback"
+        );
+
+        // R5-2: Earlier `+3` delta hunk shifted out of a 6-line surviving hunk must NOT collide
+        // with a row 3 lines away in Unified or Side-by-Side mode.
+        let hunk_delta = DiffHunk {
+            old_start: 1,
+            old_len: 2,
+            new_start: 1,
+            new_len: 5,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, "top_ctx"),
+                hunk_line(DiffLineKind::Add, "top_add_1"),
+                hunk_line(DiffLineKind::Add, "top_add_2"),
+                hunk_line(DiffLineKind::Add, "top_add_3"),
+                hunk_line(DiffLineKind::Context, "top_ctx_2"),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let mk_long_add_hunk = |old_s: u32, new_s: u32| DiffHunk {
+            old_start: old_s,
+            old_len: 1,
+            new_start: new_s,
+            new_len: 6,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, "long_ctx"),
+                hunk_line(DiffLineKind::Add, "long_add_1"),
+                hunk_line(DiffLineKind::Add, "long_add_2"),
+                hunk_line(DiffLineKind::Add, "long_add_3"),
+                hunk_line(DiffLineKind::Add, "long_add_4"),
+                hunk_line(DiffLineKind::Add, "long_add_5"),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let mk_delta_diff = |hunks: Vec<DiffHunk>| CommitDiff {
+            files: vec![FileDiff {
+                path: "long_hunk.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: 8,
+                deletions: 0,
+                hunks,
+                ..Default::default()
+            }],
+            ..make_test_diff()
+        };
+        let opts_uni = ViewOptions::default();
+        let mut dv_long = DiffView::new_with_options(
+            mk_delta_diff(vec![hunk_delta.clone(), mk_long_add_hunk(50, 53)]),
+            &opts_uni,
+            None,
+        );
+        let add1_row = dv_long
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("long_add_1"))
+            .expect("long_add_1");
+        dv_long.set_cursor(add1_row, 20);
+        // Revert Hunk 0 (+3) -> surviving hunk shifts new_start 53 -> 50 (long_add_4 gets new_ln=54).
+        dv_long.replace_diff_preserving_state_with_source(
+            mk_delta_diff(vec![mk_long_add_hunk(50, 50)]),
+            &opts_uni,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv_long
+                .line_text(dv_long.cursor_index())
+                .unwrap_or("")
+                .contains("long_add_1"),
+            "reverting earlier +3 hunk must keep cursor on long_add_1 (not long_add_4), got: {:?}",
+            dv_long.line_text(dv_long.cursor_index())
+        );
+
+        // Wide Side-by-Side staging earlier +3 hunk keeps cursor on `del_4 | add_4`.
+        let mk_long_sbs_hunk = |old_s: u32, new_s: u32| DiffHunk {
+            old_start: old_s,
+            old_len: 6,
+            new_start: new_s,
+            new_len: 6,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, "ctx_0"),
+                hunk_line(DiffLineKind::Context, "ctx_1"),
+                hunk_line(DiffLineKind::Context, "ctx_2"),
+                hunk_line(DiffLineKind::Context, "ctx_3"),
+                hunk_line(DiffLineKind::Remove, "shared ctx del_4"),
+                hunk_line(DiffLineKind::Add, "shared ctx add_4"),
+                hunk_line(DiffLineKind::Context, "ctx_5"),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let wide_sbs = ViewOptions {
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            side_by_side_min_width: 80,
+            ..Default::default()
+        };
+        let mut dv_sbs_stage = DiffView::new_with_options(
+            mk_delta_diff(vec![hunk_delta, mk_long_sbs_hunk(50, 53)]),
+            &wide_sbs,
+            None,
+        );
+        let pair4_row = dv_sbs_stage
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("add_4"))
+            .expect("add_4");
+        dv_sbs_stage.set_cursor(pair4_row, 20);
+        dv_sbs_stage.replace_diff_preserving_state_with_source(
+            mk_delta_diff(vec![mk_long_sbs_hunk(53, 53)]),
+            &wide_sbs,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv_sbs_stage
+                .line_text(dv_sbs_stage.cursor_index())
+                .unwrap_or("")
+                .contains("add_4"),
+            "staging earlier +3 hunk in wide SBS must keep cursor on del_4|add_4, got: {:?}",
+            dv_sbs_stage.line_text(dv_sbs_stage.cursor_index())
+        );
+
+        // R5-3: `replace_diff_preserving_state_with_source` snapshots fallback cursor (`+add_4`),
+        // not primary SBS paired row (`del_4 | add_4`), when removing an earlier file.
+        let file_a = FileDiff {
+            path: "a.rs".to_string(),
+            status: FileChangeStatus::Added,
+            additions: 1,
+            hunks: vec![DiffHunk {
+                old_start: 0,
+                old_len: 0,
+                new_start: 1,
+                new_len: 1,
+                func_context: None,
+                lines: vec![hunk_line(DiffLineKind::Add, "a_only")],
+                raw_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let mut b_lines = Vec::new();
+        for i in 0..5 {
+            b_lines.push(hunk_line(
+                DiffLineKind::Remove,
+                &format!("shared ctx b_{i} b_del_{i}"),
+            ));
+        }
+        for i in 0..5 {
+            b_lines.push(hunk_line(
+                DiffLineKind::Add,
+                &format!("shared ctx b_{i} b_add_{i}"),
+            ));
+        }
+        let file_b = FileDiff {
+            path: "b.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: 5,
+            deletions: 5,
+            hunks: vec![DiffHunk {
+                old_start: 1,
+                old_len: 5,
+                new_start: 1,
+                new_len: 5,
+                func_context: None,
+                lines: b_lines,
+                raw_lines: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let mut dv_r53 = DiffView::new_with_options(
+            CommitDiff {
+                files: vec![file_a, file_b.clone()],
+                ..make_test_diff()
+            },
+            &sbs_opts,
+            None,
+        );
+        term.clear();
+        dv_r53
+            .render_with_options(&mut term, 80, 24, &sbs_opts)
+            .unwrap();
+        dv_r53.end(22);
+        assert!(
+            dv_r53
+                .line_text(dv_r53.cursor_index())
+                .unwrap_or("")
+                .contains("b_add_4")
+        );
+        dv_r53.replace_diff_preserving_state_with_source(
+            CommitDiff {
+                files: vec![file_b],
+                ..make_test_diff()
+            },
+            &opts_uni,
+            &caps,
+            DiffBlobSource::default(),
+            22,
+        );
+        assert!(
+            dv_r53
+                .line_text(dv_r53.cursor_index())
+                .unwrap_or("")
+                .contains("b_add_4"),
+            "replace_diff from narrow fallback must keep cursor on b_add_4 (not b_del_4), got: {:?}",
+            dv_r53.line_text(dv_r53.cursor_index())
+        );
+    }
+
+    #[test]
+    fn test_round6_find_matching_hunk_idx_content_disambiguates_delta_collision() {
+        let caps = crate::term_cap::TerminalCapabilities::default();
+        let hunk0 = DiffHunk {
+            old_start: 1,
+            old_len: 6,
+            new_start: 1,
+            new_len: 16,
+            func_context: None,
+            lines: (0..10)
+                .map(|i| hunk_line(DiffLineKind::Add, &format!("top_add_{i}")))
+                .collect(),
+            raw_lines: Vec::new(),
+        };
+        let mk_hunk = |old_s: u32, new_s: u32, tag: &str| DiffHunk {
+            old_start: old_s,
+            old_len: 7,
+            new_start: new_s,
+            new_len: 7,
+            func_context: None,
+            lines: vec![
+                hunk_line(DiffLineKind::Context, &format!("{tag}_ctx_0")),
+                hunk_line(DiffLineKind::Context, &format!("{tag}_ctx_1")),
+                hunk_line(DiffLineKind::Context, &format!("{tag}_ctx_2")),
+                hunk_line(DiffLineKind::Remove, &format!("shared {tag} old_line")),
+                hunk_line(DiffLineKind::Add, &format!("shared {tag} new_line")),
+                hunk_line(DiffLineKind::Context, &format!("{tag}_ctx_4")),
+                hunk_line(DiffLineKind::Context, &format!("{tag}_ctx_5")),
+                hunk_line(DiffLineKind::Context, &format!("{tag}_ctx_6")),
+            ],
+            raw_lines: Vec::new(),
+        };
+        let mk_diff = |hunks: Vec<DiffHunk>| CommitDiff {
+            files: vec![FileDiff {
+                path: "collide.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                additions: 12,
+                deletions: 2,
+                hunks,
+                ..Default::default()
+            }],
+            ..make_test_diff()
+        };
+
+        // Pre-stage: Hunk 0 (+10), Hunk 1 (50, 60), Hunk 2 (60, 70).
+        // Post-stage Hunk 0: New Hunk 0 = old Hunk 1 (60, 60), New Hunk 1 = old Hunk 2 (70, 70).
+        let before = mk_diff(vec![hunk0, mk_hunk(50, 60, "h1"), mk_hunk(60, 70, "h2")]);
+        let after = mk_diff(vec![mk_hunk(60, 60, "h1"), mk_hunk(70, 70, "h2")]);
+
+        // Unified: deleted line in Hunk 2 + hunk_extra_context on Hunk 2 must migrate to New Hunk 1.
+        let opts_uni = ViewOptions::default();
+        let mut dv_uni = DiffView::new_with_options(before.clone(), &opts_uni, None);
+        dv_uni.hunk_extra_context.insert((0, 2), 10);
+        let h2_del_row = dv_uni
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("h2 old_line"))
+            .expect("h2 old_line");
+        dv_uni.set_cursor(h2_del_row, 20);
+        dv_uni.replace_diff_preserving_state_with_source(
+            after.clone(),
+            &opts_uni,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv_uni
+                .line_text(dv_uni.cursor_index())
+                .unwrap_or("")
+                .contains("h2 old_line"),
+            "staging colliding +10 hunk must keep cursor on h2 old_line, got: {:?}",
+            dv_uni.line_text(dv_uni.cursor_index())
+        );
+        assert_eq!(
+            dv_uni.hunk_extra_context.get(&(0, 1)),
+            Some(&10),
+            "hunk_extra_context from old Hunk 2 must migrate to New Hunk 1 (not colliding New Hunk 0)"
+        );
+        assert_eq!(dv_uni.hunk_extra_context.get(&(0, 0)), None);
+
+        // Wide Side-by-Side: paired row in Hunk 2 must stay in New Hunk 1 (not jump to New Hunk 0).
+        let opts_sbs = ViewOptions {
+            diff_layout: crate::options::DiffLayout::SideBySide,
+            side_by_side_min_width: 80,
+            ..Default::default()
+        };
+        let mut dv_sbs = DiffView::new_with_options(before, &opts_sbs, None);
+        let h2_pair_row = dv_sbs
+            .document()
+            .rows
+            .iter()
+            .position(|r| r.search_text().contains("h2 new_line"))
+            .expect("h2 new_line");
+        dv_sbs.set_cursor(h2_pair_row, 20);
+        dv_sbs.replace_diff_preserving_state_with_source(
+            after,
+            &opts_sbs,
+            &caps,
+            DiffBlobSource::default(),
+            20,
+        );
+        assert!(
+            dv_sbs
+                .line_text(dv_sbs.cursor_index())
+                .unwrap_or("")
+                .contains("h2 new_line"),
+            "staging colliding +10 hunk in SBS must keep cursor on h2 paired row, got: {:?}",
+            dv_sbs.line_text(dv_sbs.cursor_index())
+        );
     }
 }

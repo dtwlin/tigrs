@@ -1364,6 +1364,13 @@ fn test_pty_mouse_default_capture_context_menu_hover_and_post_close_click_and_dr
         "tigrs did not paint commit rows; screen:\n{}",
         tigrs_core::ansi::strip_control_chars(&screen.contents())
     );
+    assert!(
+        screen.wait_for("Unstaged changes", 1, Duration::from_secs(10)),
+        "tigrs did not paint warmup Unstaged changes row; screen:\n{}",
+        tigrs_core::ansi::strip_control_chars(&screen.contents())
+    );
+    // Allow `commit_presented_hits()` + `set_hit_revision()` to publish after the flush.
+    std::thread::sleep(Duration::from_millis(40));
     let startup_raw = screen.contents();
     assert!(
         startup_raw.contains("\x1b[?1000h\x1b[?1002h\x1b[?1006h"),

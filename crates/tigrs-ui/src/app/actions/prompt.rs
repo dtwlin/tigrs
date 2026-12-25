@@ -52,10 +52,8 @@ pub fn handle_run_command_action(app: &mut AppState, cmd: &Arc<RunCommand>) -> F
         }));
         Flow::Continue
     } else {
-        let trimmed = cmd.command.trim_start();
-        let is_internal_non_shell = cmd.flags.contains(RunFlags::INTERNAL)
-            && !trimmed.starts_with('!')
-            && !trimmed.starts_with('+');
+        let is_internal_non_shell =
+            crate::app::commands::is_internal_non_shell_command(cmd, &cmd.command);
         let expanded_res = if is_internal_non_shell {
             ctx.expand_unquoted(&cmd.command, |_| None)
         } else {

@@ -32,23 +32,88 @@ pub fn execute_parsed_command(
         }
 
         ParsedCommand::Goto(target) => {
-            if let Some(ref engine) = app.engine
-                && let Ok(oid) = engine.resolve_commit(&target)
-                && let Some(main) = app.views.main_mut()
-                && let Some(row) = main.row_for_commit_id(&oid)
-            {
+            let prefer_log = app.active_view() == Some(crate::app::layout::ViewKind::Log)
+                || app.split_views().is_some_and(|(p, s)| {
+                    p == crate::app::layout::ViewKind::Log || s == crate::app::layout::ViewKind::Log
+                })
+                || (app.views.main().is_none() && app.views.log().is_some());
+            let jump_main_row = |app: &mut AppState, row: usize| {
                 app.tasks.pending_reload_main_selection = None;
-                main.set_cursor(row, visible_height);
+                let main_visible = app.active_view() == Some(crate::app::layout::ViewKind::Main)
+                    || (!app.views.is_maximized()
+                        && app.split_views().is_some_and(|(p, s)| {
+                            p == crate::app::layout::ViewKind::Main
+                                || s == crate::app::layout::ViewKind::Main
+                        }))
+                    || (app.views.is_maximized()
+                        && app.active_view() == Some(crate::app::layout::ViewKind::Diff)
+                        && app.split_views()
+                            == Some((
+                                crate::app::layout::ViewKind::Main,
+                                crate::app::layout::ViewKind::Diff,
+                            )));
+                if !main_visible {
+                    app.push_view(crate::app::layout::ViewKind::Main);
+                }
+                let main_vis =
+                    app.visible_height_for(crate::app::layout::ViewKind::Main, visible_height);
+                if let Some(main) = app.views.main_mut() {
+                    main.set_cursor(row, main_vis);
+                }
                 sync_split_views_after_scroll(app, crate::app::layout::ViewKind::Main);
-                return Flow::Continue;
+            };
+            if let Some(oid) = app
+                .engine
+                .as_ref()
+                .and_then(|engine| engine.resolve_commit(&target).ok())
+            {
+                if prefer_log {
+                    let log_has_oid = app.views.log().is_some_and(|l| {
+                        l.commit_indices()
+                            .iter()
+                            .any(|&i| l.line_at(i).is_some_and(|line| line.commit_id == oid))
+                    });
+                    if log_has_oid {
+                        let log_visible = app.active_view()
+                            == Some(crate::app::layout::ViewKind::Log)
+                            || (!app.views.is_maximized()
+                                && app.split_views().is_some_and(|(p, s)| {
+                                    p == crate::app::layout::ViewKind::Log
+                                        || s == crate::app::layout::ViewKind::Log
+                                }))
+                            || (app.views.is_maximized()
+                                && app.active_view() == Some(crate::app::layout::ViewKind::Diff)
+                                && app.split_views()
+                                    == Some((
+                                        crate::app::layout::ViewKind::Log,
+                                        crate::app::layout::ViewKind::Diff,
+                                    )));
+                        if !log_visible {
+                            app.push_view(crate::app::layout::ViewKind::Log);
+                        }
+                        let log_vis = app
+                            .visible_height_for(crate::app::layout::ViewKind::Log, visible_height);
+                        if let Some(log) = app.views.log_mut()
+                            && log.jump_to_commit(&oid, log_vis)
+                        {
+                            app.tasks.clear_pending_reload_log();
+                            sync_split_views_after_scroll(app, crate::app::layout::ViewKind::Log);
+                            return Flow::Continue;
+                        }
+                    }
+                }
+                if let Some(row) = app.views.main().and_then(|m| m.row_for_commit_id(&oid)) {
+                    jump_main_row(app, row);
+                    return Flow::Continue;
+                }
             }
             // Fallback: zero-allocation nibble prefix match on commit ID in MainView
-            if let Some(main) = app.views.main_mut()
-                && let Some(row) = main.find_row_by_hex_prefix(&target)
+            if let Some(row) = app
+                .views
+                .main()
+                .and_then(|m| m.find_row_by_hex_prefix(&target))
             {
-                app.tasks.pending_reload_main_selection = None;
-                main.set_cursor(row, visible_height);
-                sync_split_views_after_scroll(app, crate::app::layout::ViewKind::Main);
+                jump_main_row(app, row);
                 return Flow::Continue;
             }
             let cat = crate::i18n::catalog(app.config.options.locale());
@@ -146,6 +211,7 @@ pub fn execute_parsed_command(
             let prev_lg = app.config.options.line_graphics;
             let prev_file_filter = app.config.options.file_filter;
             let prev_rev_filter = app.config.options.rev_filter;
+            let prev_viewport_sig = app.viewport_layout_signature();
             match app.config.options.set_by_name(&variable, &value) {
                 Ok((msg, effect)) => {
                     if app.config.options.read_only != prev_ro
@@ -176,6 +242,13 @@ pub fn execute_parsed_command(
                     app.sync_read_only_state();
                     app.sync_history_size();
                     let var_lower = variable.trim().to_ascii_lowercase();
+                    if matches!(
+                        var_lower.as_str(),
+                        "editor-line-number" | "editor_line_number"
+                    ) && app.config.options.editor_line_number
+                    {
+                        app.config.editor_line_number_disabled = false;
+                    }
                     if matches!(var_lower.as_str(), "split-view-width" | "split_view_width") {
                         app.ui.mouse.session_split_width = None;
                         app.reconcile_split_viewports();
@@ -184,6 +257,8 @@ pub fn execute_parsed_command(
                         "split-view-height" | "split_view_height"
                     ) {
                         app.ui.mouse.session_split_height = None;
+                        app.reconcile_split_viewports();
+                    } else if app.viewport_layout_signature() != prev_viewport_sig {
                         app.reconcile_split_viewports();
                     }
                     app.invalidate_screen();
@@ -263,6 +338,16 @@ pub(crate) fn harden_external_command(
     tigrs_git::apply_untrusted_repo_env(cmd, &dir).map_err(|e| e.to_string())
 }
 
+/// Returns `true` when an `INTERNAL` binding runs a pure built-in colon command (not a
+/// shell/run command prefixed with `!`, `+`, `@`, `<`, or `>`, even after leading `:`).
+pub(crate) fn is_internal_non_shell_command(cmd: &RunCommand, template: &str) -> bool {
+    if !cmd.flags.contains(RunFlags::INTERNAL) {
+        return false;
+    }
+    let s = template.trim_start().trim_start_matches(':').trim_start();
+    !matches!(s.as_bytes().first(), Some(b'!' | b'+' | b'@' | b'<' | b'>'))
+}
+
 /// Executes an external shell or internal command.
 pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunCommand) -> Flow {
     if cmd.flags.contains(RunFlags::INTERNAL) {
@@ -286,6 +371,31 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
                 command,
             };
             return execute_run_command(app, &shell_cmd.command, &shell_cmd);
+        }
+        if let ParsedCommand::Builtin(crate::keymap::Action::Run(inner)) = parsed {
+            // Prevent double macro expansion for `:@...` / `:<...` / `:>...` internal bindings,
+            // while still enforcing read-only mode and any inner `RunFlags::CONFIRM` (`?`).
+            let mut merged = (*inner).clone();
+            merged.flags |= cmd.flags & (RunFlags::EXIT | RunFlags::SILENT);
+            if !merged.flags.contains(RunFlags::INTERNAL)
+                && app.check_read_only_blocked("external command")
+            {
+                return Flow::Continue;
+            }
+            if merged.flags.contains(RunFlags::CONFIRM) && !cmd.flags.contains(RunFlags::CONFIRM) {
+                let safe_preview = tigrs_core::strip_control_chars(&merged.command);
+                let cat = crate::i18n::catalog(app.config.options.locale());
+                let prompt_text =
+                    crate::i18n::fmt::fmt1(cat.notices.confirm_run, safe_preview.as_ref());
+                let cmd_str = merged.command.clone();
+                app.modal = Some(crate::prompt::ModalState::confirm(
+                    prompt_text,
+                    cmd_str,
+                    std::sync::Arc::new(merged),
+                ));
+                return Flow::Continue;
+            }
+            return execute_run_command(app, &merged.command, &merged);
         }
         let visible_height = app
             .ui
@@ -403,15 +513,11 @@ pub fn execute_search(
     direction: SearchDirection,
     visible_height: usize,
 ) {
-    let trimmed = query.trim();
-    if trimmed.is_empty() {
+    if query.is_empty() {
         return;
     }
 
-    let pattern = SearchPattern::new(
-        trimmed,
-        search_case_sensitive(app.config.options.ignore_case),
-    );
+    let pattern = SearchPattern::new(query, search_case_sensitive(app.config.options.ignore_case));
     app.ui.active_search = Some(ActiveSearch {
         pattern: pattern.clone(),
         direction,
@@ -454,7 +560,7 @@ pub fn execute_search_with_pattern(
                     app.tasks.pending_reload_main_selection = None;
                 }
                 crate::app::layout::ViewKind::Log => {
-                    app.tasks.pending_reload_log_commit = None;
+                    app.tasks.clear_pending_reload_log();
                 }
                 _ => {}
             }
@@ -531,12 +637,8 @@ pub(crate) fn handle_interactive_macro_submit(
     } else {
         let ctx = saved_context.map_or_else(|| app.macro_context(), |b| *b);
         let mut answers_iter = answers.into_iter();
-        let trimmed = template.trim_start();
-        let is_internal_non_shell = run_cmd.is_some_and(|c| {
-            c.flags.contains(RunFlags::INTERNAL)
-                && !trimmed.starts_with('!')
-                && !trimmed.starts_with('+')
-        });
+        let is_internal_non_shell =
+            run_cmd.is_some_and(|c| is_internal_non_shell_command(c, template));
         let expanded_res = if is_internal_non_shell {
             ctx.expand_unquoted(template, |_| answers_iter.next())
         } else {

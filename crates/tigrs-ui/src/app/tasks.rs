@@ -717,6 +717,9 @@ pub struct TaskCoordinator {
     /// Selected commit ID preserved across an asynchronous `LogView` history reload,
     /// cleared immediately if the user explicitly navigates while batches are streaming.
     pub pending_reload_log_commit: Option<tigrs_git::ObjectId>,
+    /// Selected diffstat file path within [`Self::pending_reload_log_commit`] preserved across
+    /// an asynchronous `LogView` history reload.
+    pub pending_reload_log_file: Option<String>,
 }
 
 impl Default for TaskCoordinator {
@@ -752,11 +755,17 @@ impl Default for TaskCoordinator {
             history_reload_cancel: None,
             pending_reload_main_selection: None,
             pending_reload_log_commit: None,
+            pending_reload_log_file: None,
         }
     }
 }
 
 impl TaskCoordinator {
+    /// Clears any pending `LogView` commit/file selection restore target.
+    pub fn clear_pending_reload_log(&mut self) {
+        self.pending_reload_log_commit = None;
+        self.pending_reload_log_file = None;
+    }
     /// Evicts entries from [`Self::changes_diff_cache`] and [`Self::status_item_diff_cache`]
     /// whose repository generation does not match `generation`.
     pub fn retain_generation(&mut self, generation: u64) {

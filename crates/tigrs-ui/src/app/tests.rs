@@ -12346,3 +12346,2932 @@ fn test_macro_context_populates_repo_prefix_cdup_head_remote_text_and_old_side()
         "printf %s 'first piped line'"
     );
 }
+
+#[test]
+fn test_round1_c2_d1_d8_d10_d15_d16_d31_app_correctness_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rp = tmp.path().join("repo");
+    std::fs::create_dir_all(&rp).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .current_dir(&rp)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(rp.join("a.txt"), "v1\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "first commit"]);
+    std::fs::write(rp.join("a.txt"), "v2\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "second commit"]);
+    // Create an unstaged edit so MainView gets an Unstaged Changes row at index 0.
+    std::fs::write(rp.join("a.txt"), "v3\n").unwrap();
+    // Create a staged file so StatusView has a Staged item for D31.
+    std::fs::write(rp.join("staged.txt"), "staged\n").unwrap();
+    run(&["add", "staged.txt"]);
+
+    let eng = GitEngine::open(Some(&rp)).unwrap();
+    let head_oid = eng.head_commit_id().unwrap();
+    let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    let (_src, tok) = CancellationToken::new();
+    let commits: Vec<CommitSummary> = eng
+        .stream_commits(None, Some(10), tok.clone())
+        .unwrap()
+        .flat_map(|b| b.unwrap())
+        .collect();
+    assert_eq!(commits.len(), 2);
+
+    let mut mv = crate::view::MainView::new("main".to_string());
+    mv.append_commits(commits);
+    mv.set_finished();
+    mv.set_changes_preserving_selection(
+        vec![crate::view::ChangesRow {
+            kind: crate::view::ChangesKind::Unstaged,
+            file_count: 1,
+        }],
+        true,
+    );
+    mv.set_cursor(2, 20); // On "first commit" (index 2; index 0=Unstaged, index 1=HEAD)
+    app.views.open_main(mv);
+
+    // D1: Action::GotoHead lands on HEAD commit (index 1), NOT Changes row (index 0).
+    let _ = execute_action(&mut app, &Action::GotoHead, 20);
+    assert_eq!(app.views.main().unwrap().cursor_index(), 1);
+    assert_eq!(
+        app.views.main().unwrap().selected_commit().map(|c| c.id),
+        Some(head_oid)
+    );
+
+    // C2: Mismatched-generation DiffWorkerResponse still clears `in_flight_diff_request_id`.
+    app.tasks.in_flight_diff_request_id = Some(77);
+    let stale_resp = crate::app::tasks::DiffWorkerResponse {
+        target: crate::app::tasks::DiffRequestTarget::Changes(crate::view::ChangesKind::Unstaged),
+        render_key: None,
+        is_prefetch: false,
+        generation: eng.generation() + 99,
+        report_generation: None,
+        request_id: 77,
+        result: Err(tigrs_core::error::TigError::Cancelled),
+        precomputed_view: None,
+    };
+    assert!(!crate::app::on_diff_result_with_height(
+        &mut app, stale_resp, 20
+    ));
+    assert_eq!(
+        app.tasks.in_flight_diff_request_id, None,
+        "gen-mismatched response must still clear in_flight_diff_request_id"
+    );
+
+    // D8: `is_internal_non_shell_command` treats `:@...`, `:!...`, `::!...` as shell commands
+    // (NOT internal commands) so macros get shell-quoted, and `:echo` does not double-expand.
+    let run_cmd = |s: &str| crate::keymap::RunCommand {
+        flags: crate::keymap::RunFlags::INTERNAL,
+        command: s.to_string(),
+    };
+    assert!(!crate::app::commands::is_internal_non_shell_command(
+        &run_cmd("!git show %(file)"),
+        "!git show %(file)"
+    ));
+    assert!(!crate::app::commands::is_internal_non_shell_command(
+        &run_cmd("@git show %(file)"),
+        "@git show %(file)"
+    ));
+    assert!(!crate::app::commands::is_internal_non_shell_command(
+        &run_cmd(":!git show %(file)"),
+        ":!git show %(file)"
+    ));
+    assert!(crate::app::commands::is_internal_non_shell_command(
+        &run_cmd("goto 10"),
+        "goto 10"
+    ));
+    assert!(crate::app::commands::is_internal_non_shell_command(
+        &run_cmd(":goto 10"),
+        ":goto 10"
+    ));
+
+    // D10: `execute_search` preserves leading/trailing spaces in query.
+    let pager = crate::view::PagerView::new(
+        "ws".to_string(),
+        vec!["nospacefoo".to_string(), "has  foo  spaces".to_string()],
+    );
+    app.views.open_pager(pager);
+    crate::app::commands::execute_search(
+        &mut app,
+        "  foo  ",
+        crate::search::SearchDirection::Forward,
+        20,
+    );
+    assert_eq!(app.views.pager().unwrap().cursor(), 1);
+    assert_eq!(
+        app.ui.active_search.as_ref().map(|s| s.pattern.raw()),
+        Some("  foo  ")
+    );
+
+    // D15: `ResetAll` preserves CLI `file_filter` / `rev_filter` overrides.
+    app.config.cli_file_filter_override = Some(false);
+    app.config.cli_rev_filter_override = Some(false);
+    app.config.options.file_filter = true;
+    app.config.options.rev_filter = true;
+    app.apply_menu_action(crate::options::MenuAction::ResetAll);
+    assert!(!app.config.options.file_filter);
+    assert!(!app.config.options.rev_filter);
+
+    // D16: Re-enabling `editor-line-number` via `:set`, `:toggle`, or `ResetAll` clears
+    // `editor_line_number_disabled`.
+    app.config.editor_line_number_disabled = true;
+    execute_parsed_command(
+        &mut app,
+        ParsedCommand::parse(":set editor-line-number = yes"),
+        20,
+    );
+    assert!(!app.config.editor_line_number_disabled);
+
+    app.config.editor_line_number_disabled = true;
+    app.apply_menu_action(crate::options::MenuAction::ResetAll);
+    assert!(!app.config.editor_line_number_disabled);
+
+    // D31: `Action::StatusRevert` (`!`) on a Staged item in StatusView emits `revert_staged_blocked`.
+    let report = eng.load_status(&tok).unwrap();
+    app.views.open_status(crate::view::StatusView::new(report));
+    let staged_idx = (0..app.views.status().unwrap().line_count())
+        .find(|&i| {
+            app.views.status_mut().unwrap().set_cursor(i, 20);
+            app.views
+                .status()
+                .unwrap()
+                .selected_item()
+                .is_some_and(|it| it.section == tigrs_git::StatusSection::Staged)
+        })
+        .expect("staged row");
+    app.views.status_mut().unwrap().set_cursor(staged_idx, 20);
+    app.ui.status_message = None;
+    let _ = execute_action(&mut app, &Action::StatusRevert, 20);
+    let cat = crate::i18n::catalog(app.config.options.locale());
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(cat.notices.revert_staged_blocked)
+    );
+}
+
+#[test]
+fn test_round1_d9_d26_d27_d28_d29_d30_views_splits_and_async_refresh_regressions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rp = tmp.path().join("repo");
+    std::fs::create_dir_all(&rp).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .current_dir(&rp)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    let mut many_lines = String::new();
+    for i in 1..=30 {
+        use std::fmt::Write as _;
+        let _ = writeln!(many_lines, "line {i}");
+    }
+    std::fs::write(rp.join("alpha.txt"), &many_lines).unwrap();
+    std::fs::write(rp.join("beta.txt"), "beta v1\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "commit one"]);
+    let c1_oid = {
+        let eng_tmp = GitEngine::open(Some(&rp)).unwrap();
+        eng_tmp.head_commit_id().unwrap()
+    };
+
+    std::fs::write(rp.join("beta.txt"), "beta v2\n").unwrap();
+    run(&["add", "beta.txt"]);
+    run(&["commit", "-m", "commit two"]);
+
+    // Modify both files so StatusView lists both, plus a collapsed untracked dir with one valid
+    // file and one escaping symlink (D9 partial-failure refresh test on Unix).
+    std::fs::write(rp.join("alpha.txt"), format!("{many_lines}extra\n")).unwrap();
+    std::fs::write(rp.join("beta.txt"), "beta v3\n").unwrap();
+
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside.txt");
+        std::fs::write(&outside, "secret\n").unwrap();
+        std::fs::create_dir_all(rp.join("untr_dir")).unwrap();
+        std::fs::write(rp.join("untr_dir/aaa_good.txt"), "ok\n").unwrap();
+        std::os::unix::fs::symlink(&outside, rp.join("untr_dir/zzz_escape")).unwrap();
+    }
+
+    let eng = GitEngine::open(Some(&rp)).unwrap();
+    let c2_oid = eng.head_commit_id().unwrap();
+    let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+    app.ui.last_terminal_size = Some((100, 24));
+    let (_src, tok) = CancellationToken::new();
+
+    // D9: Partial failure while staging collapsed untracked directory still refreshes StatusView
+    // so `untr_dir/good.txt` appears in Staged immediately.
+    #[cfg(unix)]
+    {
+        app.config.options.status_show_untracked_dirs = true;
+        let report = eng.load_status(&tok).unwrap();
+        let mut sv = crate::view::StatusView::new_with_options(report, true, false);
+        let dir_row = (0..sv.line_count())
+            .find(|&i| {
+                sv.set_cursor(i, 20);
+                sv.selected_item().is_some_and(|it| it.path == "untr_dir/")
+            })
+            .expect("collapsed untr_dir/ row");
+        sv.set_cursor(dir_row, 20);
+        app.views.open_status(sv);
+        let _ = execute_action(&mut app, &Action::StatusUpdate, 20);
+        assert!(
+            app.views
+                .status()
+                .unwrap()
+                .report()
+                .staged
+                .iter()
+                .any(|it| it.path == "untr_dir/aaa_good.txt"),
+            "partial failure during collapsed-dir staging must still refresh StatusView with succeeded files"
+        );
+    }
+
+    // D26: Split `Status | Blob` syncs `BlobView` when scrolling between files in `StatusView`.
+    {
+        let report = eng.load_status(&tok).unwrap();
+        let mut sv = crate::view::StatusView::new(report);
+        let alpha_row = (0..sv.line_count())
+            .find(|&i| {
+                sv.set_cursor(i, 20);
+                sv.selected_item().is_some_and(|it| it.path == "alpha.txt")
+            })
+            .expect("alpha.txt row");
+        sv.set_cursor(alpha_row, 20);
+        app.views.open_status(sv);
+        app.views.set_maximized(false);
+        let _ = crate::app::actions::view_switch::handle_view_blob(&mut app, 20);
+        assert_eq!(app.views.blob().unwrap().path(), "alpha.txt");
+        // Focus Status while keeping split `Status | Blob` open, then move to `beta.txt`.
+        app.push_view(ViewKind::Status);
+        app.views.set_maximized(false);
+        assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Blob)));
+        let _ = execute_action(&mut app, &Action::MoveDown, 20);
+        assert_eq!(
+            app.views.blob().unwrap().path(),
+            "beta.txt",
+            "scrolling StatusView in Status | Blob split must sync BlobView to selected file"
+        );
+    }
+
+    // D27: `:goto <commit>` works in LogView-only sessions AND focuses buried MainView.
+    {
+        let mut log_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        log_app.ui.last_terminal_size = Some((100, 24));
+        let d2 = eng.compute_commit_diff(c2_oid).unwrap();
+        let d1 = eng.compute_commit_diff(c1_oid).unwrap();
+        let mut lv = crate::view::LogView::new("main".to_string());
+        lv.append_commit_diff(&d2, None);
+        lv.append_commit_diff(&d1, None);
+        log_app.views.open_log(lv);
+        assert!(log_app.views.main().is_none());
+
+        let c1_hex = c1_oid.to_hex().to_string();
+        execute_parsed_command(&mut log_app, ParsedCommand::Goto(c1_hex.clone()), 20);
+        assert_eq!(
+            log_app.views.log().unwrap().selected_commit_id(),
+            Some(c1_oid),
+            ":goto must jump inside LogView when MainView is not open"
+        );
+
+        // When MainView is buried behind StatusView, `:goto` must jump and focus MainView.
+        let commits: Vec<CommitSummary> = eng
+            .stream_commits(None, Some(10), tok.clone())
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        let mut mv = crate::view::MainView::new("main".to_string());
+        mv.append_commits(commits);
+        mv.set_finished();
+        log_app.views.open_main(mv);
+        log_app
+            .views
+            .open_status(crate::view::StatusView::new(eng.load_status(&tok).unwrap()));
+        assert_eq!(log_app.active_view(), Some(ViewKind::Status));
+        execute_parsed_command(&mut log_app, ParsedCommand::Goto(c1_hex), 20);
+        assert_eq!(log_app.active_view(), Some(ViewKind::Main));
+        assert_eq!(
+            log_app
+                .views
+                .main()
+                .unwrap()
+                .selected_commit()
+                .map(|c| c.id),
+            Some(c1_oid)
+        );
+    }
+
+    // D28: Opening BlobView in split mode at line 25 clamps viewport with post-split pane height.
+    {
+        let mut split_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        split_app.ui.last_terminal_size = Some((80, 24));
+        split_app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+        let matches = vec![tigrs_git::grep::GrepMatch {
+            path: "alpha.txt".to_string(),
+            line_num: 25,
+            content: "line 25".to_string(),
+        }];
+        let gv = crate::view::GrepView::new("line 25".to_string(), matches);
+        split_app.views.open_grep(gv);
+        split_app.views.set_maximized(false);
+        let _ = execute_action(&mut split_app, &Action::Enter, 22);
+        let bv = split_app.views.blob().expect("BlobView opened in split");
+        let split_h = split_app.visible_height_for(ViewKind::Blob, 22);
+        assert!(split_h < 22, "horizontal split must shrink BlobView height");
+        assert_eq!(bv.cursor(), 24);
+        assert!(
+            bv.cursor() >= bv.scroll_offset() && bv.cursor() < bv.scroll_offset() + split_h,
+            "BlobView target line must be visible inside post-split pane height {split_h}, scroll={}",
+            bv.scroll_offset()
+        );
+    }
+
+    // D29: `handle_view_log` rebuilds cached LogView when target commit is missing from it.
+    {
+        let mut log_rebuild_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let commits: Vec<CommitSummary> = eng
+            .stream_commits(None, Some(10), tok.clone())
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        let mut mv = crate::view::MainView::new("main".to_string());
+        mv.append_commits(commits);
+        mv.set_finished();
+        // Pre-seed cached LogView with ONLY c2_oid (missing c1_oid).
+        let mut stale_lv = crate::view::LogView::new("main".to_string());
+        stale_lv.append_commit_diff(&eng.compute_commit_diff(c2_oid).unwrap(), None);
+        log_rebuild_app.views.set_log(stale_lv);
+        // Select c1_oid in MainView and open LogView -> must rebuild LogView containing c1_oid!
+        mv.set_cursor(1, 20);
+        assert_eq!(mv.selected_commit().map(|c| c.id), Some(c1_oid));
+        log_rebuild_app.views.open_main(mv);
+        let _ = execute_action(&mut log_rebuild_app, &Action::OpenView(ViewKind::Log), 20);
+        assert_eq!(
+            log_rebuild_app.views.log().unwrap().selected_commit_id(),
+            Some(c1_oid),
+            "handle_view_log must rebuild cached LogView when target commit is absent"
+        );
+    }
+
+    // D30: Async `RefreshWorkerPayload::Blame` refreshes split `Blame | Diff` AND does not let
+    // `reconcile_open_diff_after_status_refresh` overwrite the commit diff.
+    {
+        let mut blame_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        blame_app.ui.last_terminal_size = Some((120, 24));
+        let blob_v2 = eng.read_blob_at_commit_path(c2_oid, "beta.txt").unwrap();
+        let bv = crate::view::BlameView::from_blob(c2_oid, blob_v2);
+        blame_app.views.open_blame(bv);
+        let d1 = eng.compute_commit_diff(c1_oid).unwrap();
+        blame_app.views.set_diff(blame_app.create_diff_view(d1));
+        blame_app.views.push_view(ViewKind::Diff);
+        blame_app.views.push_view(ViewKind::Blame);
+        blame_app.views.set_maximized(false);
+        assert_eq!(
+            blame_app.split_views(),
+            Some((ViewKind::Blame, ViewKind::Diff))
+        );
+
+        // Deliver async RefreshWorkerPayload::Blame for c2_oid -> must sync split DiffView to c2_oid!
+        let blame_v2 = eng.blame_file(c2_oid, "beta.txt").unwrap();
+        let (req_id, _, _) = blame_app.tasks.refresh_task.begin_request();
+        let resp = crate::app::tasks::RefreshWorkerResponse {
+            request_id: req_id,
+            generation: eng.generation(),
+            payload: crate::app::tasks::RefreshWorkerPayload::Blame {
+                commit_oid: c2_oid,
+                path: "beta.txt".to_string(),
+                result: Ok(blame_v2),
+                status_report: Some(eng.load_status(&tok).unwrap()),
+                visible_height: 22,
+            },
+        };
+        assert!(crate::app::on_refresh_result(&mut blame_app, resp));
+        assert_eq!(
+            blame_app.views.diff().unwrap().commit_id(),
+            c2_oid,
+            "async RefreshWorkerPayload::Blame must sync split Blame | Diff to refreshed commit"
+        );
+    }
+}
+
+#[test]
+fn test_round2_b2_c6_c7_c8_c9_split_blob_confirm_log_cancel_goto_clear_and_reconcile() {
+    let tmp = tempfile::tempdir().unwrap();
+    let rp = tmp.path().join("repo");
+    std::fs::create_dir_all(&rp).unwrap();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Tester")
+            .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+            .env("GIT_COMMITTER_NAME", "Tester")
+            .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+            .current_dir(&rp)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(rp.join("file.txt"), "v1 line\n").unwrap();
+    run(&["add", "file.txt"]);
+    run(&["commit", "-m", "commit 1"]);
+    let c1_oid = GitEngine::open(Some(&rp))
+        .unwrap()
+        .head_commit_id()
+        .unwrap();
+    std::fs::write(rp.join("file.txt"), "v2 line\n").unwrap();
+    run(&["add", "file.txt"]);
+    run(&["commit", "-m", "commit 2"]);
+    let eng = GitEngine::open(Some(&rp)).unwrap();
+    let c2_oid = eng.head_commit_id().unwrap();
+    let (_src, tok) = CancellationToken::new();
+
+    // R2-B2 (Blame | Blob): Parent (`,`) and Back (`B`) sync split BlobView to parent/restored commit.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let blame_c2 = eng.blame_file(c2_oid, "file.txt").unwrap();
+        app.views
+            .open_blame(crate::view::BlameView::from_result(blame_c2));
+        app.views.set_maximized(false);
+        let _ = crate::app::actions::view_switch::handle_view_blob(&mut app, 22);
+        assert_eq!(app.views.blob().unwrap().commit_oid(), c2_oid);
+        app.push_view(ViewKind::Blame);
+        app.views.set_maximized(false);
+        assert_eq!(app.split_views(), Some((ViewKind::Blame, ViewKind::Blob)));
+
+        let _ = execute_action(&mut app, &Action::Parent, 22);
+        assert_eq!(
+            app.views.blob().unwrap().commit_oid(),
+            c1_oid,
+            "Blame Parent must sync split BlobView to parent commit"
+        );
+        let _ = execute_action(&mut app, &Action::Back, 22);
+        assert_eq!(
+            app.views.blob().unwrap().commit_oid(),
+            c2_oid,
+            "Blame Back must sync split BlobView back to original commit"
+        );
+    }
+
+    // R2-B2 (Status | Blob): Clearing last untracked item via revert clears stale split BlobView.
+    {
+        std::fs::write(rp.join("only_untracked.txt"), "temp\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let report = eng.load_status(&tok).unwrap();
+        app.views.open_status(crate::view::StatusView::new(report));
+        app.views.set_maximized(false);
+        let _ = crate::app::actions::view_switch::handle_view_blob(&mut app, 22);
+        assert_eq!(app.views.blob().unwrap().path(), "only_untracked.txt");
+        app.push_view(ViewKind::Status);
+        app.views.set_maximized(false);
+        assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Blob)));
+
+        let _ = execute_action(&mut app, &Action::StatusRevert, 22);
+        assert!(
+            app.views.blob().is_none(),
+            "reverting the last status item must clear stale split BlobView"
+        );
+    }
+
+    // R2-C6: Internal binding wrapping inner `?` (`:<?echo ...`) must open Confirm modal in
+    // writable mode and be blocked immediately in Read-Only mode.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.views
+            .open_main(crate::view::MainView::new("main".to_string()));
+        let action = Action::parse(":<?echo confirmed_cmd").expect("parse :<? binding");
+        let _ = execute_action(&mut app, &action, 22);
+        assert!(
+            matches!(app.modal, Some(ModalState::Confirm(_))),
+            "internal `:<?...` binding must open confirmation modal before executing"
+        );
+
+        app.modal = None;
+        app.config.options.read_only = true;
+        app.sync_read_only_state();
+        let _ = execute_action(&mut app, &action, 22);
+        assert!(
+            app.modal.is_none(),
+            "read-only mode must block `:<?...` without opening confirmation modal"
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(crate::app::READ_ONLY_WARNING_MSG)
+        );
+    }
+
+    // R2-C7: Rebuilding LogView with <= 5 commits cancels any in-flight `log_task`.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let (log_tx, _log_rx) = crossbeam_channel::unbounded();
+        app.tasks.log_task.tx = Some(log_tx);
+        let (old_req_id, _old_tok, _) = app.tasks.log_task.begin_request();
+        assert!(app.tasks.log_task.is_current(old_req_id));
+
+        // Seed cached LogView with ONLY c2_oid, then open LogView targeting c1_oid (2 total commits <= 5).
+        let mut cached_log = crate::view::LogView::new("main".to_string());
+        cached_log.append_commit_diff(&eng.compute_commit_diff(c2_oid).unwrap(), None);
+        app.views.set_log(cached_log);
+
+        let commits: Vec<CommitSummary> = eng
+            .stream_commits(None, Some(10), tok.clone())
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        let mut mv = crate::view::MainView::new("main".to_string());
+        mv.append_commits(commits);
+        mv.set_finished();
+        mv.set_cursor(1, 20); // c1_oid
+        app.views.open_main(mv);
+
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Log), 20);
+        assert!(
+            !app.tasks.log_task.is_current(old_req_id),
+            "rebuilding LogView with <= 5 commits must cancel previous in-flight log_task"
+        );
+    }
+
+    // R2-C8: `Action::GotoHead` and `ParsedCommand::Goto` clear `pending_reload_log_commit`.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let mut lv = crate::view::LogView::new("main".to_string());
+        lv.append_commit_diff(&eng.compute_commit_diff(c2_oid).unwrap(), None);
+        lv.append_commit_diff(&eng.compute_commit_diff(c1_oid).unwrap(), None);
+        lv.jump_to_commit(&c1_oid, 20);
+        app.views.open_log(lv);
+
+        app.tasks.pending_reload_log_commit = Some(c1_oid);
+        let _ = execute_action(&mut app, &Action::GotoHead, 20);
+        assert_eq!(app.tasks.pending_reload_log_commit, None);
+
+        app.tasks.pending_reload_log_commit = Some(c2_oid);
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Goto(c1_oid.to_hex().to_string()),
+            20,
+        );
+        assert_eq!(app.tasks.pending_reload_log_commit, None);
+    }
+
+    // R2-C9: Un-maximizing horizontal split and switching `vertical-split` keep cursor visible.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((80, 24));
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+        let mut mv = crate::view::MainView::new("main".to_string());
+        mv.append_commits(
+            (0..30)
+                .map(|i| CommitSummary {
+                    id: ObjectId::from_bytes_or_panic(&[i as u8 + 1; 20]),
+                    parents: tigrs_git::ParentIds::new(),
+                    author_name: std::sync::Arc::from("Dev"),
+                    author_time_secs: 1_700_000_000,
+                    summary: Box::from(format!("commit {i}")),
+                })
+                .collect(),
+        );
+        mv.set_finished();
+        app.views.open_main(mv);
+        let d2 = eng.compute_commit_diff(c2_oid).unwrap();
+        app.views.open_diff(app.create_diff_view(d2));
+        app.push_view(ViewKind::Main);
+        // Maximize Main (22 rows), put cursor at row 15 with scroll_offset = 0, then un-maximize.
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        app.views.main_mut().unwrap().set_cursor(15, 22);
+        assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        let split_h = app.visible_height_for(ViewKind::Main, 22);
+        let mv_after = app.views.main().unwrap();
+        assert!(
+            mv_after.cursor_index() >= mv_after.scroll_offset()
+                && mv_after.cursor_index() < mv_after.scroll_offset() + split_h,
+            "un-maximizing horizontal split must adjust scroll so cursor {} stays inside [{}..{})",
+            mv_after.cursor_index(),
+            mv_after.scroll_offset(),
+            mv_after.scroll_offset() + split_h
+        );
+
+        // Wide terminal: vertical split (38 rows), cursor at row 25, switch to horizontal -> must reconcile.
+        app.ui.last_terminal_size = Some((180, 40));
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+        app.views.main_mut().unwrap().home();
+        app.views.main_mut().unwrap().set_cursor(25, 38);
+        assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "vertical-split".to_string(),
+                value: "horizontal".to_string(),
+            },
+            38,
+        );
+        let horiz_h = app.visible_height_for(ViewKind::Main, 38);
+        let mv_horiz = app.views.main().unwrap();
+        assert!(
+            mv_horiz.cursor_index() >= mv_horiz.scroll_offset()
+                && mv_horiz.cursor_index() < mv_horiz.scroll_offset() + horiz_h,
+            "switching vertical-split to horizontal must keep cursor {} visible inside [{}..{})",
+            mv_horiz.cursor_index(),
+            mv_horiz.scroll_offset(),
+            mv_horiz.scroll_offset() + horiz_h
+        );
+    }
+}
+
+#[test]
+fn test_round3_resize_diff_refresh_goto_split_open_and_editor_blob_sync() {
+    use crossterm::event::Event;
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "R3 Tester"]);
+    run(&["config", "user.email", "r3@example.com"]);
+    std::fs::write(repo_dir.join("a.txt"), "line1\nline2\nline3\n").unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "c1"]);
+    let c1_oid = GitEngine::open(Some(repo_dir))
+        .unwrap()
+        .head_commit_id()
+        .unwrap();
+
+    // Commit 2 modifies a.txt and adds a long generated Cargo.lock for diff-collapse-generated test.
+    std::fs::write(repo_dir.join("a.txt"), "line1\nline2_v2\nline3\n").unwrap();
+    let mut lock_body = String::new();
+    for i in 0..60 {
+        let _ = writeln!(lock_body, "pkg = \"v{i}\"");
+    }
+    std::fs::write(repo_dir.join("Cargo.lock"), lock_body).unwrap();
+    run(&["add", "a.txt", "Cargo.lock"]);
+    run(&["commit", "-m", "c2"]);
+    let eng = GitEngine::open(Some(repo_dir)).unwrap();
+    let c2_oid = eng.head_commit_id().unwrap();
+
+    let make_main_30 = || {
+        let mut mv = crate::view::MainView::new("main".to_string());
+        mv.append_commits(
+            (0..30)
+                .map(|i| CommitSummary {
+                    id: ObjectId::from_bytes_or_panic(&[i as u8 + 1; 20]),
+                    parents: tigrs_git::ParentIds::new(),
+                    author_name: std::sync::Arc::from("Dev"),
+                    author_time_secs: 1_700_000_000,
+                    summary: Box::from(format!("commit {i}")),
+                })
+                .collect(),
+        );
+        mv.set_finished();
+        mv
+    };
+
+    // R3-6: `Event::Resize` shrink keeps cursor visible, AND grow clamps `scroll_offset` to `max_scroll`.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((80, 24));
+        app.views.open_main(make_main_30());
+        app.views.main_mut().unwrap().set_cursor(15, 22);
+        assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
+
+        // Shrink height 24 -> 12 (visible height = 10): cursor 15 must be scrolled into view.
+        let _ = handle_event(&Event::Resize(80, 12), &mut app, 10);
+        assert_eq!(app.ui.last_terminal_size, Some((80, 12)));
+        let mv_shrunk = app.views.main().unwrap();
+        assert!(
+            mv_shrunk.cursor_index() >= mv_shrunk.scroll_offset()
+                && mv_shrunk.cursor_index() < mv_shrunk.scroll_offset() + 10,
+            "shrink resize must keep cursor {} visible in [{}..{})",
+            mv_shrunk.cursor_index(),
+            mv_shrunk.scroll_offset(),
+            mv_shrunk.scroll_offset() + 10
+        );
+        assert!(mv_shrunk.scroll_offset() > 0);
+
+        // Grow height 12 -> 40 (visible height = 38 > 30 rows): scroll_offset must clamp back to 0.
+        let _ = handle_event(&Event::Resize(80, 40), &mut app, 38);
+        assert_eq!(
+            app.views.main().unwrap().scroll_offset(),
+            0,
+            "grow resize taller than total rows must clamp scroll_offset back to 0"
+        );
+    }
+
+    // R3-8: `refresh_diff_view()` clamps `scroll_offset` when collapsing generated files AND
+    // toggling `wrap-lines` off reconciles scroll_offset.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((80, 14));
+        app.config.options.diff_collapse_generated = false;
+        let d2 = eng.compute_commit_diff(c2_oid).unwrap();
+        let mut dv = app.create_diff_view(d2);
+        dv.end(12);
+        assert!(dv.scroll_offset() > 20);
+        app.views.open_diff(dv);
+
+        app.config.options.diff_collapse_generated = true;
+        app.refresh_diff_view();
+        let dv_after = app.views.diff().unwrap();
+        let max_scroll = dv_after.line_count().saturating_sub(12);
+        assert!(
+            dv_after.scroll_offset() <= max_scroll,
+            "refresh_diff_view must clamp scroll_offset {} <= max_scroll {max_scroll}",
+            dv_after.scroll_offset()
+        );
+
+        // Toggling `wrap-lines` off while scrolled to bottom of tall wrapped lines must clamp scroll.
+        app.config.options.wrap_lines = true;
+        let wide_diff = Arc::new(tigrs_git::CommitDiff {
+            files: vec![tigrs_git::FileDiff {
+                path: "wide.rs".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                additions: 15,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 15,
+                    func_context: None,
+                    lines: (0..15)
+                        .map(|i| tigrs_git::HunkLine {
+                            kind: tigrs_git::DiffLineKind::Add,
+                            content: format!("line_{i}_{}", "x".repeat(140)),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            ..(*eng.compute_commit_diff(c2_oid).unwrap()).clone()
+        });
+        let mut wdv = app.create_diff_view(wide_diff);
+        let mut sink = Vec::new();
+        wdv.render_with_options(&mut sink, 60, 14, &app.config.options)
+            .unwrap();
+        wdv.end(12);
+        let wrapped_scroll = wdv.scroll_offset();
+        app.views.open_diff(wdv);
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "wrap-lines".to_string(),
+                value: "false".to_string(),
+            },
+            12,
+        );
+        let dv_unwrapped = app.views.diff().unwrap();
+        let unwrapped_max = dv_unwrapped.line_count().saturating_sub(12);
+        assert!(
+            wrapped_scroll >= unwrapped_max && dv_unwrapped.scroll_offset() <= unwrapped_max,
+            "turning off wrap-lines must clamp scroll_offset {} <= {unwrapped_max}",
+            dv_unwrapped.scroll_offset()
+        );
+    }
+
+    // R3-11: `:goto` focuses buried `Log`, prefers visible `Log | Diff` over buried `Main`,
+    // and focuses `Main` when maximized `Main | Pager` is on `Pager`.
+    {
+        // Case A: Log-only stack [Log, Help] -> `:goto c1` pushes/focuses Log and jumps to c1.
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let mut lv = crate::view::LogView::new("main".to_string());
+        lv.append_commit_diff(&eng.compute_commit_diff(c2_oid).unwrap(), None);
+        lv.append_commit_diff(&eng.compute_commit_diff(c1_oid).unwrap(), None);
+        app.views.open_log(lv);
+        app.views
+            .open_help(crate::view::HelpView::from_keymap(&app.ui.keymap));
+        assert_eq!(app.active_view(), Some(ViewKind::Help));
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Goto(c1_oid.to_hex().to_string()),
+            20,
+        );
+        assert_eq!(app.active_view(), Some(ViewKind::Log));
+        assert_eq!(app.views.log().unwrap().selected_commit_id(), Some(c1_oid));
+
+        // Case B: [Main, Log, Diff] split `Log | Diff` focused on `Diff` (maximized) -> `:goto c1`
+        // jumps `Log` (NOT `Main`) and stays on maximized `Diff`.
+        let mut app_ld = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let mut mv = crate::view::MainView::new("main".to_string());
+        let (_s, tok) = CancellationToken::new();
+        let commits: Vec<CommitSummary> = eng
+            .stream_commits(None, Some(10), tok)
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        mv.append_commits(commits);
+        mv.set_finished();
+        app_ld.views.open_main(mv);
+        let mut lv2 = crate::view::LogView::new("main".to_string());
+        lv2.append_commit_diff(&eng.compute_commit_diff(c2_oid).unwrap(), None);
+        lv2.append_commit_diff(&eng.compute_commit_diff(c1_oid).unwrap(), None);
+        app_ld.views.open_log(lv2);
+        app_ld.open_diff_view(
+            app_ld.create_diff_view(eng.compute_commit_diff(c2_oid).unwrap()),
+            true,
+        );
+        execute_parsed_command(
+            &mut app_ld,
+            ParsedCommand::Goto(c1_oid.to_hex().to_string()),
+            20,
+        );
+        assert_eq!(app_ld.active_view(), Some(ViewKind::Diff));
+        assert_eq!(
+            app_ld.views.log().unwrap().selected_commit_id(),
+            Some(c1_oid)
+        );
+
+        // Case C: Maximized `Main | Pager` focused on `Pager` -> `:goto c1` pushes/focuses `Main`.
+        let mut app_mp = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let mut mv2 = crate::view::MainView::new("main".to_string());
+        let (_s2, tok2) = CancellationToken::new();
+        let commits2: Vec<CommitSummary> = eng
+            .stream_commits(None, Some(10), tok2)
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        mv2.append_commits(commits2);
+        mv2.set_finished();
+        app_mp.views.open_main(mv2);
+        app_mp.views.open_pager(crate::view::PagerView::new(
+            "pager".to_string(),
+            vec!["hello".to_string()],
+        ));
+        app_mp.views.set_maximized(true);
+        assert_eq!(app_mp.active_view(), Some(ViewKind::Pager));
+        execute_parsed_command(
+            &mut app_mp,
+            ParsedCommand::Goto(c1_oid.to_hex().to_string()),
+            20,
+        );
+        assert_eq!(app_mp.active_view(), Some(ViewKind::Main));
+        assert_eq!(
+            app_mp.views.main().unwrap().selected_commit_id(),
+            Some(c1_oid)
+        );
+    }
+
+    // R3-12: Opening split `Diff`, `Blob`, or `Pager` reconciles primary `Main` scroll_offset.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((80, 24));
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+        app.views.open_main(make_main_30());
+        app.views.main_mut().unwrap().set_cursor(15, 22);
+        assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
+
+        let d2 = eng.compute_commit_diff(c2_oid).unwrap();
+        app.open_diff_view(app.create_diff_view(d2), false);
+        let split_h = app.visible_height_for(ViewKind::Main, 22);
+        let mv_d = app.views.main().unwrap();
+        assert!(
+            mv_d.cursor_index() >= mv_d.scroll_offset()
+                && mv_d.cursor_index() < mv_d.scroll_offset() + split_h,
+            "open_diff_view must reconcile Main scroll_offset"
+        );
+
+        // Open BlobView in split over GrepView (valid Blob split owner) at row 15 -> must reconcile.
+        app.views.clear_view(ViewKind::Diff);
+        let matches: Vec<tigrs_git::GrepMatch> = (1..=30)
+            .map(|ln| tigrs_git::GrepMatch {
+                path: "a.txt".to_string(),
+                line_num: ln,
+                content: format!("match line {ln}"),
+            })
+            .collect();
+        let mut gv = crate::view::GrepView::new("match".to_string(), matches);
+        gv.set_cursor(15, 22);
+        assert_eq!(gv.scroll_offset(), 0);
+        app.views.open_grep(gv);
+        let blob = eng.read_blob_at_commit_path(c2_oid, "a.txt").unwrap();
+        app.open_blob_view(
+            crate::view::BlobView::new_with_options(c2_oid, blob, &app.config.options),
+            false,
+        );
+        let grep_split_h = app.visible_height_for(ViewKind::Grep, 22);
+        let gv_b = app.views.grep().unwrap();
+        assert!(
+            gv_b.cursor() >= gv_b.scroll_offset()
+                && gv_b.cursor() < gv_b.scroll_offset() + grep_split_h,
+            "open_blob_view must reconcile Grep scroll_offset"
+        );
+
+        // Reset to unsplit Main at row 15, open hidden cached PagerView in split.
+        app.views.clear_view(ViewKind::Blob);
+        app.views.clear_view(ViewKind::Grep);
+        app.views.set_pager(crate::view::PagerView::new(
+            "pager".to_string(),
+            vec!["p".to_string()],
+        ));
+        app.views.hide_view(ViewKind::Pager);
+        app.views.main_mut().unwrap().home();
+        app.views.main_mut().unwrap().set_cursor(15, 22);
+        assert_eq!(app.views.main().unwrap().scroll_offset(), 0);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Pager), 22);
+        assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Pager)));
+        let mv_p = app.views.main().unwrap();
+        assert!(
+            mv_p.cursor_index() >= mv_p.scroll_offset()
+                && mv_p.cursor_index() < mv_p.scroll_offset() + split_h,
+            "handle_view_pager must reconcile Main scroll_offset"
+        );
+    }
+
+    // R3-13: `refresh_after_editor` syncs/clears `Status | Blob` & `Blame | Blob`, and
+    // `reload_history_sync` syncs `Log | Blob`.
+    {
+        // Dirty worktree edit -> open Status | Blob, edit file on disk, verify refresh updates Blob,
+        // then restore clean file and verify refresh clears stale Blob.
+        std::fs::write(repo_dir.join("a.txt"), "line1\nedited_v1\nline3\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let (_s, tok) = CancellationToken::new();
+        let report = eng.load_status(&tok).unwrap();
+        let mut sv = crate::view::StatusView::new(report);
+        // Move cursor onto the file entry (`a.txt`) in StatusView.
+        let file_row = (0..sv.line_count())
+            .find(|&i| matches!(sv.row_at(i), Some(crate::view::StatusRow::Item(_))))
+            .expect("status entry row");
+        sv.set_cursor(file_row, 20);
+        app.views.open_status(sv);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Blob), 20);
+        assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Blob)));
+        app.push_view(ViewKind::Status);
+
+        std::fs::write(repo_dir.join("a.txt"), "line1\nedited_v2_on_disk\nline3\n").unwrap();
+        refresh_after_editor(&mut app, (120, 24));
+        let updated_lines = app
+            .views
+            .blob()
+            .expect("blob refreshed")
+            .raw_lines()
+            .iter()
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            updated_lines.contains("edited_v2_on_disk"),
+            "refresh_after_editor must update split Status | Blob, got: {updated_lines:?}"
+        );
+
+        // Revert file to HEAD (working tree becomes clean) -> split BlobView must be cleared.
+        std::fs::write(repo_dir.join("a.txt"), "line1\nline2_v2\nline3\n").unwrap();
+        refresh_after_editor(&mut app, (120, 24));
+        assert!(
+            app.views.blob().is_none(),
+            "refresh_after_editor must clear stale split BlobView when Status becomes empty"
+        );
+
+        // `reload_history_sync` with `Log | Blob` syncs the split BlobView.
+        let mut app_lb = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app_lb.ui.last_terminal_size = Some((120, 24));
+        let mut lv = crate::view::LogView::new("main".to_string());
+        lv.append_commit_diff(&eng.compute_commit_diff(c2_oid).unwrap(), None);
+        lv.append_commit_diff(&eng.compute_commit_diff(c1_oid).unwrap(), None);
+        // Position LogView cursor on a file line in `a.txt` under c2_oid.
+        let a_row = (0..lv.line_count())
+            .find(|&i| {
+                lv.line_at(i)
+                    .is_some_and(|l| l.file_path.as_deref() == Some("a.txt"))
+            })
+            .expect("log a.txt row");
+        lv.set_cursor(a_row, 20);
+        app_lb.views.open_log(lv);
+        let stale_blob = eng.read_blob_at_commit_path(c1_oid, "a.txt").unwrap();
+        app_lb.open_blob_view(
+            crate::view::BlobView::new_with_options(c1_oid, stale_blob, &app_lb.config.options),
+            false,
+        );
+        app_lb.push_view(ViewKind::Log);
+        assert_eq!(app_lb.views.blob().unwrap().commit_oid(), c1_oid);
+        app_lb.reload_history_sync();
+        assert_eq!(
+            app_lb.views.blob().unwrap().commit_oid(),
+            c2_oid,
+            "reload_history_sync must resync split Log | Blob to active LogView commit"
+        );
+
+        // `refresh_after_editor` with `Blame | Blob` keeps the split BlobView synced.
+        let mut blame_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        blame_app.ui.last_terminal_size = Some((120, 24));
+        let blame_res = eng.blame_file(c2_oid, "a.txt").unwrap();
+        let mut bv_blame =
+            crate::view::BlameView::from_result_with_options(blame_res, &blame_app.config.options);
+        bv_blame.set_cursor(1, 20); // line 2 modified in c2_oid
+        blame_app.views.open_blame(bv_blame);
+        let stale_blob_bb = eng.read_blob_at_commit_path(c1_oid, "a.txt").unwrap();
+        blame_app.open_blob_view(
+            crate::view::BlobView::new_with_options(
+                c1_oid,
+                stale_blob_bb,
+                &blame_app.config.options,
+            ),
+            false,
+        );
+        blame_app.push_view(ViewKind::Blame);
+        assert_eq!(blame_app.views.blob().unwrap().commit_oid(), c1_oid);
+        refresh_after_editor(&mut blame_app, (120, 24));
+        assert_eq!(
+            blame_app.views.blob().unwrap().commit_oid(),
+            c2_oid,
+            "refresh_after_editor must resync split Blame | Blob to active BlameView line commit"
+        );
+    }
+}
+
+#[test]
+fn test_round4_view_maximize_tab_wrap_aliases_and_maximized_stepping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "R4 Tester"]);
+    run(&["config", "user.email", "r4@example.com"]);
+    std::fs::write(repo_dir.join("alpha.txt"), "a1\na2\n").unwrap();
+    std::fs::write(repo_dir.join("beta.txt"), "b1\nb2\n").unwrap();
+    run(&["add", "alpha.txt", "beta.txt"]);
+    run(&["commit", "-m", "c1"]);
+    let c1_oid = GitEngine::open(Some(repo_dir))
+        .unwrap()
+        .head_commit_id()
+        .unwrap();
+
+    std::fs::write(repo_dir.join("alpha.txt"), "a1\na2_v2\n").unwrap();
+    std::fs::write(repo_dir.join("beta.txt"), "b1\nb2_v2\n").unwrap();
+    run(&["add", "alpha.txt", "beta.txt"]);
+    run(&["commit", "-m", "c2"]);
+    let eng = GitEngine::open(Some(repo_dir)).unwrap();
+    let c2_oid = eng.head_commit_id().unwrap();
+
+    let make_main_n = |n: usize| {
+        let mut mv = crate::view::MainView::new("main".to_string());
+        mv.append_commits(
+            (0..n)
+                .map(|i| CommitSummary {
+                    id: ObjectId::from_bytes_or_panic(&[i as u8 + 1; 20]),
+                    parents: tigrs_git::ParentIds::new(),
+                    author_name: std::sync::Arc::from("Dev"),
+                    author_time_secs: 1_700_000_000,
+                    summary: Box::from(format!("commit {i}")),
+                })
+                .collect(),
+        );
+        mv.set_finished();
+        mv
+    };
+
+    // R4-4a: Maximizing narrow vertical-split SBS `DiffView` via `d` (`ViewDiff`) upgrades to
+    // SideBySide immediately.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 40));
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+        app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+        app.config.options.side_by_side_min_width = 80;
+        app.views.open_main(make_main_n(10));
+        let d2 = eng.compute_commit_diff(c2_oid).unwrap();
+        app.open_diff_view(app.create_diff_view(d2), false);
+        assert!(
+            !app.views.diff().unwrap().is_side_by_side_document(),
+            "split 60-col diff pane (< 80) starts downgraded to Unified"
+        );
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), 38);
+        assert!(app.views.is_maximized());
+        assert!(
+            app.views.diff().unwrap().is_side_by_side_document(),
+            "maximizing Diff via ViewDiff (`d`) to 120 cols (>= 80) must upgrade to SideBySide"
+        );
+    }
+
+    // R4-4b & R4-4c: `ViewMain` maximize clamps `scroll_offset`, and `ViewNext` (`Tab`) after
+    // terminal shrink while buried brings the cursor back on-screen.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((80, 24));
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+        app.views.open_main(make_main_n(15));
+        let d2 = eng.compute_commit_diff(c2_oid).unwrap();
+        app.open_diff_view(app.create_diff_view(d2), false);
+        app.push_view(ViewKind::Main);
+        let split_h = app.visible_height_for(ViewKind::Main, 22);
+        app.views.main_mut().unwrap().set_cursor(14, split_h);
+        assert!(app.views.main().unwrap().scroll_offset() > 0);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Main), 22);
+        assert!(app.views.is_maximized());
+        assert_eq!(
+            app.views.main().unwrap().scroll_offset(),
+            0,
+            "maximizing 15-row Main to 22 rows via ViewMain must clamp scroll_offset to 0"
+        );
+
+        // Buried 30-row Main with cursor at 20, scroll 0 -> maximize Diff -> shrink 80x12 -> Tab.
+        let mut tab_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        tab_app.ui.last_terminal_size = Some((80, 24));
+        tab_app.views.open_main(make_main_n(30));
+        tab_app.views.main_mut().unwrap().set_cursor(20, 22);
+        assert_eq!(tab_app.views.main().unwrap().scroll_offset(), 0);
+        tab_app.open_diff_view(
+            tab_app.create_diff_view(eng.compute_commit_diff(c2_oid).unwrap()),
+            true,
+        );
+        let _ = handle_event(&crossterm::event::Event::Resize(80, 12), &mut tab_app, 10);
+        let _ = execute_action(&mut tab_app, &Action::ViewNext, 10);
+        assert_eq!(tab_app.active_view(), Some(ViewKind::Main));
+        let mv = tab_app.views.main().unwrap();
+        assert!(
+            mv.cursor_index() >= mv.scroll_offset() && mv.cursor_index() < mv.scroll_offset() + 10,
+            "Tab onto buried Main after shrink must scroll cursor {} into [{}..{})",
+            mv.cursor_index(),
+            mv.scroll_offset(),
+            mv.scroll_offset() + 10
+        );
+    }
+
+    // R4-5: `:set wrap = no` and `:set line-wrap = yes` aliases reconcile `DiffView` scroll.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((60, 14));
+        app.config.options.wrap_lines = true;
+        let wide_diff = Arc::new(tigrs_git::CommitDiff {
+            files: vec![tigrs_git::FileDiff {
+                path: "wide.rs".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                additions: 15,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 15,
+                    func_context: None,
+                    lines: (0..15)
+                        .map(|i| tigrs_git::HunkLine {
+                            kind: tigrs_git::DiffLineKind::Add,
+                            content: format!("line_{i}_{}", "x".repeat(140)),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            ..(*eng.compute_commit_diff(c2_oid).unwrap()).clone()
+        });
+        let mut wdv = app.create_diff_view(wide_diff);
+        let mut sink = Vec::new();
+        wdv.render_with_options(&mut sink, 60, 14, &app.config.options)
+            .unwrap();
+        wdv.end(12);
+        app.views.open_diff(wdv);
+
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "wrap".to_string(),
+                value: "no".to_string(),
+            },
+            12,
+        );
+        let dv_no = app.views.diff().unwrap();
+        let max_no = dv_no.line_count().saturating_sub(12);
+        assert!(
+            dv_no.scroll_offset() <= max_no,
+            "`:set wrap = no` must clamp scroll_offset {} <= {max_no}",
+            dv_no.scroll_offset()
+        );
+
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "line-wrap".to_string(),
+                value: "yes".to_string(),
+            },
+            12,
+        );
+        let dv_yes = app.views.diff().unwrap();
+        assert!(
+            dv_yes.scroll_offset() > max_no,
+            "`:set line-wrap = yes` must adjust wrapped scroll_offset ({}) so bottom cursor stays on screen",
+            dv_yes.scroll_offset()
+        );
+    }
+
+    // R4-6 & R4-7: `Action::Next` (`J`) works in maximized `Status | Blob`, `Log | Blob`,
+    // `Blame | Blob`, AND maximized `Status | Diff` opened from a `StatusRow::Header`.
+    {
+        std::fs::write(repo_dir.join("alpha.txt"), "a1\na2_dirty\n").unwrap();
+        std::fs::write(repo_dir.join("beta.txt"), "b1\nb2_dirty\n").unwrap();
+        let (_s, tok) = CancellationToken::new();
+        let report = eng.load_status(&tok).unwrap();
+
+        // R4-6a: Maximized `Status | Blob` steps from `alpha.txt` to `beta.txt`.
+        let mut status_blob_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        status_blob_app.ui.last_terminal_size = Some((120, 24));
+        let mut sv = crate::view::StatusView::new(report.clone());
+        let first_item = (0..sv.line_count())
+            .find(|&i| matches!(sv.row_at(i), Some(crate::view::StatusRow::Item(_))))
+            .expect("first status item");
+        sv.set_cursor(first_item, 20);
+        status_blob_app.views.open_status(sv);
+        let _ = execute_action(&mut status_blob_app, &Action::OpenView(ViewKind::Blob), 20);
+        status_blob_app.set_maximized(true);
+        let initial_path = status_blob_app.views.blob().unwrap().path().to_string();
+        let _ = execute_action(&mut status_blob_app, &Action::Next, 20);
+        assert_ne!(
+            status_blob_app.views.blob().unwrap().path(),
+            initial_path,
+            "Action::Next in maximized Status | Blob must advance BlobView to the next file"
+        );
+
+        // R4-6b: Maximized `Log | Blob` steps from first diffstat file to second diffstat file.
+        let mut log_blob_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        log_blob_app.ui.last_terminal_size = Some((120, 24));
+        let mut lv = crate::view::LogView::new("main".to_string());
+        lv.append_commit_diff(&eng.compute_commit_diff(c2_oid).unwrap(), None);
+        let first_log_file = (0..lv.line_count())
+            .find(|&i| lv.line_at(i).is_some_and(|l| l.file_path.is_some()))
+            .expect("first log diffstat file");
+        lv.set_cursor(first_log_file, 20);
+        log_blob_app.views.open_log(lv);
+        let _ = execute_action(&mut log_blob_app, &Action::OpenView(ViewKind::Blob), 20);
+        log_blob_app.set_maximized(true);
+        let log_blob_path_1 = log_blob_app.views.blob().unwrap().path().to_string();
+        let _ = execute_action(&mut log_blob_app, &Action::Next, 20);
+        assert_ne!(
+            log_blob_app.views.blob().unwrap().path(),
+            log_blob_path_1,
+            "Action::Next in maximized Log | Blob must advance BlobView to next diffstat file"
+        );
+
+        // R4-6c: Maximized `Blame | Blob` steps `BlobView` cursor from line 1 (0) to line 2 (1).
+        let mut app_blame = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app_blame.ui.last_terminal_size = Some((120, 24));
+        let blame_res = eng.blame_file(c2_oid, "alpha.txt").unwrap();
+        let mut blv =
+            crate::view::BlameView::from_result_with_options(blame_res, &app_blame.config.options);
+        blv.set_cursor(0, 20);
+        app_blame.views.open_blame(blv);
+        let _ = execute_action(&mut app_blame, &Action::OpenView(ViewKind::Blob), 20);
+        app_blame.set_maximized(true);
+        assert_eq!(app_blame.views.blob().unwrap().cursor(), 0);
+        assert_ne!(c1_oid, c2_oid);
+        let _ = execute_action(&mut app_blame, &Action::Next, 20);
+        assert_eq!(
+            app_blame.views.blob().unwrap().cursor(),
+            1,
+            "Action::Next in maximized Blame | Blob must advance BlobView cursor to line 2"
+        );
+
+        // R4-7: Maximized `Status | Diff` opened from `StatusRow::Header` steps onto first file item.
+        let mut status_diff_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        status_diff_app.ui.last_terminal_size = Some((120, 24));
+        let mut sv2 = crate::view::StatusView::new(report);
+        let header_row = (0..sv2.line_count())
+            .find(|&i| matches!(sv2.row_at(i), Some(crate::view::StatusRow::Header { .. })))
+            .expect("status section header");
+        sv2.set_cursor(header_row, 20);
+        status_diff_app.views.open_status(sv2);
+        let _ = execute_action(&mut status_diff_app, &Action::OpenView(ViewKind::Diff), 20);
+        assert!(status_diff_app.views.is_maximized());
+        assert!(
+            status_diff_app
+                .views
+                .diff()
+                .unwrap()
+                .status_item()
+                .is_none(),
+            "header diff opens as synthetic section diff"
+        );
+        let _ = execute_action(&mut status_diff_app, &Action::Next, 20);
+        assert!(
+            status_diff_app
+                .views
+                .diff()
+                .unwrap()
+                .status_item()
+                .is_some(),
+            "Action::Next in maximized Status | Diff opened from header must step onto file item diff"
+        );
+    }
+}
+
+#[test]
+fn test_round5_log_filters_wrap_width_reconcile_refs_sync_and_open_blame() {
+    use std::fmt::Write as _;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path();
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.name", "R5 Tester"]);
+    run(&["config", "user.email", "r5@example.com"]);
+
+    let mut long_v1 = String::new();
+    for i in 1..=20 {
+        let _ = writeln!(long_v1, "line_{i:02}_v1");
+    }
+    std::fs::write(repo_dir.join("a.txt"), &long_v1).unwrap();
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "c1_a"]);
+    let c1_oid = GitEngine::open(Some(repo_dir))
+        .unwrap()
+        .head_commit_id()
+        .unwrap();
+    run(&["branch", "older_ref"]);
+
+    std::fs::write(repo_dir.join("b.txt"), "b_v1\n").unwrap();
+    run(&["add", "b.txt"]);
+    run(&["commit", "-m", "c2_b"]);
+    let eng = GitEngine::open(Some(repo_dir)).unwrap();
+    let c2_oid = eng.head_commit_id().unwrap();
+
+    // R5-10: `handle_view_log` preserves filtered MainView / cached LogView / `commit_order`
+    // instead of unconditionally falling back to HEAD when active view has no selected commit.
+    {
+        std::fs::write(repo_dir.join("b.txt"), "b_dirty\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.config.active_rev_args = Some(tigrs_git::ParsedRevArgs {
+            rev_tokens: Vec::new(),
+            pathspecs: vec!["a.txt".to_string()],
+        });
+        app.config.options.file_filter = true;
+        let (_s, tok) = CancellationToken::new();
+        let spec = app.resolve_active_revwalk_spec(&eng).unwrap();
+        let commits: Vec<CommitSummary> = eng
+            .stream_commits_spec(spec, Some(10), tok.clone())
+            .unwrap()
+            .flat_map(|b| b.unwrap())
+            .collect();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].id, c1_oid);
+
+        let mut mv = crate::view::MainView::new("main -- a.txt".to_string());
+        mv.set_changes(vec![crate::view::ChangesRow {
+            kind: crate::view::ChangesKind::Unstaged,
+            file_count: 1,
+        }]);
+        mv.append_commits(commits);
+        mv.set_finished();
+        mv.set_cursor(0, 20); // cursor on "Unstaged changes" (`selected_commit_id() == None`)
+        app.views.open_main(mv);
+
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Log), 20);
+        let lv = app.views.log().expect("LogView opened");
+        assert_eq!(
+            lv.commit_indices().len(),
+            1,
+            "ViewLog from Unstaged changes row must preserve filtered MainView [C1] instead of falling back to HEAD"
+        );
+        assert_eq!(lv.selected_commit_id(), Some(c1_oid));
+
+        // Switching Status -> ViewLog must reuse cached filtered LogView without clobbering it.
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 20);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Log), 20);
+        assert_eq!(app.views.log().unwrap().commit_indices().len(), 1);
+        assert_eq!(app.views.log().unwrap().selected_commit_id(), Some(c1_oid));
+
+        // Without MainView and with `commit_order = Reverse`, ViewLog must honor `resolve_active_revwalk_spec`.
+        let mut rev_app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        rev_app.config.options.commit_order = tigrs_core::CommitOrder::Reverse;
+        rev_app
+            .views
+            .open_status(crate::view::StatusView::new(eng.load_status(&tok).unwrap()));
+        let _ = execute_action(&mut rev_app, &Action::OpenView(ViewKind::Log), 20);
+        let rev_lv = rev_app.views.log().expect("reverse LogView");
+        assert_eq!(
+            rev_lv.selected_commit_id(),
+            Some(c1_oid),
+            "ViewLog without MainView must use resolve_active_revwalk_spec (Reverse puts c1 first)"
+        );
+        std::fs::write(repo_dir.join("b.txt"), "b_v1\n").unwrap();
+    }
+
+    // R5-11: `reconcile_split_viewports()` updates `WrapLayoutKey.width` on resize so narrowing
+    // keeps bottom cursor visible and widening clamps scroll_offset back to 0.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        app.config.options.wrap_lines = true;
+        let long_diff = Arc::new(tigrs_git::CommitDiff {
+            files: vec![tigrs_git::FileDiff {
+                path: "wrap_w.rs".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                additions: 7,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 7,
+                    func_context: None,
+                    lines: (0..7)
+                        .map(|i| tigrs_git::HunkLine {
+                            kind: tigrs_git::DiffLineKind::Add,
+                            content: format!("row_{i:02}_{}", "w".repeat(100)),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            ..(*eng.compute_commit_diff(c2_oid).unwrap()).clone()
+        });
+        let mut dv = app.create_diff_view(long_diff);
+        let mut sink = Vec::new();
+        dv.render_with_options(&mut sink, 120, 24, &app.config.options)
+            .unwrap();
+        dv.end(22);
+        app.views.open_diff(dv);
+        let scroll_wide = app.views.diff().unwrap().scroll_offset();
+        assert_eq!(
+            scroll_wide, 0,
+            "all rows fit in 22 screen rows at width 120"
+        );
+
+        let _ = handle_event(&crossterm::event::Event::Resize(40, 24), &mut app, 22);
+        assert!(
+            app.views.diff().unwrap().scroll_offset() > 0,
+            "narrowing to width 40 must update WrapLayoutKey.width and advance scroll_offset"
+        );
+
+        let _ = handle_event(&crossterm::event::Event::Resize(120, 24), &mut app, 22);
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            0,
+            "widening back to 120 must clamp scroll_offset back to 0"
+        );
+    }
+
+    // R5-12: `handle_view_refs` invoked while focused in `Refs | Diff` resyncs split `DiffView`
+    // to the newly refreshed row-0 ref commit.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let refs = eng.list_refs().unwrap();
+        let mut rv = crate::view::RefsView::new(refs);
+        let row0_oid = rv.selected_commit_id().expect("row 0 commit");
+        let other_idx = (0..rv.line_count())
+            .find(|&i| {
+                rv.set_cursor(i, 20);
+                rv.selected_commit_id().is_some_and(|id| id != row0_oid)
+            })
+            .expect("second distinct ref commit");
+        rv.set_cursor(other_idx, 20);
+        let other_oid = rv.selected_commit_id().unwrap();
+        app.views.open_refs(rv);
+        app.open_diff_view(
+            app.create_diff_view(eng.compute_commit_diff(other_oid).unwrap()),
+            false,
+        );
+        assert_eq!(app.split_views(), Some((ViewKind::Refs, ViewKind::Diff)));
+        assert_eq!(app.views.diff().unwrap().commit_id(), other_oid);
+
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Refs), 20);
+        assert_eq!(
+            app.views.diff().unwrap().commit_id(),
+            row0_oid,
+            "ViewRefs from Refs | Diff must resync split DiffView to refreshed row-0 ref"
+        );
+    }
+
+    // R5-13: `open_blame` uses post-open horizontal split height AND syncs split `DiffView`
+    // on the cached blame path.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((80, 24));
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+        // Prime blame cache for `a.txt` at `c2_oid` (all 20 lines blamed to `c1_oid`).
+        let cached = eng.blame_file(c2_oid, "a.txt").unwrap();
+        app.views
+            .open_blame(crate::view::BlameView::from_result_with_options(
+                cached,
+                &app.config.options,
+            ));
+        app.open_diff_view(
+            app.create_diff_view(eng.compute_commit_diff(c2_oid).unwrap()),
+            false,
+        );
+        assert_eq!(app.split_views(), Some((ViewKind::Blame, ViewKind::Diff)));
+        assert_eq!(app.views.diff().unwrap().commit_id(), c2_oid);
+
+        // Call `open_blame` from focused Diff (visible_height = 14) targeting line 13 (cursor = 12).
+        crate::app::dispatch::open_blame(&mut app, c2_oid, "a.txt", 12, 14);
+        let blame_vis = app.visible_height_for(ViewKind::Blame, 22);
+        let bv = app.views.blame().unwrap();
+        assert!(
+            bv.cursor() >= bv.scroll_offset() && bv.cursor() < bv.scroll_offset() + blame_vis,
+            "open_blame must scroll cursor {} into post-open split height {blame_vis} (scroll={})",
+            bv.cursor(),
+            bv.scroll_offset()
+        );
+        assert_eq!(
+            app.views.diff().unwrap().commit_id(),
+            c1_oid,
+            "cached open_blame in Blame | Diff must sync split DiffView to blamed commit c1_oid"
+        );
+    }
+}
+
+#[test]
+fn test_round6_tree_blob_sync_changes_diff_height_and_wrap_option_reconcile() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {:?}",
+            out.stderr
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    let mut base_content = String::new();
+    for i in 1..=30 {
+        writeln!(base_content, "line_{i:02}").unwrap();
+    }
+    std::fs::write(repo_dir.join("a.txt"), &base_content).unwrap();
+    std::fs::write(repo_dir.join("b.txt"), "content_of_b\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let eng = tigrs_git::GitEngine::open(Some(repo_dir)).unwrap();
+    let head_oid = eng.head_commit_id().unwrap();
+
+    // R6-2: Pressing `t` (ViewTree) while focused in `Tree | Blob` resets TreeView to row 0
+    // (`a.txt`) AND resyncs the split BlobView from `b.txt` to `a.txt`.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let listing = eng.read_tree(head_oid, "").unwrap();
+        let mut tv = crate::view::TreeView::new(listing);
+        let b_idx = (0..tv.line_count())
+            .find(|&i| {
+                tv.set_cursor(i, 20);
+                matches!(
+                    tv.selected_file_target(),
+                    Some(crate::view::SelectedFileTarget::File { path, .. }) if path == "b.txt"
+                )
+            })
+            .expect("b.txt entry");
+        tv.set_cursor(b_idx, 20);
+        app.views.open_tree(tv);
+        let _ = execute_action(&mut app, &Action::Enter, 20);
+        assert_eq!(app.split_views(), Some((ViewKind::Tree, ViewKind::Blob)));
+        assert_eq!(app.active_view(), Some(ViewKind::Blob));
+        assert_eq!(app.views.blob().unwrap().path(), "b.txt");
+
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Tree), 20);
+        assert_eq!(app.split_views(), Some((ViewKind::Tree, ViewKind::Blob)));
+        assert_eq!(
+            app.views.blob().unwrap().path(),
+            "a.txt",
+            "ViewTree from focused Tree | Blob must resync split BlobView to row-0 entry a.txt"
+        );
+    }
+
+    // R6-3: Synchronous `request_changes_diff_with_force` uses `diff_visible_height(app)`
+    // instead of hardcoded 24 so a shorter horizontal split pane keeps its cursor visible.
+    {
+        let mut mod_v1 = String::new();
+        for i in 1..=30 {
+            if i <= 15 {
+                writeln!(mod_v1, "modified_v1_{i:02}").unwrap();
+            } else {
+                writeln!(mod_v1, "line_{i:02}").unwrap();
+            }
+        }
+        std::fs::write(repo_dir.join("a.txt"), &mod_v1).unwrap();
+
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((80, 20));
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
+        let tok = tigrs_core::CancellationToken::none();
+        let report = eng.load_status(&tok).unwrap();
+        let mv = MainView::new("main".to_string());
+        app.views.open_main(mv);
+        app.tasks.changes_report = Some(report);
+        app.apply_changes_rows();
+        app.views.main_mut().unwrap().set_cursor(0, 8);
+        let _ = execute_action(&mut app, &Action::Enter, 18);
+        assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+        let diff_vis = app.visible_height_for(ViewKind::Diff, 18);
+        assert!(
+            diff_vis <= 12,
+            "expected compact horizontal diff height, got {diff_vis}"
+        );
+        let target_row = 18.min(app.views.diff().unwrap().line_count().saturating_sub(1));
+        app.views
+            .diff_mut()
+            .unwrap()
+            .set_cursor(target_row, diff_vis);
+        assert!(
+            app.views.diff().unwrap().scroll_offset() > 0,
+            "cursor {target_row} must require scrolling in {diff_vis}-row pane"
+        );
+        app.push_view(ViewKind::Main);
+
+        // Modify file on disk (same line count) and refresh synchronously.
+        let mut mod_v2 = String::new();
+        for i in 1..=30 {
+            if i <= 15 {
+                writeln!(mod_v2, "modified_v2_{i:02}").unwrap();
+            } else {
+                writeln!(mod_v2, "line_{i:02}").unwrap();
+            }
+        }
+        std::fs::write(repo_dir.join("a.txt"), &mod_v2).unwrap();
+        let _ = execute_action(&mut app, &Action::Refresh, 18);
+        let dv = app.views.diff().unwrap();
+        assert!(
+            dv.cursor() >= dv.scroll_offset() && dv.cursor() < dv.scroll_offset() + diff_vis,
+            "sync changes diff refresh must keep cursor {} inside [{}..{}) (height {diff_vis})",
+            dv.cursor(),
+            dv.scroll_offset(),
+            dv.scroll_offset() + diff_vis
+        );
+        std::fs::write(repo_dir.join("a.txt"), &base_content).unwrap();
+    }
+
+    // R6-5: Toggling `line-number`, `diff-indicator`, and `diff-presentation` while `wrap-lines`
+    // is enabled immediately updates `WrapLayoutKey` and re-clamps/adjusts `DiffView` scroll.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng), None);
+        app.ui.last_terminal_size = Some((40, 34));
+        app.config.options.wrap_lines = true;
+        app.config.options.line_number = true;
+        app.config.options.diff_presentation = crate::options::DiffPresentation::Banner;
+        app.config.options.diff_indicator = crate::options::DiffIndicator::Auto;
+        let wrap_diff = Arc::new(tigrs_git::CommitDiff {
+            files: vec![tigrs_git::FileDiff {
+                path: "wrap_opt.rs".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                additions: 12,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 12,
+                    func_context: None,
+                    // 37 chars: fits on 1 row when line_number=false (first_w=40),
+                    // wraps to 2 rows when line_number=true (first_w=35).
+                    lines: (0..12)
+                        .map(|i| tigrs_git::HunkLine {
+                            kind: tigrs_git::DiffLineKind::Add,
+                            content: format!("ln{i:02}_{}", "x".repeat(32)),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            ..(*app
+                .engine
+                .as_ref()
+                .unwrap()
+                .compute_commit_diff(head_oid)
+                .unwrap())
+            .clone()
+        });
+        let mut dv = app.create_diff_view(wrap_diff);
+        let mut sink = Vec::new();
+        dv.render_with_options(&mut sink, 40, 34, &app.config.options)
+            .unwrap();
+        dv.end(32);
+        app.views.open_diff(dv);
+        assert!(
+            app.views.diff().unwrap().scroll_offset() > 0,
+            "wrapped 37-char lines with line-number=true must overflow 32 rows"
+        );
+
+        // Toggling `line-number` OFF widens content area so all rows fit -> scroll_offset clamps to 0.
+        app.toggle_option("line-number");
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            0,
+            "disabling line-number must update WrapLayoutKey and clamp scroll_offset to 0"
+        );
+
+        // Toggling `line-number` back ON narrows content area -> scroll_offset advances to keep bottom cursor visible.
+        app.toggle_option("line-number");
+        assert!(
+            app.views.diff().unwrap().scroll_offset() > 0,
+            "enabling line-number must update WrapLayoutKey and scroll bottom cursor into view"
+        );
+
+        // Toggling `diff-presentation` (`Fancy` strips signs -> `Classic` shows `+`) via
+        // `refresh_diff_view`, and toggling `diff-indicator` (`Auto` -> `No` strips signs) via
+        // `toggle_option`, must both immediately update WrapLayoutKey and adjust/clamp scroll.
+        app.toggle_option("line-number"); // off -> scroll_offset = 0
+        assert_eq!(app.views.diff().unwrap().scroll_offset(), 0);
+        app.toggle_option("diff-presentation"); // Banner -> Fancy (strip_signs = true)
+        let _ = handle_event(&crossterm::event::Event::Resize(37, 34), &mut app, 32);
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            0,
+            "37-char lines in Fancy (strip_signs=true) fit in 37 cols"
+        );
+        app.toggle_option("diff-presentation"); // Fancy -> Classic (shows `+`, shrinking content width to 36)
+        assert!(
+            app.views.diff().unwrap().scroll_offset() > 0,
+            "switching diff-presentation to Classic (showing `+` column) must update WrapLayoutKey and advance scroll"
+        );
+        let _ = crate::app::commands::execute_parsed_command(
+            &mut app,
+            crate::prompt::ParsedCommand::Set {
+                variable: "diff-indicator".to_string(),
+                value: "no".to_string(),
+            },
+            32,
+        );
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            0,
+            "setting diff-indicator=no must update WrapLayoutKey and clamp scroll_offset back to 0"
+        );
+    }
+}
+
+#[test]
+fn test_round7_changes_blob_diff_reconcile_horiz_wrap_untracked_dir_and_status_sync() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {:?}",
+            out.stderr
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("a.txt"), "base_a\n").unwrap();
+    std::fs::write(repo_dir.join("b.txt"), "base_b\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let eng = tigrs_git::GitEngine::open(Some(repo_dir)).unwrap();
+    let head_oid = eng.head_commit_id().unwrap();
+    let tok = tigrs_core::CancellationToken::none();
+
+    // R7-4: `handle_view_status` calls `apply_changes_rows()` so `MainView` gets dirty changes rows
+    // even if `StatusView` is opened before the initial post-paint changes scan runs.
+    {
+        std::fs::write(repo_dir.join("a.txt"), "dirty_r74\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((100, 24));
+        app.views.open_main(MainView::new("main".to_string()));
+        assert!(app.views.main().unwrap().changes().is_empty());
+
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 22);
+        assert!(
+            !app.views.main().unwrap().changes().is_empty(),
+            "handle_view_status must populate MainView changes rows via apply_changes_rows()"
+        );
+        let _ = execute_action(&mut app, &Action::ViewClose, 22);
+        assert_eq!(app.active_view(), Some(ViewKind::Main));
+        assert!(
+            app.views
+                .main()
+                .unwrap()
+                .changes()
+                .iter()
+                .any(|c| c.kind == crate::view::ChangesKind::Unstaged)
+        );
+        std::fs::write(repo_dir.join("a.txt"), "base_a\n").unwrap();
+    }
+
+    // R7-1 (Cases A & B): `on_changes_result_with_gen` must NOT misattribute `Status | Blob`
+    // maximization to buried `DiffView`, and must reconcile BOTH `Status | Blob` AND buried dynamic `Diff`.
+    for maximize_status_blob in [true, false] {
+        std::fs::write(repo_dir.join("a.txt"), "dirty_r71\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let dirty_report = eng.load_status(&tok).unwrap();
+        app.views.open_main(MainView::new("main".to_string()));
+        app.set_changes_report(dirty_report);
+        app.apply_changes_rows();
+        app.views.main_mut().unwrap().set_cursor(0, 20);
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 22);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Blob), 22);
+        assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Blob)));
+        if maximize_status_blob {
+            let _ = execute_action(&mut app, &Action::ViewNext, 22); // focus Status
+            let _ = execute_action(&mut app, &Action::Maximize, 22); // maximize Status | Blob
+            assert!(app.views.is_maximized());
+        }
+
+        // Externally revert `a.txt` -> worktree is now clean.
+        std::fs::write(repo_dir.join("a.txt"), "base_a\n").unwrap();
+        let clean_report = eng.load_status(&tok).unwrap();
+        assert!(clean_report.is_empty());
+        let cur_gen = eng.generation();
+        let _ = on_changes_result_with_gen(&mut app, clean_report, Some(cur_gen), 120, 24);
+
+        assert!(
+            app.views.blob().is_none(),
+            "clean status update must clear Status | Blob (maximize_status_blob={maximize_status_blob})"
+        );
+        assert!(
+            app.views.diff().is_none(),
+            "clean status update must also clear buried stale UnstagedSection Diff (maximize_status_blob={maximize_status_blob})"
+        );
+    }
+
+    // R7-2: Horizontal scrolling across `col_offset == 0` in soft-wrapped `DiffView` immediately
+    // reconciles `scroll_offset` in both directions (`0 -> >0` and `>0 -> 0`).
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((40, 10));
+        app.config.options.wrap_lines = true;
+        app.config.options.line_number = false;
+        let long_diff = Arc::new(tigrs_git::CommitDiff {
+            files: vec![tigrs_git::FileDiff {
+                path: "hscroll.rs".to_string(),
+                status: tigrs_git::FileChangeStatus::Added,
+                additions: 20,
+                deletions: 0,
+                hunks: vec![tigrs_git::DiffHunk {
+                    old_start: 0,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 20,
+                    func_context: None,
+                    lines: (0..20)
+                        .map(|i| tigrs_git::HunkLine {
+                            kind: tigrs_git::DiffLineKind::Add,
+                            content: format!("h_{i:02}_{}", "z".repeat(130)),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    raw_lines: Vec::new(),
+                }],
+                ..Default::default()
+            }],
+            ..(*eng.compute_commit_diff(head_oid).unwrap()).clone()
+        });
+        let mut dv = app.create_diff_view(long_diff);
+        let mut sink = Vec::new();
+        dv.render_with_options(&mut sink, 40, 10, &app.config.options)
+            .unwrap();
+        let total_rows = dv.line_count();
+        dv.end(8);
+        let wrapped_scroll = dv.scroll_offset();
+        let unwrapped_max = total_rows.saturating_sub(8);
+        assert!(
+            wrapped_scroll > unwrapped_max,
+            "wrapped end() scroll {wrapped_scroll} must exceed unwrapped max_scroll {unwrapped_max}"
+        );
+        app.views.open_diff(dv);
+
+        // Direction A (`0 -> >0`): scrolling right disables soft-wrap and clamps scroll_offset immediately.
+        let _ = execute_action(&mut app, &Action::ScrollRight, 8);
+        assert!(app.views.diff().unwrap().col_offset() > 0);
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            unwrapped_max,
+            "ScrollRight out of col 0 must clamp scroll_offset to unwrapped max_scroll {unwrapped_max}"
+        );
+
+        // Direction B (`>0 -> 0`): scrolling back to col 0 re-enables soft-wrap and restores wrapped scroll
+        // so `ScrollLineUp` steps by 1 instead of teleporting back to unwrapped scroll_offset.
+        let _ = execute_action(&mut app, &Action::ScrollFirstCol, 8);
+        assert_eq!(app.views.diff().unwrap().col_offset(), 0);
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            wrapped_scroll,
+            "ScrollFirstCol back to col 0 must reconcile scroll_offset back to wrapped_scroll {wrapped_scroll}"
+        );
+        let _ = execute_action(&mut app, &Action::ScrollLineUp, 8);
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            wrapped_scroll - 1,
+            "ScrollLineUp after returning to col 0 must scroll smoothly by 1 row"
+        );
+    }
+
+    // R7-3: `MainView` `"Untracked changes"` must NOT reuse a `StatusView` collapsed-dir
+    // `DiffView` (`untracked_dir_prefix().is_some()`), omitting other untracked files.
+    {
+        std::fs::create_dir_all(repo_dir.join("dir_a")).unwrap();
+        std::fs::write(repo_dir.join("dir_a/foo.txt"), "inside_dir_a\n").unwrap();
+        std::fs::write(repo_dir.join("root_untracked.txt"), "at_root\n").unwrap();
+
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        app.config.options.status_show_untracked_dirs = false;
+        let report = eng.load_status(&tok).unwrap();
+        app.views.open_main(MainView::new("main".to_string()));
+        app.set_changes_report(report);
+        app.apply_changes_rows();
+
+        // Open StatusView, select collapsed `dir_a/`, and open its scoped DiffView.
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 22);
+        let dir_a_row = {
+            let sv = app.views.status_mut().unwrap();
+            (0..sv.line_count())
+                .find(|&i| {
+                    sv.set_cursor(i, 20);
+                    sv.selected_item()
+                        .is_some_and(|it| it.path == "dir_a/" || it.path == "dir_a")
+                })
+                .expect("collapsed dir_a/ row in StatusView")
+        };
+        app.views.status_mut().unwrap().set_cursor(dir_a_row, 20);
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        assert!(
+            app.views
+                .diff()
+                .and_then(DiffView::untracked_dir_prefix)
+                .is_some(),
+            "Status collapsed-dir DiffView must carry untracked_dir_prefix"
+        );
+        assert_eq!(app.views.diff().unwrap().diff().files.len(), 1);
+
+        // Switch to MainView, select `"Untracked changes"`, and press Enter -> must show BOTH files!
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Main), 22);
+        let untr_row = app
+            .views
+            .main()
+            .unwrap()
+            .changes()
+            .iter()
+            .position(|c| c.kind == crate::view::ChangesKind::Untracked)
+            .expect("Untracked changes row in MainView");
+        app.views.main_mut().unwrap().set_cursor(untr_row, 20);
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        let dv = app.views.diff().unwrap();
+        assert_eq!(
+            dv.untracked_dir_prefix(),
+            None,
+            "MainView Untracked changes must not retain collapsed-dir untracked_dir_prefix"
+        );
+        let paths: Vec<&str> = dv.diff().files.iter().map(|f| f.path.as_str()).collect();
+        assert!(
+            paths.contains(&"dir_a/foo.txt") && paths.contains(&"root_untracked.txt"),
+            "MainView Untracked changes must include all untracked files, got: {paths:?}"
+        );
+    }
+}
+
+#[test]
+fn test_round8_maximized_synthetic_diff_and_stale_report_status_diff_freshness() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {:?}",
+            out.stderr
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("tracked.txt"), "base\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let mut eng = tigrs_git::GitEngine::open(Some(repo_dir)).unwrap();
+    let head_oid = eng.head_commit_id().unwrap();
+    let tok = tigrs_core::CancellationToken::none();
+
+    // R8-2: In maximized `Main | Diff` focused on `UntrackedSection`, hiding `show-untracked`
+    // in `MainView` and receiving `on_changes_result_with_gen` must refresh `UntrackedSection`
+    // in place instead of overwriting it with hidden `MainView`'s commit `C1`.
+    {
+        std::fs::write(repo_dir.join("u.txt"), "untracked_v1\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let mut mv = MainView::new("main".to_string());
+        mv.append_commits(vec![tigrs_git::CommitSummary {
+            id: head_oid,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Test User"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("initial"),
+        }]);
+        mv.set_finished();
+        app.views.open_main(mv);
+        let rep1 = eng.load_status(&tok).unwrap();
+        app.set_changes_report(rep1);
+        app.apply_changes_rows();
+        app.views.main_mut().unwrap().set_cursor(0, 20);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), 22);
+        assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+        assert!(app.views.is_maximized());
+        assert_eq!(
+            app.views.diff().unwrap().diff().synthetic_kind,
+            Some(tigrs_git::SyntheticDiffKind::UntrackedSection)
+        );
+
+        // Hide untracked rows from MainView -> hidden Main cursor falls onto commit `head_oid`.
+        app.toggle_option("show-untracked");
+        assert_eq!(
+            app.views.main().unwrap().selected_commit_id(),
+            Some(head_oid)
+        );
+
+        // Edit `u.txt` and deliver updated StatusReport via `on_changes_result_with_gen`.
+        std::fs::write(repo_dir.join("u.txt"), "untracked_v2\n").unwrap();
+        let rep2 = eng.load_status(&tok).unwrap();
+        let cur_gen = eng.generation();
+        let _ = on_changes_result_with_gen(&mut app, rep2, Some(cur_gen), 120, 24);
+        let dv = app.views.diff().unwrap();
+        assert_eq!(
+            dv.diff().synthetic_kind,
+            Some(tigrs_git::SyntheticDiffKind::UntrackedSection),
+            "on_changes_result_with_gen must keep maximized UntrackedSection instead of replacing with hidden Main commit"
+        );
+        let joined: String = dv
+            .document()
+            .rows
+            .iter()
+            .map(crate::diff::RowPair::search_text)
+            .collect();
+        assert!(
+            joined.contains("untracked_v2"),
+            "maximized UntrackedSection must refresh in place to show untracked_v2"
+        );
+        let _ = std::fs::remove_file(repo_dir.join("u.txt"));
+    }
+
+    // R8-3 (Paths A & B): Collapsed untracked-dir & StatusSection diffs computed while
+    // `!app.is_changes_report_fresh(generation)` must not poison `status_item_diff_cache`
+    // or stamp fresh `source_generation = Some(G1)`, so delivering `report_G1` refreshes them.
+    {
+        std::fs::create_dir_all(repo_dir.join("dir_r8")).unwrap();
+        std::fs::write(repo_dir.join("dir_r8/a.txt"), "only_a\n").unwrap();
+
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        app.config.options.status_show_untracked_dirs = false;
+        let g0 = eng.generation();
+        let rep0 = eng.load_status(&tok).unwrap();
+        let tracked0 = eng.tracked_ancestor_dirs(&rep0.untracked);
+        app.set_changes_report(rep0.clone());
+        app.views
+            .open_status(StatusView::new_with_options_and_tracked(
+                rep0, true, false, tracked0,
+            ));
+
+        // Add `dir_r8/b.txt` on disk and bump engine generation to G1 BEFORE fresh status lands.
+        std::fs::write(repo_dir.join("dir_r8/b.txt"), "added_b\n").unwrap();
+        eng.purge_worktree_caches().unwrap();
+        let g1 = eng.generation();
+        assert_ne!(g0, g1);
+        assert!(!app.is_changes_report_fresh(g1));
+
+        // Path A: Open collapsed `dir_r8/` during stale-report window -> source_generation stays `Some(g0)`
+        // and `status_item_diff_cache` is NOT poisoned at `g1`.
+        let dir_row = {
+            let sv = app.views.status_mut().unwrap();
+            (0..sv.line_count())
+                .find(|&i| {
+                    sv.set_cursor(i, 20);
+                    sv.selected_item()
+                        .is_some_and(|it| it.path == "dir_r8/" || it.path == "dir_r8")
+                })
+                .expect("collapsed dir_r8/ row")
+        };
+        app.views.status_mut().unwrap().set_cursor(dir_row, 20);
+        let dir_item = app.views.status().unwrap().selected_item().unwrap().clone();
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        assert_eq!(
+            app.views.diff().unwrap().source_generation(),
+            Some(g0),
+            "collapsed-dir DiffView computed from stale report_G0 must retain source_generation Some(G0)"
+        );
+        let render_key = app.current_diff_render_key();
+        assert!(
+            app.tasks
+                .status_item_diff_cache
+                .get(&(dir_item, g1, render_key))
+                .is_none(),
+            "stale collapsed-dir diff must not poison status_item_diff_cache at G1"
+        );
+
+        // Fresh report_G1 arrives -> Status | Diff must refresh to include BOTH `dir_r8/a.txt` and `dir_r8/b.txt`!
+        let rep1 = eng.load_status(&tok).unwrap();
+        let _ = on_changes_result_with_gen(&mut app, rep1, Some(g1), 120, 24);
+        let paths: Vec<&str> = app
+            .views
+            .diff()
+            .unwrap()
+            .diff()
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            paths.contains(&"dir_r8/a.txt") && paths.contains(&"dir_r8/b.txt"),
+            "after fresh report_G1 lands, collapsed-dir DiffView must refresh to show both files, got: {paths:?}"
+        );
+
+        // Path B: Async `StatusSection` diff response built from stale `report_generation = Some(g1)`
+        // at generation `g2` must keep `source_generation = Some(g1)`, so delivering `report_G2` refreshes it.
+        std::fs::write(repo_dir.join("dir_r8/c.txt"), "added_c\n").unwrap();
+        eng.purge_worktree_caches().unwrap();
+        let g2 = eng.generation();
+        assert!(!app.is_changes_report_fresh(g2));
+
+        // Focus the Untracked header row and deliver a stale `StatusSection` worker response at `g2`.
+        app.views.status_mut().unwrap().set_cursor(0, 20);
+        let stale_section_diff = eng
+            .compute_status_section_diff(
+                tigrs_git::StatusSection::Untracked,
+                &app.views.status().unwrap().report().untracked,
+            )
+            .unwrap();
+        let req_id = app.tasks.diff_task.active_request_id;
+        let resp = crate::app::tasks::DiffWorkerResponse {
+            target: crate::app::tasks::DiffRequestTarget::StatusSection {
+                section: tigrs_git::StatusSection::Untracked,
+                excludes_unmerged: false,
+                untracked_dir_prefix: None,
+            },
+            generation: g2,
+            report_generation: Some(g1),
+            request_id: req_id,
+            is_prefetch: false,
+            result: Ok(Arc::new(stale_section_diff)),
+            render_key: None,
+            precomputed_view: None,
+        };
+        assert!(on_diff_result_with_height(&mut app, resp, 22));
+        assert_eq!(
+            app.views.diff().unwrap().source_generation(),
+            Some(g1),
+            "stale StatusSection worker response must retain report_generation Some(G1), not fresh Some(G2)"
+        );
+        let rep2 = eng.load_status(&tok).unwrap();
+        let _ = on_changes_result_with_gen(&mut app, rep2, Some(g2), 120, 24);
+        let paths2: Vec<&str> = app
+            .views
+            .diff()
+            .unwrap()
+            .diff()
+            .files
+            .iter()
+            .map(|f| f.path.as_str())
+            .collect();
+        assert!(
+            paths2.contains(&"dir_r8/c.txt"),
+            "delivering fresh report_G2 must refresh stale StatusSection DiffView to include dir_r8/c.txt, got: {paths2:?}"
+        );
+    }
+}
+
+#[test]
+fn test_round9_unmaximize_resync_refresh_maximized_superseded_worker_and_force_cache() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {:?}",
+            out.stderr
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(repo_dir.join("a.txt"), "base_a\n").unwrap();
+    std::fs::write(repo_dir.join("b.txt"), "base_b\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "initial"]);
+
+    let mut eng = tigrs_git::GitEngine::open(Some(repo_dir)).unwrap();
+    let head_oid = eng.head_commit_id().unwrap();
+    let tok = tigrs_core::CancellationToken::none();
+
+    // R9-1 & R9-2: Maximized `Main | Diff` on `UntrackedSection` with `show-untracked = false`:
+    // - `reconcile_open_diff_after_status_refresh` (R9-2) refreshes `UntrackedSection` in place
+    //   instead of overwriting with hidden `MainView`'s commit `head_oid`.
+    // - Pressing `O` (`Action::Maximize`, R9-1) to restore split view resyncs `DiffView` to
+    //   now-visible `MainView`'s `head_oid` so split panes agree.
+    {
+        std::fs::write(repo_dir.join("u.txt"), "u_v1\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let mut mv = MainView::new("main".to_string());
+        mv.append_commits(vec![tigrs_git::CommitSummary {
+            id: head_oid,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Test User"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("initial"),
+        }]);
+        mv.set_finished();
+        app.views.open_main(mv);
+        let rep1 = eng.load_status(&tok).unwrap();
+        app.set_changes_report(rep1);
+        app.apply_changes_rows();
+        app.views.main_mut().unwrap().set_cursor(0, 20);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), 22);
+        assert!(app.views.is_maximized());
+        assert_eq!(
+            app.views.diff().unwrap().diff().synthetic_kind,
+            Some(tigrs_git::SyntheticDiffKind::UntrackedSection)
+        );
+
+        // Hide untracked row in Main -> hidden Main cursor moves to `head_oid`.
+        app.toggle_option("show-untracked");
+        assert_eq!(
+            app.views.main().unwrap().selected_commit_id(),
+            Some(head_oid)
+        );
+
+        // R9-2: Edit `u.txt` and call `reconcile_open_diff_after_status_refresh`.
+        std::fs::write(repo_dir.join("u.txt"), "u_v2_refreshed\n").unwrap();
+        let rep2 = eng.load_status(&tok).unwrap();
+        let _ = dispatch::reconcile_open_diff_after_status_refresh(&mut app, Some(&rep2), 22);
+        assert_eq!(
+            app.views.diff().unwrap().diff().synthetic_kind,
+            Some(tigrs_git::SyntheticDiffKind::UntrackedSection),
+            "R9-2: reconcile_open_diff_after_status_refresh must keep maximized UntrackedSection in place"
+        );
+        let joined: String = app
+            .views
+            .diff()
+            .unwrap()
+            .document()
+            .rows
+            .iter()
+            .map(crate::diff::RowPair::search_text)
+            .collect();
+        assert!(
+            joined.contains("u_v2_refreshed"),
+            "R9-2: maximized UntrackedSection must reflect u_v2_refreshed"
+        );
+
+        // R9-1: Restore split view (`O`) -> `DiffView` must resync to visible `MainView`'s `head_oid`!
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert!(!app.views.is_maximized());
+        assert_eq!(
+            app.views.diff().unwrap().diff().synthetic_kind,
+            None,
+            "R9-1: restoring diverged Main | Diff split must resync DiffView to Main's commit"
+        );
+        assert_eq!(app.views.diff().unwrap().commit_id(), head_oid);
+
+        let _ = std::fs::remove_file(repo_dir.join("u.txt"));
+    }
+
+    // R9-1 (`Status | Blob` unmaximize resync): maximize `Blob` on `a.txt`, revert `a.txt` so
+    // `Status` selects `b.txt`, restore split (`O`) -> `BlobView` resyncs to `b.txt`.
+    {
+        std::fs::write(repo_dir.join("a.txt"), "mod_a\n").unwrap();
+        std::fs::write(repo_dir.join("b.txt"), "mod_b\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 22);
+        let a_row = {
+            let sv = app.views.status_mut().unwrap();
+            (0..sv.line_count())
+                .find(|&i| {
+                    sv.set_cursor(i, 20);
+                    sv.selected_item().is_some_and(|it| it.path == "a.txt")
+                })
+                .expect("a.txt in StatusView")
+        };
+        app.views.status_mut().unwrap().set_cursor(a_row, 20);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Blob), 22);
+        assert_eq!(app.views.blob().unwrap().path(), "a.txt");
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert!(app.views.is_maximized());
+
+        // Revert `a.txt` so StatusView drops `a.txt` and selects `b.txt` while Blob is maximized.
+        std::fs::write(repo_dir.join("a.txt"), "base_a\n").unwrap();
+        eng.purge_worktree_caches().unwrap();
+        let rep = eng.load_status(&tok).unwrap();
+        let _ = on_changes_result_with_gen(&mut app, rep, Some(eng.generation()), 120, 24);
+        assert_eq!(
+            app.views.blob().unwrap().path(),
+            "a.txt",
+            "maximized BlobView stays preserved while maximized"
+        );
+
+        // Unmaximize -> `BlobView` resyncs to `b.txt`!
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert!(!app.views.is_maximized());
+        assert_eq!(
+            app.views.blob().unwrap().path(),
+            "b.txt",
+            "R9-1: unmaximizing diverged Status | Blob must resync BlobView to b.txt"
+        );
+        std::fs::write(repo_dir.join("b.txt"), "base_b\n").unwrap();
+    }
+
+    // R9-3: Superseded stale-report `StatusSection` worker arriving AFTER `changes_report_generation == Some(G1)`
+    // already landed must NOT install stale G0 diff and must immediately re-arm `pending_diff_target`.
+    {
+        std::fs::write(repo_dir.join("a.txt"), "mod_r93\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let (diff_tx, _diff_rx) = crossbeam_channel::unbounded();
+        app.tasks.diff_task.tx = Some(diff_tx);
+
+        let g0 = eng.generation();
+        let rep0 = eng.load_status(&tok).unwrap();
+        let tracked0 = eng.tracked_ancestor_dirs(&rep0.untracked);
+        app.views
+            .open_status(StatusView::new_with_options_and_tracked(
+                rep0.clone(),
+                true,
+                true,
+                tracked0,
+            ));
+        let stale_section = eng
+            .compute_status_section_diff(tigrs_git::StatusSection::Unstaged, &rep0.unstaged)
+            .unwrap();
+        // Open an existing DiffView and bump to G1 with fresh report ALREADY landed at G1.
+        app.open_diff_view(app.create_diff_view(Arc::new(stale_section.clone())), false);
+        eng.purge_worktree_caches().unwrap();
+        let g1 = eng.generation();
+        let rep1 = eng.load_status(&tok).unwrap();
+        app.set_changes_report(rep1);
+        assert_eq!(app.tasks.changes_report_generation, Some(g1));
+
+        let req_id = app.tasks.diff_task.active_request_id;
+        let resp = crate::app::tasks::DiffWorkerResponse {
+            target: crate::app::tasks::DiffRequestTarget::StatusSection {
+                section: tigrs_git::StatusSection::Unstaged,
+                excludes_unmerged: true,
+                untracked_dir_prefix: None,
+            },
+            generation: g1,
+            report_generation: Some(g0),
+            request_id: req_id,
+            is_prefetch: false,
+            result: Ok(Arc::new(stale_section)),
+            render_key: None,
+            precomputed_view: None,
+        };
+        assert!(
+            !on_diff_result_with_height(&mut app, resp, 22),
+            "R9-3: superseded report_G0 worker must not install stale diff when report_G1 already landed"
+        );
+        assert!(
+            matches!(
+                app.tasks.pending_diff_target,
+                Some((
+                    crate::app::tasks::DiffRequestTarget::StatusSection {
+                        section: tigrs_git::StatusSection::Unstaged,
+                        ..
+                    },
+                    _,
+                    _
+                ))
+            ),
+            "R9-3: must immediately re-arm pending_diff_target against fresh report_G1"
+        );
+        assert_eq!(app.tasks.pending_diff_armed_gen, Some(g1));
+        std::fs::write(repo_dir.join("a.txt"), "base_a\n").unwrap();
+    }
+
+    // R9-5: `Action::Refresh` when `changes_report_generation == None` saves `prev_gen` before
+    // `purge_caches()` so `is_changes_report_fresh(new_gen)` is `false` during in-flight refresh.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let (refresh_tx, _refresh_rx) = crossbeam_channel::unbounded();
+        app.tasks.refresh_task.tx = Some(refresh_tx);
+        let rep = eng.load_status(&tok).unwrap();
+        app.views.open_status(StatusView::new(rep));
+        assert_eq!(app.tasks.changes_report_generation, None);
+        let g_before = eng.generation();
+
+        let _ = execute_action(&mut app, &Action::Refresh, 22);
+        let g_after = eng.generation();
+        assert_ne!(g_before, g_after);
+        assert_eq!(
+            app.tasks.changes_report_generation,
+            Some(g_before),
+            "R9-5: Action::Refresh must preserve prev_gen when changes_report_generation was None"
+        );
+        assert!(
+            !app.is_changes_report_fresh(g_after),
+            "R9-5: stale gen-0 report must NOT look fresh at gen-1 during in-flight Action::Refresh"
+        );
+    }
+
+    // R9-6: Synchronous `sync_split_status_diff_if_open_force(..., true)` bypasses
+    // `status_item_diff_cache` so on-disk edits at the same generation refresh cleanly.
+    {
+        std::fs::write(repo_dir.join("a.txt"), "r96_v1\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 22);
+        let a_row = {
+            let sv = app.views.status_mut().unwrap();
+            (0..sv.line_count())
+                .find(|&i| {
+                    sv.set_cursor(i, 20);
+                    sv.selected_item().is_some_and(|it| it.path == "a.txt")
+                })
+                .expect("a.txt in StatusView")
+        };
+        app.views.status_mut().unwrap().set_cursor(a_row, 20);
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        assert_eq!(app.split_views(), Some((ViewKind::Status, ViewKind::Diff)));
+
+        // Modify `a.txt` on disk WITHOUT bumping generation -> cache holds `r96_v1`.
+        std::fs::write(repo_dir.join("a.txt"), "r96_v2_forced\n").unwrap();
+        let _ = dispatch::sync_split_status_diff_if_open_force(&mut app, true);
+        let joined: String = app
+            .views
+            .diff()
+            .unwrap()
+            .document()
+            .rows
+            .iter()
+            .map(crate::diff::RowPair::search_text)
+            .collect();
+        assert!(
+            joined.contains("r96_v2_forced"),
+            "R9-6: forced sync_split_status_diff_if_open_force must bypass status_item_diff_cache"
+        );
+        std::fs::write(repo_dir.join("a.txt"), "base_a\n").unwrap();
+    }
+}
+
+#[test]
+fn test_round10_buried_staging_maximized_grep_refs_and_unmaximize_preservation() {
+    use std::fmt::Write as _;
+
+    let dir = tempfile::TempDir::new().unwrap();
+    let repo_dir = dir.path();
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo_dir)
+            .output()
+            .expect("git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {:?}",
+            out.stderr
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "Test User"]);
+    git(&["config", "user.email", "test@example.com"]);
+
+    let mut long_a = String::new();
+    for i in 1..=60 {
+        if i == 1 {
+            writeln!(long_a, "FIXME line_01 {}", "x".repeat(80)).unwrap();
+        } else {
+            writeln!(long_a, "line_{i:02} {}", "x".repeat(80)).unwrap();
+        }
+    }
+    std::fs::write(repo_dir.join("a.txt"), &long_a).unwrap();
+    std::fs::write(repo_dir.join("b.txt"), "FIXME in b\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "c1"]);
+    let mut eng = tigrs_git::GitEngine::open(Some(repo_dir)).unwrap();
+    let c1_oid = eng.head_commit_id().unwrap();
+    git(&["branch", "b-branch"]);
+
+    std::fs::write(repo_dir.join("b.txt"), "FIXME in b v2\n").unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-q", "-m", "c2"]);
+    let c2_oid = eng.head_commit_id().unwrap();
+    let tok = tigrs_core::CancellationToken::none();
+
+    // R10-1: Reverting an untracked file in `StatusView` while `Main | Diff` (`UntrackedSection`)
+    // is buried beneath `Status` reconciles/clears the buried stale `DiffView`.
+    {
+        std::fs::write(repo_dir.join("u_r10.txt"), "temp_untracked\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let mut mv = MainView::new("main".to_string());
+        mv.append_commits(vec![tigrs_git::CommitSummary {
+            id: c2_oid,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Test User"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("c2"),
+        }]);
+        mv.set_finished();
+        app.views.open_main(mv);
+        let rep = eng.load_status(&tok).unwrap();
+        app.set_changes_report(rep);
+        app.apply_changes_rows();
+        app.views.main_mut().unwrap().set_cursor(0, 20);
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 22);
+        let u_row = {
+            let sv = app.views.status_mut().unwrap();
+            (0..sv.line_count())
+                .find(|&i| {
+                    sv.set_cursor(i, 20);
+                    sv.selected_item().is_some_and(|it| it.path == "u_r10.txt")
+                })
+                .expect("u_r10.txt in StatusView")
+        };
+        app.views.status_mut().unwrap().set_cursor(u_row, 20);
+        // Trigger StatusRevert + confirm 'y'.
+        let _ = execute_action(&mut app, &Action::StatusRevert, 22);
+        let _ = handle_event(
+            &crossterm::event::Event::Key(crossterm::event::KeyEvent::new(
+                crossterm::event::KeyCode::Char('y'),
+                crossterm::event::KeyModifiers::NONE,
+            )),
+            &mut app,
+            22,
+        );
+        assert!(
+            app.views.diff().is_none(),
+            "R10-1: reverting last untracked file in StatusView must clear buried Main | Diff UntrackedSection"
+        );
+    }
+
+    // R10-2: `refresh_after_editor` preserves maximized `Grep | Blob` (`BlobView` focused on `a.txt`).
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let matches = eng.grep("FIXME").unwrap();
+        let mut gv = crate::view::GrepView::new("FIXME".to_string(), matches);
+        let a_row = (0..gv.line_count())
+            .find(|&i| {
+                gv.set_cursor(i, 20);
+                gv.selected_match().is_some_and(|m| m.path == "a.txt")
+            })
+            .expect("a.txt match in GrepView");
+        gv.set_cursor(a_row, 20);
+        app.views.open_grep(gv);
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        assert_eq!(app.split_views(), Some((ViewKind::Grep, ViewKind::Blob)));
+        assert_eq!(app.views.blob().unwrap().path(), "a.txt");
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        app.views.blob_mut().unwrap().set_cursor(9, 22);
+
+        // Remove FIXME from `a.txt` so `GrepView` shifts to `b.txt`, then run `refresh_after_editor`.
+        let fixed_a = long_a.replace("FIXME", "FIXED");
+        std::fs::write(repo_dir.join("a.txt"), &fixed_a).unwrap();
+        refresh_after_editor(&mut app, (120, 24));
+        assert_eq!(
+            app.views.blob().map(crate::view::BlobView::path),
+            Some("a.txt"),
+            "R10-2: refresh_after_editor must not overwrite maximized Grep | Blob with b.txt"
+        );
+        assert_eq!(
+            app.views.blob().unwrap().cursor(),
+            9,
+            "R10-2: refresh_after_editor must preserve maximized BlobView cursor"
+        );
+        std::fs::write(repo_dir.join("a.txt"), &long_a).unwrap();
+    }
+
+    // R10-3: Handover refresh on `Refs | Diff` preserves maximized focused `DiffView` commit `c2_oid`.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let refs = eng.list_refs().unwrap();
+        let mut rv = crate::view::RefsView::new(refs);
+        let c2_row = (0..rv.line_count())
+            .find(|&i| {
+                rv.set_cursor(i, 20);
+                rv.selected_commit_id() == Some(c2_oid)
+            })
+            .expect("c2 ref row");
+        rv.set_cursor(c2_row, 20);
+        app.views.open_refs(rv);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), 22);
+        assert!(app.views.is_maximized());
+        assert_eq!(app.views.diff().unwrap().commit_id(), c2_oid);
+
+        // Add branch sorting ahead (`a-new` -> `c1_oid`) and run handover refresh.
+        git(&["branch", "a-new", &c1_oid.to_hex().to_string()]);
+        refresh_history_and_secondary_views_after_handover(&mut app, (120, 24));
+        assert_eq!(
+            app.views.diff().unwrap().commit_id(),
+            c2_oid,
+            "R10-3: handover refresh must not hijack maximized Refs | Diff commit"
+        );
+        git(&["branch", "-D", "a-new"]);
+    }
+
+    // R10-4: Unmaximizing an unchanged commit `Main | Diff` after a worktree watcher bump
+    // preserves `DiffView` cursor & scroll.
+    {
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let mut mv = MainView::new("main".to_string());
+        mv.append_commits(vec![tigrs_git::CommitSummary {
+            id: c1_oid,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: Arc::from("Test User"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("c1"),
+        }]);
+        mv.set_finished();
+        mv.set_cursor(0, 20);
+        app.views.open_main(mv);
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        let diff_vis = app.visible_height_for(ViewKind::Diff, 22);
+        app.views.diff_mut().unwrap().set_cursor(25, diff_vis);
+        let saved_cur = app.views.diff().unwrap().cursor();
+        let saved_scroll = app.views.diff().unwrap().scroll_offset();
+        assert!(saved_cur >= 20 && saved_scroll > 0);
+
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        eng.purge_worktree_caches().unwrap();
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert_eq!(
+            app.views.diff().unwrap().cursor(),
+            saved_cur,
+            "R10-4: unmaximizing unchanged commit DiffView after worktree bump must preserve cursor"
+        );
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            saved_scroll,
+            "R10-4: unmaximizing unchanged commit DiffView after worktree bump must preserve scroll"
+        );
+
+        // R11-3: Switching to MainView and pressing Enter on the same non-shallow commit after
+        // another worktree watcher bump must ALSO preserve DiffView cursor & scroll.
+        let _ = execute_action(&mut app, &Action::ViewNext, 22);
+        assert_eq!(app.active_view(), Some(ViewKind::Main));
+        eng.purge_worktree_caches().unwrap();
+        let _ = execute_action(&mut app, &Action::Enter, 22);
+        assert_eq!(
+            app.views.diff().unwrap().cursor(),
+            saved_cur,
+            "R11-3: Enter on unchanged non-shallow commit after worktree bump must preserve cursor"
+        );
+        assert_eq!(
+            app.views.diff().unwrap().scroll_offset(),
+            saved_scroll,
+            "R11-3: Enter on unchanged non-shallow commit after worktree bump must preserve scroll"
+        );
+    }
+
+    // R11-1 & R11-2: Unmaximizing `Stash | Diff` after `StashView` becomes empty clears stale `DiffView`,
+    // and unmaximizing `Grep | Blob` after `GrepView` becomes empty (0 matches) clears stale `BlobView`.
+    {
+        // R11-1: Stash | Diff -> drop last stash -> unmaximize clears stale DiffView.
+        std::fs::write(repo_dir.join("b.txt"), "stashed_work\n").unwrap();
+        git(&["stash", "push", "-q", "-m", "temp_stash"]);
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let stashes = eng.list_stashes().unwrap();
+        assert_eq!(stashes.len(), 1);
+        app.views.open_stash(crate::view::StashView::new(stashes));
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), 22);
+        assert!(app.views.is_maximized());
+
+        git(&["stash", "drop", "-q"]);
+        refresh_history_and_secondary_views_after_handover(&mut app, (120, 24));
+        assert!(
+            app.views.diff().is_some(),
+            "maximized Stash | Diff stays preserved while maximized"
+        );
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert!(
+            app.views.diff().is_none(),
+            "R11-1: unmaximizing Stash | Diff onto empty StashView must clear stale DiffView"
+        );
+        assert_eq!(app.ui.status_message, None);
+
+        // R11-2: Grep | Blob -> remove last match so GrepView has 0 matches -> unmaximize clears stale BlobView.
+        let mut gapp = AppState::with_engine_and_config(Some(eng.clone()), None);
+        gapp.ui.last_terminal_size = Some((120, 24));
+        let matches = eng.grep("FIXME").unwrap();
+        gapp.views
+            .open_grep(crate::view::GrepView::new("FIXME".to_string(), matches));
+        let _ = execute_action(&mut gapp, &Action::Enter, 22);
+        let _ = execute_action(&mut gapp, &Action::Maximize, 22);
+        assert!(gapp.views.is_maximized());
+
+        std::fs::write(repo_dir.join("a.txt"), long_a.replace("FIXME", "DONE")).unwrap();
+        std::fs::write(repo_dir.join("b.txt"), "DONE in b v2\n").unwrap();
+        refresh_after_editor(&mut gapp, (120, 24));
+        assert!(
+            gapp.views.blob().is_some(),
+            "maximized Grep | Blob stays preserved while maximized"
+        );
+        let _ = execute_action(&mut gapp, &Action::Maximize, 22);
+        assert!(
+            gapp.views.blob().is_none(),
+            "R11-2: unmaximizing Grep | Blob onto empty GrepView must clear stale BlobView"
+        );
+        assert_eq!(gapp.ui.status_message, None);
+        std::fs::write(repo_dir.join("a.txt"), &long_a).unwrap();
+        std::fs::write(repo_dir.join("b.txt"), "FIXME in b v2\n").unwrap();
+
+        // 0-byte empty file `Blame | Blob` must remain intact across maximize -> restore.
+        std::fs::write(repo_dir.join("empty.txt"), "").unwrap();
+        git(&["add", "empty.txt"]);
+        git(&["commit", "-q", "-m", "add empty file"]);
+        let c3_oid = eng.head_commit_id().unwrap();
+        let empty_blame = eng.blame_file(c3_oid, "empty.txt").unwrap();
+        assert_eq!(empty_blame.lines.len(), 0);
+        let mut bapp = AppState::with_engine_and_config(Some(eng.clone()), None);
+        bapp.ui.last_terminal_size = Some((120, 24));
+        bapp.views
+            .open_blame(crate::view::BlameView::from_result_with_options(
+                empty_blame,
+                &bapp.config.options,
+            ));
+        let _ = execute_action(&mut bapp, &Action::OpenView(ViewKind::Blob), 22);
+        assert_eq!(bapp.split_views(), Some((ViewKind::Blame, ViewKind::Blob)));
+        let _ = execute_action(&mut bapp, &Action::Maximize, 22);
+        let _ = execute_action(&mut bapp, &Action::Maximize, 22);
+        assert_eq!(
+            bapp.split_views(),
+            Some((ViewKind::Blame, ViewKind::Blob)),
+            "unmaximizing 0-byte empty Blame | Blob must keep valid BlobView open"
+        );
+    }
+
+    // R10-5: Unmaximizing `Main | Diff` when `MainView` has become empty clears stale `DiffView`
+    // and omits the misleading "Split view restored" toast.
+    {
+        std::fs::write(repo_dir.join("u_empty.txt"), "only_row\n").unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let mut mv = MainView::new("main".to_string());
+        mv.set_finished(); // 0 commits (simulating unborn/filtered empty MainView)
+        app.views.open_main(mv);
+        let rep = eng.load_status(&tok).unwrap();
+        app.set_changes_report(rep);
+        app.apply_changes_rows();
+        app.views.main_mut().unwrap().set_cursor(0, 20);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Diff), 22);
+        assert!(app.views.is_maximized());
+
+        app.toggle_option("show-untracked");
+        assert_eq!(dispatch::main_selection(&app), (None, None));
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert!(
+            app.views.diff().is_none(),
+            "R10-5: unmaximizing Main | Diff onto empty MainView must clear stale DiffView"
+        );
+        assert_eq!(
+            app.ui.status_message, None,
+            "R10-5: clearing stale child on unmaximize must not show Split view restored"
+        );
+        let _ = std::fs::remove_file(repo_dir.join("u_empty.txt"));
+    }
+
+    // R10-6: Unmaximizing an unchanged `Status | Blob` preserves `scroll_offset` and `col_offset`.
+    {
+        let edited_a = format!("{long_a}extra_mod\n");
+        std::fs::write(repo_dir.join("a.txt"), &edited_a).unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.ui.last_terminal_size = Some((120, 24));
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Status), 22);
+        let a_row = {
+            let sv = app.views.status_mut().unwrap();
+            (0..sv.line_count())
+                .find(|&i| {
+                    sv.set_cursor(i, 20);
+                    sv.selected_item().is_some_and(|it| it.path == "a.txt")
+                })
+                .expect("a.txt in StatusView")
+        };
+        app.views.status_mut().unwrap().set_cursor(a_row, 20);
+        let _ = execute_action(&mut app, &Action::OpenView(ViewKind::Blob), 22);
+        let blob_vis = app.visible_height_for(ViewKind::Blob, 22);
+        {
+            let bv = app.views.blob_mut().unwrap();
+            bv.set_cursor(35, blob_vis);
+            bv.scroll_right(14);
+        }
+        let saved_scroll = app.views.blob().unwrap().scroll_offset();
+        let saved_col = app.views.blob().unwrap().col_offset();
+        assert!(saved_scroll > 0 && saved_col == 14);
+
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert_eq!(
+            app.views.blob().unwrap().col_offset(),
+            saved_col,
+            "R10-6: unmaximizing unchanged Status | Blob must preserve col_offset"
+        );
+        assert_eq!(
+            app.views.blob().unwrap().scroll_offset(),
+            saved_scroll,
+            "R10-6: unmaximizing unchanged Status | Blob must preserve scroll_offset"
+        );
+        std::fs::write(repo_dir.join("a.txt"), &long_a).unwrap();
+    }
+}

@@ -618,8 +618,18 @@ fn prepare_main_launch(
     let (walk_cancel_src, token) = CancellationToken::new();
     let (tx, rx) = bounded::<Vec<CommitSummary>>(CHANNEL_DEPTH);
     let mut view = MainView::new(branch_name);
+    let (user_name, user_email) = engine.configured_user_identity();
+    if user_name.is_some() || user_email.is_some() {
+        view.set_current_user(
+            user_name.unwrap_or_default(),
+            user_email.unwrap_or_default(),
+        );
+    }
     if let Some(line_no) = initial_line {
-        view.set_initial_target_line(line_no.saturating_sub(1));
+        view.set_initial_target_line_with_height(
+            line_no.saturating_sub(1),
+            initial_visible_height(),
+        );
     }
 
     // Run the commit count estimator on the shared ComputePool with cooperative cancellation
@@ -859,7 +869,10 @@ fn prepare_repository_launch_with_locale(
             let diff = engine.compute_commit_diff(commit_id)?;
             let mut view = DiffView::new_deferred(diff);
             if let Some(line_no) = initial_line {
-                view.set_initial_target_line(line_no.saturating_sub(1));
+                view.set_initial_target_line_with_height(
+                    line_no.saturating_sub(1),
+                    initial_visible_height(),
+                );
             }
             Ok(PreparedLaunch {
                 initial_view: InitialView::Diff(view),

@@ -713,6 +713,42 @@ impl LogView {
         true
     }
 
+    /// Moves the cursor to the diffstat row matching `path` within commit `id`, if present.
+    pub fn jump_to_commit_file(
+        &mut self,
+        id: &ObjectId,
+        path: &str,
+        visible_height: usize,
+    ) -> bool {
+        let Some(&commit_pos) = self.commit_pos_by_id.get(id) else {
+            return false;
+        };
+        let Some(&start_idx) = self.commit_indices.get(commit_pos) else {
+            return false;
+        };
+        let end_idx = self
+            .commit_indices
+            .get(commit_pos + 1)
+            .copied()
+            .unwrap_or(self.total_lines);
+        for idx in start_idx..end_idx {
+            if self
+                .line_at(idx)
+                .is_some_and(|l| l.commit_id == *id && l.file_path.as_deref() == Some(path))
+            {
+                self.nav.cursor = idx;
+                self.nav.scroll_offset = if visible_height > 0 {
+                    idx.min(self.total_lines.saturating_sub(visible_height))
+                } else {
+                    idx
+                };
+                self.nav.adjust_scroll(visible_height);
+                return true;
+            }
+        }
+        false
+    }
+
     /// Returns searchable text for a line index.
     pub fn row_text(&self, idx: usize) -> Option<String> {
         self.line_at(idx).map(|l| l.raw_text.clone())

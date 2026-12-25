@@ -12,9 +12,9 @@ use super::actions::execute_action;
 use super::actions::navigation::copy_diff_selection_to_clipboard;
 use super::apply_modal_result;
 use super::dispatch::{
-    NavMotion, dispatch_nav_motion_for_view, main_selection, scroll_view_down, scroll_view_left,
-    scroll_view_right, scroll_view_up, sync_split_status_section_header_click,
-    sync_split_views_after_scroll,
+    NavMotion, dispatch_nav_motion_for_view, main_selection, scroll_view_down,
+    scroll_view_left_with_height, scroll_view_right_with_height, scroll_view_up,
+    sync_split_status_section_header_click, sync_split_views_after_scroll,
 };
 use super::layout::{
     HSPLIT_MIN_PANE_HEIGHT, PaneLayout, VSPLIT_MIN_PANE_WIDTH, ViewKind, ViewLayout,
@@ -411,6 +411,7 @@ impl PresentedHitMap {
                                 fnv_mix_u64(hash, u64::from(span.char_start));
                                 fnv_mix_u64(hash, u64::from(span.char_end));
                                 fnv_mix_u64(hash, u64::from(span.reaches_eol));
+                                fnv_mix_u64(hash, u64::from(span.is_continuation));
                             }
                         }
                     };
@@ -470,6 +471,7 @@ fn mix_context_menu_layout(h: &mut u64, cm: &crate::context_menu::ContextMenuLay
     fnv_mix_u64(h, cm.menu_id);
     mix_cell_rect(h, Some(cm.rect));
     fnv_mix_u64(h, u64::from(cm.phase_tag));
+    fnv_mix_u64(h, cm.first_visible as u64);
     fnv_mix_u64(h, cm.max_visible_rows as u64);
     fnv_mix_u64(h, cm.rows.len() as u64);
     for r in &cm.rows {
@@ -645,12 +647,13 @@ pub(crate) fn live_row_identity(app: &AppState, kind: ViewKind, logical_row: usi
             let Some(dv) = app.views.diff() else {
                 return RowIdentity::Inert;
             };
-            let Some(anchor_hash) = dv.row_anchor_hash(logical_row, false) else {
+            let is_fallback = dv.is_in_fallback_mode();
+            let Some(anchor_hash) = dv.row_anchor_hash(logical_row, is_fallback) else {
                 return RowIdentity::Inert;
             };
             RowIdentity::DiffRow {
                 row: logical_row,
-                is_fallback: false,
+                is_fallback,
                 anchor_hash,
             }
         }
@@ -960,6 +963,9 @@ fn child_preview_is_stale(app: &AppState, pane_kind: ViewKind) -> bool {
             let Some(dv) = app.views.diff() else {
                 return true;
             };
+            if app.views.is_maximized() {
+                return false;
+            }
             match owner {
                 ViewKind::Main => match main_selection(app) {
                     (Some(kind), _) => {
@@ -967,6 +973,8 @@ fn child_preview_is_stale(app: &AppState, pane_kind: ViewKind) -> bool {
                             || dv.diff().synthetic_kind.as_ref()
                                 != Some(&kind.to_synthetic_diff_kind())
                             || (kind == ChangesKind::Unstaged && dv.excludes_unmerged())
+                            || (kind == ChangesKind::Untracked
+                                && dv.untracked_dir_prefix().is_some())
                     }
                     (None, Some(oid)) => dv.status_item().is_some() || dv.commit_id() != oid,
                     (None, None) => false,
@@ -1005,6 +1013,9 @@ fn child_preview_is_stale(app: &AppState, pane_kind: ViewKind) -> bool {
             let Some(bv) = app.views.blob() else {
                 return true;
             };
+            if app.views.is_maximized() {
+                return false;
+            }
             match owner {
                 ViewKind::Tree => app.views.tree().is_some_and(|t| match t.selected_row() {
                     Some(TreeRow::Entry(e)) if !e.is_dir() => {
@@ -1075,13 +1086,14 @@ fn matches_double_click(
     if pane_kind == ViewKind::Diff
         && let ClickTarget::Body(RowIdentity::DiffSticky {
             file_idx,
-            is_fallback: false,
+            is_fallback: prev_fb,
         }) = prev.target
         && let ClickTarget::Body(RowIdentity::DiffRow {
             row: doc_row,
-            is_fallback: false,
+            is_fallback: target_fb,
             ..
         }) = target
+        && prev_fb == target_fb
     {
         return app.views.diff().and_then(|dv| dv.file_header_row(file_idx)) == Some(doc_row);
     }
@@ -1136,20 +1148,6 @@ fn snapshot_pane_click(app: &AppState, col: u16, row: u16) -> PaneClickSnapshot 
         pane_hit,
         painted_diff_row,
     }
-}
-
-/// Reads the presented [`PaintedDiffRow`] at `body_idx` for the currently painted `DiffView` pane
-/// without cloning any buffers.
-fn presented_diff_row_at(app: &AppState, body_idx: usize) -> Option<PaintedDiffRow> {
-    let renderer = app.ui.renderer.borrow();
-    let hits = renderer.presented_hits();
-    if !hits.valid {
-        return None;
-    }
-    hits.panes[..hits.pane_count]
-        .iter()
-        .find(|p| p.pane.kind == ViewKind::Diff)
-        .and_then(|p| p.diff_rows.get(body_idx).copied())
 }
 
 /// Returns `(first_doc_row, last_doc_row)` visible in the painted `DiffView` pane matching `is_fallback`.
@@ -1418,7 +1416,24 @@ fn resolve_diff_drag_point_in_body(
     } else {
         col.saturating_sub(drag.pane.x).min(drag.pane.width)
     };
-    match presented_diff_row_at(app, body_idx) {
+    let presented_row = {
+        let renderer = app.ui.renderer.borrow();
+        let hits = renderer.presented_hits();
+        if !hits.valid {
+            return None;
+        }
+        let pane_hit = hits.panes[..hits.pane_count]
+            .iter()
+            .find(|p| p.pane.kind == ViewKind::Diff)?;
+        // If wheel-scroll or edge auto-scroll mutated the DiffView viewport since the last
+        // presented frame, do NOT resolve against stale pre-scroll painted rows (which would
+        // snap `drag.selection.active` back to the pre-scroll row before paced repaint).
+        if pane_hit.scroll_offset != dv.scroll_offset() || pane_hit.col_offset != dv.col_offset() {
+            return None;
+        }
+        pane_hit.diff_rows.get(body_idx).copied()
+    };
+    match presented_row {
         Some(p @ PaintedDiffRow::Document { is_fallback, .. })
             if is_fallback == drag.selection.is_fallback =>
         {
@@ -1426,7 +1441,7 @@ fn resolve_diff_drag_point_in_body(
                 p,
                 local_x,
                 Some(drag.selection.side),
-                app.config.options.tab_size,
+                &app.config.options,
             )
             .map(|(_, _, _, pt)| pt)
         }
@@ -1449,6 +1464,34 @@ fn resolve_diff_drag_point_in_body(
     }
 }
 
+/// Constructs a synthetic drag endpoint for wheel-scroll or edge auto-scroll so reversing
+/// scroll direction without crossing `anchor.row` never excludes `target_row` or flips direction,
+/// while preserving caller-specific semantics when `target_row == anchor.row`.
+#[inline]
+const fn synthetic_scroll_selection_point(
+    anchor: DiffSelectionPoint,
+    target_row: usize,
+    on_anchor_row: DiffSelectionPoint,
+) -> DiffSelectionPoint {
+    if target_row > anchor.row {
+        DiffSelectionPoint {
+            row: target_row,
+            char_start: 0,
+            char_end: 0,
+            past_eol: true,
+        }
+    } else if target_row < anchor.row {
+        DiffSelectionPoint {
+            row: target_row,
+            char_start: 0,
+            char_end: 0,
+            past_eol: false,
+        }
+    } else {
+        on_anchor_row
+    }
+}
+
 /// Handles a Left Drag packet while a `DiffView` code-selection drag is armed.
 fn handle_diff_selection_drag(
     mouse: MouseEvent,
@@ -1456,11 +1499,9 @@ fn handle_diff_selection_drag(
     mut drag: DiffSelectionDrag,
     app: &mut AppState,
 ) -> EventOutcome {
-    let Some((doc_len, primary_len)) = app.views.diff().and_then(|dv| {
-        (dv.document_identity_hash() == drag.selection.doc_identity).then_some((
-            dv.selection_doc_len(drag.selection.is_fallback),
-            dv.document().len(),
-        ))
+    let Some(doc_len) = app.views.diff().and_then(|dv| {
+        (dv.document_identity_hash() == drag.selection.doc_identity)
+            .then_some(dv.selection_doc_len(drag.selection.is_fallback))
     }) else {
         let was_moved = drag.moved;
         app.ui.mouse.diff_selection_drag = None;
@@ -1489,57 +1530,44 @@ fn handle_diff_selection_drag(
 
     let new_active = if mouse.row < body_top {
         let (first_vis, _) = presented_diff_visible_doc_bounds(app, drag.selection.is_fallback);
-        let before = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
-        if !drag.selection.is_fallback {
-            scroll_view_up(app, ViewKind::Diff, 1, pane_vis);
-        } else if let Some(dv) = app.views.diff_mut() {
-            let cur = dv.cursor().saturating_sub(1);
-            dv.set_cursor(cur, pane_vis);
-        }
-        let after = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
-        scrolled = if drag.selection.is_fallback {
-            before.map(|b| b.0) != after.map(|a| a.0)
-        } else {
-            before.map(|b| b.1) != after.map(|a| a.1)
-        };
+        let before_scroll = app.views.diff().map(crate::view::DiffView::scroll_offset);
+        scroll_view_up(app, ViewKind::Diff, 1, pane_vis);
+        let after_scroll = app.views.diff().map(crate::view::DiffView::scroll_offset);
+        scrolled = before_scroll != after_scroll;
         let target_row = first_vis
             .unwrap_or(drag.selection.active.row)
             .min(drag.selection.active.row)
             .saturating_sub(usize::from(scrolled));
-        DiffSelectionPoint {
-            row: target_row,
-            char_start: 0,
-            char_end: 0,
-            past_eol: false,
-        }
+        synthetic_scroll_selection_point(
+            drag.selection.anchor,
+            target_row,
+            DiffSelectionPoint {
+                row: target_row,
+                char_start: 0,
+                char_end: 0,
+                past_eol: false,
+            },
+        )
     } else if mouse.row >= body_bottom_excl {
         let (_, last_vis) = presented_diff_visible_doc_bounds(app, drag.selection.is_fallback);
-        let before = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
-        if !drag.selection.is_fallback {
-            scroll_view_down(app, ViewKind::Diff, 1, pane_vis);
-        } else if let Some(dv) = app.views.diff_mut() {
-            let cur = dv
-                .cursor()
-                .saturating_add(1)
-                .min(primary_len.saturating_sub(1));
-            dv.set_cursor(cur, pane_vis);
-        }
-        let after = app.views.diff().map(|dv| (dv.cursor(), dv.scroll_offset()));
-        scrolled = if drag.selection.is_fallback {
-            before.map(|b| b.0) != after.map(|a| a.0)
-        } else {
-            before.map(|b| b.1) != after.map(|a| a.1)
-        };
+        let before_scroll = app.views.diff().map(crate::view::DiffView::scroll_offset);
+        scroll_view_down(app, ViewKind::Diff, 1, pane_vis);
+        let after_scroll = app.views.diff().map(crate::view::DiffView::scroll_offset);
+        scrolled = before_scroll != after_scroll;
         let base_row = last_vis
             .unwrap_or(drag.selection.active.row)
             .max(drag.selection.active.row);
         let target_row = base_row.saturating_add(usize::from(scrolled)).min(max_row);
-        DiffSelectionPoint {
-            row: target_row,
-            char_start: 0,
-            char_end: 0,
-            past_eol: true,
-        }
+        synthetic_scroll_selection_point(
+            drag.selection.anchor,
+            target_row,
+            DiffSelectionPoint {
+                row: target_row,
+                char_start: 0,
+                char_end: 0,
+                past_eol: true,
+            },
+        )
     } else {
         resolve_diff_drag_point_in_body(app, &drag, mouse.column, mouse.row)
             .unwrap_or(drag.selection.active)
@@ -1876,17 +1904,28 @@ fn handle_modal_mouse_event(
                     } else {
                         None
                     };
-                    Some((layout.menu_id, new_hover))
+                    Some((
+                        layout.menu_id,
+                        layout.first_visible,
+                        layout.max_visible_rows,
+                        new_hover,
+                    ))
                 })
             }
         };
-        let Some((layout_menu_id, new_hover)) = hover_check else {
+        let Some((layout_menu_id, layout_first_visible, layout_max_visible, new_hover)) =
+            hover_check
+        else {
             return EventOutcome::IGNORED;
         };
         let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
             return EventOutcome::IGNORED;
         };
-        if menu.menu_id != layout_menu_id || !menu.update_hover(new_hover) {
+        if menu.menu_id != layout_menu_id
+            || menu.phase_tag() != 0
+            || menu.effective_first_visible(layout_max_visible) != layout_first_visible
+            || !menu.update_hover(new_hover)
+        {
             return EventOutcome::IGNORED;
         }
         return EventOutcome {
@@ -2132,10 +2171,16 @@ fn handle_right_down(
                     preserve_diff_selection = true;
                 }
                 if is_fallback {
-                    let Some(mapped) = dv.resolve_fallback_row_strict(painted_row) else {
-                        return EventOutcome::immediate(Flow::Continue);
-                    };
-                    mapped
+                    if dv.is_in_fallback_mode() {
+                        painted_row
+                    } else {
+                        let Some(mapped) = dv.resolve_fallback_row_strict(painted_row) else {
+                            return EventOutcome::immediate(Flow::Continue);
+                        };
+                        mapped
+                    }
+                } else if dv.is_in_fallback_mode() {
+                    return EventOutcome::immediate(Flow::Continue);
                 } else {
                     painted_row
                 }
@@ -2306,16 +2351,27 @@ fn handle_context_menu_mouse(
     app: &mut AppState,
     visible_height: usize,
 ) -> EventOutcome {
-    let menu_id = app
+    let Some((menu_id, live_phase_tag, live_first_visible)) = app
         .modal
         .as_ref()
         .and_then(ModalState::as_context_menu)
-        .map(|m| m.menu_id);
-    if menu_id != Some(layout.menu_id) {
+        .map(|m| {
+            (
+                m.menu_id,
+                m.phase_tag(),
+                m.effective_first_visible(layout.max_visible_rows),
+            )
+        })
+    else {
+        return EventOutcome::immediate(Flow::Continue);
+    };
+    if menu_id != layout.menu_id {
         return EventOutcome::immediate(Flow::Continue);
     }
+    let layout_stale = live_phase_tag != layout.phase_tag
+        || (layout.phase_tag == 0 && live_first_visible != layout.first_visible);
 
-    if layout.phase_tag == 2 && layout.confirm_overflowed {
+    if live_phase_tag == 2 && layout.phase_tag == 2 && layout.confirm_overflowed {
         close_context_menu(app);
         let cm = &crate::i18n::catalog(app.config.options.locale()).context_menu;
         app.ui.status_message = Some(cm.too_small_confirm.to_string());
@@ -2335,7 +2391,7 @@ fn handle_context_menu_mouse(
             EventOutcome::immediate(Flow::Continue)
         }
         MouseEventKind::Moved => {
-            if layout.phase_tag != 0 {
+            if layout_stale || layout.phase_tag != 0 {
                 return EventOutcome::IGNORED;
             }
             let new_hover = if inside {
@@ -2360,7 +2416,7 @@ fn handle_context_menu_mouse(
             }
         }
         MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-            if layout.phase_tag != 0 || !inside {
+            if live_phase_tag != 0 || layout.phase_tag != 0 || !inside {
                 return EventOutcome::IGNORED;
             }
             let Some(ModalState::ContextMenu(ref mut menu)) = app.modal else {
@@ -2384,6 +2440,17 @@ fn handle_context_menu_mouse(
             }
         }
         MouseEventKind::Down(MouseButton::Left) if mouse.modifiers.is_empty() => {
+            if layout_stale {
+                if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                    menu.pressed_item_id = None;
+                    if let crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) =
+                        menu.phase
+                    {
+                        cfg.pressed_button = None;
+                    }
+                }
+                return EventOutcome::immediate(Flow::Continue);
+            }
             match layout.phase_tag {
                 0 => {
                     let row_hit = layout
@@ -2450,73 +2517,86 @@ fn handle_context_menu_mouse(
                 _ => EventOutcome::IGNORED,
             }
         }
-        MouseEventKind::Up(MouseButton::Left) => match layout.phase_tag {
-            0 => {
-                let pressed = app
-                    .modal
-                    .as_mut()
-                    .and_then(ModalState::as_context_menu_mut)
-                    .and_then(|m| m.pressed_item_id.take());
-                let Some(pressed_id) = pressed else {
-                    return EventOutcome::IGNORED;
-                };
-                if !inside {
-                    return EventOutcome::IGNORED;
-                }
-                let Some(hit) = layout
-                    .rows
-                    .iter()
-                    .find(|r| r.y == mouse.row && r.enabled && r.action_id == pressed_id)
-                    .copied()
-                else {
-                    return EventOutcome::IGNORED;
-                };
-                activate_context_menu_item(
-                    app,
-                    hit.item_index,
-                    Some(hit.y),
-                    observed_at,
-                    visible_height,
-                )
-            }
-            2 => {
-                let btn = app
-                    .modal
-                    .as_mut()
-                    .and_then(ModalState::as_context_menu_mut)
-                    .and_then(|m| match m.phase {
-                        crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) => {
-                            cfg.pressed_button.take()
-                        }
-                        _ => None,
-                    });
-                let Some(btn) = btn else {
-                    return EventOutcome::IGNORED;
-                };
-                match btn {
-                    crate::context_menu::ConfirmButton::Cancel => {
-                        if layout
-                            .confirm_cancel_rect
-                            .is_some_and(|r| r.contains(mouse.column, mouse.row))
-                        {
-                            close_context_menu(app);
-                            return EventOutcome::immediate(Flow::Continue);
-                        }
-                        EventOutcome::IGNORED
-                    }
-                    crate::context_menu::ConfirmButton::Confirm => {
-                        if layout
-                            .confirm_discard_rect
-                            .is_some_and(|r| r.contains(mouse.column, mouse.row))
-                        {
-                            return authorize_confirm_discard(app, visible_height);
-                        }
-                        EventOutcome::IGNORED
+        MouseEventKind::Up(MouseButton::Left) => {
+            if layout_stale {
+                if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
+                    menu.pressed_item_id = None;
+                    if let crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) =
+                        menu.phase
+                    {
+                        cfg.pressed_button = None;
                     }
                 }
+                return EventOutcome::immediate(Flow::Continue);
             }
-            _ => EventOutcome::IGNORED,
-        },
+            match layout.phase_tag {
+                0 => {
+                    let pressed = app
+                        .modal
+                        .as_mut()
+                        .and_then(ModalState::as_context_menu_mut)
+                        .and_then(|m| m.pressed_item_id.take());
+                    let Some(pressed_id) = pressed else {
+                        return EventOutcome::IGNORED;
+                    };
+                    if !inside {
+                        return EventOutcome::IGNORED;
+                    }
+                    let Some(hit) = layout
+                        .rows
+                        .iter()
+                        .find(|r| r.y == mouse.row && r.enabled && r.action_id == pressed_id)
+                        .copied()
+                    else {
+                        return EventOutcome::IGNORED;
+                    };
+                    activate_context_menu_item(
+                        app,
+                        hit.item_index,
+                        Some(hit.y),
+                        observed_at,
+                        visible_height,
+                    )
+                }
+                2 => {
+                    let btn = app
+                        .modal
+                        .as_mut()
+                        .and_then(ModalState::as_context_menu_mut)
+                        .and_then(|m| match m.phase {
+                            crate::context_menu::ContextMenuPhase::ConfirmDiscard(ref mut cfg) => {
+                                cfg.pressed_button.take()
+                            }
+                            _ => None,
+                        });
+                    let Some(btn) = btn else {
+                        return EventOutcome::IGNORED;
+                    };
+                    match btn {
+                        crate::context_menu::ConfirmButton::Cancel => {
+                            if layout
+                                .confirm_cancel_rect
+                                .is_some_and(|r| r.contains(mouse.column, mouse.row))
+                            {
+                                close_context_menu(app);
+                                return EventOutcome::immediate(Flow::Continue);
+                            }
+                            EventOutcome::IGNORED
+                        }
+                        crate::context_menu::ConfirmButton::Confirm => {
+                            if layout
+                                .confirm_discard_rect
+                                .is_some_and(|r| r.contains(mouse.column, mouse.row))
+                            {
+                                return authorize_confirm_discard(app, visible_height);
+                            }
+                            EventOutcome::IGNORED
+                        }
+                    }
+                }
+                _ => EventOutcome::IGNORED,
+            }
+        }
         _ => EventOutcome::IGNORED,
     }
 }
@@ -3269,8 +3349,14 @@ fn handle_option_menu_mouse(
     let live_stale = match app.modal.as_ref().and_then(ModalState::as_option_menu) {
         None => true,
         Some(live) => {
+            let notice_changed_for_event = live.notice.is_some() != drawer.has_notice
+                && (drawer.is_compact_fallback
+                    || matches!(
+                        mouse.kind,
+                        MouseEventKind::Down(MouseButton::Left | MouseButton::Right)
+                    ));
             let mode_or_filter_changed = live.mode != drawer.mode
-                || live.notice.is_some() != drawer.has_notice
+                || notice_changed_for_event
                 || live.filter_query.trim().is_empty() == drawer.has_filter
                 || (!drawer.is_compact_fallback && live.category != drawer.category);
             let scroll_changed_for_press = !drawer.is_compact_fallback
@@ -3784,18 +3870,27 @@ fn handle_wheel_event(
     }
     app.ui.mouse.last_left_click = None;
 
-    // Prefer last-presented layout when matching current dimensions; fall back to `view_layout`
-    // (or focused pane on separator / geometry-free `handle_event`) preserving legacy wheel tests.
-    let layout_opt = dimensions.and_then(|(w, h)| {
-        let presented = app.ui.renderer.borrow();
-        let hits = presented.presented_hits();
-        if hits.valid && hits.width == w && hits.height == h && hits.layout.is_some() {
-            hits.layout
-        } else {
-            drop(presented);
-            app.view_layout(w, h)
+    // Reject stale pre-repaint wheel events when the live layout changed mid-batch
+    // (e.g., `O` maximize or view switch followed by trackpad momentum scroll), while
+    // preserving geometry-free / unrendered headless wheel tests where `!hits.valid`.
+    let layout_opt = if let Some((w, h)) = dimensions {
+        let live_layout = app.view_layout(w, h);
+        let stale_presented = {
+            let presented = app.ui.renderer.borrow();
+            let hits = presented.presented_hits();
+            hits.valid
+                && (hits.width != w
+                    || hits.height != h
+                    || hits.modal_tag != PresentedModalKind::None
+                    || hits.layout != live_layout)
+        };
+        if stale_presented {
+            return EventOutcome::immediate(Flow::Continue);
         }
-    });
+        live_layout
+    } else {
+        None
+    };
     let pointed = layout_opt.and_then(|layout| layout.pane_at(mouse.column, mouse.row));
     let (target, pane_height) = match pointed {
         Some(pane) => (Some(pane.kind), pane.visible_height()),
@@ -3838,7 +3933,7 @@ fn handle_wheel_event(
             }
             let step = app.horizontal_scroll_step(target);
             for _ in 0..notches {
-                scroll_view_left(app, target, step);
+                scroll_view_left_with_height(app, target, step, pane_height);
             }
         }
         WheelDir::Right => {
@@ -3847,7 +3942,7 @@ fn handle_wheel_event(
             }
             let step = app.horizontal_scroll_step(target);
             for _ in 0..notches {
-                scroll_view_right(app, target, step);
+                scroll_view_right_with_height(app, target, step, pane_height);
             }
         }
         WheelDir::Down => {
@@ -3886,36 +3981,29 @@ fn handle_wheel_event(
                     .then_some(dv.selection_doc_len(drag.selection.is_fallback))
             })
         {
-            let step = usize::from(app.config.options.mouse_scroll)
-                .max(1)
-                .saturating_mul(notches);
-            let actual_delta = if drag.selection.is_fallback {
-                step
-            } else {
-                let delta = after_scroll.abs_diff(before_scroll);
-                if delta > 0 { delta } else { step }
-            };
-            let max_row = doc_len.saturating_sub(1);
-            let new_row = if dir == WheelDir::Down {
-                drag.selection
-                    .active
-                    .row
-                    .saturating_add(actual_delta)
-                    .min(max_row)
-            } else {
-                drag.selection.active.row.saturating_sub(actual_delta)
-            };
-            drag.moved = true;
-            drag.selection.active = DiffSelectionPoint {
-                row: new_row,
-                char_start: 0,
-                char_end: 0,
-                past_eol: dir == WheelDir::Down,
-            };
-            let selection = drag.selection;
-            app.ui.mouse.diff_selection_drag = Some(drag);
-            if let Some(dv) = app.views.diff_mut() {
-                dv.set_code_selection(Some(selection));
+            let actual_delta = after_scroll.abs_diff(before_scroll);
+            if actual_delta > 0 {
+                let max_row = doc_len.saturating_sub(1);
+                let new_row = if dir == WheelDir::Down {
+                    drag.selection
+                        .active
+                        .row
+                        .saturating_add(actual_delta)
+                        .min(max_row)
+                } else {
+                    drag.selection.active.row.saturating_sub(actual_delta)
+                };
+                drag.moved = true;
+                drag.selection.active = synthetic_scroll_selection_point(
+                    drag.selection.anchor,
+                    new_row,
+                    drag.selection.anchor,
+                );
+                let selection = drag.selection;
+                app.ui.mouse.diff_selection_drag = Some(drag);
+                if let Some(dv) = app.views.diff_mut() {
+                    dv.set_code_selection(Some(selection));
+                }
             }
         }
     }
@@ -4099,7 +4187,6 @@ fn handle_left_down(
         if id_fallback != is_fallback {
             return EventOutcome::IGNORED;
         }
-        let tab_size = app.config.options.tab_size;
         let local_x = mouse.column.saturating_sub(pane.x);
         let built = app.views.diff().and_then(|dv| {
             if dv.row_anchor_hash(painted_row, is_fallback) != Some(anchor_hash) {
@@ -4108,27 +4195,52 @@ fn handle_left_down(
             let doc_identity = dv.document_identity_hash();
             let existing = dv.code_selection().filter(|s| s.is_fallback == is_fallback);
             let locked = existing.map(|s| s.side);
-            let (side, code_only, in_gutter, active_pt) =
-                dv.resolve_selection_point_from_painted(painted, local_x, locked, tab_size)?;
-            let (anchor, effective_code_only, line_mode) = if let Some(prev) = existing {
-                (prev.anchor, prev.code_only, prev.line_mode)
+            let (side, code_only, in_gutter, active_pt) = dv.resolve_selection_point_from_painted(
+                painted,
+                local_x,
+                locked,
+                &app.config.options,
+            )?;
+            let (effective_side, anchor, effective_code_only, line_mode) = if let Some(prev) =
+                existing
+            {
+                (side, prev.anchor, prev.code_only, prev.line_mode)
             } else {
                 let anchor_row = dv.cursor_in_selection_doc(is_fallback);
+                let anchor_is_sbs = !is_fallback
+                    && dv.is_side_by_side_document()
+                    && dv
+                        .document()
+                        .rows
+                        .get(anchor_row)
+                        .is_some_and(crate::diff::paint::is_sbs_dual_pane_row);
+                let (eff_side, eff_code_only) =
+                    if side == crate::diff::paint::DiffSelectionSide::Unified && anchor_is_sbs {
+                        let inferred = if local_x < pane.width / 2 {
+                            crate::diff::paint::DiffSelectionSide::Left
+                        } else {
+                            crate::diff::paint::DiffSelectionSide::Right
+                        };
+                        (inferred, true)
+                    } else {
+                        (side, code_only)
+                    };
                 (
+                    eff_side,
                     DiffSelectionPoint {
                         row: anchor_row,
                         char_start: 0,
                         char_end: 0,
                         past_eol: false,
                     },
-                    code_only,
+                    eff_code_only,
                     in_gutter || anchor_row != active_pt.row,
                 )
             };
             Some(DiffCodeSelection {
                 doc_identity,
                 is_fallback,
-                side,
+                side: effective_side,
                 code_only: effective_code_only,
                 line_mode,
                 anchor,
@@ -4247,12 +4359,19 @@ fn handle_left_down(
                 return EventOutcome::immediate(Flow::Continue);
             }
             if is_fallback {
-                let Some(mapped) = dv.resolve_fallback_row_strict(painted_row) else {
-                    // Ambiguous/missing fallback match: align and repaint first, require another click.
-                    app.ui.mouse.last_left_click = None;
-                    return EventOutcome::immediate(Flow::Continue);
-                };
-                mapped
+                if dv.is_in_fallback_mode() {
+                    painted_row
+                } else {
+                    let Some(mapped) = dv.resolve_fallback_row_strict(painted_row) else {
+                        // Ambiguous/missing fallback match: align and repaint first, require another click.
+                        app.ui.mouse.last_left_click = None;
+                        return EventOutcome::immediate(Flow::Continue);
+                    };
+                    mapped
+                }
+            } else if dv.is_in_fallback_mode() {
+                app.ui.mouse.last_left_click = None;
+                return EventOutcome::immediate(Flow::Continue);
             } else {
                 painted_row
             }
@@ -4336,12 +4455,9 @@ fn handle_left_down(
         && let Some(dv) = app.views.diff()
     {
         let local_x = mouse.column.saturating_sub(pane.x);
-        if let Some((side, code_only, in_gutter, anchor)) = dv.resolve_selection_point_from_painted(
-            painted,
-            local_x,
-            None,
-            app.config.options.tab_size,
-        ) {
+        if let Some((side, code_only, in_gutter, anchor)) =
+            dv.resolve_selection_point_from_painted(painted, local_x, None, &app.config.options)
+        {
             app.ui.mouse.diff_selection_drag = Some(DiffSelectionDrag {
                 pane,
                 selection: DiffCodeSelection {
@@ -9375,5 +9491,1867 @@ mod tests {
                 "wheel-while-dragging near EOF must advance active row by actual scroll delta (1), not mouse_scroll (3)"
             );
         }
+    }
+
+    #[test]
+    fn test_round1_c1_c4_c5_c6_c7_c8_mouse_and_selection_regressions() {
+        use crate::diff::paint::DiffSelectionSide;
+        let t0 = Instant::now();
+
+        // C1: Full OptionMenu drawer scrollbar drag and wheel bursts must NOT abort when a
+        // one-shot footer `notice` clears under `Repaint::Paced` before the next render.
+        {
+            use crate::options::OptionMenuState;
+
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            let mut main = MainView::new("main".to_string());
+            main.append_commits(vec![make_commit(1, "init")]);
+            app.views.set_main(main);
+            app.views.focus_only(ViewKind::Main);
+
+            let mut menu = OptionMenuState::new();
+            menu.notice = Some("Saved config".to_string());
+            app.modal = Some(ModalState::OptionMenu(menu));
+            let (_, rev) = render_and_rev(&app, 80, 24);
+            let drawer = app
+                .ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .drawer_layout
+                .clone()
+                .expect("drawer layout");
+            assert!(drawer.has_notice);
+            assert!(drawer.scrollbar.is_some());
+
+            // Wheel down clears notice on first tick; second wheel down with same `rev` (before
+            // paced repaint) must still scroll further instead of dropping as stale.
+            let inside_y = drawer.list_start_y + 1;
+            let _ = handle_event_outcome_with_dimensions(
+                &wheel_down(10, inside_y),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                24,
+            );
+            let sel_after_1 = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected;
+            assert!(
+                app.modal
+                    .as_ref()
+                    .and_then(ModalState::as_option_menu)
+                    .unwrap()
+                    .notice
+                    .is_none()
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &wheel_down(10, inside_y),
+                t0 + Duration::from_millis(5),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                24,
+            );
+            let sel_after_2 = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected;
+            assert!(
+                sel_after_2 > sel_after_1,
+                "second wheel tick after notice cleared before repaint must still scroll: {sel_after_1} -> {sel_after_2}"
+            );
+
+            // Re-arm notice, render, press scrollbar thumb (which clears notice), then Drag with
+            // same `rev` before repaint -> drag must succeed, NOT abort.
+            app.modal
+                .as_mut()
+                .and_then(ModalState::as_option_menu_mut)
+                .unwrap()
+                .notice = Some("Another notice".to_string());
+            let (_, rev2) = render_and_rev(&app, 80, 24);
+            let sb2 = app
+                .ui
+                .renderer
+                .borrow()
+                .presented_hits()
+                .drawer_layout
+                .as_ref()
+                .and_then(|d| d.scrollbar)
+                .expect("scrollbar after rev2");
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(sb2.col, sb2.start_y + sb2.thumb_start),
+                t0 + Duration::from_millis(100),
+                1,
+                None,
+                None,
+                Some(rev2),
+                &mut app,
+                80,
+                24,
+            );
+            assert!(app.ui.mouse.drawer_scrollbar_drag.is_some());
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(sb2.col, sb2.start_y + sb2.height.saturating_sub(1)),
+                t0 + Duration::from_millis(110),
+                1,
+                None,
+                None,
+                Some(rev2),
+                &mut app,
+                80,
+                24,
+            );
+            assert!(
+                app.ui.mouse.drawer_scrollbar_drag.is_some(),
+                "scrollbar drag must survive notice clearing before paced repaint"
+            );
+            assert!(
+                app.modal
+                    .as_ref()
+                    .and_then(ModalState::as_option_menu)
+                    .unwrap()
+                    .selected
+                    > 0
+            );
+        }
+
+        // C4 & C5 end-to-end: Horizontally scrolled downward drag into gutter excludes hidden
+        // prefix, and downward drag starting past EOL on non-empty line omits spurious leading `\n`.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            dv.scroll_line_down(4, 22);
+            dv.scroll_right(4);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_h) = render_and_rev(&app, 80, 24);
+            let (row_a, painted_a) =
+                find_painted_diff_row(&app, "let new_val = 20;", DiffSelectionSide::Unified);
+            let (row_b, _) =
+                find_painted_diff_row(&app, "let 漢字 = 42;", DiffSelectionSide::Unified);
+            let col_a = match painted_a {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            // Drag from row_a down into gutter (col 0) of row_b -> row_b must be excluded!
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(col_a, row_a),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_h),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(0, row_b),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_h),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(0, row_b),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev_h),
+                &mut app,
+                80,
+                24,
+            );
+            let copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("copied hscroll gutter drag");
+            assert_eq!(
+                copied, "let new_val = 20;\n",
+                "dragging into gutter of horizontally scrolled trailing row must exclude row_b completely (zero hidden [0..col_offset) prefix)"
+            );
+
+            // C5: Reset horizontal scroll, start drag past EOL on adjacent non-empty line
+            // (`let 漢字 = 42;`), drag down to the immediately following line (`}`).
+            app.views.diff_mut().unwrap().scroll_first_col();
+            *app.ui.pending_clipboard_yank.borrow_mut() = None;
+            let (_, rev_eol) = render_and_rev(&app, 80, 24);
+            let (eol_start_row, _) =
+                find_painted_diff_row(&app, "let 漢字 = 42;", DiffSelectionSide::Unified);
+            let (eol_end_row, painted_end) =
+                find_painted_diff_row(&app, "}", DiffSelectionSide::Unified);
+            let col_end = match painted_end {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(75, eol_start_row),
+                t0 + Duration::from_millis(500),
+                1,
+                None,
+                None,
+                Some(rev_eol),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(col_end, eol_end_row),
+                t0 + Duration::from_millis(520),
+                1,
+                None,
+                None,
+                Some(rev_eol),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(col_end, eol_end_row),
+                t0 + Duration::from_millis(540),
+                1,
+                None,
+                None,
+                Some(rev_eol),
+                &mut app,
+                80,
+                24,
+            );
+            let copied_eol = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("copied past-EOL downward drag");
+            assert!(
+                !copied_eol.starts_with('\n'),
+                "downward drag starting past EOL on non-empty line must not emit leading newline: {copied_eol:?}"
+            );
+        }
+
+        // C6: Wheel scroll mid-drag followed immediately by `Up(Left)` BEFORE repaint must NOT
+        // revert `active.row` back to pre-scroll painted row, and boundary wheel (delta=0) must
+        // not shift `active.row`.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.mouse_scroll = 3;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv = DiffView::new_with_options(make_diff(95, 30), &app.config.options, None);
+            dv.scroll_line_down(4, 10);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_w) = render_and_rev(&app, 80, 12);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(8, 3),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_w),
+                &mut app,
+                80,
+                12,
+            );
+            let anchor_row = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("armed")
+                .selection
+                .anchor
+                .row;
+            let _ = handle_event_outcome_with_dimensions(
+                &wheel_down(8, 3),
+                t0 + Duration::from_millis(10),
+                1,
+                None,
+                None,
+                Some(rev_w),
+                &mut app,
+                80,
+                12,
+            );
+            // Release immediately at the SAME screen coords WITHOUT re-rendering first!
+            let _ = handle_event_outcome_with_dimensions(
+                &left_up(8, 3),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_w),
+                &mut app,
+                80,
+                12,
+            );
+            let sel = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("selection preserved on pre-repaint Up");
+            assert_eq!(
+                sel.active.row,
+                anchor_row + 3,
+                "pre-repaint Up after wheel scroll must keep scrolled endpoint, not revert to pre-scroll row"
+            );
+            assert!(
+                app.ui.pending_clipboard_yank.borrow().is_some(),
+                "pre-repaint Up after wheel scroll must copy multi-line selection"
+            );
+        }
+
+        // C7: `cancel_pointer_gestures` / `cancel_pointer_gestures_for_capture_change` clears
+        // partial active `DiffView::code_selection`.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            dv.scroll_line_down(4, 22);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_c7) = render_and_rev(&app, 80, 24);
+            let (r1, p1) =
+                find_painted_diff_row(&app, "let new_val = 20;", DiffSelectionSide::Unified);
+            let (r2, _) = find_painted_diff_row(&app, "return true;", DiffSelectionSide::Unified);
+            let c1 = match p1 {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(c1, r1),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_c7),
+                &mut app,
+                80,
+                24,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(c1 + 4, r2),
+                t0 + Duration::from_millis(10),
+                1,
+                None,
+                None,
+                Some(rev_c7),
+                &mut app,
+                80,
+                24,
+            );
+            assert!(app.views.diff().unwrap().has_code_selection());
+            assert!(crate::app::cancel_pointer_gestures(&mut app));
+            assert!(!app.views.diff().unwrap().has_code_selection());
+            assert!(app.ui.mouse.diff_selection_drag.is_none());
+        }
+
+        // C8: Shift+Click in SBS DiffView from a dual-pane code cursor onto a HunkHeader row
+        // infers Left/Right side from the clicked half and selects intervening code lines.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+            app.config.options.diff_sticky_header = false;
+            let mut dv =
+                DiffView::new_with_options(make_rich_selection_diff(), &app.config.options, None);
+            // Put cursor on a dual-pane code row below the hunk header.
+            let code_idx = dv
+                .document()
+                .rows
+                .iter()
+                .position(|r| {
+                    r.right
+                        .as_ref()
+                        .is_some_and(|c| c.text.contains("let 漢字 = 42;"))
+                })
+                .expect("sbs code row");
+            dv.set_cursor(code_idx, 22);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev_sbs) = render_and_rev(&app, 120, 24);
+            let hunk_screen_y = {
+                let renderer = app.ui.renderer.borrow();
+                let hits = renderer.presented_hits();
+                let pane = &hits.panes[0];
+                let doc = app.views.diff().unwrap().document();
+                pane.diff_rows
+                    .iter()
+                    .enumerate()
+                    .find_map(|(i, row)| match row {
+                        PaintedDiffRow::Document { row: doc_row, .. }
+                            if doc.rows.get(*doc_row).is_some_and(|r| {
+                                r.row_type == crate::view::DiffLineType::HunkHeader
+                            }) =>
+                        {
+                            Some(pane.pane.y + 1 + i as u16)
+                        }
+                        _ => None,
+                    })
+                    .expect("hunk header screen row")
+            };
+            // Shift+Click on the right half (`col = 80`) of the HunkHeader row.
+            let _ = handle_event_outcome_with_dimensions(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 80,
+                    row: hunk_screen_y,
+                    modifiers: KeyModifiers::SHIFT,
+                }),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_sbs),
+                &mut app,
+                120,
+                24,
+            );
+            let sel =
+                app.views.diff().and_then(DiffView::code_selection).expect(
+                    "Shift+Click on SBS hunk header must produce right-side code selection",
+                );
+            assert_eq!(sel.side, DiffSelectionSide::Right);
+            assert!(sel.code_only);
+            let copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("Shift+Click on SBS header must copy intervening right-side code");
+            assert!(copied.contains("let 漢字 = 42;"), "got: {copied:?}");
+        }
+    }
+
+    #[test]
+    fn test_round2_b1_scroll_reversal_and_fallback_pre_repaint_up() {
+        let t0 = Instant::now();
+
+        // 1. Downward drag + wheel down 2 notches + wheel UP 1 notch (still below anchor):
+        //    must keep `past_eol = true` so the active row is NOT dropped, and wheeling back
+        //    to `anchor.row` restores `anchor` without flipping backwards.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.mouse_scroll = 3;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv = DiffView::new_with_options(make_diff(97, 30), &app.config.options, None);
+            dv.scroll_line_down(4, 10);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev) = render_and_rev(&app, 80, 12);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(12, 3),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let anchor = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("armed")
+                .selection
+                .anchor;
+            // Wheel down twice (+6 rows)
+            for i in 1..=2u64 {
+                let _ = handle_event_outcome_with_dimensions(
+                    &wheel_down(12, 3),
+                    t0 + Duration::from_millis(i * 10),
+                    1,
+                    None,
+                    None,
+                    Some(rev),
+                    &mut app,
+                    80,
+                    12,
+                );
+            }
+            // Reverse wheel UP once (-3 rows -> anchor.row + 3, still > anchor.row)
+            let _ = handle_event_outcome_with_dimensions(
+                &wheel_up(12, 3),
+                t0 + Duration::from_millis(30),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let sel_rev = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("selection active after reversal");
+            assert_eq!(sel_rev.active.row, anchor.row + 3);
+            assert!(
+                sel_rev.active.past_eol,
+                "reversing wheel UP while active.row > anchor.row must keep past_eol=true so endpoint row is not dropped"
+            );
+            // Reverse wheel UP again back to `anchor.row` -> must restore exact `anchor` (no backward flip)
+            let _ = handle_event_outcome_with_dimensions(
+                &wheel_up(12, 3),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let sel_anchor = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("selection at anchor");
+            assert_eq!(sel_anchor.active, anchor);
+        }
+
+        // 2. Upward drag + wheel UP 2 notches + wheel DOWN 1 notch (still above anchor):
+        //    must keep `past_eol = false` so the reversed top row is NOT excluded on non-empty lines.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.mouse_scroll = 3;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv = DiffView::new_with_options(make_diff(98, 30), &app.config.options, None);
+            dv.scroll_line_down(15, 10);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev) = render_and_rev(&app, 80, 12);
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(12, 5),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let anchor = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("armed")
+                .selection
+                .anchor;
+            for i in 1..=2u64 {
+                let _ = handle_event_outcome_with_dimensions(
+                    &wheel_up(12, 5),
+                    t0 + Duration::from_millis(i * 10),
+                    1,
+                    None,
+                    None,
+                    Some(rev),
+                    &mut app,
+                    80,
+                    12,
+                );
+            }
+            let _ = handle_event_outcome_with_dimensions(
+                &wheel_down(12, 5),
+                t0 + Duration::from_millis(30),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let sel = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("upward selection after reversal");
+            assert_eq!(sel.active.row, anchor.row - 3);
+            assert!(
+                !sel.active.past_eol,
+                "reversing wheel DOWN while active.row < anchor.row must keep past_eol=false"
+            );
+        }
+
+        // 3. Narrow unified fallback mode (`is_fallback == true`): wheel scroll mid-drag followed
+        //    immediately by pre-repaint `Up(Left)` must NOT snap `active.row` back to pre-scroll row.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.mouse_scroll = 3;
+            app.config.options.line_number = true;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+            app.config.options.side_by_side_min_width = 100;
+            app.config.options.diff_sticky_header = false;
+            let mut dv = DiffView::new_with_options(make_diff(99, 30), &app.config.options, None);
+            dv.scroll_line_down(10, 10);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            // Narrow width (60 < 100) triggers `is_fallback == true`.
+            let (_, rev_fb) = render_and_rev(&app, 60, 12);
+            let (fb_row, fb_painted) = find_painted_diff_row(
+                &app,
+                "diff line 0",
+                crate::diff::paint::DiffSelectionSide::Unified,
+            );
+            let fb_col = match fb_painted {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: fb_col,
+                    row: fb_row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_fb),
+                &mut app,
+                10,
+                Some((60, 12)),
+            );
+            let drag_start = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("fallback drag armed");
+            assert!(drag_start.selection.is_fallback);
+            let anchor_row = drag_start.selection.anchor.row;
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: fb_col,
+                    row: fb_row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(10),
+                1,
+                None,
+                None,
+                Some(rev_fb),
+                &mut app,
+                10,
+                Some((60, 12)),
+            );
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: fb_col,
+                    row: fb_row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev_fb),
+                &mut app,
+                10,
+                Some((60, 12)),
+            );
+            let sel_fb = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("fallback selection preserved on pre-repaint Up");
+            assert_eq!(
+                sel_fb.active.row,
+                anchor_row + 3,
+                "pre-repaint Up in narrow fallback mode must not revert scrolled endpoint"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round3_edge_drag_on_first_and_last_row_selects_to_boundary() {
+        use crate::diff::paint::DiffSelectionSide;
+        use crate::view::DiffView;
+
+        let left_drag = |col: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let t0 = Instant::now();
+
+        // 1. Edge drag UP onto title bar while anchored mid-line on row 0 (`scroll_offset == 0`):
+        //    must select `[0..anchor.char_end)` (not collapse to single char).
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = false;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let dv = DiffView::new_with_options(make_diff(95, 25), &app.config.options, None);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+            let (_, rev) = render_and_rev(&app, 80, 12);
+            // Row 0 of document is rendered at screen row 1 (`y = 1`); start drag mid-line.
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(12, 1),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let anchor = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("top drag armed")
+                .selection
+                .anchor;
+            assert_eq!(anchor.row, 0);
+            assert!(
+                anchor.char_start > 2,
+                "anchor should be mid-line: {anchor:?}"
+            );
+
+            // Drag above diff body onto title bar (screen row 0) -> auto-scroll at scroll_offset==0.
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(12, 0),
+                t0 + Duration::from_millis(80),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let sel = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("top edge selection active");
+            assert_eq!(sel.active.row, 0);
+            assert_eq!(
+                sel.active.char_start, 0,
+                "edge-dragging above top on row 0 must extend to start of line, got: {sel:?}"
+            );
+            assert!(!sel.active.past_eol);
+        }
+
+        // 2. Edge drag DOWN onto status bar while anchored mid-line on the last row:
+        //    must select `[anchor.char_start..eol)` (`past_eol = true`, not 1 char).
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.line_number = false;
+            app.config.options.wrap_lines = false;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_sticky_header = false;
+            let mut dv = DiffView::new_with_options(make_diff(96, 25), &app.config.options, None);
+            let last_doc_row = dv.document().rows.len() - 1;
+            dv.end(10);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+            let (_, rev) = render_and_rev(&app, 80, 12);
+            let (last_screen_row, last_painted) =
+                find_painted_diff_row(&app, "diff line 24", DiffSelectionSide::Unified);
+            let mid_col = match last_painted {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x + 5,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(mid_col, last_screen_row),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let anchor = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("bottom drag armed")
+                .selection
+                .anchor;
+            assert_eq!(anchor.row, last_doc_row);
+            assert!(anchor.char_start > 2);
+
+            // Drag below diff body onto status bar (screen row 11) -> auto-scroll at max_scroll.
+            let _ = handle_event_outcome_with_dimensions(
+                &left_drag(mid_col, 11),
+                t0 + Duration::from_millis(80),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                80,
+                12,
+            );
+            let sel = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("bottom edge selection active");
+            assert_eq!(sel.active.row, last_doc_row);
+            assert!(
+                sel.active.past_eol,
+                "edge-dragging below bottom on last row must extend to end of line, got: {sel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round4_fallback_click_on_added_line_and_narrow_banner_copy_excludes_hints() {
+        use crate::diff::paint::DiffSelectionSide;
+        use crate::view::DiffView;
+
+        let t0 = Instant::now();
+
+        // 1. R4-8: Clicking a visible `+add` line in narrow SBS fallback must keep cursor on
+        //    that `+add` line (not teleport back to the paired `-del` line).
+        {
+            let mut lines = Vec::new();
+            for i in 0..8 {
+                lines.push(tigrs_git::HunkLine {
+                    kind: tigrs_git::DiffLineKind::Remove,
+                    content: format!("old_del_{i}"),
+                    no_newline_at_eof: false,
+                });
+            }
+            for i in 0..8 {
+                lines.push(tigrs_git::HunkLine {
+                    kind: tigrs_git::DiffLineKind::Add,
+                    content: format!("new_add_{i}"),
+                    no_newline_at_eof: false,
+                });
+            }
+            let diff = Arc::new(tigrs_git::CommitDiff {
+                files: vec![tigrs_git::FileDiff {
+                    path: "click.rs".to_string(),
+                    status: tigrs_git::FileChangeStatus::Modified,
+                    additions: 8,
+                    deletions: 8,
+                    hunks: vec![tigrs_git::DiffHunk {
+                        old_start: 1,
+                        old_len: 8,
+                        new_start: 1,
+                        new_len: 8,
+                        func_context: None,
+                        lines,
+                        raw_lines: Vec::new(),
+                    }],
+                    ..Default::default()
+                }],
+                stats: tigrs_git::DiffSummaryStats {
+                    files_changed: 1,
+                    insertions: 8,
+                    deletions: 8,
+                },
+                ..make_diff(92, 1)
+            });
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+            app.config.options.side_by_side_min_width = 100;
+            app.config.options.diff_sticky_header = false;
+            let dv = DiffView::new_with_options(diff, &app.config.options, None);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            // Render narrow (width 70 < 100, height 35 so both deletions and additions are on-screen).
+            let (_, rev_fb) = render_and_rev(&app, 70, 35);
+            let (add_screen_row, add_painted) =
+                find_painted_diff_row(&app, "new_add_4", DiffSelectionSide::Unified);
+            let add_col = match add_painted {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x + 2,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: add_col,
+                    row: add_screen_row,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_fb),
+                &mut app,
+                33,
+                Some((70, 35)),
+            );
+            let dv_after = app.views.diff().unwrap();
+            let cur_text = dv_after.line_text(dv_after.cursor_index()).unwrap_or("");
+            assert!(
+                cur_text.contains("new_add_4"),
+                "clicking +new_add_4 in narrow SBS fallback must keep cursor on new_add_4, got: {cur_text:?}"
+            );
+        }
+
+        // 2. R4-12: Dragging across a `FileHeader` banner at width < 100 under default
+        //    `Banner` + `Auto` mode must NOT copy hidden unrendered `banner_hints`.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::Unified;
+            app.config.options.diff_presentation = crate::options::DiffPresentation::Banner;
+            app.config.options.diff_hints = tigrs_core::DiffHintsMode::Auto;
+            app.config.options.diff_sticky_header = false;
+            let dv = DiffView::new_with_options(make_diff(91, 5), &app.config.options, None);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev) = render_and_rev(&app, 70, 20);
+            let fh_screen_row = {
+                let renderer = app.ui.renderer.borrow();
+                let hits = renderer.presented_hits();
+                let pane_hit = hits.panes[..hits.pane_count]
+                    .iter()
+                    .find(|p| p.pane.kind == ViewKind::Diff)
+                    .expect("DiffView pane");
+                pane_hit
+                    .diff_rows
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .find_map(|(body_i, r)| match r {
+                        PaintedDiffRow::Document { row, .. }
+                            if app.views.diff().unwrap().document().rows[row].row_type
+                                == crate::diff::document::DiffLineType::FileHeader =>
+                        {
+                            Some((body_i + 1) as u16)
+                        }
+                        _ => None,
+                    })
+                    .expect("FileHeader row on screen")
+            };
+            let _ = handle_event_outcome_with_dimensions(
+                &left_down(0, fh_screen_row),
+                t0,
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                70,
+                20,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: 68,
+                    row: fh_screen_row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                70,
+                20,
+            );
+            let _ = handle_event_outcome_with_dimensions(
+                &Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: 68,
+                    row: fh_screen_row,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                t0 + Duration::from_millis(40),
+                1,
+                None,
+                None,
+                Some(rev),
+                &mut app,
+                70,
+                20,
+            );
+            let copied = app
+                .ui
+                .pending_clipboard_yank
+                .borrow()
+                .clone()
+                .expect("FileHeader drag must copy visible banner text");
+            let hints = crate::i18n::catalog(app.config.options.locale())
+                .diff
+                .banner_hints;
+            assert!(
+                !copied.contains(hints.trim()),
+                "narrow FileHeader drag must not copy hidden banner_hints, got: {copied:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round5_fallback_edge_drag_wheel_clamp_sticky_dblclick_and_row_identity() {
+        use crate::diff::paint::DiffSelectionSide;
+        use crate::view::DiffView;
+
+        let make_repl_diff = |n: usize| -> Arc<tigrs_git::CommitDiff> {
+            let mut lines = Vec::new();
+            for i in 0..n {
+                lines.push(tigrs_git::HunkLine {
+                    kind: tigrs_git::DiffLineKind::Remove,
+                    content: format!("shared ctx row {i:02} old_del_{i:02}"),
+                    no_newline_at_eof: false,
+                });
+            }
+            for i in 0..n {
+                lines.push(tigrs_git::HunkLine {
+                    kind: tigrs_git::DiffLineKind::Add,
+                    content: format!("shared ctx row {i:02} new_add_{i:02}"),
+                    no_newline_at_eof: false,
+                });
+            }
+            Arc::new(tigrs_git::CommitDiff {
+                files: vec![tigrs_git::FileDiff {
+                    path: "repl.rs".to_string(),
+                    status: tigrs_git::FileChangeStatus::Modified,
+                    additions: n,
+                    deletions: n,
+                    hunks: vec![tigrs_git::DiffHunk {
+                        old_start: 1,
+                        old_len: n as u32,
+                        new_start: 1,
+                        new_len: n as u32,
+                        func_context: None,
+                        lines,
+                        raw_lines: Vec::new(),
+                    }],
+                    ..Default::default()
+                }],
+                stats: tigrs_git::DiffSummaryStats {
+                    files_changed: 1,
+                    insertions: n,
+                    deletions: n,
+                },
+                ..make_diff(93, 1)
+            })
+        };
+
+        let t0 = Instant::now();
+
+        // R5-5 & R5-6 & R5-7: In narrow SBS fallback on a 25-del + 25-add hunk:
+        // - `live_row_identity` & context-menu anchor work on rows >= primary_len (`+new_add_24`).
+        // - Edge auto-scroll below bottom advances past `primary_len - 1` instead of jumping back.
+        // - Mid-drag wheel scroll at 1 row from bottom advances `active.row` by 1 (not raw `step`).
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.mouse_scroll = 3;
+            app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+            app.config.options.side_by_side_min_width = 100;
+            app.config.options.diff_sticky_header = false;
+            let dv = DiffView::new_with_options(make_repl_diff(25), &app.config.options, None);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, _) = render_and_rev(&app, 70, 14);
+            let primary_len = app.views.diff().unwrap().document().len();
+            let fb_len = app.views.diff().unwrap().line_count();
+            assert!(fb_len > primary_len + 15);
+
+            // R5-5: Jump to final fallback row (`>= primary_len`) and verify `live_row_identity`.
+            app.views.diff_mut().unwrap().end(12);
+            let end_cur = app.views.diff().unwrap().cursor();
+            assert!(end_cur >= primary_len);
+            let id = live_row_identity(&app, ViewKind::Diff, end_cur);
+            assert!(
+                matches!(
+                    id,
+                    RowIdentity::DiffRow {
+                        row,
+                        is_fallback: true,
+                        ..
+                    } if row == end_cur
+                ),
+                "live_row_identity in narrow fallback must hash fallback row >= primary_len, got: {id:?}"
+            );
+
+            // R5-6: Position viewport so `+new_add_05` (row > primary_len) is visible, start drag
+            // on it, and edge-drag below bottom -> scroll_offset advances (does not jump backward).
+            let add05_row = (0..fb_len)
+                .find(|&r| {
+                    app.views
+                        .diff()
+                        .unwrap()
+                        .line_text(r)
+                        .is_some_and(|t| t.contains("new_add_05"))
+                })
+                .expect("new_add_05 row");
+            assert!(add05_row >= primary_len);
+            app.views.diff_mut().unwrap().set_cursor(add05_row, 12);
+            let (_, rev_mid) = render_and_rev(&app, 70, 14);
+            let (srow, spainted) =
+                find_painted_diff_row(&app, "new_add_05", DiffSelectionSide::Unified);
+            let scol = match spainted {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x + 2,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: scol,
+                    row: srow,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0,
+                1,
+                None,
+                None,
+                Some(rev_mid),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            let before_scroll = app.views.diff().unwrap().scroll_offset();
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: scol,
+                    row: 13,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(80),
+                1,
+                None,
+                None,
+                Some(rev_mid),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            assert_eq!(
+                app.views.diff().unwrap().scroll_offset(),
+                before_scroll + 1,
+                "downward edge auto-scroll past primary_len in narrow fallback must scroll down by 1"
+            );
+            assert!(
+                app.views.diff().unwrap().cursor() >= primary_len,
+                "edge auto-scroll in narrow fallback must not clamp cursor backward to primary_len - 1"
+            );
+
+            // R5-7: Scroll to 1 row from bottom (`max_scroll - 1`), start drag, wheel down (mouse_scroll=3)
+            // -> `sel.active.row` must advance by 1 (actual scroll delta), NOT 3.
+            let max_scroll = fb_len.saturating_sub(12);
+            app.views.diff_mut().unwrap().end(12);
+            app.views.diff_mut().unwrap().scroll_line_up(1, 12);
+            assert_eq!(app.views.diff().unwrap().scroll_offset(), max_scroll - 1);
+            let (_, rev_near) = render_and_rev(&app, 70, 14);
+            let (nrow, npainted) =
+                find_painted_diff_row(&app, "new_add_18", DiffSelectionSide::Unified);
+            let ncol = match npainted {
+                PaintedDiffRow::Document {
+                    left_span: Some(sp),
+                    ..
+                } => sp.text_start_x + 2,
+                other => panic!("expected left_span, got {other:?}"),
+            };
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: ncol,
+                    row: nrow,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(200),
+                1,
+                None,
+                None,
+                Some(rev_near),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            let anchor_row = app
+                .ui
+                .mouse
+                .diff_selection_drag
+                .expect("near-bottom drag armed")
+                .selection
+                .anchor
+                .row;
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    column: ncol,
+                    row: nrow,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(220),
+                1,
+                None,
+                None,
+                Some(rev_near),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            let sel = app
+                .views
+                .diff()
+                .and_then(DiffView::code_selection)
+                .expect("wheel selection active");
+            assert_eq!(
+                sel.active.row,
+                anchor_row + 1,
+                "mid-drag wheel down at 1 row from bottom in narrow fallback must advance by actual delta 1, not raw step 3"
+            );
+        }
+
+        // R5-8: Double-clicking a `DiffSticky` header in narrow SBS fallback folds the file.
+        {
+            let mut app = AppState::default();
+            app.config.options.mouse = true;
+            app.config.options.diff_layout = crate::options::DiffLayout::SideBySide;
+            app.config.options.side_by_side_min_width = 100;
+            app.config.options.diff_sticky_header = true;
+            let mut dv = DiffView::new_with_options(make_repl_diff(25), &app.config.options, None);
+            dv.end(12);
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev1) = render_and_rev(&app, 70, 14);
+            // First click (Down + Up) on body row 0 (screen row 1 = Sticky header) jumps to FileHeader.
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0,
+                1,
+                None,
+                None,
+                Some(rev1),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: 5,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(20),
+                1,
+                None,
+                None,
+                Some(rev1),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            assert!(!app.views.diff().unwrap().is_file_folded(0));
+            let (_, rev2) = render_and_rev(&app, 70, 14);
+            // Second click within double-click window folds file 0.
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(120),
+                1,
+                None,
+                None,
+                Some(rev2),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            assert!(
+                app.views.diff().unwrap().is_file_folded(0),
+                "double-clicking sticky header in narrow SBS fallback must fold file 0"
+            );
+
+            // R5-14: Clicking an `Empty` spacer row in narrow SBS fallback selects it directly
+            // without failing on `resolve_fallback_row_strict` (which rejects Empty rows).
+            app.views.diff_mut().unwrap().home();
+            let (_, rev_top) = render_and_rev(&app, 70, 14);
+            let empty_screen_row = {
+                let renderer = app.ui.renderer.borrow();
+                let pane = &renderer.presented_hits().panes[0];
+                let dv = app.views.diff().unwrap();
+                let fb_doc = dv.selection_doc(true).unwrap();
+                pane.diff_rows
+                    .iter()
+                    .enumerate()
+                    .find_map(|(body_idx, painted)| match painted {
+                        PaintedDiffRow::Document {
+                            row,
+                            is_fallback: true,
+                            ..
+                        } if fb_doc.rows.get(*row).is_some_and(|r| {
+                            r.row_type == crate::diff::document::DiffLineType::Empty
+                        }) =>
+                        {
+                            Some((u16::try_from(body_idx + 1).unwrap(), *row))
+                        }
+                        _ => None,
+                    })
+                    .expect("visible Empty spacer row in narrow fallback")
+            };
+            let _ = handle_mouse_event(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 5,
+                    row: empty_screen_row.0,
+                    modifiers: KeyModifiers::NONE,
+                },
+                t0 + Duration::from_millis(500),
+                1,
+                None,
+                None,
+                Some(rev_top),
+                &mut app,
+                12,
+                Some((70, 14)),
+            );
+            assert_eq!(
+                app.views.diff().unwrap().cursor(),
+                empty_screen_row.1,
+                "clicking an Empty spacer row while active in narrow SBS fallback must select it"
+            );
+        }
+    }
+
+    #[test]
+    fn test_round6_context_menu_stale_scroll_layout_rejects_hover_and_click() {
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        let dv = DiffView::new_with_options(make_diff(94, 4), &app.config.options, None);
+        app.views.set_diff(dv);
+        app.push_view(ViewKind::Diff);
+
+        // Use a compact 7-row terminal (`avail_for_items = 4`) so the DiffView context menu scrolls (`items > max_vis`).
+        let (w, h) = (80u16, 7u16);
+        let (_, rev_open) = render_and_rev(&app, w, h);
+        let t0 = Instant::now();
+        let _ = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 10,
+                row: 2,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+            1,
+            None,
+            None,
+            Some(rev_open),
+            &mut app,
+            usize::from(h.saturating_sub(2)),
+            Some((w, h)),
+        );
+        let (_, rev_menu) = render_and_rev(&app, w, h);
+        let (layout_rect, first_row_y, first_row_idx, max_vis) = {
+            let renderer = app.ui.renderer.borrow();
+            let cm = renderer
+                .presented_hits()
+                .context_menu_layout
+                .as_ref()
+                .expect("presented context menu layout");
+            assert_eq!(cm.first_visible, 0);
+            let first_hit = cm
+                .rows
+                .iter()
+                .find(|r| r.enabled)
+                .expect("at least one enabled menu row");
+            (
+                cm.rect,
+                first_hit.y,
+                first_hit.item_index,
+                cm.max_visible_rows,
+            )
+        };
+        let total_items = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .expect("context menu open")
+            .items
+            .len();
+        assert!(
+            total_items > max_vis,
+            "test requires scrollable context menu (items={total_items}, max_vis={max_vis})"
+        );
+
+        // Scroll down (returns Repaint::Paced) WITHOUT repainting so `layout.first_visible == 0` is stale.
+        let scroll_out = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: layout_rect.x + 2,
+                row: first_row_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(10),
+            2,
+            None,
+            None,
+            Some(rev_menu),
+            &mut app,
+            usize::from(h.saturating_sub(2)),
+            Some((w, h)),
+        );
+        assert_eq!(scroll_out.repaint, Repaint::Paced);
+        let scrolled_top = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap()
+            .first_visible;
+        assert!(scrolled_top > first_row_idx);
+
+        // Path A: Pre-repaint `Moved` on `first_row_y` must NOT overwrite selection to scrolled-off `first_row_idx`.
+        let hover_out = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: layout_rect.x + 2,
+                row: first_row_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(12),
+            1,
+            None,
+            None,
+            Some(rev_menu),
+            &mut app,
+            usize::from(h.saturating_sub(2)),
+            Some((w, h)),
+        );
+        assert_eq!(hover_out, EventOutcome::IGNORED);
+        let menu_after_hover = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap();
+        assert_ne!(
+            menu_after_hover.active_highlight(),
+            Some(first_row_idx),
+            "stale pre-repaint Moved must not strand highlight on scrolled-off item {first_row_idx}"
+        );
+
+        // Path B: Pre-repaint `Down(Left)` + `Up(Left)` on `first_row_y` must NOT arm/activate scrolled-off item.
+        let down_out = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: layout_rect.x + 2,
+                row: first_row_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(14),
+            1,
+            None,
+            None,
+            Some(rev_menu),
+            &mut app,
+            usize::from(h.saturating_sub(2)),
+            Some((w, h)),
+        );
+        assert_eq!(down_out.repaint, Repaint::Immediate);
+        assert!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .is_some_and(|m| m.pressed_item_id.is_none()),
+            "stale pre-repaint Down(Left) must clear pressed_item_id instead of arming scrolled-off item"
+        );
+        let up_out = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: layout_rect.x + 2,
+                row: first_row_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(15),
+            1,
+            None,
+            None,
+            Some(rev_menu),
+            &mut app,
+            usize::from(h.saturating_sub(2)),
+            Some((w, h)),
+        );
+        assert_eq!(up_out.repaint, Repaint::Immediate);
+        assert!(
+            app.modal.is_some(),
+            "stale pre-repaint click must not execute scrolled-off item and close menu"
+        );
+
+        // Path C: After repainting, `layout.first_visible` matches and hover updates cleanly.
+        let (_, rev_after_scroll) = render_and_rev(&app, w, h);
+        let fresh_row = {
+            let renderer = app.ui.renderer.borrow();
+            let cm = renderer
+                .presented_hits()
+                .context_menu_layout
+                .as_ref()
+                .unwrap();
+            assert_eq!(cm.first_visible, scrolled_top);
+            *cm.rows
+                .iter()
+                .find(|r| r.enabled && r.item_index >= scrolled_top)
+                .expect("visible enabled row after scroll")
+        };
+        let _ = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: layout_rect.x + 2,
+                row: fresh_row.y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(30),
+            1,
+            None,
+            None,
+            Some(rev_after_scroll),
+            &mut app,
+            usize::from(h.saturating_sub(2)),
+            Some((w, h)),
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .and_then(|m| m.hovered),
+            Some(fresh_row.item_index),
+            "post-repaint hover must highlight the newly visible item"
+        );
+    }
+
+    #[test]
+    fn test_round8_maximized_diff_body_mouse_not_blocked_by_hidden_owner_divergence() {
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+
+        // Build MainView with 2 distinct commits; select commit 2 in Main while Diff shows commit 1.
+        let dv = DiffView::new_with_options(make_diff(11, 6), &app.config.options, None);
+        let c1 = dv.commit_id();
+        let c2 = tigrs_git::ObjectId::from_bytes_or_panic(&[22; 20]);
+        let mut mv = MainView::new("main".to_string());
+        let mk_commit = |id: tigrs_git::ObjectId, summary: &str| tigrs_git::CommitSummary {
+            id,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: std::sync::Arc::from("Dev"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from(summary),
+        };
+        mv.append_commits(vec![mk_commit(c1, "first"), mk_commit(c2, "second")]);
+        mv.set_finished();
+        mv.set_cursor(0, 20);
+        app.views.open_main(mv);
+
+        app.views.open_diff(dv);
+        assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+
+        // Diverge hidden MainView cursor to c2 while Diff stays on c1.
+        app.views.main_mut().unwrap().set_cursor(1, 20);
+        assert_eq!(app.views.main().unwrap().selected_commit_id(), Some(c2));
+
+        // When NOT maximized, split preview IS stale because Main's visible cursor points to c2.
+        assert!(child_preview_is_stale(&app, ViewKind::Diff));
+
+        // When maximized, Diff is standalone: idle body left-click & right-click must NOT be blocked.
+        app.views.set_maximized(true);
+        assert!(
+            !child_preview_is_stale(&app, ViewKind::Diff),
+            "maximized DiffView must not be marked stale by hidden owner's diverged cursor"
+        );
+        let (_, rev) = render_and_rev(&app, 80, 24);
+        let t0 = Instant::now();
+        let target_row_y = 4u16;
+        let _ = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: 5,
+                row: target_row_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            22,
+            Some((80, 24)),
+        );
+        assert!(
+            app.views.diff().unwrap().cursor() > 0,
+            "left-click on body row in maximized DiffView must move cursor despite diverged hidden owner"
+        );
+        let _ = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                column: 5,
+                row: target_row_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(20),
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            22,
+            Some((80, 24)),
+        );
+        let (_, rev2) = render_and_rev(&app, 80, 24);
+        let _ = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: 5,
+                row: target_row_y,
+                modifiers: KeyModifiers::NONE,
+            },
+            t0 + Duration::from_millis(50),
+            1,
+            None,
+            None,
+            Some(rev2),
+            &mut app,
+            22,
+            Some((80, 24)),
+        );
+        assert!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .is_some(),
+            "right-click in maximized DiffView must open context menu despite diverged hidden owner"
+        );
+
+        // Even while maximized, an actively pending/in-flight async diff load MUST remain stale.
+        app.modal = None;
+        app.tasks.pending_diff_target = Some((
+            crate::app::tasks::DiffRequestTarget::Commit(c2),
+            t0 + Duration::from_millis(100),
+            1,
+        ));
+        assert!(
+            child_preview_is_stale(&app, ViewKind::Diff),
+            "pending async diff load must still mark maximized DiffView stale"
+        );
+    }
+
+    #[test]
+    fn test_round9_stale_wheel_after_intra_batch_maximize_does_not_scroll_hidden_main() {
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.vertical_split = crate::options::VerticalSplitMode::Vertical;
+
+        let dv = DiffView::new_with_options(make_diff(11, 6), &app.config.options, None);
+        let c1 = dv.commit_id();
+        let mut mv = MainView::new("main".to_string());
+        let mut commits = Vec::new();
+        commits.push(tigrs_git::CommitSummary {
+            id: c1,
+            parents: tigrs_git::ParentIds::new(),
+            author_name: std::sync::Arc::from("Dev"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("c1"),
+        });
+        for i in 2u8..=10 {
+            commits.push(tigrs_git::CommitSummary {
+                id: tigrs_git::ObjectId::from_bytes_or_panic(&[i + 20; 20]),
+                parents: tigrs_git::ParentIds::new(),
+                author_name: std::sync::Arc::from("Dev"),
+                author_time_secs: 1_700_000_000 - i64::from(i),
+                summary: Box::from(format!("c{i}")),
+            });
+        }
+        mv.append_commits(commits);
+        mv.set_finished();
+        mv.set_cursor(0, 20);
+        app.views.open_main(mv);
+        app.views.open_diff(dv);
+        assert_eq!(app.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+
+        // Present unmaximized split `Main (left) | Diff (right)` at 100x24.
+        let (_, rev_split) = render_and_rev(&app, 100, 24);
+        assert!(matches!(
+            app.ui.renderer.borrow().presented_hits().layout,
+            Some(crate::app::layout::ViewLayout::Split { .. })
+        ));
+
+        // Intra-batch event 1: maximize Diff WITHOUT repainting (`presented_hits().layout` is stale).
+        let _ = execute_action(&mut app, &Action::Maximize, 22);
+        assert!(app.views.is_maximized());
+
+        // Intra-batch event 2: trackpad wheel over left side (where hidden Main used to be).
+        let out = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 10,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev_split),
+            &mut app,
+            22,
+            Some((100, 24)),
+        );
+        assert_eq!(
+            out.repaint,
+            Repaint::Immediate,
+            "stale pre-repaint wheel after layout change must request immediate repaint"
+        );
+        assert_eq!(
+            app.views.main().unwrap().cursor(),
+            0,
+            "stale wheel over former Main pane must NOT scroll hidden MainView"
+        );
+        assert_eq!(
+            app.views.diff().unwrap().commit_id(),
+            c1,
+            "stale wheel must NOT mutate maximized DiffView"
+        );
+
+        // R10-7: Intra-batch modal dismissal (`o` -> `Esc`) followed by queued wheel scroll before
+        // repaint must NOT leak onto the underlying view while `hits.modal_tag != None`.
+        let mut modal_app = AppState::default();
+        modal_app.config.options.mouse = true;
+        let mut mv2 = MainView::new("main".to_string());
+        let commits2: Vec<_> = (0u8..25)
+            .map(|i| tigrs_git::CommitSummary {
+                id: tigrs_git::ObjectId::from_bytes_or_panic(&[i + 50; 20]),
+                parents: tigrs_git::ParentIds::new(),
+                author_name: std::sync::Arc::from("Dev"),
+                author_time_secs: 1_700_000_000 - i64::from(i),
+                summary: Box::from(format!("commit {i}")),
+            })
+            .collect();
+        mv2.append_commits(commits2);
+        mv2.set_finished();
+        modal_app.views.open_main(mv2);
+        let _ = execute_action(&mut modal_app, &Action::Options, 22);
+        assert!(modal_app.modal.is_some());
+        let (_, rev_modal) = render_and_rev(&modal_app, 100, 24);
+        assert_eq!(
+            modal_app.ui.renderer.borrow().presented_hits().modal_tag,
+            PresentedModalKind::OptionMenu
+        );
+        // Intra-batch dismiss WITHOUT repainting.
+        modal_app.modal = None;
+        let leak_out = handle_mouse_event(
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: 20,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            },
+            Instant::now(),
+            1,
+            None,
+            None,
+            Some(rev_modal),
+            &mut modal_app,
+            22,
+            Some((100, 24)),
+        );
+        assert_eq!(leak_out.repaint, Repaint::Immediate);
+        assert_eq!(
+            modal_app.views.main().unwrap().scroll_offset(),
+            0,
+            "R10-7: stale wheel queued after modal dismissal must not scroll underlying MainView"
+        );
     }
 }

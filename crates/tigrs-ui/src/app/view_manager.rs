@@ -51,7 +51,12 @@ pub struct ViewManager {
     pager_owner: Option<ViewKind>,
     /// Primary view that opened the live `BlobView` split pane, if any.
     blob_owner: Option<ViewKind>,
-    maximized: bool,
+    /// Whether the owned `DiffView` split is temporarily maximized.
+    diff_maximized: bool,
+    /// Whether the owned `PagerView` split is temporarily maximized.
+    pager_maximized: bool,
+    /// Whether the owned `BlobView` split is temporarily maximized.
+    blob_maximized: bool,
 }
 
 macro_rules! view_slot_accessors {
@@ -142,27 +147,37 @@ impl ViewManager {
         self.split_views().map(|(primary, _)| primary)
     }
 
-    /// Returns `true` when the active pane is temporarily maximized over a split layout.
+    /// Returns `true` when the active split layout (or a buried owned split beneath a
+    /// non-secondary overlay such as `Help`) is temporarily maximized.
     #[inline]
     #[must_use]
-    pub const fn is_maximized(&self) -> bool {
-        self.maximized
+    pub fn is_maximized(&self) -> bool {
+        if let Some((_, secondary)) = self.split_views() {
+            self.secondary_maximized(secondary)
+        } else if self.active_view().is_some_and(Self::is_split_secondary) {
+            false
+        } else {
+            self.diff_maximized || self.pager_maximized || self.blob_maximized
+        }
     }
 
     /// Sets whether the active view is maximized over a split layout.
     ///
     /// Only applies when an owned split layout is currently active.
     pub fn set_maximized(&mut self, maximized: bool) {
-        self.maximized = maximized && self.split_views().is_some();
+        if let Some((_, secondary)) = self.split_views() {
+            self.set_secondary_maximized(secondary, maximized);
+        }
     }
 
     /// Toggles maximized mode when an owned split layout is currently active, returning
     /// `Some(new_state)` or `None` if no split layout is available (leaving any buried
     /// split maximization state intact).
     pub fn toggle_maximized(&mut self) -> Option<bool> {
-        if self.split_views().is_some() {
-            self.maximized = !self.maximized;
-            Some(self.maximized)
+        if let Some((_, secondary)) = self.split_views() {
+            let next = !self.secondary_maximized(secondary);
+            self.set_secondary_maximized(secondary, next);
+            Some(next)
         } else {
             None
         }
@@ -335,6 +350,26 @@ impl ViewManager {
         }
     }
 
+    #[inline]
+    const fn secondary_maximized(&self, kind: ViewKind) -> bool {
+        match kind {
+            ViewKind::Diff => self.diff_maximized,
+            ViewKind::Pager => self.pager_maximized,
+            ViewKind::Blob => self.blob_maximized,
+            _ => false,
+        }
+    }
+
+    #[inline]
+    fn set_secondary_maximized(&mut self, kind: ViewKind, maximized: bool) {
+        match kind {
+            ViewKind::Diff => self.diff_maximized = maximized,
+            ViewKind::Pager => self.pager_maximized = maximized,
+            ViewKind::Blob => self.blob_maximized = maximized,
+            _ => {}
+        }
+    }
+
     /// Returns the `(primary, secondary)` views for dual split-window display, if the
     /// top two views on the stack form an owned split pair.
     #[must_use]
@@ -365,14 +400,23 @@ impl ViewManager {
         if !self.has_view(kind) {
             return;
         }
+        let mut reconcile = false;
         if Self::is_split_secondary(kind) && self.active_view() != Some(kind) {
+            let prev_owner = self.secondary_owner(kind);
             let owner = self
                 .active_view()
                 .filter(|&v| self.can_own_secondary(v, kind));
             self.set_secondary_owner(kind, owner);
+            if owner.is_none() || prev_owner != owner {
+                self.set_secondary_maximized(kind, false);
+                reconcile = true;
+            }
         }
         self.view_stack.retain(|&v| v != kind);
         self.view_stack.push(kind);
+        if reconcile {
+            self.reconcile_split_state();
+        }
     }
 
     /// Replaces the navigation stack with `[kind]` (if instantiated) and resets split state.
@@ -385,7 +429,9 @@ impl ViewManager {
         self.diff_owner = None;
         self.pager_owner = None;
         self.blob_owner = None;
-        self.maximized = false;
+        self.diff_maximized = false;
+        self.pager_maximized = false;
+        self.blob_maximized = false;
     }
 
     /// Pops the active view from the stack, clears its slot, and reconciles split state.
@@ -399,8 +445,8 @@ impl ViewManager {
     ///
     /// Returns `true` if focus changed.
     pub fn cycle_next(&mut self) -> bool {
-        if !self.maximized
-            && let Some((primary, secondary)) = self.split_views()
+        if let Some((primary, secondary)) = self.split_views()
+            && !self.secondary_maximized(secondary)
         {
             let next = if self.active_view() == Some(primary) {
                 secondary
@@ -419,7 +465,7 @@ impl ViewManager {
         false
     }
 
-    /// Reconciles per-secondary split ownership and `maximized` after stack removals or slot clears.
+    /// Reconciles per-secondary split ownership and maximized flags after stack removals or slot clears.
     fn reconcile_split_state(&mut self) {
         if self.diff_owner.is_some_and(|owner| {
             !self.view_stack.contains(&owner)
@@ -427,20 +473,24 @@ impl ViewManager {
                 || !self.can_own_secondary(owner, ViewKind::Diff)
         }) {
             self.diff_owner = None;
+            self.diff_maximized = false;
         }
         if self.pager_owner.is_some_and(|owner| {
             !self.view_stack.contains(&owner) || !self.view_stack.contains(&ViewKind::Pager)
         }) {
             self.pager_owner = None;
+            self.pager_maximized = false;
         }
         if self.blob_owner.is_some_and(|owner| {
             !self.view_stack.contains(&owner) || !self.view_stack.contains(&ViewKind::Blob)
         }) {
             self.blob_owner = None;
+            self.blob_maximized = false;
         }
-        let has_split_secondary = self.view_stack.iter().any(|&v| Self::is_split_secondary(v));
-        if self.view_stack.len() < 2 || !has_split_secondary {
-            self.maximized = false;
+        if self.view_stack.len() < 2 {
+            self.diff_maximized = false;
+            self.pager_maximized = false;
+            self.blob_maximized = false;
         }
     }
 }
@@ -497,5 +547,212 @@ mod tests {
         assert!(!vm.is_maximized());
         assert_eq!(vm.split_base(), None);
         assert!(!vm.has_view(ViewKind::Pager));
+    }
+
+    #[test]
+    fn test_round2_b5_reconcile_split_state_clears_maximized_when_owner_closes() {
+        let mut vm = ViewManager::default();
+        vm.set_main(MainView::new("main".to_string()));
+        vm.open_status(crate::view::StatusView::new(
+            tigrs_git::StatusReport::default(),
+        ));
+        let diff = tigrs_git::CommitDiff {
+            commit_id: tigrs_git::ObjectId::from_bytes_or_panic(&[1; 20]),
+            parent_ids: vec![],
+            author_name: std::sync::Arc::from("Dev"),
+            author_email: std::sync::Arc::from("dev@example.com"),
+            author_date: String::new(),
+            committer_name: std::sync::Arc::from("Dev"),
+            committer_email: std::sync::Arc::from("dev@example.com"),
+            committer_date: String::new(),
+            title: std::sync::Arc::from("t"),
+            body: None,
+            files: vec![],
+            stats: tigrs_git::DiffSummaryStats::default(),
+            is_shallow: false,
+            synthetic_kind: None,
+        };
+        vm.open_diff(crate::view::DiffView::new_with_options(
+            diff,
+            &crate::ViewOptions::default(),
+            None,
+        ));
+        // Focus Status while maximized, then pop Status -> stack is [Main, Diff] with no owner.
+        vm.push_view(ViewKind::Status);
+        assert_eq!(vm.toggle_maximized(), Some(true));
+        assert!(vm.is_maximized());
+        assert_eq!(vm.pop_active_view(), Some(ViewKind::Status));
+        assert_eq!(vm.stack(), &[ViewKind::Main, ViewKind::Diff]);
+        assert!(
+            !vm.is_maximized(),
+            "closing the split owner must reset maximized even when an unowned secondary remains on stack"
+        );
+    }
+
+    #[test]
+    fn test_round5_push_view_resets_stale_maximized_for_unrelated_and_detached_secondary() {
+        let diff = tigrs_git::CommitDiff {
+            commit_id: tigrs_git::ObjectId::from_bytes_or_panic(&[2; 20]),
+            parent_ids: vec![],
+            author_name: std::sync::Arc::from("Dev"),
+            author_email: std::sync::Arc::from("dev@example.com"),
+            author_date: String::new(),
+            committer_name: std::sync::Arc::from("Dev"),
+            committer_email: std::sync::Arc::from("dev@example.com"),
+            committer_date: String::new(),
+            title: std::sync::Arc::from("t"),
+            body: None,
+            files: vec![],
+            stats: tigrs_git::DiffSummaryStats::default(),
+            is_shallow: false,
+            synthetic_kind: None,
+        };
+
+        // Trigger A: Buried maximized `Main | Diff`, push `Status`, then push `Pager` ->
+        // new `Status | Pager` split must NOT inherit unrelated `maximized = true`.
+        let mut vm = ViewManager::default();
+        vm.open_pager(crate::view::PagerView::new(
+            "pager".to_string(),
+            vec!["line".to_string()],
+        ));
+        vm.open_main(MainView::new("main".to_string()));
+        vm.open_diff(crate::view::DiffView::new_with_options(
+            diff,
+            &crate::ViewOptions::default(),
+            None,
+        ));
+        vm.set_maximized(true);
+        assert!(vm.is_maximized());
+        vm.open_status(crate::view::StatusView::new(
+            tigrs_git::StatusReport::default(),
+        ));
+        vm.push_view(ViewKind::Pager);
+        assert_eq!(vm.split_views(), Some((ViewKind::Status, ViewKind::Pager)));
+        assert!(
+            !vm.is_maximized(),
+            "activating a newly owned Status | Pager split must not inherit stale buried maximized=true"
+        );
+
+        // Trigger B: Maximized `Status | Blob` -> push `Help` (preserves buried maximized) ->
+        // push `Blob` (detaches owner to None) -> zero owned splits left -> `maximized` must reset.
+        let mut vm2 = ViewManager::default();
+        vm2.open_main(MainView::new("main".to_string()));
+        let oid = tigrs_git::ObjectId::from_bytes_or_panic(&[3; 20]);
+        vm2.open_status(crate::view::StatusView::new(
+            tigrs_git::StatusReport::default(),
+        ));
+        vm2.open_blob(crate::view::BlobView::new(
+            oid,
+            tigrs_git::BlobContent {
+                oid,
+                path: "f.rs".to_string(),
+                size: 2,
+                is_binary: false,
+                lines: tigrs_core::LineBuffer::from(vec!["hi".to_string()]),
+            },
+        ));
+        vm2.set_maximized(true);
+        vm2.open_help(crate::view::HelpView::from_keymap(
+            &crate::keymap::KeymapEngine::default(),
+        ));
+        assert!(
+            vm2.is_maximized(),
+            "pushing non-secondary Help preserves buried split maximization"
+        );
+        vm2.push_view(ViewKind::Blob);
+        assert_eq!(vm2.split_views(), None);
+        assert!(
+            !vm2.is_maximized(),
+            "detaching Blob from Status over Help must reset maximized to false"
+        );
+    }
+
+    #[test]
+    fn test_round6_per_secondary_maximized_does_not_leak_on_close_or_tab() {
+        let mk_diff = |b: u8| tigrs_git::CommitDiff {
+            commit_id: tigrs_git::ObjectId::from_bytes_or_panic(&[b; 20]),
+            parent_ids: vec![],
+            author_name: std::sync::Arc::from("Dev"),
+            author_email: std::sync::Arc::from("dev@example.com"),
+            author_date: String::new(),
+            committer_name: std::sync::Arc::from("Dev"),
+            committer_email: std::sync::Arc::from("dev@example.com"),
+            committer_date: String::new(),
+            title: std::sync::Arc::from("t"),
+            body: None,
+            files: vec![],
+            stats: tigrs_git::DiffSummaryStats::default(),
+            is_shallow: false,
+            synthetic_kind: None,
+        };
+        let oid = tigrs_git::ObjectId::from_bytes_or_panic(&[4; 20]);
+        let mk_blob = || {
+            crate::view::BlobView::new(
+                oid,
+                tigrs_git::BlobContent {
+                    oid,
+                    path: "f.rs".to_string(),
+                    size: 2,
+                    is_binary: false,
+                    lines: tigrs_core::LineBuffer::from(vec!["hi".to_string()]),
+                },
+            )
+        };
+
+        // Path A (ViewClose): unmaximized Main | Diff + maximized Status | Blob ->
+        // popping Blob and Status must leave Main | Diff unmaximized.
+        let mut vm = ViewManager::default();
+        vm.open_main(MainView::new("main".to_string()));
+        vm.open_diff(crate::view::DiffView::new_with_options(
+            mk_diff(5),
+            &crate::ViewOptions::default(),
+            None,
+        ));
+        assert!(!vm.is_maximized());
+        vm.open_status(crate::view::StatusView::new(
+            tigrs_git::StatusReport::default(),
+        ));
+        vm.open_blob(mk_blob());
+        vm.set_maximized(true);
+        assert!(vm.is_maximized());
+
+        assert_eq!(vm.pop_active_view(), Some(ViewKind::Blob));
+        assert!(
+            !vm.is_maximized(),
+            "closing maximized Status | Blob must clear Blob maximization"
+        );
+        assert_eq!(vm.pop_active_view(), Some(ViewKind::Status));
+        assert_eq!(vm.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+        assert!(
+            !vm.is_maximized(),
+            "returning to unmaximized Main | Diff must not inherit closed Status | Blob maximization"
+        );
+
+        // Path B (ViewNext / Tab): unmaximized Main | Diff + maximized Status | Blob ->
+        // cycling twice lands on Main | Diff which must remain unmaximized (split).
+        let mut vm2 = ViewManager::default();
+        vm2.open_main(MainView::new("main".to_string()));
+        vm2.open_diff(crate::view::DiffView::new_with_options(
+            mk_diff(6),
+            &crate::ViewOptions::default(),
+            None,
+        ));
+        vm2.open_status(crate::view::StatusView::new(
+            tigrs_git::StatusReport::default(),
+        ));
+        vm2.open_blob(mk_blob());
+        vm2.set_maximized(true);
+        assert!(vm2.cycle_next());
+        assert!(vm2.cycle_next());
+        assert_eq!(vm2.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
+        assert!(
+            !vm2.is_maximized(),
+            "Tab-cycling onto unmaximized Main | Diff must not inherit Status | Blob maximization"
+        );
+        // Next Tab toggles focus between Main and Diff (confirming split mode).
+        assert_eq!(vm2.active_view(), Some(ViewKind::Diff));
+        assert!(vm2.cycle_next());
+        assert_eq!(vm2.active_view(), Some(ViewKind::Main));
+        assert_eq!(vm2.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
     }
 }

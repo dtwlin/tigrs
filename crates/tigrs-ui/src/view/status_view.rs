@@ -162,6 +162,12 @@ impl StatusView {
 
     /// Refreshes the status report while preserving the currently selected `(section, path)` item if still present.
     pub fn refresh(&mut self, report: StatusReport) {
+        self.refresh_with_height(report, 0);
+    }
+
+    /// Refreshes the status report while preserving the currently selected `(section, path)` item
+    /// and keeping the cursor within `visible_height` when non-zero.
+    pub fn refresh_with_height(&mut self, report: StatusReport, visible_height: usize) {
         let prev_selected = self
             .selected_item()
             .map(|item| (item.section, item.path.clone()));
@@ -249,10 +255,20 @@ impl StatusView {
             .or(header_section_match)
             .or(first_item_match)
             .unwrap_or(old_cursor);
-        self.set_cursor(target_cursor, 0);
-        if self.nav.scroll_offset > self.nav.cursor {
+        self.set_cursor(target_cursor, visible_height);
+        if visible_height == 0 && self.nav.scroll_offset > self.nav.cursor {
             self.nav.scroll_offset = self.nav.cursor;
         }
+    }
+
+    /// Clamps and adjusts the vertical viewport scroll offset so the cursor stays visible
+    /// within `visible_height` rows.
+    pub fn adjust_scroll(&mut self, visible_height: usize) {
+        let max_scroll = self.rows.len().saturating_sub(visible_height);
+        if self.nav.scroll_offset > max_scroll {
+            self.nav.scroll_offset = max_scroll;
+        }
+        self.nav.adjust_scroll(visible_height);
     }
 
     /// Returns the total number of display rows.
@@ -451,6 +467,7 @@ impl StatusView {
             {
                 self.nav.cursor += 1;
             }
+            self.nav.adjust_scroll(visible_height);
         }
     }
 
@@ -464,6 +481,7 @@ impl StatusView {
             {
                 self.nav.cursor -= 1;
             }
+            self.nav.adjust_scroll(visible_height);
         }
     }
 
@@ -1261,5 +1279,58 @@ mod tests {
         let mut empty = StatusView::new(StatusReport::default());
         empty.set_cursor(5, 10);
         assert_eq!(empty.cursor(), 0);
+    }
+
+    #[test]
+    fn test_round1_d4_d25_refresh_with_height_and_empty_row_scroll_visibility() {
+        // D4: Refreshing/toggling untracked-dir collapse with a short viewport keeps cursor
+        // inside `[scroll_offset, scroll_offset + visible_height)`.
+        let report = StatusReport {
+            staged: vec![],
+            unstaged: vec![],
+            untracked: (0..12)
+                .map(|i| {
+                    StatusItem::new(
+                        '?',
+                        StatusSection::Untracked,
+                        format!("dir/f{i:02}.txt"),
+                        None,
+                    )
+                })
+                .collect(),
+            unmerged: vec![],
+            branch: "main".to_string(),
+            head_commit: None,
+        };
+        let mut view = StatusView::new_with_options(report.clone(), true, true);
+        view.set_cursor(10, 4);
+        assert!(view.cursor_index() >= 4);
+        // Collapsing shrinks rows dramatically (to 2 rows: header + dir/), scroll must clamp.
+        view.set_display_options(true, false);
+        view.adjust_scroll(4);
+        assert!(view.cursor_index() >= view.scroll_offset());
+        assert!(view.cursor_index() < view.scroll_offset() + 4);
+        // Refreshing with expanded untracked files at cursor near bottom keeps cursor visible.
+        view.set_display_options(true, true);
+        view.refresh_with_height(report, 4);
+        assert!(view.cursor_index() >= view.scroll_offset());
+        assert!(view.cursor_index() < view.scroll_offset() + 4);
+
+        // D25: At `visible_height == 1`, scrolling across `StatusRow::Empty` must keep cursor
+        // inside `[scroll_offset, scroll_offset + 1)`.
+        let mut small = StatusView::new(sample_report());
+        // Row 2 is StatusRow::Empty (between Staged item at 1 and Unstaged header at 3).
+        small.scroll_line_down(2, 1);
+        assert_eq!(
+            small.cursor_index(),
+            small.scroll_offset(),
+            "scroll_line_down across Empty row at visible_height=1 must keep cursor in viewport"
+        );
+        small.scroll_line_up(1, 1);
+        assert_eq!(
+            small.cursor_index(),
+            small.scroll_offset(),
+            "scroll_line_up across Empty row at visible_height=1 must keep cursor in viewport"
+        );
     }
 }

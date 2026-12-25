@@ -799,6 +799,158 @@ pub(crate) fn is_shallow_boundary_commit(repo: &gix::Repository, commit_id: Obje
         .is_some_and(|commits| commits.binary_search(&commit_id).is_ok())
 }
 
+/// Resolves the source path of `target_path` in `parent_oid` when `commit_oid` renamed it
+/// relative to `parent_oid` (supporting non-first merge parents without computing file hunks).
+pub(crate) fn resolve_rename_source_between_commits(
+    repo: &gix::Repository,
+    parent_oid: ObjectId,
+    commit_oid: ObjectId,
+    target_path: &str,
+) -> Option<String> {
+    use gix::objs::FindHeader as _;
+
+    let parent_commit = crate::path_security::peel_object_to_kind_bounded(
+        repo,
+        parent_oid,
+        gix::objs::Kind::Commit,
+    )
+    .ok()?
+    .try_into_commit()
+    .ok()?;
+    let commit = crate::path_security::peel_object_to_kind_bounded(
+        repo,
+        commit_oid,
+        gix::objs::Kind::Commit,
+    )
+    .ok()?
+    .try_into_commit()
+    .ok()?;
+
+    let old_tree = parent_commit.tree().ok()?;
+    let new_tree = commit.tree().ok()?;
+    let cancel = tigrs_core::CancellationToken::none();
+    crate::path_security::verify_tree_diff_dag_bounded_in_repo(
+        repo,
+        old_tree.id,
+        new_tree.id,
+        &cancel,
+    )
+    .ok()?;
+
+    let empty_index = gix::index::State::new(repo.object_hash());
+    let rewrite_attr_stack = repo
+        .attributes_only(
+            &empty_index,
+            gix::worktree::stack::state::attributes::Source::IdMapping,
+        )
+        .ok()?;
+    let mut rewrite_cache = gix::diff::resource_cache(
+        repo,
+        gix::diff::blob::pipeline::Mode::ToGit,
+        rewrite_attr_stack.detach(),
+        gix::diff::blob::pipeline::WorktreeRoots::default(),
+    )
+    .ok()?;
+
+    let rewrites = {
+        let mut pre_changes = old_tree.changes().ok()?;
+        pre_changes.options(|opts| {
+            opts.track_rewrites(None);
+        });
+        let mut pre_del = 0usize;
+        let mut pre_add = 0usize;
+        let mut pre_bytes = 0u64;
+        let mut over_budget = false;
+        let mut pre_sec_err = false;
+        let _ = pre_changes.for_each_to_obtain_tree_with_cache(
+            &new_tree,
+            &mut rewrite_cache,
+            |change| {
+                if !change.entry_mode().is_blob_or_symlink() {
+                    return Ok(std::ops::ControlFlow::Continue(()));
+                }
+                let oid = match change {
+                    gix::object::tree::diff::Change::Addition { id, .. } => {
+                        pre_add += 1;
+                        id.detach()
+                    }
+                    gix::object::tree::diff::Change::Deletion { id, .. } => {
+                        pre_del += 1;
+                        id.detach()
+                    }
+                    _ => {
+                        return Ok(std::ops::ControlFlow::Continue(()));
+                    }
+                };
+                if pre_del.saturating_add(pre_add) > MAX_SIMILARITY_RENAME_ITEMS {
+                    over_budget = true;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                if crate::path_security::verify_loose_object_in_repo_nonblocking(repo, oid).is_err()
+                {
+                    pre_sec_err = true;
+                    return Ok(std::ops::ControlFlow::Break(()));
+                }
+                match repo.objects.try_header(&oid) {
+                    Ok(Some(hdr)) if hdr.size <= MAX_SIMILARITY_SINGLE_BLOB_BYTES => {
+                        pre_bytes = pre_bytes.saturating_add(hdr.size);
+                        if pre_bytes > MAX_SIMILARITY_TOTAL_BLOB_BYTES {
+                            over_budget = true;
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                    }
+                    _ => {
+                        over_budget = true;
+                        return Ok(std::ops::ControlFlow::Break(()));
+                    }
+                }
+                Ok(std::ops::ControlFlow::Continue(()))
+            },
+        );
+        if pre_sec_err {
+            return None;
+        }
+        if !over_budget && pre_del > 0 && pre_add > 0 {
+            gix::diff::Rewrites {
+                copies: None,
+                percentage: Some(0.5),
+                limit: MAX_SIMILARITY_RENAME_ITEMS,
+                track_empty: false,
+            }
+        } else {
+            gix::diff::Rewrites {
+                copies: None,
+                percentage: None,
+                limit: 0,
+                track_empty: false,
+            }
+        }
+    };
+
+    let mut changes = old_tree.changes().ok()?;
+    changes.options(|opts| {
+        opts.track_rewrites(Some(rewrites));
+    });
+    let target_bytes = target_path.as_bytes();
+    let mut found: Option<String> = None;
+    let _ = changes.for_each_to_obtain_tree_with_cache(&new_tree, &mut rewrite_cache, |change| {
+        if let gix::object::tree::diff::Change::Rewrite {
+            location,
+            source_location,
+            source_entry_mode,
+            ..
+        } = change
+            && location.as_ref() as &[u8] == target_bytes
+            && (source_entry_mode.is_blob() || source_entry_mode.is_link())
+        {
+            found = Some(strip_control_chars(&source_location.to_str_lossy()).into_owned());
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+        Ok(std::ops::ControlFlow::Continue(()))
+    });
+    found
+}
+
 /// Computes the full commit diff for the given `commit_id`.
 pub fn compute_commit_diff(repo: &gix::Repository, commit_id: ObjectId) -> Result<CommitDiff> {
     compute_commit_diff_cancellable(repo, commit_id, &tigrs_core::CancellationToken::none())
@@ -1304,7 +1456,11 @@ pub fn compute_commit_diff_cancellable(
                 return Ok(std::ops::ControlFlow::Continue(()));
             }
 
-            if old_is_sub || new_is_sub {
+            if old_id.is_some() && old_id == new_id {
+                // Pure mode change (e.g. chmod +x) or 100% identical rename/copy (including
+                // pure submodule renames `git mv sub1 sub2`): contents/OID are identical, so
+                // emit no hunk and never fabricate a no-op Subproject diff or false binary notice.
+            } else if old_is_sub || new_is_sub {
                 let mut sub_lines = Vec::new();
                 if let (true, Some(oid)) = (old_is_sub, old_id) {
                     sub_lines.push(HunkLine {
@@ -1331,9 +1487,6 @@ pub fn compute_commit_diff_cancellable(
                     lines: sub_lines,
                     raw_lines: Vec::new(),
                 });
-            } else if old_id.is_some() && old_id == new_id {
-                // Pure mode change (e.g. chmod +x) or 100% rename/copy: blob contents are identical,
-                // so skip size probing/inflation and never emit a false "Binary files ... differ".
             } else if remaining_diff_lines == 0 || remaining_diff_bytes == 0 {
                 // Cumulative CommitDiff line/byte budget reached; emit file summary without
                 // inflating further blobs or accumulating unbounded `HunkLine` allocations.
@@ -3094,5 +3247,103 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
             diff.files[0].hunks[1].func_context.as_deref(),
             Some("fn shared_header() {")
         );
+    }
+
+    #[test]
+    fn test_round3_pure_submodule_rename_emits_no_hunks_or_stats() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path();
+        let run = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(path)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Submodule Tester"]);
+        run(&["config", "user.email", "sub@example.com"]);
+        fs::write(path.join("README.md"), "hello\n").unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-m", "root"]);
+        let sub_oid_1 = run(&["rev-parse", "HEAD"]);
+
+        // Add gitlink `sub1` pointing at `sub_oid_1`.
+        run(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_oid_1},sub1"),
+        ]);
+        run(&["commit", "-m", "add sub1"]);
+        let sub_oid_2 = run(&["rev-parse", "HEAD"]);
+
+        // Pure submodule rename: same gitlink OID, path `sub1` -> `sub2`.
+        run(&["update-index", "--force-remove", "sub1"]);
+        run(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_oid_1},sub2"),
+        ]);
+        run(&["commit", "-m", "rename sub1 to sub2"]);
+        let rename_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        // Submodule OID update: `sub_oid_1` -> `sub_oid_2` at `sub2`.
+        run(&[
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            &format!("160000,{sub_oid_2},sub2"),
+        ]);
+        run(&["commit", "-m", "update sub2"]);
+        let update_oid = ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let repo = gix::open(path).unwrap();
+        let rename_diff = compute_commit_diff(&repo, rename_oid).expect("rename diff");
+        assert_eq!(rename_diff.files.len(), 1);
+        assert_eq!(rename_diff.files[0].path, "sub2");
+        assert_eq!(
+            rename_diff.files[0].status,
+            FileChangeStatus::Renamed {
+                source_path: "sub1".to_string(),
+                similarity_pct: 100,
+            }
+        );
+        assert!(
+            rename_diff.files[0].hunks.is_empty(),
+            "pure submodule rename must emit no hunks, got: {:?}",
+            rename_diff.files[0].hunks
+        );
+        assert_eq!(rename_diff.files[0].additions, 0);
+        assert_eq!(rename_diff.files[0].deletions, 0);
+        assert_eq!(rename_diff.stats.insertions, 0);
+        assert_eq!(rename_diff.stats.deletions, 0);
+
+        let rendered_patch =
+            crate::patch::format_patch(&rename_diff, crate::patch::IndexAbbrev::Full);
+        assert!(rendered_patch.contains("rename from sub1"));
+        assert!(rendered_patch.contains("rename to sub2"));
+        assert!(
+            !rendered_patch.contains("Subproject commit"),
+            "pure submodule rename patch must not contain Subproject commit hunk:\n{rendered_patch}"
+        );
+
+        let update_diff = compute_commit_diff(&repo, update_oid).expect("update diff");
+        assert_eq!(update_diff.files.len(), 1);
+        assert_eq!(update_diff.files[0].hunks.len(), 1);
+        assert_eq!(update_diff.files[0].additions, 1);
+        assert_eq!(update_diff.files[0].deletions, 1);
     }
 }

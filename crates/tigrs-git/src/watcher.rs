@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tigrs_core::error::{Result, TigError};
 
 /// Default interval for the mtime heartbeat fallback (1.5 seconds).
@@ -440,7 +440,7 @@ impl Drop for RepoWatcher {
 #[derive(Debug, Default)]
 struct HeartbeatState {
     seeded: bool,
-    stamps: HashMap<PathBuf, Option<(SystemTime, u64)>>,
+    stamps: HashMap<PathBuf, Option<crate::invalidation::PackFileStamp>>,
 }
 
 /// Resolves the loose ref file pointed to by a symbolic `HEAD` (e.g. `ref: refs/heads/main`),
@@ -471,10 +471,12 @@ fn poll_heartbeat_targets(
         git_dir.join("REVERT_HEAD"),
         common_dir.join("packed-refs"),
         common_dir.join("reftable"),
+        common_dir.join("reftable").join("tables.list"),
         common_dir.join("objects").join("pack"),
     ];
     if git_dir != common_dir {
         targets.push(git_dir.join("reftable"));
+        targets.push(git_dir.join("reftable").join("tables.list"));
     }
     if let Some(active_ref) = active_branch_loose_ref_path(git_dir, common_dir) {
         targets.push(active_ref);
@@ -484,7 +486,7 @@ fn poll_heartbeat_targets(
     for target in &targets {
         let current = std::fs::symlink_metadata(target)
             .ok()
-            .map(|meta| (meta.modified().unwrap_or(UNIX_EPOCH), meta.len()));
+            .map(|meta| crate::invalidation::PackFileStamp::from_metadata(&meta));
 
         if !state.seeded {
             state.stamps.insert(target.clone(), current);
@@ -940,6 +942,110 @@ mod tests {
                 !RepoChangeEvent::should_ignore_git_relative_path(&kept, git_dir, common_dir),
                 "expected NOT ignored: {}",
                 kept.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round2_heartbeat_detects_atomic_inode_replacement_with_same_mtime_and_len() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        let refs_heads = git_dir.join("refs/heads");
+        std::fs::create_dir_all(&refs_heads).unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let branch_ref = refs_heads.join("main");
+        std::fs::write(&branch_ref, "1111111111111111111111111111111111111111\n").unwrap();
+
+        let mut state = HeartbeatState::default();
+        assert!(poll_heartbeat_targets(&git_dir, &git_dir, &mut state).is_empty());
+
+        // Simulate Git's atomic `.lock` + `rename` replacement preserving exact byte length (41)
+        // AND preserving the exact same mtime (coarse filesystem timestamp quantum).
+        let lock_path = refs_heads.join("main.lock");
+        std::fs::write(&lock_path, "2222222222222222222222222222222222222222\n").unwrap();
+        let orig_mtime = std::fs::symlink_metadata(&branch_ref)
+            .unwrap()
+            .modified()
+            .unwrap();
+        let lock_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock_file.set_modified(orig_mtime).unwrap();
+        drop(lock_file);
+        std::fs::rename(&lock_path, &branch_ref).unwrap();
+
+        let events = poll_heartbeat_targets(&git_dir, &git_dir, &mut state);
+        assert!(
+            events.contains(&RepoChangeEvent::Refs),
+            "heartbeat fallback must detect atomic inode replacement even with identical mtime & size, got: {events:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_round3_heartbeat_detects_reftable_tables_list_atomic_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let common_dir = dir.path().join("common_git");
+        let wt_git_dir = common_dir.join("worktrees/wt1");
+        let common_reftable = common_dir.join("reftable");
+        let wt_reftable = wt_git_dir.join("reftable");
+        std::fs::create_dir_all(&common_reftable).unwrap();
+        std::fs::create_dir_all(&wt_reftable).unwrap();
+
+        let common_tables = common_reftable.join("tables.list");
+        let wt_tables = wt_reftable.join("tables.list");
+        std::fs::write(
+            &common_tables,
+            "0x000000000001-0x000000000001-11111111.ref\n",
+        )
+        .unwrap();
+        std::fs::write(&wt_tables, "0x000000000001-0x000000000001-aaaaaaaa.ref\n").unwrap();
+
+        let mut state = HeartbeatState::default();
+        assert!(poll_heartbeat_targets(&wt_git_dir, &common_dir, &mut state).is_empty());
+
+        for (label, reftable_dir, tables_path, new_contents) in [
+            (
+                "common_dir/reftable/tables.list",
+                &common_reftable,
+                &common_tables,
+                "0x000000000002-0x000000000002-22222222.ref\n",
+            ),
+            (
+                "wt_git_dir/reftable/tables.list",
+                &wt_reftable,
+                &wt_tables,
+                "0x000000000002-0x000000000002-bbbbbbbb.ref\n",
+            ),
+        ] {
+            let lock_path = reftable_dir.join("tables.list.lock");
+            std::fs::write(&lock_path, new_contents).unwrap();
+            let orig_mtime = std::fs::symlink_metadata(tables_path)
+                .unwrap()
+                .modified()
+                .unwrap();
+            let lock_file = std::fs::OpenOptions::new()
+                .write(true)
+                .open(&lock_path)
+                .unwrap();
+            lock_file.set_modified(orig_mtime).unwrap();
+            drop(lock_file);
+            std::fs::rename(&lock_path, tables_path).unwrap();
+
+            // Simulate a coarse-mtime filesystem where the `reftable/` directory mtime did not
+            // advance on rename, isolating detection strictly to `tables.list`'s inode stamp.
+            let dir_meta = std::fs::symlink_metadata(reftable_dir).unwrap();
+            state.stamps.insert(
+                reftable_dir.clone(),
+                Some(crate::PackFileStamp::from_metadata(&dir_meta)),
+            );
+
+            let events = poll_heartbeat_targets(&wt_git_dir, &common_dir, &mut state);
+            assert!(
+                events.contains(&RepoChangeEvent::Refs),
+                "heartbeat must detect atomic inode replacement of {label}, got: {events:?}"
             );
         }
     }

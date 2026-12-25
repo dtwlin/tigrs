@@ -226,7 +226,16 @@ impl TtyController {
         // callers from re-enabling mouse tracking on the normal screen).
         self.active = false;
         TUI_ACTIVE.store(false, Ordering::Relaxed);
-        disable_raw_mode()
+        let mut disable_res = disable_raw_mode();
+        for _ in 0..5 {
+            match &disable_res {
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+                    disable_res = disable_raw_mode();
+                }
+                _ => break,
+            }
+        }
+        disable_res
             .map_err(|err| TigError::Terminal(format!("Failed to disable raw mode: {err}")))?;
         Ok(())
     }
@@ -286,6 +295,16 @@ impl TtyController {
         let enter_res =
             execute!(self.writer, EnterAlternateScreen, Hide).and_then(|()| self.writer.flush());
         if let Err(err) = enter_res {
+            let _ = write_teardown_sequences(&mut self.writer, false);
+            let _ = self.writer.flush();
+            for _ in 0..5 {
+                match disable_raw_mode() {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                    Ok(()) | Err(_) => break,
+                }
+            }
+            self.active = false;
+            TUI_ACTIVE.store(false, Ordering::Relaxed);
             self.mouse_proto.on_suspend_or_leave();
             return Err(TigError::Terminal(format!(
                 "Failed to re-enter alternate screen: {err}"
@@ -318,6 +337,7 @@ impl TtyController {
     ) -> Result<()> {
         input_reader.pause_reader();
         if let Err(err) = self.suspend() {
+            let _ = self.resume();
             input_reader.resume_reader();
             return Err(err);
         }

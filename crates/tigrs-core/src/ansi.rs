@@ -201,17 +201,12 @@ pub fn truncate_display_width(s: &str, max_width: usize) -> &str {
         return "";
     }
     let mut total_w = 0;
-    for (idx, ch) in s.char_indices() {
-        let cw = if ch == '\t' || ch == '\n' {
-            let mut buf = [0u8; 4];
-            unicode_width::UnicodeWidthStr::width(ch.encode_utf8(&mut buf))
-        } else {
-            unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
-        };
-        if total_w + cw > max_width {
+    for (idx, g) in unicode_segmentation::UnicodeSegmentation::grapheme_indices(s, true) {
+        let gw = unicode_width::UnicodeWidthStr::width(g);
+        if total_w + gw > max_width {
             return &s[..idx];
         }
-        total_w += cw;
+        total_w += gw;
     }
     s
 }
@@ -268,9 +263,11 @@ pub fn truncate_visible_width(input: &str, max_width: usize) -> String {
     let bytes = input.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len.min(max_width.saturating_mul(2)));
+    let mut clean_acc = String::with_capacity(len.min(max_width.saturating_mul(2)));
     let mut cur_width = 0;
     let mut i = 0;
     let mut in_style = false;
+    let mut truncated = false;
 
     while i < len {
         let b = bytes[i];
@@ -285,28 +282,61 @@ pub fn truncate_visible_width(input: &str, max_width: usize) -> String {
                 in_style = s != "\x1b[0m" && s != "\x1b[m";
             }
             i = next_i;
-        } else if b == b'\t' || b == b'\n' {
-            let ch_w = unicode_width::UnicodeWidthStr::width(if b == b'\t' { "\t" } else { "\n" });
-            if cur_width + ch_w > max_width {
+            continue;
+        }
+        if (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f {
+            i += 1;
+            continue;
+        }
+        // Scan maximal contiguous text run without ESC or stripped ASCII control bytes.
+        let run_start = i;
+        while i < len {
+            let c = bytes[i];
+            if c == 0x1b || (c < 0x20 && c != b'\t' && c != b'\n') || c == 0x7f {
                 break;
             }
-            out.push(b as char);
-            cur_width += ch_w;
             i += 1;
-        } else if b < 0x20 || b == 0x7f {
-            i += 1;
-        } else if let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) {
-            if !is_dangerous_unicode_char(ch) {
-                let ch_w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
-                if cur_width + ch_w > max_width {
-                    break;
-                }
-                out.push(ch);
-                cur_width += ch_w;
+        }
+        let raw_run = &input[run_start..i];
+        let clean_run: Cow<'_, str> =
+            if raw_run.is_ascii() || !raw_run.chars().any(is_dangerous_unicode_char) {
+                Cow::Borrowed(raw_run)
+            } else {
+                Cow::Owned(
+                    raw_run
+                        .chars()
+                        .filter(|&c| !is_dangerous_unicode_char(c))
+                        .collect(),
+                )
+            };
+        // At a run boundary (after ESC/control stripping), re-measure `clean_acc` on the
+        // first grapheme (plus one bounded follow-up if that boundary grapheme ends with
+        // ZWJ U+200D) so split VS16/ZWJ clusters never overflow or drift `cur_width`.
+        let mut check_boundary = !clean_acc.is_empty();
+        let mut check_zwj_followup = false;
+        for g in unicode_segmentation::UnicodeSegmentation::graphemes(&*clean_run, true) {
+            let prev_clean_len = clean_acc.len();
+            clean_acc.push_str(g);
+            let next_width = if check_boundary {
+                check_boundary = false;
+                check_zwj_followup = g.ends_with('\u{200D}');
+                unicode_width::UnicodeWidthStr::width(clean_acc.as_str())
+            } else if check_zwj_followup {
+                check_zwj_followup = false;
+                unicode_width::UnicodeWidthStr::width(clean_acc.as_str())
+            } else {
+                cur_width + unicode_width::UnicodeWidthStr::width(g)
+            };
+            if next_width > max_width {
+                clean_acc.truncate(prev_clean_len);
+                truncated = true;
+                break;
             }
-            i += ch.len_utf8();
-        } else {
-            i += 1;
+            out.push_str(g);
+            cur_width = next_width;
+        }
+        if truncated {
+            break;
         }
     }
 
@@ -777,5 +807,61 @@ mod tests {
         assert!(!has_control_or_dangerous_bytes(&[0xC2]));
         assert!(!has_control_or_dangerous_bytes(&[0xE2]));
         assert!(!has_control_or_dangerous_bytes(&[0xE2, 0x80]));
+    }
+
+    #[test]
+    fn test_truncate_width_respects_grapheme_clusters_vs16_and_zwj_emoji() {
+        // VS16 emoji presentation sequences (`⚠️` = U+26A0 + U+FE0F, width 2 each)
+        let warns = "\u{26A0}\u{FE0F}\u{26A0}\u{FE0F}\u{26A0}\u{FE0F}";
+        assert_eq!(visible_width(warns), 6);
+        assert_eq!(
+            truncate_display_width(warns, 4),
+            "\u{26A0}\u{FE0F}\u{26A0}\u{FE0F}"
+        );
+        assert!(visible_width(truncate_display_width(warns, 4)) <= 4);
+        assert_eq!(visible_width(&pad_display_width(warns, 4)), 4);
+        assert_eq!(
+            truncate_display_width_ellipsis(warns, 5),
+            "\u{26A0}\u{FE0F}..."
+        );
+        let vis_trunc = truncate_visible_width(warns, 4);
+        assert_eq!(vis_trunc, "\u{26A0}\u{FE0F}\u{26A0}\u{FE0F}");
+        assert!(visible_width(&vis_trunc) <= 4);
+
+        // SGR split inside a VS16 sequence must still respect max_width
+        let split_sgr = "\u{26A0}\x1b[31m\u{FE0F}\x1b[0m";
+        let split_trunc = truncate_visible_width(split_sgr, 1);
+        assert!(
+            visible_width(&split_trunc) <= 1,
+            "SGR-split VS16 exceeded width 1: {split_trunc:?}"
+        );
+
+        // ZWJ emoji sequence (`👨‍👩‍👧` = width 2) must stay intact at width >= 2 and never split at width 1
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+        assert_eq!(visible_width(family), 2);
+        assert_eq!(truncate_display_width(family, 3), family);
+        assert_eq!(truncate_display_width(family, 1), "");
+        assert_eq!(truncate_visible_width(family, 3), family);
+        assert_eq!(truncate_visible_width(family, 1), "");
+
+        // R2-A1: ZWJ emoji split across SGR or stripped control byte must not split mid-cluster
+        // or drift `cur_width` on subsequent ASCII characters.
+        let sgr_zwj = "\u{1F468}\x1b[31m\u{200D}\u{1F469}\x1b[0m";
+        assert_eq!(visible_width(sgr_zwj), 2);
+        assert_eq!(truncate_visible_width(sgr_zwj, 2), sgr_zwj);
+
+        let sgr_zwj_tail = "\u{1F468}\x1b[31m\u{200D}\u{1F469}abc\x1b[0m";
+        assert_eq!(visible_width(sgr_zwj_tail), 5);
+        assert_eq!(truncate_visible_width(sgr_zwj_tail, 5), sgr_zwj_tail);
+        assert_eq!(
+            truncate_visible_width(sgr_zwj_tail, 4),
+            "\u{1F468}\x1b[31m\u{200D}\u{1F469}ab\x1b[0m"
+        );
+
+        let ctrl_zwj = "\u{1F468}\x07\u{200D}\u{1F469}xy";
+        assert_eq!(
+            truncate_visible_width(ctrl_zwj, 4),
+            "\u{1F468}\u{200D}\u{1F469}xy"
+        );
     }
 }

@@ -159,61 +159,66 @@ pub fn default_folded_files(diff: &CommitDiff, opts: &ViewOptions) -> BTreeSet<u
 /// `.gitattributes` diff present in `diff`).
 #[must_use]
 pub fn is_file_linguist_generated(file: &FileDiff, diff: &CommitDiff) -> bool {
-    if file.is_generated {
-        return true;
-    }
+    let mut matching_attrs: Vec<(usize, &FileDiff, &str)> = Vec::new();
     for attr_file in &diff.files {
         let scoped_target = if attr_file.path == ".gitattributes" {
-            Some(file.path.as_str())
+            Some((0usize, file.path.as_str()))
         } else if let Some(dir) = attr_file.path.strip_suffix("/.gitattributes") {
             file.path
                 .strip_prefix(dir)
                 .and_then(|rest| rest.strip_prefix('/'))
+                .map(|rel| (dir.matches('/').count() + 1, rel))
         } else {
             None
         };
-        let Some(target_path) = scoped_target else {
-            continue;
-        };
+        if let Some((depth, target_path)) = scoped_target {
+            matching_attrs.push((depth, attr_file, target_path));
+        }
+    }
+    // Evaluate `.gitattributes` files from shallowest (repo root) to deepest, and lines
+    // top-to-bottom within each file, so later negations (`-linguist-generated`) and deeper
+    // overrides take precedence per Git's gitattributes rules.
+    matching_attrs.sort_by_key(|(depth, _, _)| *depth);
+    let mut diff_rule: Option<bool> = None;
+    for (_, attr_file, target_path) in matching_attrs {
         for hunk in &attr_file.hunks {
             for line in &hunk.lines {
                 if matches!(
                     line.kind,
                     tigrs_git::DiffLineKind::Add | tigrs_git::DiffLineKind::Context
-                ) && gitattributes_line_marks_generated(&line.content, target_path)
+                ) && let Some(val) =
+                    gitattributes_line_marks_generated(&line.content, target_path)
                 {
-                    return true;
+                    diff_rule = Some(val);
                 }
             }
         }
     }
-    false
+    diff_rule.unwrap_or(file.is_generated)
 }
 
-fn gitattributes_line_marks_generated(line: &str, file_path: &str) -> bool {
+fn gitattributes_line_marks_generated(line: &str, file_path: &str) -> Option<bool> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
-        return false;
+        return None;
     }
     let mut parts = trimmed.split_whitespace();
-    let Some(pattern) = parts.next() else {
-        return false;
-    };
+    let pattern = parts.next()?;
     if !simple_gitattr_glob_matches(pattern, file_path) {
-        return false;
+        return None;
     }
-    let mut generated = false;
+    let mut generated = None;
     for attr in parts {
         if attr == "linguist-generated"
             || attr == "linguist-generated=true"
             || attr == "linguist-generated=1"
         {
-            generated = true;
+            generated = Some(true);
         } else if attr == "-linguist-generated"
             || attr == "!linguist-generated"
             || attr == "linguist-generated=false"
         {
-            generated = false;
+            generated = Some(false);
         }
     }
     generated
@@ -221,17 +226,24 @@ fn gitattributes_line_marks_generated(line: &str, file_path: &str) -> bool {
 
 fn simple_gitattr_glob_matches(pattern: &str, file_path: &str) -> bool {
     let pat = pattern.trim_start_matches('/');
+    let anchored = pattern.starts_with('/') || pat.contains('/');
     if pat == file_path {
         return true;
     }
     let file_name = file_path.rsplit('/').next().unwrap_or(file_path);
-    if pat == file_name {
+    if !anchored && pat == file_name {
         return true;
     }
     if let Some(suffix) = pat.strip_prefix('*')
-        && (file_path.ends_with(suffix) || file_name.ends_with(suffix))
+        && !pat.contains('/')
     {
-        return true;
+        if anchored {
+            if !file_path.contains('/') && file_path.ends_with(suffix) {
+                return true;
+            }
+        } else if file_path.ends_with(suffix) || file_name.ends_with(suffix) {
+            return true;
+        }
     }
     if let Some(prefix) = pat.strip_suffix("/**") {
         let p = prefix.trim_end_matches('/');
@@ -994,8 +1006,6 @@ pub(super) fn find_first_changed_lineno(hunk: &DiffHunk) -> u32 {
 }
 
 pub(super) struct FileSyntaxHighlighter {
-    path: String,
-    theme: String,
     new_hl: crate::highlight::IncrementalHighlighter,
     old_hl: Option<crate::highlight::IncrementalHighlighter>,
 }
@@ -1003,25 +1013,16 @@ pub(super) struct FileSyntaxHighlighter {
 impl FileSyntaxHighlighter {
     fn new(path: &str, theme: &str) -> Option<Self> {
         Some(Self {
-            path: path.to_string(),
-            theme: theme.to_string(),
             new_hl: crate::highlight::IncrementalHighlighter::with_theme_if_supported(path, theme)?,
             old_hl: None,
         })
     }
 
     #[inline]
-    fn highlight_with(
+    fn highlight_spans_raw(
         hl: &mut crate::highlight::IncrementalHighlighter,
         text: &str,
-        budget: &mut usize,
     ) -> Arc<[crate::highlight::SyntaxSpan]> {
-        if *budget == 0 {
-            return Arc::from([]);
-        }
-        if !text.trim().is_empty() {
-            *budget -= 1;
-        }
         let spans = hl.highlight_line_spans(text);
         if spans.is_empty() {
             // Preserve a zero-width sentinel span so blank/whitespace-only lines inside a
@@ -1039,6 +1040,30 @@ impl FileSyntaxHighlighter {
     }
 
     #[inline]
+    fn highlight_with(
+        hl: &mut crate::highlight::IncrementalHighlighter,
+        text: &str,
+        budget: &mut usize,
+    ) -> Arc<[crate::highlight::SyntaxSpan]> {
+        if *budget == 0 {
+            return Arc::from([]);
+        }
+        if !text.trim().is_empty() {
+            *budget -= 1;
+        }
+        Self::highlight_spans_raw(hl, text)
+    }
+
+    /// Forks `old_hl` from `new_hl` right before old/new lexical streams diverge so `old_hl`
+    /// inherits any multi-line comment/string state opened by preceding context lines.
+    #[inline]
+    fn ensure_old_forked(&mut self) {
+        if self.old_hl.is_none() {
+            self.old_hl = Some(self.new_hl.clone());
+        }
+    }
+
+    #[inline]
     pub(super) fn highlight_old(
         &mut self,
         text: &str,
@@ -1047,12 +1072,7 @@ impl FileSyntaxHighlighter {
         if *budget == 0 {
             return Arc::from([]);
         }
-        if self.old_hl.is_none() {
-            self.old_hl = crate::highlight::IncrementalHighlighter::with_theme_if_supported(
-                &self.path,
-                &self.theme,
-            );
-        }
+        self.ensure_old_forked();
         if let Some(hl) = self.old_hl.as_mut() {
             Self::highlight_with(hl, text, budget)
         } else {
@@ -1066,6 +1086,10 @@ impl FileSyntaxHighlighter {
         text: &str,
         budget: &mut usize,
     ) -> Arc<[crate::highlight::SyntaxSpan]> {
+        if *budget == 0 {
+            return Arc::from([]);
+        }
+        self.ensure_old_forked();
         Self::highlight_with(&mut self.new_hl, text, budget)
     }
 
@@ -1078,12 +1102,18 @@ impl FileSyntaxHighlighter {
         Arc<[crate::highlight::SyntaxSpan]>,
         Arc<[crate::highlight::SyntaxSpan]>,
     ) {
-        if *budget > 0
-            && let Some(old_hl) = self.old_hl.as_mut()
-        {
-            let _ = old_hl.highlight_line_spans(text);
+        if *budget == 0 {
+            return (Arc::from([]), Arc::from([]));
         }
-        let spans = Self::highlight_with(&mut self.new_hl, text, budget);
-        (Arc::clone(&spans), spans)
+        if !text.trim().is_empty() {
+            *budget -= 1;
+        }
+        let new_spans = Self::highlight_spans_raw(&mut self.new_hl, text);
+        if let Some(old_hl) = self.old_hl.as_mut() {
+            let old_spans = Self::highlight_spans_raw(old_hl, text);
+            (old_spans, new_spans)
+        } else {
+            (Arc::clone(&new_spans), new_spans)
+        }
     }
 }
