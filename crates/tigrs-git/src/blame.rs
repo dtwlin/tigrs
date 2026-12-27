@@ -44,10 +44,38 @@ pub struct BlameLine {
     pub is_hunk_start: bool,
     /// The parent commit ID of `commit_id`, if one exists (for `,` navigation).
     pub parent_commit_id: Option<ObjectId>,
-    /// Original file path in the source commit (if renamed).
+    /// Sanitized original file path in the source commit (if renamed) for terminal display.
     pub source_path: Option<String>,
+    /// Original unsanitized raw source path bytes when they differ from `source_path`.
+    pub raw_source_path: Option<Box<[u8]>>,
     /// 1-based line number in the source commit.
     pub source_line_number: usize,
+}
+
+impl BlameLine {
+    /// Returns the exact raw repository-relative source path bytes, if a source path was recorded.
+    #[must_use]
+    pub fn raw_source_path_bytes(&self) -> Option<&[u8]> {
+        self.raw_source_path
+            .as_deref()
+            .or_else(|| self.source_path.as_deref().map(str::as_bytes))
+    }
+
+    /// Returns the exact source path as UTF-8, or `None` if absent or non-UTF-8.
+    #[must_use]
+    pub fn exact_utf8_source_path(&self) -> Option<&str> {
+        self.raw_source_path_bytes()
+            .and_then(|b| std::str::from_utf8(b).ok())
+    }
+
+    /// Returns `true` when [`Self::source_path`] is present, byte-exact, and free of
+    /// terminal control or `BiDi` override characters.
+    #[must_use]
+    pub fn has_exact_display_source_path(&self) -> bool {
+        self.source_path
+            .as_deref()
+            .is_some_and(|s| self.raw_source_path.is_none() && strip_control_chars(s) == s)
+    }
 }
 
 /// The result of blaming a file.
@@ -1001,6 +1029,17 @@ where
             let parent_commit_id =
                 resolve_parent_for_entry(entry.commit_id, &meta.parent_ids, effective_path_bytes);
 
+            let (source_path, raw_source_path) = match entry.source_file_name.as_ref() {
+                Some(name) => {
+                    let raw_bytes: &[u8] = name.as_ref();
+                    let clean = strip_control_chars(&name.to_str_lossy()).into_owned();
+                    let raw_opt =
+                        (raw_bytes != clean.as_bytes()).then(|| Box::<[u8]>::from(raw_bytes));
+                    (Some(clean), raw_opt)
+                }
+                None => (None, None),
+            };
+
             lines.push(BlameLine {
                 line_number: line_idx + 1,
                 commit_id: entry.commit_id,
@@ -1011,10 +1050,8 @@ where
                 content: content.to_string(),
                 is_hunk_start,
                 parent_commit_id,
-                source_path: entry
-                    .source_file_name
-                    .as_ref()
-                    .map(|name| strip_control_chars(&name.to_str_lossy()).into_owned()),
+                source_path,
+                raw_source_path,
                 source_line_number: source_line,
             });
             continue;
@@ -1114,6 +1151,7 @@ struct PorcelainCommitMeta {
     summary: Arc<str>,
     parent_id: Option<ObjectId>,
     source_path: Option<String>,
+    raw_source_path: Option<Box<[u8]>>,
 }
 
 impl PorcelainCommitMeta {
@@ -1126,6 +1164,7 @@ impl PorcelainCommitMeta {
             summary: Arc::from(""),
             parent_id: None,
             source_path: None,
+            raw_source_path: None,
         }
     }
 }
@@ -1172,7 +1211,6 @@ pub fn parse_line_porcelain_blame(
         });
     }
 
-    let text = String::from_utf8_lossy(raw_output);
     let mut lines: Vec<BlameLine> = Vec::new();
     let mut commits: HashMap<ObjectId, PorcelainCommitMeta> = HashMap::new();
 
@@ -1182,11 +1220,14 @@ pub fn parse_line_porcelain_blame(
     let mut current_is_group_start = false;
     let mut current_parent_id: Option<ObjectId> = None;
     let mut current_source_path: Option<String> = None;
+    let mut current_raw_source_path: Option<Box<[u8]>> = None;
 
-    for line in text.lines() {
+    for raw_line in raw_output.split(|&b| b == b'\n') {
+        let raw_line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         // Content lines are the only ones prefixed with a tab, and every one of
         // them is preceded by a group header naming its commit and source line.
-        if let Some(content) = line.strip_prefix('\t') {
+        if let Some(content_bytes) = raw_line.strip_prefix(b"\t") {
+            let content = String::from_utf8_lossy(content_bytes);
             let meta = commits
                 .entry(current_id)
                 .or_insert_with(|| PorcelainCommitMeta::new(current_id));
@@ -1195,6 +1236,12 @@ pub fn parse_line_porcelain_blame(
             current_is_group_start = false;
             last_commit_id = Some(current_id);
 
+            let (source_path, raw_source_path) = if current_source_path.is_some() {
+                (current_source_path.clone(), current_raw_source_path.clone())
+            } else {
+                (meta.source_path.clone(), meta.raw_source_path.clone())
+            };
+
             lines.push(BlameLine {
                 line_number: lines.len() + 1,
                 commit_id: current_id,
@@ -1202,18 +1249,20 @@ pub fn parse_line_porcelain_blame(
                 author: Arc::clone(&meta.author),
                 author_date: Arc::clone(&meta.date),
                 summary: Arc::clone(&meta.summary),
-                content: strip_control_chars(content).into_owned(),
+                content: strip_control_chars(&content).into_owned(),
                 is_hunk_start,
                 parent_commit_id: current_parent_id.or(meta.parent_id),
-                source_path: current_source_path
-                    .clone()
-                    .or_else(|| meta.source_path.clone()),
+                source_path,
+                raw_source_path,
                 source_line_number: current_source_line,
             });
             continue;
         }
 
-        if let Some((commit_id, source_line, is_group_start)) = parse_porcelain_group_header(line) {
+        if let Ok(line_str) = std::str::from_utf8(raw_line)
+            && let Some((commit_id, source_line, is_group_start)) =
+                parse_porcelain_group_header(line_str)
+        {
             current_id = commit_id;
             current_source_line = source_line;
             if is_group_start {
@@ -1224,6 +1273,7 @@ pub fn parse_line_porcelain_blame(
                 .or_insert_with(|| PorcelainCommitMeta::new(current_id));
             current_parent_id = meta.parent_id;
             current_source_path.clone_from(&meta.source_path);
+            current_raw_source_path.clone_from(&meta.raw_source_path);
             continue;
         }
 
@@ -1233,36 +1283,43 @@ pub fn parse_line_porcelain_blame(
             continue;
         };
 
-        if let Some(author) = line.strip_prefix("author ") {
+        if let Some(author_bytes) = raw_line.strip_prefix(b"author ") {
+            let author = String::from_utf8_lossy(author_bytes);
             meta.author = Arc::from(&*strip_control_chars(author.trim()));
-        } else if let Some(time_str) = line.strip_prefix("author-time ") {
-            if let Ok(secs) = time_str.trim().parse::<i64>() {
+        } else if let Some(time_bytes) = raw_line.strip_prefix(b"author-time ") {
+            if let Ok(time_str) = std::str::from_utf8(time_bytes)
+                && let Ok(secs) = time_str.trim().parse::<i64>()
+            {
                 meta.date = Arc::from(format_epoch_date(secs).as_str());
             }
-        } else if let Some(summary) = line.strip_prefix("summary ") {
+        } else if let Some(summary_bytes) = raw_line.strip_prefix(b"summary ") {
+            let summary = String::from_utf8_lossy(summary_bytes);
             meta.summary = Arc::from(&*strip_control_chars(summary.trim()));
-        } else if let Some(prev) = line.strip_prefix("previous ") {
+        } else if let Some(prev_bytes) = raw_line.strip_prefix(b"previous ") {
             // Format: previous <sha> <filename>
-            let pid = prev
-                .split_whitespace()
-                .next()
-                .and_then(|sha| ObjectId::from_hex(sha.as_bytes()).ok());
+            let pid = prev_bytes
+                .split(|&b| b.is_ascii_whitespace())
+                .find(|part| !part.is_empty())
+                .and_then(|sha| ObjectId::from_hex(sha).ok());
             meta.parent_id = pid;
             current_parent_id = pid;
-        } else if let Some(fname) = line.strip_prefix("filename ") {
-            let fname_no_cr = fname.strip_suffix('\r').unwrap_or(fname);
-            let decoded_cow = if fname_no_cr.len() >= 2
-                && fname_no_cr.starts_with('"')
-                && fname_no_cr.ends_with('"')
+        } else if let Some(fname_bytes) = raw_line.strip_prefix(b"filename ") {
+            let raw_bytes = if fname_bytes.len() >= 2
+                && fname_bytes.starts_with(b"\"")
+                && fname_bytes.ends_with(b"\"")
             {
-                let unquoted = crate::patch::unquote_c_path_bytes(fname_no_cr.as_bytes(), false);
-                std::borrow::Cow::Owned(String::from_utf8_lossy(&unquoted).into_owned())
+                crate::patch::unquote_c_path_bytes(fname_bytes, false)
             } else {
-                std::borrow::Cow::Borrowed(fname_no_cr)
+                fname_bytes.to_vec()
             };
-            let clean_fname = strip_control_chars(&decoded_cow).into_owned();
+            let decoded = String::from_utf8_lossy(&raw_bytes);
+            let clean_fname = strip_control_chars(&decoded).into_owned();
+            let raw_opt = (raw_bytes.as_slice() != clean_fname.as_bytes())
+                .then(|| raw_bytes.into_boxed_slice());
             meta.source_path = Some(clean_fname.clone());
+            meta.raw_source_path.clone_from(&raw_opt);
             current_source_path = Some(clean_fname);
+            current_raw_source_path = raw_opt;
         }
     }
 
@@ -2668,5 +2725,106 @@ filename current_file.txt\n\
             Some(p2_oid),
             "merge blame on second-parent renamed file must select P2"
         );
+    }
+
+    #[test]
+    fn test_blame_line_raw_source_path_tier1_and_tier2_quoted_and_non_utf8() {
+        let sha1 = "1111111111111111111111111111111111111111";
+        let sha2 = "2222222222222222222222222222222222222222";
+        let sha3 = "3333333333333333333333333333333333333333";
+        let fallback = ObjectId::from_hex(sha1.as_bytes()).unwrap();
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(
+            format!(
+                "{sha1} 1 1 1\nauthor Alice\nauthor-time 1700000000\nsummary ansi\nfilename \"src/\\033[31mold.rs\"\n\tline 1\n"
+            )
+            .as_bytes(),
+        );
+        raw.extend_from_slice(
+            format!("{sha2} 2 2 1\nauthor Bob\nauthor-time 1700000000\nsummary nonutf8\nfilename ")
+                .as_bytes(),
+        );
+        raw.extend_from_slice(b"src/note_\x80.rs\n\tline 2\n");
+        raw.extend_from_slice(
+            format!(
+                "{sha3} 3 3 1\nauthor Carol\nauthor-time 1700000000\nsummary clean\nfilename src/clean.rs\n\tline 3\n"
+            )
+            .as_bytes(),
+        );
+
+        let parsed = parse_line_porcelain_blame(&raw, fallback, "src/renamed.rs").unwrap();
+        assert_eq!(parsed.lines.len(), 3);
+
+        // Quoted ANSI path: display is stripped, raw preserves exact ESC bytes.
+        assert_eq!(parsed.lines[0].source_path.as_deref(), Some("src/old.rs"));
+        assert_eq!(
+            parsed.lines[0].raw_source_path_bytes(),
+            Some(&b"src/\x1b[31mold.rs"[..])
+        );
+        assert_eq!(
+            parsed.lines[0].exact_utf8_source_path(),
+            Some("src/\x1b[31mold.rs")
+        );
+        assert!(!parsed.lines[0].has_exact_display_source_path());
+
+        // Raw non-UTF-8 filename (core.quotePath = false): exact_utf8 is None, raw bytes kept.
+        assert_eq!(
+            parsed.lines[1].source_path.as_deref(),
+            Some("src/note_\u{FFFD}.rs")
+        );
+        assert_eq!(
+            parsed.lines[1].raw_source_path_bytes(),
+            Some(&b"src/note_\x80.rs"[..])
+        );
+        assert_eq!(parsed.lines[1].exact_utf8_source_path(), None);
+        assert!(!parsed.lines[1].has_exact_display_source_path());
+
+        // Clean UTF-8 filename: raw_source_path is None, exact display is true.
+        assert_eq!(parsed.lines[2].source_path.as_deref(), Some("src/clean.rs"));
+        assert_eq!(parsed.lines[2].raw_source_path, None);
+        assert_eq!(
+            parsed.lines[2].exact_utf8_source_path(),
+            Some("src/clean.rs")
+        );
+        assert!(parsed.lines[2].has_exact_display_source_path());
+
+        // Tier-1 `gix` blame also preserves exact raw_source_path while sanitizing display source_path.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        let evil_name = "evil\x1b[31mred.txt";
+        std::fs::write(
+            root.join(evil_name),
+            "line1\nline2\nline3\nline4\nline5\nline6\n",
+        )
+        .unwrap();
+        run(&["add", "--", evil_name]);
+        run(&["commit", "-qm", "add evil"]);
+        run(&["mv", "--", evil_name, "clean.txt"]);
+        run(&["commit", "-qm", "rename"]);
+
+        let repo = gix::open(root).unwrap();
+        let head = repo.head_id().unwrap().detach();
+        let t1 = compute_blame_gix(&repo, head, "clean.txt").expect("tier-1 blame");
+        assert_eq!(t1.lines[0].source_path.as_deref(), Some("evilred.txt"));
+        assert_eq!(
+            t1.lines[0].exact_utf8_source_path(),
+            Some("evil\x1b[31mred.txt")
+        );
+        assert!(!t1.lines[0].has_exact_display_source_path());
     }
 }

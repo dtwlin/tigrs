@@ -5,6 +5,7 @@
 
 mod core_and_config;
 mod core_coverage;
+mod maintenance_regressions;
 mod rounds_03_to_14;
 mod rounds_15_to_21;
 mod rounds_22_to_26;

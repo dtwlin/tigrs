@@ -486,8 +486,6 @@ pub fn handle_view_status(app: &mut AppState) -> Flow {
     if app.active_view() == Some(ViewKind::Status) {
         if app.views.stack_len() > 1 {
             app.pop_active_view();
-        } else {
-            return Flow::Quit;
         }
     } else if app.views.status().is_some() {
         app.push_view(ViewKind::Status);
@@ -1267,9 +1265,11 @@ pub fn handle_maximize(app: &mut AppState) -> Flow {
                                         t.selected_row(),
                                         Some(crate::view::TreeRow::Entry(e))
                                             if !e.is_dir()
-                                                && (bv.commit_oid() != t.commit_oid()
-                                                    || bv.blob_oid() != e.oid
-                                                    || bv.path() != e.path)
+                                                && e.exact_utf8_path().is_some_and(|exact| {
+                                                    bv.commit_oid() != t.commit_oid()
+                                                        || bv.blob_oid() != e.oid
+                                                        || bv.path() != exact
+                                                })
                                     )
                                 })
                             });
@@ -1291,7 +1291,10 @@ pub fn handle_maximize(app: &mut AppState) -> Flow {
                                     app.views
                                         .grep()
                                         .and_then(crate::view::GrepView::selected_match)
-                                        .is_some_and(|m| bv.path() != m.path)
+                                        .is_some_and(|m| {
+                                            m.exact_utf8_path()
+                                                .is_some_and(|exact| bv.path() != exact)
+                                        })
                                 });
                                 if diverged {
                                     crate::app::dispatch::sync_split_grep_blob_if_open(app);

@@ -670,7 +670,7 @@ pub(crate) fn live_row_identity(app: &AppState, kind: ViewKind, logical_row: usi
                 Some(TreeRow::Entry(e)) => RowIdentity::TreeRow {
                     is_parent: false,
                     oid: e.oid,
-                    path_hash: fnv_bytes(e.path.as_bytes()),
+                    path_hash: fnv_bytes(e.raw_path_bytes()),
                 },
                 None => RowIdentity::Inert,
             }
@@ -784,7 +784,7 @@ pub(crate) fn live_row_identity(app: &AppState, kind: ViewKind, logical_row: usi
                 return RowIdentity::Inert;
             };
             RowIdentity::GrepMatch {
-                path_hash: fnv_bytes(m.path.as_bytes()),
+                path_hash: fnv_bytes(m.raw_path_bytes()),
                 line_num: m.line_num,
             }
         }
@@ -1021,7 +1021,7 @@ fn child_preview_is_stale(app: &AppState, pane_kind: ViewKind) -> bool {
                     Some(TreeRow::Entry(e)) if !e.is_dir() => {
                         bv.commit_oid() != t.commit_oid()
                             || bv.blob_oid() != e.oid
-                            || bv.path() != e.path
+                            || e.exact_utf8_path() != Some(bv.path())
                     }
                     _ => false,
                 }),
@@ -1029,7 +1029,7 @@ fn child_preview_is_stale(app: &AppState, pane_kind: ViewKind) -> bool {
                     .views
                     .grep()
                     .and_then(crate::view::GrepView::selected_match)
-                    .is_some_and(|m| bv.path() != m.path),
+                    .is_some_and(|m| m.exact_utf8_path() != Some(bv.path())),
                 _ => false,
             }
         }
@@ -2245,9 +2245,13 @@ fn handle_right_down(
         return EventOutcome::IGNORED;
     };
 
-    // Status-row menu with eligible mutation: establish bounded open-time worktree/index baseline.
-    let needs_status_baseline = pane_kind == ViewKind::Status
-        && !is_chrome
+    // Status-row or unhashed DiffView menu with eligible mutation: establish bounded open-time
+    // worktree/index baseline.
+    let needs_status_baseline = crate::context_menu::needs_open_time_baseline(
+        pane_kind,
+        menu.target.status_item.as_ref(),
+        menu.target.reviewed_diff.as_ref(),
+    ) && !is_chrome
         && menu.target.status_item.is_some()
         && menu.items.iter().any(|it| match it {
             crate::context_menu::ContextMenuItem::Action {
@@ -2631,14 +2635,32 @@ pub(crate) fn handle_context_menu_key_event(
 
     match phase_kind {
         Some(0) => {
-            let max_vis = app
-                .ui
-                .renderer
-                .borrow()
-                .presented_hits()
-                .context_menu_layout
+            let Some((cur_menu_id, item_count)) = app
+                .modal
                 .as_ref()
-                .map_or(usize::MAX, |l| l.max_visible_rows.max(1));
+                .and_then(ModalState::as_context_menu)
+                .map(|m| (m.menu_id, m.items.len()))
+            else {
+                return Flow::Continue;
+            };
+            let presented_max_vis = {
+                let renderer = app.ui.renderer.borrow();
+                let hits = renderer.presented_hits();
+                hits.valid
+                    .then_some(hits.context_menu_layout.as_ref())
+                    .flatten()
+                    .filter(|l| {
+                        l.menu_id == cur_menu_id && l.phase_tag == 0 && l.max_visible_rows > 0
+                    })
+                    .map(|l| l.max_visible_rows)
+            };
+            let max_vis = presented_max_vis.unwrap_or_else(|| {
+                let term_h = app
+                    .ui
+                    .last_terminal_size
+                    .map_or(visible_height.saturating_add(2), |(_, h)| usize::from(h));
+                crate::context_menu::max_visible_items_for_height(term_h, item_count)
+            });
             match key.code {
                 KeyCode::Down | KeyCode::Char('j') => {
                     if let Some(ModalState::ContextMenu(ref mut menu)) = app.modal {
@@ -5016,6 +5038,7 @@ mod tests {
                 TreeEntry {
                     name: "a.rs".to_string(),
                     path: "a.rs".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Blob,
                     mode: 0o100_644,
                     oid: oid(10),
@@ -5024,6 +5047,7 @@ mod tests {
                 TreeEntry {
                     name: "b.rs".to_string(),
                     path: "b.rs".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Blob,
                     mode: 0o100_644,
                     oid: oid(11),
@@ -5127,6 +5151,7 @@ mod tests {
                     is_hunk_start: true,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 1,
                 },
                 BlameLine {
@@ -5140,6 +5165,7 @@ mod tests {
                     is_hunk_start: true,
                     parent_commit_id: Some(oid(1)),
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 2,
                 },
             ],
@@ -5269,11 +5295,13 @@ mod tests {
             vec![
                 GrepMatch {
                     path: "a.rs".to_string(),
+                    raw_path: None,
                     line_num: 1,
                     content: "fn a()".to_string(),
                 },
                 GrepMatch {
                     path: "b.rs".to_string(),
+                    raw_path: None,
                     line_num: 4,
                     content: "fn b()".to_string(),
                 },
@@ -11352,6 +11380,550 @@ mod tests {
             modal_app.views.main().unwrap().scroll_offset(),
             0,
             "R10-7: stale wheel queued after modal dismissal must not scroll underlying MainView"
+        );
+    }
+
+    /// BUG-37: Integer overflow panic / release wraparound corruption and invisible off-screen
+    /// selection in context-menu keyboard navigation when `context_menu_layout` is absent.
+    #[test]
+    fn bug_37_context_menu_keyboard_navigation_overflow_and_offscreen_selection() {
+        let right_down_evt = |col: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        // Test A: Overflow panic/wraparound when `first_visible > 0` and presented hits are invalidated.
+        // Use 80x6 (`usable_h = 5`, `max_visible_rows = 3`) so scrolling to item 3 sets
+        // `first_visible = 1` with item 5 still ahead (non-wrapping Down hits `first_visible + vis`).
+        let mut app_a = AppState::default();
+        app_a.config.options.mouse = true;
+        app_a.ui.mouse.capture_epoch = 1;
+        app_a.ui.last_terminal_size = Some((80, 6));
+        app_a.views.set_diff(DiffView::new_with_options(
+            make_diff(71, 20),
+            &app_a.config.options,
+            None,
+        ));
+        app_a.push_view(ViewKind::Diff);
+
+        let (_, rev_a) = render_and_rev(&app_a, 80, 6);
+        let pkt_a = InputPacket::single(right_down_evt(10, 3), Instant::now(), 1, rev_a);
+        let _ = handle_packet_with_dimensions(&pkt_a, &mut app_a, 80, 6, true);
+        let item_count_a = app_a
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .expect("DiffView right-click must open ContextMenu")
+            .items
+            .len();
+        assert!(
+            item_count_a > 5,
+            "expected > 5 context menu items in DiffView, got {item_count_a}"
+        );
+
+        // Render menu once at 80x6 (`max_visible_rows == 3`), then step `Down` until the menu
+        // viewport scrolls (`first_visible > 0`) while another enabled item still follows.
+        let _ = render_and_rev(&app_a, 80, 6);
+        for _ in 0..item_count_a {
+            let _ = handle_context_menu_key_event(&mut app_a, &KeyEvent::from(KeyCode::Down), 4);
+            if app_a
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .is_some_and(|m| m.first_visible > 0)
+            {
+                break;
+            }
+        }
+        {
+            let menu = app_a
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .expect("menu open");
+            assert!(
+                menu.first_visible > 0,
+                "expected first_visible > 0 after stepping Down through {item_count_a}-item menu on 80x6, got {}",
+                menu.first_visible
+            );
+        }
+
+        // Invalidate presented hits so `context_menu_layout` is `None`, then press Down again.
+        app_a.invalidate_presented_hits();
+        let _ = handle_context_menu_key_event(&mut app_a, &KeyEvent::from(KeyCode::Down), 4);
+        let menu_a = app_a
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .expect("menu still open");
+        let sel_a = menu_a.selected.expect("selected index after Down");
+        assert!(
+            sel_a >= menu_a.first_visible && sel_a < menu_a.first_visible + 3,
+            "BUG-37 Test A: selected ({sel_a}) must lie in visible window [{}..{})",
+            menu_a.first_visible,
+            menu_a.first_visible + 3
+        );
+
+        // Test B: Pre-render `Up` wraps selection to the bottom item; rendering at 80x8 must
+        // scroll `first_visible` so the highlighted selection is actually painted on-screen.
+        let mut app_b = AppState::default();
+        app_b.config.options.mouse = true;
+        app_b.ui.mouse.capture_epoch = 1;
+        app_b.ui.last_terminal_size = Some((80, 8));
+        app_b.views.set_diff(DiffView::new_with_options(
+            make_diff(72, 20),
+            &app_b.config.options,
+            None,
+        ));
+        app_b.push_view(ViewKind::Diff);
+
+        let (_, rev_b) = render_and_rev(&app_b, 80, 8);
+        let pkt_b = InputPacket::single(right_down_evt(10, 3), Instant::now(), 1, rev_b);
+        let _ = handle_packet_with_dimensions(&pkt_b, &mut app_b, 80, 8, true);
+        assert!(
+            app_b
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .is_some()
+        );
+
+        // Press Up BEFORE rendering the context menu.
+        let _ = handle_context_menu_key_event(&mut app_b, &KeyEvent::from(KeyCode::Up), 6);
+        let sel_b = app_b
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .expect("menu open")
+            .selected
+            .expect("Up must select bottom item");
+        assert!(
+            sel_b >= 5,
+            "expected Up to wrap selection to an item past the 5-row initial window, got {sel_b}"
+        );
+
+        let _ = render_and_rev(&app_b, 80, 8);
+        let layout_b = app_b
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .context_menu_layout
+            .clone()
+            .expect("context_menu_layout populated after render");
+        assert!(
+            layout_b.rows.iter().any(|r| r.item_index == sel_b),
+            "BUG-37 Test B: painted context menu rows {:?} must include selected item {sel_b}",
+            layout_b
+                .rows
+                .iter()
+                .map(|r| r.item_index)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// BUG-38: `DiffView` context menu silently stages or permanently deletes modified untracked
+    /// binary files across all three TOCTOU windows (Window 1: overwrite after right-click;
+    /// Window 2a: sync `create_status_diff_view` overwrite before right-click; Window 2b: async
+    /// worker `new_cancellable_with_caps_and_source` overwrite before right-click).
+    #[test]
+    fn bug_38_diff_view_context_menu_untracked_binary_toctou_all_windows() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("mkdir repo");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+                .env("GIT_CONFIG_VALUE_0", "true")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "--initial-branch=main"]);
+        run_git(&["config", "user.name", "Alice Developer"]);
+        run_git(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(repo.join("README.md"), "hello\n").expect("write README");
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "initial commit"]);
+
+        let asset_path = repo.join("asset.bin");
+        let untracked_item =
+            StatusItem::new('?', tigrs_git::StatusSection::Untracked, "asset.bin", None);
+        let right_down_evt = |col: u16, row: u16| {
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Right),
+                column: col,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+
+        let assert_stage_and_delete_stale = |app: &AppState, expected_bytes: &[u8], label: &str| {
+            let menu = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap_or_else(|| panic!("{label}: expected open ContextMenu"));
+            let stage_op = menu
+                .items
+                .iter()
+                .find_map(|it| match it {
+                    crate::context_menu::ContextMenuItem::Action {
+                        enabled: true,
+                        payload,
+                        ..
+                    } => match payload.as_ref() {
+                        crate::context_menu::ContextMenuPayload::CheckedMutation(op)
+                            if matches!(
+                                op,
+                                crate::app::actions::staging::CheckedMutationOp::StageFile { .. }
+                            ) =>
+                        {
+                            Some(op.clone())
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .unwrap_or_else(|| {
+                    panic!("{label}: expected enabled StageFile action in DiffView context menu")
+                });
+            let delete_op = menu
+                    .items
+                    .iter()
+                    .find_map(|it| match it {
+                        crate::context_menu::ContextMenuItem::Action {
+                            enabled: true,
+                            payload,
+                            ..
+                        } => match payload.as_ref() {
+                            crate::context_menu::ContextMenuPayload::CheckedDiscard(op)
+                                if matches!(
+                                    op,
+                                    crate::app::actions::staging::CheckedMutationOp::DeleteUntrackedFile { .. }
+                                ) =>
+                            {
+                                Some(op.clone())
+                            }
+                            _ => None,
+                        },
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("{label}: expected enabled DeleteUntrackedFile action in DiffView context menu"));
+
+            let eng = app.engine.as_ref().expect("engine");
+            let locale = menu.locale;
+            let expected_stale = crate::i18n::catalog(locale)
+                .context_menu
+                .stale_selection
+                .to_string();
+            let (_src, tok) = tigrs_core::cancel::CancellationToken::new();
+
+            let stage_res = crate::context_menu::validate_mutation_with_engine(
+                eng,
+                &menu.target,
+                &stage_op,
+                &menu.status_baseline,
+                None,
+                locale,
+                &tok,
+            );
+            assert_eq!(
+                stage_res,
+                Err(expected_stale.clone()),
+                "BUG-38 {label}: Stage must fail closed with stale_selection after untracked binary modification"
+            );
+
+            let delete_res = crate::context_menu::prepare_confirm_discard_with_engine(
+                eng,
+                &menu.target,
+                &delete_op,
+                &menu.status_baseline,
+                locale,
+                &tok,
+            );
+            assert_eq!(
+                delete_res.err(),
+                Some(expected_stale),
+                "BUG-38 {label}: Delete must fail closed with stale_selection after untracked binary modification"
+            );
+
+            // Verify `asset.bin` remains unstaged and intact with the modified bytes.
+            let report = eng.load_status(&tok).expect("load status");
+            assert!(
+                report.staged.is_empty(),
+                "BUG-38 {label}: asset.bin must remain unstaged"
+            );
+            assert_eq!(
+                std::fs::read(&asset_path).expect("read asset.bin"),
+                expected_bytes,
+                "BUG-38 {label}: asset.bin contents on disk must remain intact"
+            );
+        };
+
+        let eng = tigrs_git::GitEngine::open(Some(&repo)).expect("open repo");
+
+        // Window 1: Overwrite `asset.bin` AFTER right-click opened the context menu.
+        {
+            std::fs::write(&asset_path, b"\x00v1-original").expect("write v1");
+            let diff = eng
+                .compute_status_item_diff(&untracked_item)
+                .expect("untracked binary diff");
+            assert!(
+                diff.files.len() == 1 && diff.files[0].is_binary && diff.files[0].new_id.is_none()
+            );
+
+            let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+            app.config.options.mouse = true;
+            app.ui.mouse.capture_epoch = 1;
+            let dv = app.create_status_diff_view(diff, untracked_item.clone());
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            let (_, rev) = render_and_rev(&app, 80, 24);
+            let pkt = InputPacket::single(right_down_evt(10, 4), Instant::now(), 1, rev);
+            let _ = handle_packet_with_dimensions(&pkt, &mut app, 80, 24, true);
+
+            std::fs::write(&asset_path, b"\x00v2-modified").expect("overwrite v2");
+            assert_stage_and_delete_stale(&app, b"\x00v2-modified", "Window 1 (after right-click)");
+        }
+
+        // Window 2a: Sync `create_status_diff_view` — overwrite AFTER diff-load, BEFORE right-click.
+        {
+            std::fs::write(&asset_path, b"\x00v1-original").expect("write v1");
+            let diff = eng
+                .compute_status_item_diff(&untracked_item)
+                .expect("untracked binary diff");
+            let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+            app.config.options.mouse = true;
+            app.ui.mouse.capture_epoch = 1;
+            let dv = app.create_status_diff_view(diff, untracked_item.clone());
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            std::fs::write(&asset_path, b"\x00v2-before-menu").expect("overwrite v2 before menu");
+
+            let (_, rev) = render_and_rev(&app, 80, 24);
+            let pkt = InputPacket::single(right_down_evt(10, 4), Instant::now(), 1, rev);
+            let _ = handle_packet_with_dimensions(&pkt, &mut app, 80, 24, true);
+
+            assert_stage_and_delete_stale(
+                &app,
+                b"\x00v2-before-menu",
+                "Window 2a (sync before right-click)",
+            );
+        }
+
+        // Window 2b: Async worker path (`DiffView::new_cancellable_with_caps_and_source` +
+        // `with_engine_diff_blob_source`) — overwrite AFTER diff-load, BEFORE right-click.
+        {
+            std::fs::write(&asset_path, b"\x00v1-original").expect("write v1");
+            let diff = Arc::new(
+                eng.compute_status_item_diff(&untracked_item)
+                    .expect("untracked binary diff"),
+            );
+            let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+            app.config.options.mouse = true;
+            app.ui.mouse.capture_epoch = 1;
+            let opts = app.effective_diff_options();
+            let caps = app.config.caps.clone();
+            let (_src, tok) = tigrs_core::cancel::CancellationToken::new();
+            let dv =
+                crate::app::with_engine_diff_blob_source(app.engine.as_ref(), true, |source| {
+                    DiffView::new_cancellable_with_caps_and_source(
+                        Arc::clone(&diff),
+                        Some(untracked_item.clone()),
+                        &opts,
+                        Some(&caps),
+                        source,
+                        &tok,
+                    )
+                })
+                .expect("async worker DiffView");
+            app.views.set_diff(dv);
+            app.push_view(ViewKind::Diff);
+
+            std::fs::write(&asset_path, b"\x00v2-async-worker")
+                .expect("overwrite v2 after async diff build");
+
+            let (_, rev) = render_and_rev(&app, 80, 24);
+            let pkt = InputPacket::single(right_down_evt(10, 4), Instant::now(), 1, rev);
+            let _ = handle_packet_with_dimensions(&pkt, &mut app, 80, 24, true);
+
+            assert_stage_and_delete_stale(
+                &app,
+                b"\x00v2-async-worker",
+                "Window 2b (async worker before right-click)",
+            );
+        }
+    }
+
+    /// BUG-47: `ViewKind::Grep` context menu must omit `CopyPath` for confusable control/BiDi
+    /// paths rather than copying a spoofed sibling filename (`src/app.rs`).
+    #[test]
+    fn bug_47_grep_context_menu_omits_copy_path_for_confusable_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+                .env("GIT_CONFIG_VALUE_0", "true")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_git(&["init", "--initial-branch=main"]);
+        run_git(&["config", "user.name", "Alice Developer"]);
+        run_git(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(repo.join("src/app.rs"), "CLEAN_APP\n").expect("write clean");
+        std::fs::write(repo.join("src/\x1b[31mapp.rs"), "NEEDLE_ANSI\n").expect("write ansi");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "commit confusable grep files"]);
+
+        let eng = tigrs_git::GitEngine::open(Some(&repo)).expect("open repo");
+        let matches = eng.grep("NEEDLE_ANSI").expect("grep NEEDLE_ANSI");
+        assert_eq!(matches.len(), 1);
+        let mut app = AppState::with_engine_and_config(Some(eng), None);
+        app.views.open_grep(GrepView::new("NEEDLE_ANSI", matches));
+
+        let menu = crate::context_menu::build_context_menu(
+            &app,
+            ViewKind::Grep,
+            (10, 2),
+            None,
+            false,
+            false,
+            1,
+            1,
+        )
+        .expect("Grep context menu");
+        let has_copy_path = menu.items.iter().any(|it| {
+            matches!(
+                it,
+                crate::context_menu::ContextMenuItem::Action {
+                    id: crate::context_menu::ContextMenuActionId::CopyPath,
+                    ..
+                }
+            )
+        });
+        assert!(
+            !has_copy_path,
+            "BUG-47: GrepView context menu must NOT offer CopyPath for confusable path `src/\\x1b[31mapp.rs`"
+        );
+    }
+
+    /// BUG-48: `ViewKind::Tree` context menu must omit `CopyPath` for confusable control/BiDi
+    /// paths rather than copying a spoofed sibling filename (`src/app.rs`).
+    #[test]
+    fn bug_48_tree_context_menu_omits_copy_path_for_confusable_path() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+                .env("GIT_CONFIG_VALUE_0", "true")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .current_dir(&repo)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "--initial-branch=main"]);
+        run_git(&["config", "user.name", "Alice Developer"]);
+        run_git(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(repo.join("src/app.rs"), "CLEAN_APP\n").expect("write clean");
+        std::fs::write(repo.join("src/\x1b[31mapp.rs"), "EVIL_ANSI\n").expect("write ansi");
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "commit confusable tree files"]);
+
+        let ansi_oid =
+            ObjectId::from_hex(run_git(&["rev-parse", "HEAD:src/\x1b[31mapp.rs"]).as_bytes())
+                .expect("ansi blob oid");
+        let eng = tigrs_git::GitEngine::open(Some(&repo)).expect("open repo");
+        let head = eng.head_commit_id().expect("head oid");
+        let listing = eng.read_tree(head, "src").expect("read src tree");
+        let mut tv = TreeView::new(listing);
+        let ansi_idx = (0..tv.total_rows())
+            .find(|&idx| {
+                tv.set_cursor(idx, 24);
+                matches!(tv.selected_row(), Some(crate::view::TreeRow::Entry(e)) if e.oid == ansi_oid)
+            })
+            .expect("locate ansi entry in TreeView");
+        tv.set_cursor(ansi_idx, 24);
+
+        let mut app = AppState::with_engine_and_config(Some(eng), None);
+        app.views.open_tree(tv);
+
+        let menu = crate::context_menu::build_context_menu(
+            &app,
+            ViewKind::Tree,
+            (10, 2),
+            None,
+            false,
+            false,
+            1,
+            1,
+        )
+        .expect("Tree context menu");
+        let has_copy_path = menu.items.iter().any(|it| {
+            matches!(
+                it,
+                crate::context_menu::ContextMenuItem::Action {
+                    id: crate::context_menu::ContextMenuActionId::CopyPath,
+                    ..
+                }
+            )
+        });
+        assert!(
+            !has_copy_path,
+            "BUG-48: TreeView context menu must NOT offer CopyPath for confusable path `src/\\x1b[31mapp.rs`"
         );
     }
 }

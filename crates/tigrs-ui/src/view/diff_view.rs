@@ -14,12 +14,18 @@ use crate::options::ViewOptions;
 use crate::term_cap::TerminalCapabilities;
 use crate::view::ViewportCursor;
 
+/// Callback returning a bounded worktree/index fingerprint for a status item.
+pub(crate) type WorktreeFingerprintProvider<'a> =
+    &'a dyn Fn(&StatusItem) -> Option<tigrs_git::WorktreeTargetFingerprint>;
+
 /// Provides blob lines by Git OID and (optionally) by per-file worktree path
 /// for worktree-backed synthetic diffs (`Unstaged`, `Untracked`, `Unmerged`).
 #[derive(Clone, Copy, Default)]
+#[allow(clippy::struct_field_names)]
 pub(crate) struct DiffBlobSource<'a> {
     pub(crate) oid_provider: Option<crate::diff::BlobLineProvider<'a>>,
     pub(crate) worktree_provider: Option<crate::diff::layout::WorktreeLineProvider<'a>>,
+    pub(crate) fingerprint_provider: Option<WorktreeFingerprintProvider<'a>>,
 }
 
 impl<'a> DiffBlobSource<'a> {
@@ -30,8 +36,21 @@ impl<'a> DiffBlobSource<'a> {
         Self {
             oid_provider,
             worktree_provider: None,
+            fingerprint_provider: None,
         }
     }
+}
+
+/// Returns `true` when a status diff lacks full reviewed content identity in `FileDiff`
+/// (untracked files, binary files, or empty-hunk/truncated worktree diffs) and must retain
+/// a diff-load worktree/index fingerprint for context-menu stale-target validation.
+#[must_use]
+pub(crate) fn needs_reviewed_worktree_fingerprint(diff: &CommitDiff, item: &StatusItem) -> bool {
+    item.section == StatusSection::Untracked
+        || diff
+            .files
+            .iter()
+            .any(|f| f.new_id.is_none() && (f.is_binary || f.hunks.is_empty()))
 }
 
 /// Tracks whether `DiffView::folded_files` still reflects the automatic defaults for
@@ -114,6 +133,9 @@ pub struct DiffView {
     fallback_nav: std::cell::Cell<Option<ViewportCursor>>,
     /// Active multi-line or single-line mouse code selection for copy/paste (`None` when idle).
     code_selection: Option<crate::diff::paint::DiffCodeSelection>,
+    /// Bounded worktree/index fingerprint captured when a status diff without full patch identity
+    /// (untracked, binary, or empty-hunk/truncated) was loaded.
+    reviewed_worktree_fingerprint: Option<tigrs_git::WorktreeTargetFingerprint>,
 }
 
 impl Clone for DiffView {
@@ -149,6 +171,7 @@ impl Clone for DiffView {
             last_rendered_is_fallback: std::cell::Cell::new(self.last_rendered_is_fallback.get()),
             fallback_nav: std::cell::Cell::new(self.fallback_nav.get()),
             code_selection: None,
+            reviewed_worktree_fingerprint: self.reviewed_worktree_fingerprint.clone(),
         }
     }
 }
@@ -362,7 +385,26 @@ impl DiffView {
             last_rendered_is_fallback: std::cell::Cell::new(false),
             fallback_nav: std::cell::Cell::new(None),
             code_selection: None,
+            reviewed_worktree_fingerprint: None,
         }
+    }
+
+    /// Returns the worktree/index fingerprint captured when this status diff was loaded, if any.
+    #[inline]
+    #[must_use]
+    pub(crate) fn reviewed_worktree_fingerprint(
+        &self,
+    ) -> Option<&tigrs_git::WorktreeTargetFingerprint> {
+        self.reviewed_worktree_fingerprint.as_ref()
+    }
+
+    /// Stamps or clears the diff-load worktree/index fingerprint for this view.
+    #[inline]
+    pub(crate) fn set_reviewed_worktree_fingerprint(
+        &mut self,
+        fingerprint: Option<tigrs_git::WorktreeTargetFingerprint>,
+    ) {
+        self.reviewed_worktree_fingerprint = fingerprint;
     }
 
     /// Marks whether this `UnstagedSection` diff was built for `StatusView` (excluding `Unmerged`
@@ -517,6 +559,10 @@ impl DiffView {
         };
         let cached_blobs =
             std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let reviewed_worktree_fingerprint = status_item
+            .as_ref()
+            .filter(|item| needs_reviewed_worktree_fingerprint(&diff, item))
+            .and_then(|item| source.fingerprint_provider.and_then(|f| f(item)));
         let skip_external_formatter =
             status_item.is_some() || (diff.is_shallow && diff.files.is_empty());
         if !options.read_only
@@ -553,6 +599,7 @@ impl DiffView {
                 last_rendered_is_fallback: std::cell::Cell::new(false),
                 fallback_nav: std::cell::Cell::new(None),
                 code_selection: None,
+                reviewed_worktree_fingerprint,
             });
         }
         let folded_files = crate::diff::layout::default_folded_files(&diff, options);
@@ -603,6 +650,7 @@ impl DiffView {
             last_rendered_is_fallback: std::cell::Cell::new(false),
             fallback_nav: std::cell::Cell::new(None),
             code_selection: None,
+            reviewed_worktree_fingerprint,
         })
     }
 
@@ -735,6 +783,7 @@ impl DiffView {
             last_rendered_is_fallback: std::cell::Cell::new(false),
             fallback_nav: std::cell::Cell::new(None),
             code_selection: None,
+            reviewed_worktree_fingerprint: None,
         }
     }
 
@@ -883,6 +932,11 @@ impl DiffView {
     ) {
         self.status_item = Some(status_item);
         self.replace_diff_preserving_state_with_source(diff, options, caps, source, visible_height);
+        self.reviewed_worktree_fingerprint = self
+            .status_item
+            .as_ref()
+            .filter(|item| needs_reviewed_worktree_fingerprint(&self.diff, item))
+            .and_then(|item| source.fingerprint_provider.and_then(|f| f(item)));
     }
 
     /// Replaces the underlying `CommitDiff` (e.g. after manual `R` refresh of a worktree section
@@ -975,6 +1029,7 @@ impl DiffView {
         }
 
         self.diff = new_diff;
+        self.reviewed_worktree_fingerprint = None;
         self.cached_blobs = std::sync::Arc::new(std::sync::Mutex::new(CachedBlobMap::new()));
         self.folded_files = new_folded;
         self.hunk_extra_context = new_hunk_ctx;
@@ -1548,7 +1603,13 @@ impl DiffView {
             .or_else(|| self.current_file_diff())?;
         match &file.status {
             tigrs_git::FileChangeStatus::Renamed { source_path, .. }
-            | tigrs_git::FileChangeStatus::Copied { source_path, .. } => Some(source_path.as_str()),
+            | tigrs_git::FileChangeStatus::Copied { source_path, .. } => {
+                if let Some(raw_old) = file.raw_old_path.as_deref() {
+                    std::str::from_utf8(raw_old).ok()
+                } else {
+                    Some(source_path.as_str())
+                }
+            }
             _ => None,
         }
     }
@@ -3288,11 +3349,12 @@ impl super::View for DiffView {
                 .map(|(f, _, _)| f)
                 .or_else(|| self.current_file_diff())
         {
+            let path = std::str::from_utf8(file.raw_path_bytes()).ok()?.to_string();
             let is_deleted =
-                file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+                file.status == tigrs_git::FileChangeStatus::Deleted || path == "/dev/null";
             let line = self.resolve_content_row_lineno(row, is_deleted);
             return Some(super::SelectedFileTarget::File {
-                path: file.path.clone(),
+                path,
                 commit_id,
                 blob_oid: file_blob_oid(file, is_deleted),
                 line,
@@ -3301,15 +3363,16 @@ impl super::View for DiffView {
             });
         }
         if let Some((file, hunk)) = self.selected_hunk() {
+            let path = std::str::from_utf8(file.raw_path_bytes()).ok()?.to_string();
             let is_deleted =
-                file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+                file.status == tigrs_git::FileChangeStatus::Deleted || path == "/dev/null";
             let line = if is_deleted {
                 (hunk.old_start > 0).then_some(hunk.old_start)
             } else {
                 (hunk.new_start > 0).then_some(hunk.new_start)
             };
             return Some(super::SelectedFileTarget::File {
-                path: file.path.clone(),
+                path,
                 commit_id,
                 blob_oid: file_blob_oid(file, is_deleted),
                 line,
@@ -3318,25 +3381,16 @@ impl super::View for DiffView {
             });
         }
         if let Some(file) = self.current_file_diff() {
+            let path = std::str::from_utf8(file.raw_path_bytes()).ok()?.to_string();
             let is_deleted =
-                file.status == tigrs_git::FileChangeStatus::Deleted || file.path == "/dev/null";
+                file.status == tigrs_git::FileChangeStatus::Deleted || path == "/dev/null";
             return Some(super::SelectedFileTarget::File {
-                path: file.path.clone(),
+                path,
                 commit_id,
                 blob_oid: file_blob_oid(file, is_deleted),
                 line: None,
                 is_submodule: file_is_submodule(file, is_deleted),
                 is_deleted,
-            });
-        }
-        if let Some(path) = self.current_file() {
-            return Some(super::SelectedFileTarget::File {
-                path: path.to_string(),
-                commit_id,
-                blob_oid: None,
-                line: None,
-                is_submodule: false,
-                is_deleted: path == "/dev/null",
             });
         }
         None
@@ -3345,7 +3399,6 @@ impl super::View for DiffView {
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         let active_row = self.active_doc().rows.get(self.active_nav().cursor);
         let active_file = if let Some((file, lineno)) = self.selected_file_and_lineno() {
-            ctx.file = Some(file.path.clone());
             ctx.lineno = Some(lineno as usize);
             if let Some(row) = active_row {
                 ctx.lineno_old = self
@@ -3353,20 +3406,22 @@ impl super::View for DiffView {
                     .map(|n| n as usize);
             }
             Some(file)
-        } else if let Some(path) = self.current_file() {
-            ctx.file = Some(path.to_string());
-            self.current_file_diff()
         } else {
-            None
+            self.current_file_diff()
         };
         if let Some(file) = active_file {
+            ctx.file = (file.raw_path.is_none()
+                && tigrs_core::ansi::strip_control_chars(&file.path) == file.path.as_str())
+            .then(|| file.path.clone());
             ctx.file_old = match &file.status {
                 tigrs_git::FileChangeStatus::Renamed { source_path, .. }
-                | tigrs_git::FileChangeStatus::Copied { source_path, .. } => {
-                    Some(source_path.clone())
-                }
+                | tigrs_git::FileChangeStatus::Copied { source_path, .. } => (file
+                    .raw_old_path
+                    .is_none()
+                    && tigrs_core::ansi::strip_control_chars(source_path) == source_path.as_str())
+                .then(|| source_path.clone()),
                 tigrs_git::FileChangeStatus::Added => None,
-                _ => Some(file.path.clone()),
+                _ => ctx.file.clone(),
             };
         }
         if let Some(row) = active_row

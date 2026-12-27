@@ -392,12 +392,34 @@ impl GraphRowBuilder {
             }
         }
 
-        // 2. Allocate or find lanes for secondary parents (merges)
+        // 2. Allocate or find lanes for merge parents (including pre-existing first parent)
         let mut merge_lanes = Vec::new();
+        let mut primary_next: Option<ObjectId> = None;
         if is_merge {
+            if let Some(target) = self
+                .active_lanes
+                .iter()
+                .position(|l| *l == Some(parents[0]))
+            {
+                if target == lane_idx {
+                    primary_next = Some(parents[0]);
+                } else {
+                    merge_lanes.push(target);
+                }
+            } else {
+                primary_next = Some(parents[0]);
+            }
+
             for &p in &parents[1..] {
+                if primary_next == Some(p) {
+                    continue;
+                }
                 if let Some(pos) = self.active_lanes.iter().position(|l| *l == Some(p)) {
-                    merge_lanes.push(pos);
+                    if pos != lane_idx && !merge_lanes.contains(&pos) {
+                        merge_lanes.push(pos);
+                    }
+                } else if primary_next.is_none() {
+                    primary_next = Some(p);
                 } else if let Some(pos) = self.active_lanes.iter().position(Option::is_none) {
                     self.active_lanes[pos] = Some(p);
                     merge_lanes.push(pos);
@@ -439,14 +461,21 @@ impl GraphRowBuilder {
                     GraphGlyph::Commit
                 }
             } else if merge_lanes.contains(&i) {
+                let is_pre_existing = (pre_existing_mask & (1 << i)) != 0;
                 if i < lane_idx {
-                    if (pre_existing_mask & (1 << i)) != 0 {
-                        GraphGlyph::Fork
+                    if is_pre_existing {
+                        if i > min_merge {
+                            GraphGlyph::CrossMerge
+                        } else {
+                            GraphGlyph::Fork
+                        }
                     } else if i > min_merge {
                         GraphGlyph::MultiMerge
                     } else {
                         GraphGlyph::TurnDown
                     }
+                } else if is_pre_existing {
+                    GraphGlyph::CrossMerge
                 } else if i < max_merge {
                     GraphGlyph::MultiMerge
                 } else {
@@ -475,6 +504,10 @@ impl GraphRowBuilder {
             if lane_idx < self.active_lanes.len() {
                 self.active_lanes[lane_idx] = None;
             }
+        } else if is_merge {
+            if lane_idx < self.active_lanes.len() {
+                self.active_lanes[lane_idx] = primary_next;
+            }
         } else {
             let first_parent = parents[0];
             // Check if first parent is already active in another lane (branch join)
@@ -486,7 +519,7 @@ impl GraphRowBuilder {
                 if target == lane_idx {
                     self.active_lanes[lane_idx] = Some(first_parent);
                 } else {
-                    if !is_merge && target < lane_idx {
+                    if target < lane_idx {
                         // Connect intermediate lanes between target and lane_idx horizontally
                         for i in (target + 1)..lane_idx {
                             if i < MAX_GRAPH_LANES {
@@ -504,7 +537,7 @@ impl GraphRowBuilder {
                         let join_val = GraphGlyph::Join as u64;
                         let mask = !(0x0F << (lane_idx * 4));
                         glyphs = (glyphs & mask) | (join_val << (lane_idx * 4));
-                    } else if !is_merge && target > lane_idx && target < MAX_GRAPH_LANES {
+                    } else if target > lane_idx && target < MAX_GRAPH_LANES {
                         // Connect intermediate lanes between lane_idx and target horizontally
                         for i in (lane_idx + 1)..target {
                             if i < MAX_GRAPH_LANES {

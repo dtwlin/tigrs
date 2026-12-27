@@ -376,6 +376,7 @@ fn test_snapshot_tree_view_root() {
             TreeEntry {
                 name: "src".to_string(),
                 path: "src".to_string(),
+                raw_path: None,
                 kind: TreeEntryKind::Tree,
                 oid: make_oid(0x01),
                 mode: 0o040_000,
@@ -384,6 +385,7 @@ fn test_snapshot_tree_view_root() {
             TreeEntry {
                 name: "tests".to_string(),
                 path: "tests".to_string(),
+                raw_path: None,
                 kind: TreeEntryKind::Tree,
                 oid: make_oid(0x02),
                 mode: 0o040_000,
@@ -392,6 +394,7 @@ fn test_snapshot_tree_view_root() {
             TreeEntry {
                 name: "Cargo.toml".to_string(),
                 path: "Cargo.toml".to_string(),
+                raw_path: None,
                 kind: TreeEntryKind::Blob,
                 oid: make_oid(0x03),
                 mode: 0o100_644,
@@ -400,6 +403,7 @@ fn test_snapshot_tree_view_root() {
             TreeEntry {
                 name: "README.md".to_string(),
                 path: "README.md".to_string(),
+                raw_path: None,
                 kind: TreeEntryKind::Blob,
                 oid: make_oid(0x04),
                 mode: 0o100_644,
@@ -438,6 +442,7 @@ fn test_snapshot_tree_view_subdirectory() {
             TreeEntry {
                 name: "main.rs".to_string(),
                 path: "src/main.rs".to_string(),
+                raw_path: None,
                 kind: TreeEntryKind::Blob,
                 oid: make_oid(0x11),
                 mode: 0o100_644,
@@ -446,6 +451,7 @@ fn test_snapshot_tree_view_subdirectory() {
             TreeEntry {
                 name: "lib.rs".to_string(),
                 path: "src/lib.rs".to_string(),
+                raw_path: None,
                 kind: TreeEntryKind::Blob,
                 oid: make_oid(0x12),
                 mode: 0o100_644,
@@ -551,6 +557,7 @@ fn test_snapshot_blame_view_standard() {
                 is_hunk_start: true,
                 parent_commit_id: None,
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: 1,
             },
             BlameLine {
@@ -564,6 +571,7 @@ fn test_snapshot_blame_view_standard() {
                 is_hunk_start: true,
                 parent_commit_id: Some(commit1),
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: 2,
             },
             BlameLine {
@@ -577,6 +585,7 @@ fn test_snapshot_blame_view_standard() {
                 is_hunk_start: false,
                 parent_commit_id: None,
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: 3,
             },
         ],
@@ -1534,6 +1543,7 @@ fn test_headless_grep_view_enter_opens_blob_view() {
     let (_dir, engine) = dirty_repo();
     let grep_matches = vec![GrepMatch {
         path: "tracked.txt".to_string(),
+        raw_path: None,
         line_num: 1,
         content: "v2".to_string(),
     }];
@@ -1875,6 +1885,7 @@ fn test_headless_next_previous_in_blame_view_resyncs_diff() {
                 is_hunk_start: true,
                 parent_commit_id: Some(older),
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: 1,
             },
             BlameLine {
@@ -1888,6 +1899,7 @@ fn test_headless_next_previous_in_blame_view_resyncs_diff() {
                 is_hunk_start: true,
                 parent_commit_id: None,
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: 2,
             },
         ],
@@ -2211,6 +2223,7 @@ fn test_headless_secondary_view_stack_transitions() {
         "pattern".to_string(),
         vec![GrepMatch {
             path: "test.rs".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "match content".to_string(),
         }],

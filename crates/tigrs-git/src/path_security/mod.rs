@@ -58,8 +58,9 @@ pub(crate) use refs_and_objects::{
 };
 pub(crate) use tree_dag::{
     MAX_SINGLE_TREE_OBJECT_BYTES, MAX_TREE_DAG_DEPTH, TreeDagMemo, peel_object_to_kind_bounded,
-    verify_blame_cli_history_tree_dags_nonblocking, verify_head_tree_dag_for_dir_nonblocking,
-    verify_index_sparse_trees_bounded_in_repo, verify_tree_dag_bounded_in_repo,
+    resolve_commit_header_first_for_dir, verify_blame_cli_history_tree_dags_nonblocking,
+    verify_head_tree_dag_for_dir_nonblocking, verify_index_sparse_trees_bounded_in_repo,
+    verify_rev_base_header_bounded_for_dir, verify_tree_dag_bounded_in_repo,
     verify_tree_diff_dag_bounded_in_repo, verify_tree_diff_dag_bounded_with_odb,
     verify_tree_entries_sorted,
 };

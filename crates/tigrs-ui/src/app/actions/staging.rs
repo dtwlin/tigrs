@@ -1018,6 +1018,10 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
                 app.ui.status_message = Some(msg.to_string());
                 return Flow::Continue;
             };
+            if diff.diff().files.is_empty() {
+                app.ui.status_message = Some(cat.notices.no_diff_hunk_selected.to_string());
+                return Flow::Continue;
+            }
             let selected = diff.selected_hunk().map(|(f, h)| (f.clone(), h.clone()));
             let is_atomic_typechange = diff_is_atomic_typechange(diff, &status_item);
             let has_symlink = diff_has_symlink(diff);

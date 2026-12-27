@@ -11,7 +11,7 @@ use super::io_helpers::{
     expand_with_precomposed_paths, racy_clean_cutoff, read_raw_latin1_checked,
     verify_regular_git_metadata_file,
 };
-use super::refs_and_objects::verify_config_refspec_value_nonblocking;
+use super::refs_and_objects::verify_config_refspec_targets_nonblocking;
 use super::worktree_guard::collect_worktree_gitattributes_and_nested_gits;
 use std::path::{Path, PathBuf};
 use tigrs_core::error::{Result, TigError};
@@ -129,13 +129,13 @@ pub(super) fn build_repo_config_sanitization_with_pre_reads(
         && let Some(ref active_git_dir) = worktree_base
     {
         let active_common = primary_dir.as_deref().unwrap_or(active_git_dir.as_path());
-        for ref_target in &scanner.config_ref_targets {
-            if let Err(msg) =
-                verify_config_refspec_value_nonblocking(ref_target, active_git_dir, active_common)
-            {
-                scanner.security_error = Some(msg);
-                break;
-            }
+        if let Err(msg) = verify_config_refspec_targets_nonblocking(
+            &scanner.config_ref_targets,
+            &[],
+            active_git_dir,
+            active_common,
+        ) {
+            scanner.security_error = Some(msg);
         }
         if scanner.security_error.is_none() {
             match scope {

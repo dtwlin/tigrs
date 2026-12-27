@@ -51,9 +51,11 @@ impl TreeRow {
 pub struct TreeView {
     /// Commit ID this tree is inspected at.
     commit_oid: ObjectId,
-    /// Current path inside tree (`""` for root).
+    /// Exact current path inside tree (`""` for root).
     current_path: String,
-    /// Parent path if inside a subdirectory.
+    /// Sanitized display path inside tree (for terminal rendering only).
+    display_path: String,
+    /// Exact parent path if inside a subdirectory.
     parent_path: Option<String>,
     /// List of display rows.
     rows: Vec<TreeRow>,
@@ -68,6 +70,7 @@ impl TreeView {
         let mut view = Self {
             commit_oid: listing.commit_oid,
             current_path: String::new(),
+            display_path: String::new(),
             parent_path: None,
             rows: Vec::new(),
             nav: ViewportCursor::new(),
@@ -80,15 +83,13 @@ impl TreeView {
     pub fn set_listing(&mut self, listing: impl Into<Arc<TreeListing>>) {
         let listing = listing.into();
         self.commit_oid = listing.commit_oid;
-        self.current_path = tigrs_core::ansi::strip_control_chars(&listing.path).into_owned();
-        self.parent_path = listing
-            .parent_path
-            .as_deref()
-            .map(|p| tigrs_core::ansi::strip_control_chars(p).into_owned());
+        self.current_path.clone_from(&listing.path);
+        self.display_path = tigrs_core::ansi::strip_control_chars(&listing.path).into_owned();
+        self.parent_path.clone_from(&listing.parent_path);
 
         let mut rows = Vec::with_capacity(listing.entries.len() + 1);
         // If not in root directory, add ".." parent entry at the top
-        if !self.current_path.is_empty() {
+        if self.parent_path.is_some() || !self.current_path.is_empty() {
             rows.push(TreeRow::ParentDir);
         }
         for entry in &listing.entries {
@@ -251,10 +252,10 @@ impl TreeView {
 
         let visible_height = h.saturating_sub(2);
         let short_oid = self.commit_oid.to_hex_with_len(7).to_string();
-        let display_path = if self.current_path.is_empty() {
+        let display_path = if self.display_path.is_empty() {
             "/".to_string()
         } else {
-            format!("/{}", self.current_path)
+            format!("/{}", self.display_path)
         };
 
         // 1. Header bar (Row 0)
@@ -453,22 +454,26 @@ impl super::View for TreeView {
         match self.selected_row()? {
             TreeRow::ParentDir => Some(super::SelectedFileTarget::NotAFile),
             TreeRow::Entry(entry) if entry.is_dir() => Some(super::SelectedFileTarget::NotAFile),
-            TreeRow::Entry(entry) => Some(super::SelectedFileTarget::File {
-                path: entry.path.clone(),
-                commit_id: Some(self.commit_oid()),
-                blob_oid: Some(entry.oid),
-                line: None,
-                is_submodule: entry.kind == tigrs_git::TreeEntryKind::Commit,
-                is_deleted: false,
-            }),
+            TreeRow::Entry(entry) => {
+                let path = entry.exact_utf8_path()?.to_string();
+                Some(super::SelectedFileTarget::File {
+                    path,
+                    commit_id: Some(self.commit_oid()),
+                    blob_oid: Some(entry.oid),
+                    line: None,
+                    is_submodule: entry.kind == tigrs_git::TreeEntryKind::Commit,
+                    is_deleted: false,
+                })
+            }
         }
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
-        if let Some(path) = self.selected_row().and_then(|r| r.path()) {
-            ctx.file = Some(path.to_string());
-        }
-        ctx.directory = Some(self.current_path().to_string());
+        ctx.file = match self.selected_row() {
+            Some(TreeRow::Entry(e)) if e.has_exact_display_path() => Some(e.path.clone()),
+            _ => None,
+        };
+        ctx.directory = (self.current_path == self.display_path).then(|| self.current_path.clone());
         ctx.text = self.row_text(self.cursor());
     }
 }
@@ -488,6 +493,7 @@ mod tests {
                 TreeEntry {
                     name: "view".to_string(),
                     path: "src/view".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Tree,
                     mode: 0o040_000,
                     oid,
@@ -496,6 +502,7 @@ mod tests {
                 TreeEntry {
                     name: "main.rs".to_string(),
                     path: "src/main.rs".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Blob,
                     mode: 0o100_644,
                     oid,
@@ -555,6 +562,7 @@ mod tests {
             .map(|i| TreeEntry {
                 name: format!("file_{i}.rs"),
                 path: format!("src/file_{i}.rs"),
+                raw_path: None,
                 kind: TreeEntryKind::Blob,
                 mode: 0o100_644,
                 oid,
@@ -602,6 +610,7 @@ mod tests {
             .map(|i| TreeEntry {
                 name: format!("mod_{i}.rs"),
                 path: format!("src/mod_{i}.rs"),
+                raw_path: None,
                 kind: TreeEntryKind::Blob,
                 mode: 0o100_644,
                 oid,
@@ -667,6 +676,7 @@ mod tests {
         let file_row = TreeRow::Entry(TreeEntry {
             name: "test.txt".to_string(),
             path: "test.txt".to_string(),
+            raw_path: None,
             kind: TreeEntryKind::Blob,
             mode: 0o100_644,
             oid,
@@ -690,6 +700,7 @@ mod tests {
                 TreeEntry {
                     name: "run.sh".to_string(),
                     path: "scripts/run.sh".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Executable,
                     mode: 0o100_755,
                     oid,
@@ -698,6 +709,7 @@ mod tests {
                 TreeEntry {
                     name: "link".to_string(),
                     path: "scripts/link".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Link,
                     mode: 0o120_000,
                     oid,
@@ -706,6 +718,7 @@ mod tests {
                 TreeEntry {
                     name: "sub".to_string(),
                     path: "scripts/sub".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Commit,
                     mode: 0o160_000,
                     oid,
@@ -714,6 +727,7 @@ mod tests {
                 TreeEntry {
                     name: "dir".to_string(),
                     path: "scripts/dir".to_string(),
+                    raw_path: None,
                     kind: TreeEntryKind::Tree,
                     mode: 0o040_000,
                     oid,

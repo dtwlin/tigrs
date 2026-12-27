@@ -202,7 +202,12 @@ fn approx_tree_bytes(tree: &TreeListing) -> usize {
         + tree
             .entries
             .iter()
-            .map(|e| std::mem::size_of::<crate::tree::TreeEntry>() + e.name.len() + e.path.len())
+            .map(|e| {
+                std::mem::size_of::<crate::tree::TreeEntry>()
+                    + e.name.len()
+                    + e.path.len()
+                    + e.raw_path.as_deref().map_or(0, <[u8]>::len)
+            })
             .sum::<usize>()
 }
 
@@ -241,7 +246,8 @@ fn approx_blame_bytes(blame: &BlameResult) -> usize {
     for line in &blame.lines {
         bytes = bytes
             .saturating_add(line.content.len())
-            .saturating_add(line.source_path.as_deref().map_or(0, str::len));
+            .saturating_add(line.source_path.as_deref().map_or(0, str::len))
+            .saturating_add(line.raw_source_path.as_deref().map_or(0, <[u8]>::len));
         // Commit metadata `Arc<str>`s are shared across lines belonging to the same commit,
         // so account for each unique commit's strings once rather than multiplying by line count.
         if seen_commits.insert(line.commit_id) {
@@ -878,6 +884,7 @@ mod tests {
                     is_hunk_start: line_number == 1,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: line_number,
                 })
                 .collect(),

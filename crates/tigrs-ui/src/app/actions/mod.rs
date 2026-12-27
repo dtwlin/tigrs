@@ -365,6 +365,9 @@ pub fn execute_action(app: &mut AppState, action: &Action, visible_height: usize
                                         .cloned();
                                     if let Some(updated_item) = updated_item {
                                         match eng.compute_status_item_diff(&updated_item) {
+                                            Ok(new_diff) if new_diff.files.is_empty() => {
+                                                app.close_or_empty_diff_view(visible_height);
+                                            }
                                             Ok(new_diff) => {
                                                 let effective_opts = app.effective_diff_options();
                                                 let caps = &app.config.caps;

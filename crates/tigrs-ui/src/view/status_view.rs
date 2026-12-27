@@ -170,19 +170,19 @@ impl StatusView {
     pub fn refresh_with_height(&mut self, report: StatusReport, visible_height: usize) {
         let prev_selected = self
             .selected_item()
-            .map(|item| (item.section, item.path.clone()));
+            .map(|item| (item.section, item.raw_path_bytes().to_vec()));
         let prev_header_section = prev_selected
             .is_none()
             .then(|| self.selected_section())
             .flatten();
-        let prev_idx_in_section = prev_selected.as_ref().and_then(|(sec, path)| {
+        let prev_idx_in_section = prev_selected.as_ref().and_then(|(sec, raw_path)| {
             self.rows
                 .iter()
                 .filter_map(|r| match r {
-                    StatusRow::Item(it) if it.section == *sec => Some(&it.path),
+                    StatusRow::Item(it) if it.section == *sec => Some(it.raw_path_bytes()),
                     _ => None,
                 })
-                .position(|p| p == path)
+                .position(|p| p == raw_path.as_slice())
         });
         let old_cursor = self.nav.cursor();
         self.rows.clear();
@@ -195,10 +195,14 @@ impl StatusView {
         );
         self.report = report;
 
-        let exact_match = prev_selected.as_ref().and_then(|(sec, path)| {
-            self.rows.iter().position(
-                |r| matches!(r, StatusRow::Item(it) if it.section == *sec && it.path == *path),
-            )
+        let exact_match = prev_selected.as_ref().and_then(|(sec, raw_path)| {
+            self.rows.iter().position(|r| {
+                matches!(
+                    r,
+                    StatusRow::Item(it)
+                        if it.section == *sec && it.raw_path_bytes() == raw_path.as_slice()
+                )
+            })
         });
         let same_section_match = prev_selected.as_ref().and_then(|(sec, _)| {
             let sec_positions: Vec<usize> = self
@@ -869,11 +873,26 @@ impl super::View for StatusView {
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         if let Some(item) = self.selected_item() {
-            ctx.file = Some(item.path.clone());
-            ctx.file_old = item.old_path.clone().or_else(|| {
-                (item.section != StatusSection::Untracked && item.status_code != 'A')
-                    .then(|| item.path.clone())
-            });
+            let file_exact = item.raw_path_bytes() == item.path.as_bytes()
+                && tigrs_core::ansi::strip_control_chars(&item.path) == item.path.as_str();
+            ctx.file = file_exact.then(|| item.path.clone());
+            ctx.file_old = match (&item.old_path, &item.raw_old_path) {
+                (Some(old), Some(raw_old)) => (raw_old.as_slice() == old.as_bytes()
+                    && tigrs_core::ansi::strip_control_chars(old) == old.as_str())
+                .then(|| old.clone()),
+                (Some(old), None) => (tigrs_core::ansi::strip_control_chars(old) == old.as_str())
+                    .then(|| old.clone()),
+                (None, Some(raw_old)) => std::str::from_utf8(raw_old)
+                    .ok()
+                    .filter(|s| tigrs_core::ansi::strip_control_chars(s) == *s)
+                    .map(str::to_owned),
+                (None, None)
+                    if item.section != StatusSection::Untracked && item.status_code != 'A' =>
+                {
+                    ctx.file.clone()
+                }
+                (None, None) => None,
+            };
         }
         ctx.text = self.row_text(self.cursor_index());
     }
@@ -931,8 +950,9 @@ impl super::View for StatusView {
         if Self::is_collapsed_untracked_dir(item) {
             return None;
         }
+        let path = std::str::from_utf8(item.raw_path_bytes()).ok()?.to_string();
         Some(super::SelectedFileTarget::File {
-            path: item.path.clone(),
+            path,
             commit_id: None,
             blob_oid: None,
             line: None,

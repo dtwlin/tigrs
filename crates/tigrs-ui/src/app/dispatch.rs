@@ -1709,14 +1709,14 @@ fn blob_preview_intent_still_matches(
                         if !e.is_dir()
                             && e.kind == *entry_kind
                             && e.oid == *entry_oid
-                            && e.path == *path
+                            && e.exact_utf8_path() == Some(path.as_str())
                 )
         }),
         BlobPreviewIntent::Grep { path, .. } => app
             .views
             .grep()
             .and_then(crate::view::GrepView::selected_match)
-            .is_some_and(|m| m.path == *path),
+            .is_some_and(|m| m.exact_utf8_path() == Some(path.as_str())),
     }
 }
 
@@ -1798,9 +1798,12 @@ pub fn sync_split_tree_blob_if_open(app: &mut AppState) {
     }
     let Some((entry_kind, entry_oid, entry_path, commit_id)) =
         app.views.tree().and_then(|t| match t.selected_row()? {
-            crate::view::TreeRow::Entry(e) if !e.is_dir() => {
-                Some((e.kind, e.oid, e.path.clone(), t.commit_oid()))
-            }
+            crate::view::TreeRow::Entry(e) if !e.is_dir() => Some((
+                e.kind,
+                e.oid,
+                e.exact_utf8_path()?.to_string(),
+                t.commit_oid(),
+            )),
             _ => None,
         })
     else {
@@ -1860,11 +1863,10 @@ pub fn sync_split_grep_blob_if_open_force(app: &mut AppState, force: bool) {
     if app.split_views() != Some((ViewKind::Grep, ViewKind::Blob)) || app.views.blob().is_none() {
         return;
     }
-    let Some((path, line_num)) = app
-        .views
-        .grep()
-        .and_then(|g| g.selected_match().map(|m| (m.path.clone(), m.line_num)))
-    else {
+    let Some((path, line_num)) = app.views.grep().and_then(|g| {
+        let m = g.selected_match()?;
+        Some((m.exact_utf8_path()?.to_string(), m.line_num))
+    }) else {
         if force {
             app.tasks.blob_preview.cancel_and_clear(true);
             app.views.clear_view(ViewKind::Blob);

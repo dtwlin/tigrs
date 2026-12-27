@@ -31,7 +31,7 @@ use super::expand::{ExpandedItem, ExpandedLine, expand_file_items_with_hunk_cont
 use crate::options::{DiffLayout, IgnoreSpace, ViewOptions};
 use crate::term_cap::TerminalCapabilities;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use tigrs_git::{CommitDiff, DiffHunk, DiffLineKind, FileChangeStatus, FileDiff, ObjectId};
 
@@ -281,10 +281,16 @@ pub(super) fn push_unified_row(
     line_to_hunk.push(hunk_loc);
 }
 
-fn apply_moved_block_markers(diff: &CommitDiff, rows: &mut [RowPair]) {
-    let moved_anchors = detect_moved_blocks(diff);
+fn apply_moved_block_markers(
+    diff: &CommitDiff,
+    rows: &mut [RowPair],
+    cancel: Option<&tigrs_core::CancellationToken>,
+) -> bool {
+    let Some(moved_anchors) = detect_moved_blocks_cancellable(diff, cancel) else {
+        return false;
+    };
     if moved_anchors.is_empty() {
-        return;
+        return true;
     }
     for row in rows {
         if row.right.is_none() {
@@ -324,6 +330,7 @@ fn apply_moved_block_markers(diff: &CommitDiff, rows: &mut [RowPair]) {
             }
         }
     }
+    true
 }
 
 /// Builds a `DiffDocument` from a `CommitDiff` with per-file folding, per-hunk context overrides,
@@ -629,8 +636,8 @@ pub(crate) fn build_diff_document_cancellable_with_state_and_worktree(
         );
     }
 
-    if opts.color_moved {
-        apply_moved_block_markers(diff, &mut rows);
+    if opts.color_moved && !apply_moved_block_markers(diff, &mut rows, cancel) {
+        return None;
     }
 
     Some(
@@ -728,6 +735,28 @@ fn apply_ignore_space_filter(lines: &mut Vec<ExpandedLine>, mode: IgnoreSpace) {
             out.append(p_adds);
         };
 
+        let mut del_positions: HashMap<&str, VecDeque<usize>> =
+            HashMap::with_capacity(norm_dels.len());
+        for (idx, nd) in norm_dels.iter().enumerate() {
+            del_positions.entry(nd.as_ref()).or_default().push_back(idx);
+        }
+        let mut add_positions: HashMap<&str, VecDeque<usize>> =
+            HashMap::with_capacity(norm_adds.len());
+        for (idx, na) in norm_adds.iter().enumerate() {
+            add_positions.entry(na.as_ref()).or_default().push_back(idx);
+        }
+
+        let next_pos_after = |positions: &mut HashMap<&str, VecDeque<usize>>,
+                              key: &str,
+                              after: usize|
+         -> Option<usize> {
+            let queue = positions.get_mut(key)?;
+            while queue.front().is_some_and(|&pos| pos <= after) {
+                queue.pop_front();
+            }
+            queue.front().copied()
+        };
+
         let mut d_idx = 0usize;
         let mut a_idx = 0usize;
         while d_idx < dels.len() && a_idx < adds.len() {
@@ -745,15 +774,9 @@ fn apply_ignore_space_filter(lines: &mut Vec<ExpandedLine>, mode: IgnoreSpace) {
                 a_idx += 1;
                 continue;
             }
-            // Look ahead in adds or dels for the nearest matching normalized line.
-            let next_add = norm_adds[a_idx + 1..]
-                .iter()
-                .position(|na| *na == norm_dels[d_idx])
-                .map(|off| a_idx + 1 + off);
-            let next_del = norm_dels[d_idx + 1..]
-                .iter()
-                .position(|nd| *nd == norm_adds[a_idx])
-                .map(|off| d_idx + 1 + off);
+            // Look ahead in adds or dels for the nearest matching normalized line in O(1) amortized time.
+            let next_add = next_pos_after(&mut add_positions, norm_dels[d_idx].as_ref(), a_idx);
+            let next_del = next_pos_after(&mut del_positions, norm_adds[a_idx].as_ref(), d_idx);
             match (next_del, next_add) {
                 (Some(nd), Some(na)) => {
                     if (nd - d_idx) <= (na - a_idx) {
@@ -806,6 +829,10 @@ fn apply_ignore_space_filter(lines: &mut Vec<ExpandedLine>, mode: IgnoreSpace) {
 const MIN_MOVED_LINES: usize = 3;
 /// Minimum total alphanumeric characters across a moved block to avoid trivial brace/blank matches.
 const MIN_MOVED_ALNUM_CHARS: usize = 20;
+/// Maximum candidate offsets retained per 3-line trigram bucket to bound repetitive-line work.
+const MAX_TRIGRAM_CANDIDATES: usize = 32;
+/// Maximum line comparisons performed during moved-block detection before stopping early.
+const MAX_MOVED_WORK: usize = 250_000;
 
 #[derive(Debug)]
 struct ChangeRun<'a> {
@@ -813,6 +840,7 @@ struct ChangeRun<'a> {
     hunk_idx: usize,
     group_id: usize,
     lines: Vec<(usize, &'a str, u64)>,
+    alnum_prefix: Vec<usize>,
 }
 
 fn hash_normalized_line(s: &str) -> u64 {
@@ -822,6 +850,31 @@ fn hash_normalized_line(s: &str) -> u64 {
     h.finish()
 }
 
+fn build_alnum_prefix(lines: &[(usize, &str, u64)]) -> Vec<usize> {
+    let mut prefix = Vec::with_capacity(lines.len() + 1);
+    prefix.push(0);
+    let mut acc = 0usize;
+    for &(_, s, _) in lines {
+        acc += s.chars().filter(|c| c.is_alphanumeric()).count();
+        prefix.push(acc);
+    }
+    prefix
+}
+
+/// Returns `true` when the 3-line window starting at `offset` is a uniform run of
+/// identical lines continuing directly from `offset - 1`.
+#[inline]
+fn is_uniform_continuation(lines: &[(usize, &str, u64)], offset: usize) -> bool {
+    offset > 0
+        && offset + 2 < lines.len()
+        && lines[offset - 1].2 == lines[offset].2
+        && lines[offset].2 == lines[offset + 1].2
+        && lines[offset + 1].2 == lines[offset + 2].2
+        && lines[offset - 1].1 == lines[offset].1
+        && lines[offset].1 == lines[offset + 1].1
+        && lines[offset + 1].1 == lines[offset + 2].1
+}
+
 /// Detects moved code blocks (`git diff --color-moved`) across a `CommitDiff`.
 ///
 /// Returns the set of canonical `(file_idx, hunk_idx, line_idx)` anchors belonging
@@ -829,6 +882,20 @@ fn hash_normalized_line(s: &str) -> u64 {
 /// `MIN_MOVED_ALNUM_CHARS` (20) alphanumeric characters.
 #[must_use]
 pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> {
+    detect_moved_blocks_cancellable(diff, None).unwrap_or_default()
+}
+
+/// Cancellable, complexity-bounded implementation of [`detect_moved_blocks`].
+///
+/// Returns `None` if `cancel` is triggered before completion.
+fn detect_moved_blocks_cancellable(
+    diff: &CommitDiff,
+    cancel: Option<&tigrs_core::CancellationToken>,
+) -> Option<HashSet<(usize, usize, usize)>> {
+    if cancel.is_some_and(tigrs_core::CancellationToken::is_cancelled) {
+        return None;
+    }
+
     let has_enough_deletions = diff.files.iter().any(|f| {
         !f.is_binary
             && (f.deletions >= MIN_MOVED_LINES
@@ -841,7 +908,7 @@ pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> 
                 }))
     });
     if !has_enough_deletions {
-        return HashSet::new();
+        return Some(HashSet::new());
     }
     let has_enough_additions = diff.files.iter().any(|f| {
         !f.is_binary
@@ -855,7 +922,7 @@ pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> 
                 }))
     });
     if !has_enough_additions {
-        return HashSet::new();
+        return Some(HashSet::new());
     }
 
     let mut del_runs: Vec<ChangeRun<'_>> = Vec::new();
@@ -863,6 +930,9 @@ pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> 
     let mut next_group_id: usize = 0;
 
     for (f_idx, file) in diff.files.iter().enumerate() {
+        if cancel.is_some_and(tigrs_core::CancellationToken::is_cancelled) {
+            return None;
+        }
         if file.is_binary {
             continue;
         }
@@ -883,11 +953,13 @@ pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> 
                     l_idx += 1;
                 }
                 if del_lines.len() >= MIN_MOVED_LINES {
+                    let alnum_prefix = build_alnum_prefix(&del_lines);
                     del_runs.push(ChangeRun {
                         file_idx: f_idx,
                         hunk_idx: h_idx,
                         group_id,
                         lines: del_lines,
+                        alnum_prefix,
                     });
                 }
 
@@ -898,11 +970,13 @@ pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> 
                     l_idx += 1;
                 }
                 if add_lines.len() >= MIN_MOVED_LINES {
+                    let alnum_prefix = build_alnum_prefix(&add_lines);
                     add_runs.push(ChangeRun {
                         file_idx: f_idx,
                         hunk_idx: h_idx,
                         group_id,
                         lines: add_lines,
+                        alnum_prefix,
                     });
                 }
             }
@@ -910,32 +984,60 @@ pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> 
     }
 
     if del_runs.is_empty() || add_runs.is_empty() {
-        return HashSet::new();
+        return Some(HashSet::new());
     }
 
-    // Index 3-line hash windows across all deletion runs
+    // Index 3-line hash windows across deletion runs, deduplicating uniform runs
+    // and bounding per-trigram candidate buckets.
     let mut trigram_index: HashMap<(u64, u64, u64), Vec<(usize, usize)>> = HashMap::new();
     for (r_idx, run) in del_runs.iter().enumerate() {
+        if cancel.is_some_and(tigrs_core::CancellationToken::is_cancelled) {
+            return None;
+        }
         if run.lines.len() < MIN_MOVED_LINES {
             continue;
         }
         for offset in 0..=run.lines.len() - MIN_MOVED_LINES {
+            if is_uniform_continuation(&run.lines, offset) {
+                continue;
+            }
             let key = (
                 run.lines[offset].2,
                 run.lines[offset + 1].2,
                 run.lines[offset + 2].2,
             );
-            trigram_index.entry(key).or_default().push((r_idx, offset));
+            let bucket = trigram_index.entry(key).or_default();
+            if bucket.len() < MAX_TRIGRAM_CANDIDATES {
+                bucket.push((r_idx, offset));
+            }
         }
     }
 
     let mut moved: HashSet<(usize, usize, usize)> = HashSet::new();
+    let mut work: usize = 0;
 
     for add_run in &add_runs {
+        if cancel.is_some_and(tigrs_core::CancellationToken::is_cancelled) {
+            return None;
+        }
+        if work >= MAX_MOVED_WORK {
+            break;
+        }
         if add_run.lines.len() < MIN_MOVED_LINES {
             continue;
         }
         for j in 0..=add_run.lines.len() - MIN_MOVED_LINES {
+            if j.is_multiple_of(256)
+                && cancel.is_some_and(tigrs_core::CancellationToken::is_cancelled)
+            {
+                return None;
+            }
+            if work >= MAX_MOVED_WORK {
+                return Some(moved);
+            }
+            if is_uniform_continuation(&add_run.lines, j) {
+                continue;
+            }
             let key = (
                 add_run.lines[j].2,
                 add_run.lines[j + 1].2,
@@ -950,38 +1052,84 @@ pub fn detect_moved_blocks(diff: &CommitDiff) -> HashSet<(usize, usize, usize)> 
                 if del_run.group_id == add_run.group_id {
                     continue;
                 }
-                let max_len = (del_run.lines.len() - i).min(add_run.lines.len() - j);
-                let mut match_len = 0;
-                while match_len < max_len
-                    && del_run.lines[i + match_len].1 == add_run.lines[j + match_len].1
-                {
-                    match_len += 1;
+                work += 1;
+                if work > MAX_MOVED_WORK {
+                    return Some(moved);
                 }
+                if work.is_multiple_of(1024)
+                    && cancel.is_some_and(tigrs_core::CancellationToken::is_cancelled)
+                {
+                    return None;
+                }
+                // Verify exact 3-line match before left/right extension
+                if del_run.lines[i].1 != add_run.lines[j].1
+                    || del_run.lines[i + 1].1 != add_run.lines[j + 1].1
+                    || del_run.lines[i + 2].1 != add_run.lines[j + 2].1
+                {
+                    continue;
+                }
+
+                // Left-maximal guard: skip diagonals already covered by an earlier (i-1, j-1)
+                // start, while stepping left across uniform-run offsets skipped during
+                // deduplication so asymmetric overlaps (e.g. A,A,A,A,B vs A,A,A,B) still find
+                // their full maximal match.
+                let mut start_i = i;
+                let mut start_j = j;
+                let mut already_covered = false;
+                while start_i > 0
+                    && start_j > 0
+                    && del_run.lines[start_i - 1].1 == add_run.lines[start_j - 1].1
+                {
+                    if !is_uniform_continuation(&del_run.lines, start_i - 1)
+                        && !is_uniform_continuation(&add_run.lines, start_j - 1)
+                    {
+                        already_covered = true;
+                        break;
+                    }
+                    start_i -= 1;
+                    start_j -= 1;
+                    work += 1;
+                    if work > MAX_MOVED_WORK {
+                        return Some(moved);
+                    }
+                }
+                if already_covered {
+                    continue;
+                }
+
+                let max_right = (del_run.lines.len() - i).min(add_run.lines.len() - j);
+                let mut right_len = MIN_MOVED_LINES;
+                while right_len < max_right
+                    && del_run.lines[i + right_len].1 == add_run.lines[j + right_len].1
+                {
+                    right_len += 1;
+                    work += 1;
+                    if work > MAX_MOVED_WORK {
+                        break;
+                    }
+                }
+                let match_len = (i - start_i) + right_len;
                 if match_len >= MIN_MOVED_LINES {
-                    let alnum_count: usize = add_run.lines[j..j + match_len]
-                        .iter()
-                        .map(|(_, s, _)| s.chars().filter(|c| c.is_alphanumeric()).count())
-                        .sum();
+                    let alnum_count =
+                        add_run.alnum_prefix[start_j + match_len] - add_run.alnum_prefix[start_j];
                     if alnum_count >= MIN_MOVED_ALNUM_CHARS {
-                        for k in 0..match_len {
-                            moved.insert((
-                                del_run.file_idx,
-                                del_run.hunk_idx,
-                                del_run.lines[i + k].0,
-                            ));
-                            moved.insert((
-                                add_run.file_idx,
-                                add_run.hunk_idx,
-                                add_run.lines[j + k].0,
-                            ));
+                        for (del_line, add_line) in del_run.lines[start_i..start_i + match_len]
+                            .iter()
+                            .zip(&add_run.lines[start_j..start_j + match_len])
+                        {
+                            moved.insert((del_run.file_idx, del_run.hunk_idx, del_line.0));
+                            moved.insert((add_run.file_idx, add_run.hunk_idx, add_line.0));
                         }
                     }
+                }
+                if work > MAX_MOVED_WORK {
+                    return Some(moved);
                 }
             }
         }
     }
 
-    moved
+    Some(moved)
 }
 
 /// Computes the 1-based line number of the first modified line in a hunk.

@@ -33,9 +33,32 @@ enum FrameKind {
     CommandSub {
         /// Number of open unquoted `(` subshells/groups inside this `$(...)`.
         paren_depth: usize,
+        /// `true` immediately after opening `$(` (preserved across `\<newline>`),
+        /// so an immediately following `(` transitions into `$((...))`.
+        just_opened: bool,
+    },
+    /// `$((...))` POSIX arithmetic expansion.
+    ArithExpansion {
+        /// Number of open nested `(` groups inside this `$((...))`.
+        paren_depth: usize,
+        /// `true` immediately after the first closing `)` at `paren_depth == 0`,
+        /// expecting the second `)` of `))`.
+        closing_first_paren: bool,
     },
     /// `${...}` parameter expansion.
-    ParamExpansion,
+    ParamExpansion {
+        /// Whether this parameter expansion was opened inside a double-quoted context
+        /// (`"..."`, another double-quoted `"${...}"`, or `$((...))`).
+        double_quoted: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CmdPrefix {
+    None,
+    Time,
+    FunctionName,
+    Coproc,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,21 +70,29 @@ enum FrameQuote {
         cmd_pos: bool,
         /// Immediately after an unescaped `$`.
         dollar: bool,
+        /// Count of consecutive unquoted `<` characters (clamped to 4) in `Root` or `CommandSub`,
+        /// used to detect POSIX here-documents (`<<` / `<<-`) while allowing `<` and Bash `<<<`.
+        lt_run: u8,
+        /// `true` immediately after an unquoted `(` in `Root` or `CommandSub` (preserved across
+        /// `\<newline>`), so an immediately following `(` pushes `ArithExpansion` for bare `((...))`.
+        after_open_paren: bool,
     },
     SingleQuoted,
     AnsiCQuoted,
     DoubleQuoted {
         /// Immediately after an unescaped `$` inside `"..."`.
         dollar: bool,
-        /// Immediately after `$$` (PID special parameter) inside `"..."`; a following `(` or `{`
-        /// triggers cross-shell parser divergence between Bash and Dash when quotes appear inside.
+        /// Immediately after `$$` (PID special parameter) inside `"..."`; a following `(`, `{`,
+        /// or `[` triggers cross-shell parser divergence between Bash and Dash.
         after_double_dollar: bool,
         /// Immediately after a literal `'` inside `"..."` (detects `"'$(` or double-quoted `'` + backtick).
         prev_single_quote: bool,
     },
     Backtick {
-        /// Whether this backtick substitution was opened inside `"..."`.
+        /// Whether backtick backslash-reduction follows double-quoted rules.
         double_quoted: bool,
+        /// Whether closing `` ` `` returns this frame to `DoubleQuoted` (`true`) or `Unquoted` (`false`).
+        return_to_double_quoted: bool,
     },
     Comment,
 }
@@ -71,11 +102,14 @@ struct LexFrame {
     kind: FrameKind,
     quote: FrameQuote,
     escaped: bool,
-    /// Small buffer for tracking unquoted ASCII keywords (`case`, `if`, `then`, `elif`, `else`, `while`, `until`, `do`, `{`, `!`, `time`).
-    word_buf: [u8; 5],
+    /// Small buffer for tracking unquoted ASCII keywords (`case`, `if`, `then`, `elif`, `else`,
+    /// `while`, `until`, `do`, `{`, `}`, `fi`, `done`, `esac`, `]]`, `!`, `time`, `function`,
+    /// `for`, `select`, `coproc`, `-p`, `--`).
+    word_buf: [u8; 8],
     word_len: usize,
     word_overflow: bool,
     word_started_at_cmd_pos: bool,
+    cmd_prefix: CmdPrefix,
 }
 
 impl LexFrame {
@@ -86,12 +120,15 @@ impl LexFrame {
                 word_start: true,
                 cmd_pos: true,
                 dollar: false,
+                lt_run: 0,
+                after_open_paren: false,
             },
             escaped: false,
-            word_buf: [0; 5],
+            word_buf: [0; 8],
             word_len: 0,
             word_overflow: false,
             word_started_at_cmd_pos: true,
+            cmd_prefix: CmdPrefix::None,
         }
     }
 
@@ -132,34 +169,73 @@ impl LexFrame {
             && matches!(delimiter, ' ' | '\t' | '\n');
 
         let next_cmd_pos = match delimiter {
-            ';' | '&' | '|' | '\n' | '(' | ')' => true,
+            ';' | '&' | '|' | '\n' | '(' | ')' => {
+                self.cmd_prefix = CmdPrefix::None;
+                true
+            }
             ' ' | '\t' => {
                 if !had_word {
                     match self.quote {
                         FrameQuote::Unquoted { cmd_pos, .. } => cmd_pos,
                         _ => false,
                     }
+                } else if self.cmd_prefix == CmdPrefix::FunctionName {
+                    // Consume `<name>` / `<var>` (of any length) after `function`/`for`/`select`;
+                    // the following token (`{`, `(`, `do`, `case`, `if`, ...) is in command position.
+                    self.cmd_prefix = CmdPrefix::None;
+                    true
+                } else if self.cmd_prefix == CmdPrefix::Time && word == Some(b"-p") {
+                    true
+                } else if self.cmd_prefix == CmdPrefix::Time && word == Some(b"--") {
+                    self.cmd_prefix = CmdPrefix::None;
+                    true
+                } else if word == Some(b"]]") {
+                    // Bash `[[ ... ]]` can precede `then`/`do`/`else`/`elif`/`}`/`fi`/`done`
+                    // without `;` even though `[[ ...` cleared `word_started_at_cmd_pos`.
+                    self.cmd_prefix = CmdPrefix::None;
+                    true
                 } else if self.word_started_at_cmd_pos {
-                    matches!(
-                        word,
+                    let was_coproc = self.cmd_prefix == CmdPrefix::Coproc;
+                    match word {
+                        Some(b"time") => {
+                            self.cmd_prefix = CmdPrefix::Time;
+                            true
+                        }
+                        Some(b"function" | b"for" | b"select") => {
+                            self.cmd_prefix = CmdPrefix::FunctionName;
+                            false
+                        }
+                        Some(b"coproc") => {
+                            self.cmd_prefix = CmdPrefix::Coproc;
+                            true
+                        }
                         Some(
-                            b"if"
-                                | b"then"
-                                | b"elif"
-                                | b"else"
-                                | b"while"
-                                | b"until"
-                                | b"do"
-                                | b"{"
-                                | b"!"
-                                | b"time"
-                        )
-                    )
+                            b"if" | b"then" | b"elif" | b"else" | b"while" | b"until" | b"do"
+                            | b"{" | b"}" | b"fi" | b"done" | b"esac" | b"!",
+                        ) => {
+                            self.cmd_prefix = CmdPrefix::None;
+                            true
+                        }
+                        _ if was_coproc => {
+                            // Optional custom coproc name (`coproc MYCOPROCSLUG { case ... }`)
+                            // of any length: consume the name and leave command position open.
+                            self.cmd_prefix = CmdPrefix::None;
+                            true
+                        }
+                        _ => {
+                            self.cmd_prefix = CmdPrefix::None;
+                            false
+                        }
+                    }
                 } else {
+                    self.cmd_prefix = CmdPrefix::None;
                     false
                 }
             }
-            _ => false,
+            _ => {
+                self.cmd_prefix = CmdPrefix::None;
+                false
+            }
         };
 
         self.word_len = 0;
@@ -171,12 +247,12 @@ impl LexFrame {
 
 /// Sticky fault flags recorded during a [`ShellLexer`] scan.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct LexerFlags(u8);
+struct LexerFlags(u16);
 
 impl LexerFlags {
-    const DEPTH_EXCEEDED: u8 = 1 << 0;
-    const UNESCAPED_DQ_IN_BACKTICK: u8 = 1 << 1;
-    const UNSAFE_DQ_SUBSHELL: u8 = 1 << 2;
+    const DEPTH_EXCEEDED: u16 = 1 << 0;
+    const UNESCAPED_DQ_IN_BACKTICK: u16 = 1 << 1;
+    const UNSAFE_DQ_SUBSHELL: u16 = 1 << 2;
     /// Set when a `case` keyword in command position appears inside `$(...)`.
     ///
     /// Unbalanced `pat)` patterns inside `$(...)` are parsed incompatibly across POSIX shells:
@@ -184,16 +260,28 @@ impl LexerFlags {
     /// `dash` and Bash 4+ keep `$(...)` open until `esac)`. Nested `(case ... esac)` inside
     /// `$(...)` also desynchronizes paren depth from the enclosing subshell. Failing closed for
     /// the remainder of the command eliminates cross-shell parser-differential RCEs.
-    const CASE_IN_CMDSUB: u8 = 1 << 3;
+    const CASE_IN_CMDSUB: u16 = 1 << 3;
     /// Set when `$$(` or `$${` appears inside double quotes (`"$$(...)"`), where Bash and Dash
     /// disagree on how inner double quotes terminate the enclosing quoted string.
-    const AMBIGUOUS_DQ_DOUBLE_DOLLAR: u8 = 1 << 4;
+    const AMBIGUOUS_DQ_DOUBLE_DOLLAR: u16 = 1 << 4;
+    /// Set when an arithmetic expansion `$((...))` contains quotes (`'`, `"`, `$'`, `$"`)
+    /// or malformed closing syntax (`$((cmd); cmd)`) that can trigger cross-shell parser divergence.
+    const UNSAFE_ARITH_EXPANSION: u16 = 1 << 5;
+    /// Set when an unquoted here-document operator (`<<` / `<<-`) is encountered.
+    const HEREDOC: u16 = 1 << 6;
+    /// Set when an unescaped `'` or `$'` appears inside a double-quoted parameter expansion
+    /// (`"${...}"`), where POSIX shells (`dash`, `bash --posix`) treat `'` literally while
+    /// non-POSIX Bash treats it as a quote delimiter.
+    const AMBIGUOUS_DQ_PARAM_EXP: u16 = 1 << 7;
+    /// Set when an escaped single quote (`\'`) appears inside ANSI-C quoting (`$'...'`),
+    /// which flips single-quote parity on `/bin/sh` implementations (`dash`/`ash`) lacking `$'...'`.
+    const AMBIGUOUS_ANSI_C_ESCAPED_QUOTE: u16 = 1 << 8;
 
-    fn set(&mut self, bit: u8) {
+    fn set(&mut self, bit: u16) {
         self.0 |= bit;
     }
 
-    const fn contains(self, bit: u8) -> bool {
+    const fn contains(self, bit: u16) -> bool {
         (self.0 & bit) != 0
     }
 }
@@ -245,17 +333,37 @@ impl ShellLexer {
     /// clearing any transient `$` lookahead or pending backslash escape so subsequent template
     /// characters (such as `(` or `#`) are lexed accurately.
     pub(crate) fn after_macro_value(&mut self) {
+        let mut saw_heredoc = false;
         let frame = self.top_mut();
         frame.escaped = false;
+        match &mut frame.kind {
+            FrameKind::CommandSub { just_opened, .. } => {
+                *just_opened = false;
+            }
+            FrameKind::ArithExpansion {
+                closing_first_paren,
+                ..
+            } => {
+                *closing_first_paren = false;
+            }
+            FrameKind::Root | FrameKind::ParamExpansion { .. } => {}
+        }
         match &mut frame.quote {
             FrameQuote::Unquoted {
                 word_start,
                 cmd_pos,
                 dollar,
+                lt_run,
+                after_open_paren,
             } => {
                 let cur_cmd_pos = *cmd_pos;
+                if *lt_run == 2 {
+                    saw_heredoc = true;
+                }
                 *word_start = false;
                 *dollar = false;
+                *lt_run = 0;
+                *after_open_paren = false;
                 frame.mark_non_keyword_word(cur_cmd_pos);
             }
             FrameQuote::DoubleQuoted {
@@ -271,6 +379,9 @@ impl ShellLexer {
             | FrameQuote::AnsiCQuoted
             | FrameQuote::Backtick { .. }
             | FrameQuote::Comment => {}
+        }
+        if saw_heredoc {
+            self.flags.set(LexerFlags::HEREDOC);
         }
     }
 
@@ -299,9 +410,43 @@ impl ShellLexer {
                     .to_string(),
             ));
         }
+        if self.flags.contains(LexerFlags::UNSAFE_ARITH_EXPANSION) {
+            return Err(TigError::Command(
+                "Macro expansion is not supported with unsafe or ambiguous arithmetic expansion ($((...)))"
+                    .to_string(),
+            ));
+        }
+        if self.flags.contains(LexerFlags::HEREDOC)
+            || matches!(self.top().quote, FrameQuote::Unquoted { lt_run: 2, .. })
+        {
+            return Err(TigError::Command(
+                "Macro expansion is not supported with shell here-documents (<< / <<-)".to_string(),
+            ));
+        }
+        if self.flags.contains(LexerFlags::AMBIGUOUS_DQ_PARAM_EXP) {
+            return Err(TigError::Command(
+                "Macro expansion is not supported with single quotes inside double-quoted parameter expansion (\"${...}\") due to shell parser ambiguity"
+                    .to_string(),
+            ));
+        }
+        if self
+            .flags
+            .contains(LexerFlags::AMBIGUOUS_ANSI_C_ESCAPED_QUOTE)
+        {
+            return Err(TigError::Command(
+                "Macro expansion is not supported with escaped single quotes (\\') inside ANSI-C quoting ($'...') due to shell parser ambiguity"
+                    .to_string(),
+            ));
+        }
 
         for frame in &self.frames {
-            if matches!(frame.kind, FrameKind::ParamExpansion) {
+            if matches!(frame.kind, FrameKind::ArithExpansion { .. }) {
+                return Err(TigError::Command(
+                    "Macro expansion is not supported inside arithmetic expansion ($((...))); move the macro outside $((...))"
+                        .to_string(),
+                ));
+            }
+            if matches!(frame.kind, FrameKind::ParamExpansion { .. }) {
                 return Err(TigError::Command(
                     "Macro expansion is not supported inside parameter expansion (${...}); move the macro outside ${...}"
                         .to_string(),
@@ -345,19 +490,47 @@ impl ShellLexer {
         if self.top().escaped {
             self.top_mut().escaped = false;
             match self.top().quote {
-                FrameQuote::Unquoted { cmd_pos, .. } => {
+                FrameQuote::Unquoted {
+                    cmd_pos, lt_run, ..
+                } => {
                     if ch == '\n' {
                         // POSIX line continuation: `\<newline>` is deleted before tokenization,
-                        // preserving pending `$`, word_start, cmd_pos, and in-progress keywords.
+                        // preserving pending `$`, word_start, cmd_pos, lt_run, CommandSub
+                        // `just_opened`, ArithExpansion `closing_first_paren`, and in-progress
+                        // keywords.
                         return;
                     }
+                    if lt_run == 2 {
+                        self.flags.set(LexerFlags::HEREDOC);
+                    }
+                    let mut unsafe_arith = false;
                     let frame = self.top_mut();
+                    match &mut frame.kind {
+                        FrameKind::CommandSub { just_opened, .. } => {
+                            *just_opened = false;
+                        }
+                        FrameKind::ArithExpansion {
+                            closing_first_paren,
+                            ..
+                        } => {
+                            if *closing_first_paren || matches!(ch, '\'' | '"') {
+                                unsafe_arith = true;
+                            }
+                            *closing_first_paren = false;
+                        }
+                        FrameKind::Root | FrameKind::ParamExpansion { .. } => {}
+                    }
                     frame.quote = FrameQuote::Unquoted {
                         word_start: false,
                         cmd_pos,
                         dollar: false,
+                        lt_run: 0,
+                        after_open_paren: false,
                     };
                     frame.mark_non_keyword_word(cmd_pos);
+                    if unsafe_arith {
+                        self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
+                    }
                 }
                 FrameQuote::DoubleQuoted { .. } => {
                     if ch == '\n' {
@@ -371,8 +544,12 @@ impl ShellLexer {
                         prev_single_quote: ch == '\'',
                     };
                 }
-                FrameQuote::AnsiCQuoted => {}
-                FrameQuote::Backtick { double_quoted } => {
+                FrameQuote::AnsiCQuoted => {
+                    if ch == '\'' {
+                        self.flags.set(LexerFlags::AMBIGUOUS_ANSI_C_ESCAPED_QUOTE);
+                    }
+                }
+                FrameQuote::Backtick { double_quoted, .. } => {
                     if let Some(buf) = self.active_backtick.as_mut() {
                         let strip_bs = if double_quoted {
                             matches!(ch, '\\' | '$' | '`' | '"')
@@ -403,10 +580,13 @@ impl ShellLexer {
                         word_start: true,
                         cmd_pos: true,
                         dollar: false,
+                        lt_run: 0,
+                        after_open_paren: false,
                     };
                     frame.word_len = 0;
                     frame.word_overflow = false;
                     frame.word_started_at_cmd_pos = true;
+                    frame.cmd_prefix = CmdPrefix::None;
                 }
             }
             FrameQuote::SingleQuoted => {
@@ -416,6 +596,8 @@ impl ShellLexer {
                         word_start: false,
                         cmd_pos: frame.word_started_at_cmd_pos,
                         dollar: false,
+                        lt_run: 0,
+                        after_open_paren: false,
                     };
                 }
             }
@@ -427,18 +609,23 @@ impl ShellLexer {
                         word_start: false,
                         cmd_pos: frame.word_started_at_cmd_pos,
                         dollar: false,
+                        lt_run: 0,
+                        after_open_paren: false,
                     };
                 }
                 _ => {}
             },
-            FrameQuote::Backtick { double_quoted } => match ch {
+            FrameQuote::Backtick {
+                double_quoted,
+                return_to_double_quoted,
+            } => match ch {
                 '\\' => self.top_mut().escaped = true,
                 '`' => {
                     if let Some(buf) = self.active_backtick.take() {
                         self.completed_backticks.push((buf, double_quoted));
                     }
                     let frame = self.top_mut();
-                    frame.quote = if double_quoted {
+                    frame.quote = if return_to_double_quoted {
                         FrameQuote::DoubleQuoted {
                             dollar: false,
                             after_double_dollar: false,
@@ -449,6 +636,8 @@ impl ShellLexer {
                             word_start: false,
                             cmd_pos: frame.word_started_at_cmd_pos,
                             dollar: false,
+                            lt_run: 0,
+                            after_open_paren: false,
                         }
                     };
                 }
@@ -459,6 +648,8 @@ impl ShellLexer {
                         word_start: false,
                         cmd_pos: false,
                         dollar: false,
+                        lt_run: 0,
+                        after_open_paren: false,
                     };
                 }
                 _ => {
@@ -483,7 +674,10 @@ impl ShellLexer {
                                 after_double_dollar: false,
                                 prev_single_quote: false,
                             };
-                            self.push_frame(FrameKind::CommandSub { paren_depth: 0 });
+                            self.push_frame(FrameKind::CommandSub {
+                                paren_depth: 0,
+                                just_opened: true,
+                            });
                             return;
                         }
                         '{' => {
@@ -492,7 +686,19 @@ impl ShellLexer {
                                 after_double_dollar: false,
                                 prev_single_quote: false,
                             };
-                            self.push_frame(FrameKind::ParamExpansion);
+                            self.push_frame(FrameKind::ParamExpansion {
+                                double_quoted: true,
+                            });
+                            return;
+                        }
+                        '[' => {
+                            // Legacy Bash `$[...]` arithmetic expansion inside `"..."`.
+                            self.top_mut().quote = FrameQuote::DoubleQuoted {
+                                dollar: false,
+                                after_double_dollar: false,
+                                prev_single_quote: false,
+                            };
+                            self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
                             return;
                         }
                         '\\' => {
@@ -506,6 +712,8 @@ impl ShellLexer {
                                 word_start: false,
                                 cmd_pos: frame.word_started_at_cmd_pos,
                                 dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
                             };
                             return;
                         }
@@ -524,6 +732,7 @@ impl ShellLexer {
                             }
                             self.top_mut().quote = FrameQuote::Backtick {
                                 double_quoted: true,
+                                return_to_double_quoted: true,
                             };
                             self.active_backtick = Some(String::new());
                             return;
@@ -539,7 +748,7 @@ impl ShellLexer {
                     }
                 }
 
-                if after_double_dollar && matches!(ch, '(' | '{') {
+                if after_double_dollar && matches!(ch, '(' | '{' | '[') {
                     self.flags.set(LexerFlags::AMBIGUOUS_DQ_DOUBLE_DOLLAR);
                 }
 
@@ -554,6 +763,8 @@ impl ShellLexer {
                             word_start: false,
                             cmd_pos: frame.word_started_at_cmd_pos,
                             dollar: false,
+                            lt_run: 0,
+                            after_open_paren: false,
                         };
                     }
                     '$' => {
@@ -569,6 +780,7 @@ impl ShellLexer {
                         }
                         self.top_mut().quote = FrameQuote::Backtick {
                             double_quoted: true,
+                            return_to_double_quoted: true,
                         };
                         self.active_backtick = Some(String::new());
                     }
@@ -592,6 +804,8 @@ impl ShellLexer {
                 word_start,
                 cmd_pos,
                 dollar,
+                lt_run,
+                after_open_paren,
             } => {
                 if dollar {
                     match ch {
@@ -601,9 +815,14 @@ impl ShellLexer {
                                 word_start: false,
                                 cmd_pos,
                                 dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
                             };
                             frame.mark_non_keyword_word(cmd_pos);
-                            self.push_frame(FrameKind::CommandSub { paren_depth: 0 });
+                            self.push_frame(FrameKind::CommandSub {
+                                paren_depth: 0,
+                                just_opened: true,
+                            });
                             return;
                         }
                         '{' => {
@@ -612,25 +831,84 @@ impl ShellLexer {
                                 word_start: false,
                                 cmd_pos,
                                 dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
                             };
                             frame.mark_non_keyword_word(cmd_pos);
-                            self.push_frame(FrameKind::ParamExpansion);
+                            let double_quoted = matches!(
+                                top_kind,
+                                FrameKind::ParamExpansion {
+                                    double_quoted: true
+                                } | FrameKind::ArithExpansion { .. }
+                            );
+                            self.push_frame(FrameKind::ParamExpansion { double_quoted });
+                            return;
+                        }
+                        '[' => {
+                            // Legacy Bash `$[...]` arithmetic expansion.
+                            let frame = self.top_mut();
+                            frame.mark_non_keyword_word(cmd_pos);
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos,
+                                dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
+                            };
+                            self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
                             return;
                         }
                         '\'' => {
                             let frame = self.top_mut();
                             frame.mark_non_keyword_word(cmd_pos);
-                            frame.quote = FrameQuote::AnsiCQuoted;
+                            match top_kind {
+                                FrameKind::ArithExpansion { .. } => {
+                                    frame.quote = FrameQuote::Unquoted {
+                                        word_start: false,
+                                        cmd_pos,
+                                        dollar: false,
+                                        lt_run: 0,
+                                        after_open_paren: false,
+                                    };
+                                    self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
+                                }
+                                FrameKind::ParamExpansion {
+                                    double_quoted: true,
+                                } => {
+                                    frame.quote = FrameQuote::Unquoted {
+                                        word_start: false,
+                                        cmd_pos,
+                                        dollar: false,
+                                        lt_run: 0,
+                                        after_open_paren: false,
+                                    };
+                                    self.flags.set(LexerFlags::AMBIGUOUS_DQ_PARAM_EXP);
+                                }
+                                _ => {
+                                    frame.quote = FrameQuote::AnsiCQuoted;
+                                }
+                            }
                             return;
                         }
                         '"' => {
                             let frame = self.top_mut();
                             frame.mark_non_keyword_word(cmd_pos);
-                            frame.quote = FrameQuote::DoubleQuoted {
-                                dollar: false,
-                                after_double_dollar: false,
-                                prev_single_quote: false,
-                            };
+                            if matches!(top_kind, FrameKind::ArithExpansion { .. }) {
+                                frame.quote = FrameQuote::Unquoted {
+                                    word_start: false,
+                                    cmd_pos,
+                                    dollar: false,
+                                    lt_run: 0,
+                                    after_open_paren: false,
+                                };
+                                self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
+                            } else {
+                                frame.quote = FrameQuote::DoubleQuoted {
+                                    dollar: false,
+                                    after_double_dollar: false,
+                                    prev_single_quote: false,
+                                };
+                            }
                             return;
                         }
                         '\\' => {
@@ -646,14 +924,24 @@ impl ShellLexer {
                                 word_start: false,
                                 cmd_pos,
                                 dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
                             };
                             return;
                         }
                         '`' => {
                             let frame = self.top_mut();
                             frame.mark_non_keyword_word(cmd_pos);
+                            let double_quoted = matches!(
+                                top_kind,
+                                FrameKind::ArithExpansion { .. }
+                                    | FrameKind::ParamExpansion {
+                                        double_quoted: true
+                                    }
+                            );
                             frame.quote = FrameQuote::Backtick {
-                                double_quoted: false,
+                                double_quoted,
+                                return_to_double_quoted: false,
                             };
                             self.active_backtick = Some(String::new());
                             return;
@@ -665,55 +953,206 @@ impl ShellLexer {
                                 word_start: false,
                                 cmd_pos,
                                 dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
                             };
-                            // Fall through to handle `ch` (e.g., whitespace, `)`, `}` after `$`).
+                            // Fall through to handle `ch` (e.g., whitespace, `)`, `}`, `<` after `$`).
                         }
                     }
                 }
 
                 // Re-read after clearing `dollar` if we fell through.
-                let (cur_word_start, cur_cmd_pos) = match self.top().quote {
-                    FrameQuote::Unquoted {
-                        word_start,
-                        cmd_pos,
-                        ..
-                    } => (word_start, cmd_pos),
-                    _ => (word_start, cmd_pos),
-                };
+                let (cur_word_start, cur_cmd_pos, cur_lt_run, cur_after_open_paren) =
+                    match self.top().quote {
+                        FrameQuote::Unquoted {
+                            word_start,
+                            cmd_pos,
+                            lt_run,
+                            after_open_paren,
+                            ..
+                        } => (word_start, cmd_pos, lt_run, after_open_paren),
+                        _ => (word_start, cmd_pos, lt_run, after_open_paren),
+                    };
+
+                // Immediately after `$(`, a second `(` transitions into arithmetic expansion `$((...))`.
+                if let FrameKind::CommandSub {
+                    just_opened: true, ..
+                } = top_kind
+                {
+                    match ch {
+                        '\\' => {
+                            // Preserve `just_opened` in case `\n` follows (`$(\<newline>(...))`).
+                            self.top_mut().escaped = true;
+                            return;
+                        }
+                        '(' => {
+                            let frame = self.top_mut();
+                            frame.kind = FrameKind::ArithExpansion {
+                                paren_depth: 0,
+                                closing_first_paren: false,
+                            };
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: true,
+                                cmd_pos: false,
+                                dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
+                            };
+                            return;
+                        }
+                        _ => {
+                            if let FrameKind::CommandSub { just_opened, .. } =
+                                &mut self.top_mut().kind
+                            {
+                                *just_opened = false;
+                            }
+                        }
+                    }
+                }
+
+                // Immediately after the first closing `)` of `$((...))`, expect the second `)`.
+                if let FrameKind::ArithExpansion {
+                    closing_first_paren: true,
+                    ..
+                } = top_kind
+                {
+                    match ch {
+                        '\\' => {
+                            // Preserve `closing_first_paren` in case `\n` follows (`$((1)\<newline>)`).
+                            self.top_mut().escaped = true;
+                            return;
+                        }
+                        ')' => {
+                            self.frames.pop();
+                            return;
+                        }
+                        _ => {
+                            // Any non-`)` after the first `)` at depth 0 triggers cross-shell
+                            // arithmetic-to-subshell fallback ambiguity (e.g. `$((cmd); cmd)`).
+                            self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
+                            if let FrameKind::ArithExpansion {
+                                closing_first_paren,
+                                ..
+                            } = &mut self.top_mut().kind
+                            {
+                                *closing_first_paren = false;
+                            }
+                        }
+                    }
+                }
+
+                if ch == '\\' {
+                    // Preserve `word_buf`/`word_start`/`cmd_pos`/`lt_run`/`after_open_paren`
+                    // in case `\n` follows (POSIX line continuation).
+                    self.top_mut().escaped = true;
+                    return;
+                }
+
+                // Track consecutive `<` operators in `Root` and `CommandSub` to detect here-documents
+                // (`<<` / `<<-`) while permitting single `<` redirections and Bash `<<<` here-strings.
+                let track_heredoc =
+                    matches!(top_kind, FrameKind::Root | FrameKind::CommandSub { .. });
+                if track_heredoc && ch == '<' {
+                    let (next_cmd_pos, saw_case) = self.top_mut().finish_word('<');
+                    if saw_case {
+                        self.flags.set(LexerFlags::CASE_IN_CMDSUB);
+                    }
+                    let next_lt_run = cur_lt_run.saturating_add(1).min(4);
+                    if next_lt_run >= 4 {
+                        self.flags.set(LexerFlags::HEREDOC);
+                    }
+                    self.top_mut().quote = FrameQuote::Unquoted {
+                        word_start: true,
+                        cmd_pos: next_cmd_pos,
+                        dollar: false,
+                        lt_run: next_lt_run,
+                        after_open_paren: false,
+                    };
+                    return;
+                }
+                if cur_lt_run == 2 {
+                    self.flags.set(LexerFlags::HEREDOC);
+                }
+                if cur_lt_run != 0
+                    && let FrameQuote::Unquoted { lt_run, .. } = &mut self.top_mut().quote
+                {
+                    *lt_run = 0;
+                }
 
                 // Parameter expansion closes on the first unquoted `}`.
-                if top_kind == FrameKind::ParamExpansion && ch == '}' {
+                if matches!(top_kind, FrameKind::ParamExpansion { .. }) && ch == '}' {
                     self.frames.pop();
                     return;
                 }
 
-                // Comments start on `#` at word start outside `${...}`.
-                if ch == '#'
-                    && cur_word_start
-                    && matches!(top_kind, FrameKind::Root | FrameKind::CommandSub { .. })
-                {
-                    self.top_mut().quote = FrameQuote::Comment;
-                    return;
+                // Comments start on `#` at word start in `Root` and `CommandSub`; inside
+                // arithmetic expansion/commands, `#` at word start triggers cross-shell comment
+                // vs. arithmetic-syntax divergence (while base-N `16#ff` has `cur_word_start == false`).
+                if ch == '#' && cur_word_start {
+                    match top_kind {
+                        FrameKind::Root | FrameKind::CommandSub { .. } => {
+                            self.top_mut().quote = FrameQuote::Comment;
+                            return;
+                        }
+                        FrameKind::ArithExpansion { .. } => {
+                            self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
+                            return;
+                        }
+                        FrameKind::ParamExpansion { .. } => {}
+                    }
                 }
 
                 match ch {
-                    '\\' => {
-                        // Preserve `word_buf`/`word_start`/`cmd_pos` in case `\n` follows (POSIX line continuation).
-                        self.top_mut().escaped = true;
-                    }
                     '\'' => {
                         let frame = self.top_mut();
                         frame.mark_non_keyword_word(cur_cmd_pos);
-                        frame.quote = FrameQuote::SingleQuoted;
+                        match top_kind {
+                            FrameKind::ArithExpansion { .. } => {
+                                frame.quote = FrameQuote::Unquoted {
+                                    word_start: false,
+                                    cmd_pos: cur_cmd_pos,
+                                    dollar: false,
+                                    lt_run: 0,
+                                    after_open_paren: false,
+                                };
+                                self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
+                            }
+                            FrameKind::ParamExpansion {
+                                double_quoted: true,
+                            } => {
+                                frame.quote = FrameQuote::Unquoted {
+                                    word_start: false,
+                                    cmd_pos: cur_cmd_pos,
+                                    dollar: false,
+                                    lt_run: 0,
+                                    after_open_paren: false,
+                                };
+                                self.flags.set(LexerFlags::AMBIGUOUS_DQ_PARAM_EXP);
+                            }
+                            _ => {
+                                frame.quote = FrameQuote::SingleQuoted;
+                            }
+                        }
                     }
                     '"' => {
                         let frame = self.top_mut();
                         frame.mark_non_keyword_word(cur_cmd_pos);
-                        frame.quote = FrameQuote::DoubleQuoted {
-                            dollar: false,
-                            after_double_dollar: false,
-                            prev_single_quote: false,
-                        };
+                        if matches!(top_kind, FrameKind::ArithExpansion { .. }) {
+                            frame.quote = FrameQuote::Unquoted {
+                                word_start: false,
+                                cmd_pos: cur_cmd_pos,
+                                dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
+                            };
+                            self.flags.set(LexerFlags::UNSAFE_ARITH_EXPANSION);
+                        } else {
+                            frame.quote = FrameQuote::DoubleQuoted {
+                                dollar: false,
+                                after_double_dollar: false,
+                                prev_single_quote: false,
+                            };
+                        }
                     }
                     '$' => {
                         let frame = self.top_mut();
@@ -722,32 +1161,72 @@ impl ShellLexer {
                             word_start: false,
                             cmd_pos: cur_cmd_pos,
                             dollar: true,
+                            lt_run: 0,
+                            after_open_paren: false,
                         };
                     }
                     '`' => {
                         let frame = self.top_mut();
                         frame.mark_non_keyword_word(cur_cmd_pos);
+                        let double_quoted = matches!(
+                            top_kind,
+                            FrameKind::ArithExpansion { .. }
+                                | FrameKind::ParamExpansion {
+                                    double_quoted: true
+                                }
+                        );
                         frame.quote = FrameQuote::Backtick {
-                            double_quoted: false,
+                            double_quoted,
+                            return_to_double_quoted: false,
                         };
                         self.active_backtick = Some(String::new());
                     }
                     '(' => {
+                        if cur_after_open_paren
+                            && matches!(top_kind, FrameKind::Root | FrameKind::CommandSub { .. })
+                        {
+                            if let FrameKind::CommandSub { paren_depth, .. } =
+                                &mut self.top_mut().kind
+                            {
+                                *paren_depth = paren_depth.saturating_sub(1);
+                            }
+                            self.top_mut().quote = FrameQuote::Unquoted {
+                                word_start: true,
+                                cmd_pos: true,
+                                dollar: false,
+                                lt_run: 0,
+                                after_open_paren: false,
+                            };
+                            self.push_frame(FrameKind::ArithExpansion {
+                                paren_depth: 0,
+                                closing_first_paren: false,
+                            });
+                            return;
+                        }
                         let (next_cmd_pos, saw_case) = self.top_mut().finish_word('(');
                         if saw_case {
                             self.flags.set(LexerFlags::CASE_IN_CMDSUB);
                         }
-                        if let FrameKind::CommandSub { paren_depth } = &mut self.top_mut().kind {
-                            if *paren_depth >= MAX_LEXER_DEPTH {
-                                self.flags.set(LexerFlags::DEPTH_EXCEEDED);
-                            } else {
-                                *paren_depth += 1;
+                        match &mut self.top_mut().kind {
+                            FrameKind::CommandSub { paren_depth, .. }
+                            | FrameKind::ArithExpansion { paren_depth, .. } => {
+                                if *paren_depth >= MAX_LEXER_DEPTH {
+                                    self.flags.set(LexerFlags::DEPTH_EXCEEDED);
+                                } else {
+                                    *paren_depth += 1;
+                                }
                             }
+                            FrameKind::Root | FrameKind::ParamExpansion { .. } => {}
                         }
                         self.top_mut().quote = FrameQuote::Unquoted {
                             word_start: true,
                             cmd_pos: next_cmd_pos,
                             dollar: false,
+                            lt_run: 0,
+                            after_open_paren: matches!(
+                                top_kind,
+                                FrameKind::Root | FrameKind::CommandSub { .. }
+                            ),
                         };
                     }
                     ')' => {
@@ -755,27 +1234,58 @@ impl ShellLexer {
                         if saw_case {
                             self.flags.set(LexerFlags::CASE_IN_CMDSUB);
                         }
-                        if let FrameKind::CommandSub { paren_depth } = self.top().kind {
-                            if paren_depth > 0 {
-                                if let FrameKind::CommandSub { paren_depth: pd } =
-                                    &mut self.top_mut().kind
+                        match self.top().kind {
+                            FrameKind::CommandSub { paren_depth, .. } => {
+                                if paren_depth > 0 {
+                                    if let FrameKind::CommandSub {
+                                        paren_depth: pd, ..
+                                    } = &mut self.top_mut().kind
+                                    {
+                                        *pd -= 1;
+                                    }
+                                    self.top_mut().quote = FrameQuote::Unquoted {
+                                        word_start: true,
+                                        cmd_pos: next_cmd_pos,
+                                        dollar: false,
+                                        lt_run: 0,
+                                        after_open_paren: false,
+                                    };
+                                } else {
+                                    self.frames.pop();
+                                }
+                            }
+                            FrameKind::ArithExpansion { paren_depth, .. } => {
+                                if paren_depth > 0 {
+                                    if let FrameKind::ArithExpansion {
+                                        paren_depth: pd, ..
+                                    } = &mut self.top_mut().kind
+                                    {
+                                        *pd -= 1;
+                                    }
+                                } else if let FrameKind::ArithExpansion {
+                                    closing_first_paren,
+                                    ..
+                                } = &mut self.top_mut().kind
                                 {
-                                    *pd -= 1;
+                                    *closing_first_paren = true;
                                 }
                                 self.top_mut().quote = FrameQuote::Unquoted {
                                     word_start: true,
                                     cmd_pos: next_cmd_pos,
                                     dollar: false,
+                                    lt_run: 0,
+                                    after_open_paren: false,
                                 };
-                            } else {
-                                self.frames.pop();
                             }
-                        } else {
-                            self.top_mut().quote = FrameQuote::Unquoted {
-                                word_start: true,
-                                cmd_pos: next_cmd_pos,
-                                dollar: false,
-                            };
+                            FrameKind::Root | FrameKind::ParamExpansion { .. } => {
+                                self.top_mut().quote = FrameQuote::Unquoted {
+                                    word_start: true,
+                                    cmd_pos: next_cmd_pos,
+                                    dollar: false,
+                                    lt_run: 0,
+                                    after_open_paren: false,
+                                };
+                            }
                         }
                     }
                     ' ' | '\t' | '\n' | ';' | '&' | '|' | '<' | '>' => {
@@ -787,6 +1297,8 @@ impl ShellLexer {
                             word_start: true,
                             cmd_pos: next_cmd_pos,
                             dollar: false,
+                            lt_run: 0,
+                            after_open_paren: false,
                         };
                     }
                     _ => {
@@ -796,6 +1308,8 @@ impl ShellLexer {
                             word_start: false,
                             cmd_pos: cur_cmd_pos,
                             dollar: false,
+                            lt_run: 0,
+                            after_open_paren: false,
                         };
                     }
                 }
@@ -982,6 +1496,35 @@ fn verify_shell_safety_depth(cmd: &str, depth: usize) -> Result<()> {
                 .to_string(),
         ));
     }
+    if lexer.flags.contains(LexerFlags::UNSAFE_ARITH_EXPANSION) {
+        return Err(TigError::Command(
+            "Arithmetic expansion ($((...))) contains unsafe quotes or ambiguous closing syntax"
+                .to_string(),
+        ));
+    }
+    if lexer.flags.contains(LexerFlags::HEREDOC)
+        || matches!(lexer.top().quote, FrameQuote::Unquoted { lt_run: 2, .. })
+    {
+        return Err(TigError::Command(
+            "Shell here-documents (<< / <<-) are not supported in verified shell commands"
+                .to_string(),
+        ));
+    }
+    if lexer.flags.contains(LexerFlags::AMBIGUOUS_DQ_PARAM_EXP) {
+        return Err(TigError::Command(
+            "Single quotes inside double-quoted parameter expansion (\"${...}\") are not portable across POSIX shells"
+                .to_string(),
+        ));
+    }
+    if lexer
+        .flags
+        .contains(LexerFlags::AMBIGUOUS_ANSI_C_ESCAPED_QUOTE)
+    {
+        return Err(TigError::Command(
+            "Escaped single quotes (\\') inside ANSI-C quoting ($'...') are not portable across POSIX shells"
+                .to_string(),
+        ));
+    }
 
     let top = lexer.top();
     let valid_end_quote = matches!(top.quote, FrameQuote::Unquoted { .. } | FrameQuote::Comment);
@@ -1157,18 +1700,35 @@ mod tests {
             .expect("non-keyword 'case' argument must remain allowed");
         assert!(verify_shell_safety(&safe_expanded).is_ok());
 
-        // And a macro AFTER a closed `$'a\''` ANSI-C literal still works cleanly.
-        let after_ansi_c = ctx
+        // Escaped `\'` inside `$'...'` flips single-quote parity on `/bin/sh` (`dash`) and MUST
+        // fail closed, while portable ANSI-C literals without `\'` remain allowed.
+        let ansi_c_err = ctx
             .expand("printf '%s' $'a\\'' %(branch)", |_| None)
-            .expect("macro after closed ANSI-C string must succeed");
-        assert!(verify_shell_safety(&after_ansi_c).is_ok());
+            .expect_err("escaped single quote inside ANSI-C string must fail closed");
+        assert!(matches!(ansi_c_err, TigError::Command(_)));
+        for portable_ansi_c in [
+            "printf '%s' $'a\\n' %(branch)",
+            "printf '%s' $'a\\\\' %(branch)",
+        ] {
+            let expanded = ctx
+                .expand(portable_ansi_c, |_| None)
+                .expect("macro after portable ANSI-C string must succeed");
+            assert!(verify_shell_safety(&expanded).is_ok());
+        }
     }
 
     #[test]
     fn test_quote_state_edge_transitions_and_verify_shell_safety_errors() {
         let mut lexer = ShellLexer::new();
-        lexer.advance("$\\a$'x\\''$\"y\"$$$`echo hi`$( (echo a) )${#VAR}");
+        lexer.advance("$\\a$'x\\n'$\"y\"$$$`echo hi`$( (echo a) )${#VAR}");
         assert_eq!(lexer.macro_context().unwrap(), MacroQuoteContext::Unquoted);
+
+        let mut lexer_ansi_c_esc = ShellLexer::new();
+        lexer_ansi_c_esc.advance("$'x\\''");
+        assert!(matches!(
+            lexer_ansi_c_esc.macro_context(),
+            Err(TigError::Command(_))
+        ));
 
         let mut lexer_dq = ShellLexer::new();
         lexer_dq.advance("\"$\\a$\"\"$$\"\"$`echo hi`\"\"${X:-\"nested\"}\"");
@@ -1195,7 +1755,9 @@ mod tests {
         assert!(verify_shell_safety("echo $(echo hi # comment)").is_err());
         assert!(verify_shell_safety("echo $(echo hi # comment\n)").is_ok());
         assert!(verify_shell_safety("echo hi # don't").is_ok());
-        assert!(verify_shell_safety("echo $'a\\''").is_ok());
+        assert!(verify_shell_safety("echo $'a\\''").is_err());
+        assert!(verify_shell_safety("echo $'a\\n'").is_ok());
+        assert!(verify_shell_safety("echo $'a\\\\'").is_ok());
         assert!(verify_shell_safety("echo \"${X:-\"nested\"}\"").is_ok());
         // `case` inside `$(...)` is rejected as non-portable across POSIX shells (macOS /bin/sh Bash 3.2);
         // top-level `case` outside `$(...)` remains allowed.
@@ -1518,5 +2080,161 @@ mod tests {
                 "ambiguous double-quoted $$ template must fail closed: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn test_arith_heredoc_dq_param_and_ansi_c_edge_cases() {
+        // BUG-01: arithmetic closing_first_paren escaped non-`\n`, quotes, base-N `#`, `<<`,
+        // nested parens, line continuation, backticks, and `after_macro_value` clearing `just_opened`.
+        for bad in [
+            r"echo $((1)\))",
+            r"echo $((1)\x)",
+            r"echo $((1)\)))",
+            "echo $((1) )",
+            "echo $((1); echo 2)",
+            "echo $(( \"a\" ))",
+            "echo $(( $'a' ))",
+            "echo $(( $\"a\" ))",
+            r"echo $(( \'$(id)\' ))",
+            "echo $(( ${X:-'a'} ))",
+            "echo $((`echo \"hi\"`))",
+            &format!("echo $(({}1{}))", "(".repeat(70), ")".repeat(70)),
+        ] {
+            assert!(
+                matches!(verify_shell_safety(bad), Err(TigError::Command(_))),
+                "expected Err for unsafe arithmetic `{bad}`"
+            );
+        }
+        for ok in [
+            "echo $(( (1 + 2) * 3 ))",
+            "echo $((16#ff + 1))",
+            "echo $((1 << 2))",
+            "echo $((1 + (2)))",
+            "echo $((1 + 2)\\\n)",
+            "echo $(( `echo 1` + 2 ))",
+            "echo $(( ${X:-1} + 2 ))",
+            "echo $(( $((1 + 2)) + 3 ))",
+        ] {
+            assert!(
+                verify_shell_safety(ok).is_ok(),
+                "expected Ok for benign arithmetic `{ok}`"
+            );
+        }
+
+        // `after_macro_value` clears `just_opened`, so `$(%(branch)(echo hi))` is NOT `$((...))`.
+        let mut lexer = ShellLexer::new();
+        lexer.advance("$(");
+        assert_eq!(lexer.macro_context().unwrap(), MacroQuoteContext::Unquoted);
+        lexer.after_macro_value();
+        lexer.advance("(echo hi))");
+        assert_eq!(lexer.macro_context().unwrap(), MacroQuoteContext::Unquoted);
+
+        // BUG-02: heredoc variants (`<<\EOF`, `<<<<EOF`, `$(cat <<EOF...)`, `<<#`, trailing `<<\`)
+        // fail closed while `<`, `<\<`, `<<<`, and `${X:-<<}` remain allowed.
+        for bad in [
+            r"cat <<\EOF",
+            "cat <<<<EOF",
+            "cat <<#",
+            "cat <<''",
+            "cat <<\"\"",
+            "echo $(cat <<EOF\nhi\nEOF)",
+            "echo $(cat <<)",
+            "echo `cat <<EOF\nhi\nEOF`",
+            "cat <<\\\nEOF",
+        ] {
+            assert!(
+                matches!(verify_shell_safety(bad), Err(TigError::Command(_))),
+                "expected Err for heredoc `{bad}`"
+            );
+        }
+        for ok in [
+            r"cat <\<file",
+            "cat <<<'hello'",
+            "cat <<<\"hello\"",
+            "echo ${X:-<<}",
+            "echo \"<<\"",
+            "echo '<<'",
+        ] {
+            assert!(
+                verify_shell_safety(ok).is_ok(),
+                "expected Ok for non-heredoc `{ok}`"
+            );
+        }
+
+        // BUG-03: escaped `\'` inside double-quoted `"${...}"` and unquoted `${...}` inside `$(...)`
+        // remain valid, while nested `"${X:-${Y:-$'}'}}"` and `${X:-"${Y:-'a'}"}` fail closed.
+        assert!(verify_shell_safety(r#"echo "${X:-\'}""#).is_ok());
+        assert!(verify_shell_safety(r#"echo "${X:-$(echo ${Y:-'ok'})}""#).is_ok());
+        assert!(verify_shell_safety(r#"echo "${X:-${Y:-$'}'}}""#).is_err());
+        assert!(verify_shell_safety(r#"echo ${X:-"${Y:-'a'}"}"#).is_err());
+
+        // BUG-04: even backslash counts before closing `'` remain valid; odd counts fail closed.
+        assert!(verify_shell_safety(r"echo $'a\\\\'").is_ok());
+        assert!(verify_shell_safety(r"echo $'a\\\\\''").is_err());
+        assert!(verify_shell_safety(r"echo `echo $'a\''`").is_err());
+
+        // BUG-40/41/42: `#` at word start in `$((...))` / `((...))`, `$[...]` / `"$$[..."`,
+        // bare `((...))` edge transitions, and `function`/`coproc`/`time` multi-token prefixes.
+        for bad in [
+            "echo $((# ))",
+            "(( true # ))\necho ok",
+            "echo \"$\\\n[ 1 ]\"",
+            "echo $(( (1) )) $(( # ))",
+            "echo $( ((1); echo 2) )",
+            "echo $(time -p -p case x in x) echo ok;; esac)",
+            "echo $(time ! case x in x) echo ok;; esac)",
+            "echo $(function \"f\" { case x in x) echo ok;; esac; })",
+            "echo $(func\\\ntion f { case x in x) echo ok;; esac; })",
+            "echo $(until { false; } do case x in x) echo ok;; esac; done)",
+            "echo $(if false; then { true; } else case x in x) echo ok;; esac; fi)",
+            "echo $(if false; then { true; } elif case x in x) echo ok;; esac; then :; fi)",
+            "echo $(if { [[ 1 ]] } then case x in x) echo ok;; esac; fi)",
+            "echo $(for (( i=0; i<1; i++ )) do case x in x) echo ok;; esac; done)",
+            "echo $(if (( 1 )) then case x in x) echo ok;; esac; fi)",
+        ] {
+            assert!(
+                matches!(verify_shell_safety(bad), Err(TigError::Command(_))),
+                "expected Err for `{bad}`"
+            );
+        }
+        let ctx = MacroContext {
+            branch: Some("safe$(id)".to_string()),
+            ..Default::default()
+        };
+        assert!(ctx.expand("echo \"$$[%(branch)]\"", |_| None).is_err());
+        assert!(
+            ctx.expand(
+                "echo $(function %(branch) { case x in x) echo %(branch);; esac; })",
+                |_| None
+            )
+            .is_err()
+        );
+        for ok in [
+            "echo $(((1)))",
+            r"echo (\((echo hi))",
+            "echo $( (( 1 + 2 )); echo ok )",
+            "echo $(for (( i=0; i<3; i++ )); do echo ok; done)",
+            "echo $(echo time -p case)",
+            "echo $(echo function f case)",
+            "echo $(echo coproc P case)",
+            "echo $(echo fi case)",
+            "echo $(echo } case)",
+        ] {
+            assert!(verify_shell_safety(ok).is_ok(), "expected Ok for `{ok}`");
+        }
+
+        // `after_macro_value` clears `after_open_paren` so `(%(branch)(echo hi))` is not `((...))`.
+        let mut paren_lexer = ShellLexer::new();
+        paren_lexer.advance("(");
+        assert_eq!(
+            paren_lexer.macro_context().unwrap(),
+            MacroQuoteContext::Unquoted
+        );
+        paren_lexer.after_macro_value();
+        paren_lexer.advance("(echo hi))");
+        assert_eq!(
+            paren_lexer.macro_context().unwrap(),
+            MacroQuoteContext::Unquoted
+        );
     }
 }

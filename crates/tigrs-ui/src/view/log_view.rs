@@ -109,6 +109,9 @@ pub struct LogView {
     /// Per-commit line blocks so [`Self::fill_commit_diff`] replaces a commit block in
     /// $O(1)$ without splicing a flat `Vec<LogLine>`.
     blocks: Vec<Vec<LogLine>>,
+    /// Per-block sparse map from in-block line index to exact raw repository path bytes
+    /// whenever a diffstat entry's raw bytes differ from its sanitized display `file_path`.
+    block_raw_paths: Vec<std::collections::HashMap<usize, Box<[u8]>>>,
     /// Parallel flag indicating whether each block is still an unfilled placeholder.
     is_placeholder: Vec<bool>,
     /// Total number of logical lines across all blocks.
@@ -135,6 +138,7 @@ impl LogView {
         let raw_branch = branch_name.into();
         Self {
             blocks: Vec::new(),
+            block_raw_paths: Vec::new(),
             is_placeholder: Vec::new(),
             total_lines: 0,
             nav: ViewportCursor::new(),
@@ -189,8 +193,7 @@ impl LogView {
         self.nav.scroll_offset()
     }
 
-    /// Returns the logical line at `index` in $O(\log C)$ time via commit block offsets.
-    pub fn line_at(&self, index: usize) -> Option<&LogLine> {
+    fn block_and_offset(&self, index: usize) -> Option<(usize, usize)> {
         if index >= self.total_lines || self.blocks.is_empty() {
             return None;
         }
@@ -199,7 +202,26 @@ impl LogView {
             .partition_point(|&start| start <= index)
             .saturating_sub(1);
         let start = *self.commit_indices.get(block_pos)?;
-        self.blocks.get(block_pos)?.get(index.checked_sub(start)?)
+        let in_block = index.checked_sub(start)?;
+        if in_block < self.blocks.get(block_pos)?.len() {
+            Some((block_pos, in_block))
+        } else {
+            None
+        }
+    }
+
+    fn selected_raw_path_override(&self) -> Option<&[u8]> {
+        let (block_pos, in_block) = self.block_and_offset(self.nav.cursor())?;
+        self.block_raw_paths
+            .get(block_pos)?
+            .get(&in_block)
+            .map(Box::as_ref)
+    }
+
+    /// Returns the logical line at `index` in $O(\log C)$ time via commit block offsets.
+    pub fn line_at(&self, index: usize) -> Option<&LogLine> {
+        let (block_pos, in_block) = self.block_and_offset(index)?;
+        self.blocks.get(block_pos)?.get(in_block)
     }
 
     /// Iterates over all logical lines across all commit blocks in display order.
@@ -240,6 +262,7 @@ impl LogView {
     /// Clears all lines and resets the cursor.
     pub fn clear(&mut self) {
         self.blocks.clear();
+        self.block_raw_paths.clear();
         self.is_placeholder.clear();
         self.total_lines = 0;
         self.commit_indices.clear();
@@ -285,6 +308,7 @@ impl LogView {
         ];
         self.total_lines += block.len();
         self.blocks.push(block);
+        self.block_raw_paths.push(std::collections::HashMap::new());
         self.is_placeholder.push(true);
     }
 
@@ -303,12 +327,13 @@ impl LogView {
         let start_idx = self.commit_indices[commit_pos];
         let old_len = self.blocks[commit_pos].len();
         let end_idx = start_idx + old_len;
-        let new_lines = Self::build_commit_lines(diff, ref_names, self.locale);
+        let (new_lines, new_raw_paths) = Self::build_commit_lines(diff, ref_names, self.locale);
         let new_len = new_lines.len();
         self.first_parent_by_commit
             .insert(commit_id, diff.parent_ids.first().copied());
 
         self.blocks[commit_pos] = new_lines;
+        self.block_raw_paths[commit_pos] = new_raw_paths;
         if let Some(flag) = self.is_placeholder.get_mut(commit_pos) {
             *flag = false;
         }
@@ -361,9 +386,10 @@ impl LogView {
         self.commit_pos_by_id.insert(diff.commit_id, commit_pos);
         self.first_parent_by_commit
             .insert(diff.commit_id, diff.parent_ids.first().copied());
-        let block = Self::build_commit_lines(diff, ref_names, self.locale);
+        let (block, raw_paths) = Self::build_commit_lines(diff, ref_names, self.locale);
         self.total_lines += block.len();
         self.blocks.push(block);
+        self.block_raw_paths.push(raw_paths);
         self.is_placeholder.push(false);
     }
 
@@ -371,10 +397,11 @@ impl LogView {
         diff: &CommitDiff,
         ref_names: Option<&[String]>,
         locale: tigrs_core::Locale,
-    ) -> Vec<LogLine> {
+    ) -> (Vec<LogLine>, std::collections::HashMap<usize, Box<[u8]>>) {
         let cat = crate::i18n::catalog(locale);
         let commit_id = diff.commit_id;
         let mut lines = Vec::new();
+        let mut raw_paths = std::collections::HashMap::new();
 
         // 1. Commit Header: `commit <oid> (<ref_names>)`
         let refs_str = {
@@ -578,6 +605,11 @@ impl LogView {
                 }
                 .filter(|oid| !oid.is_null() && *oid != ObjectId::empty_tree(oid.kind()));
 
+                let raw_bytes = file.raw_path_bytes();
+                if raw_bytes != path.as_bytes() {
+                    raw_paths.insert(lines.len(), raw_bytes.to_vec().into_boxed_slice());
+                }
+
                 if file.is_binary {
                     let raw_text = format!(" {path}{pad} | {}", cat.views.log_bin);
                     lines.push(LogLine {
@@ -644,7 +676,7 @@ impl LogView {
             file_path: None,
             raw_text: String::new(),
         });
-        lines
+        (lines, raw_paths)
     }
 
     /// Moves cursor down by `n` lines.
@@ -1120,7 +1152,12 @@ impl super::View for LogView {
 
     fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
         let line = self.selected_line()?;
-        let path = line.file_path.as_deref()?;
+        let display_path = line.file_path.as_deref()?;
+        let path = if let Some(raw) = self.selected_raw_path_override() {
+            std::str::from_utf8(raw).ok()?.to_string()
+        } else {
+            display_path.to_string()
+        };
         let (blob_oid, is_deleted, is_submodule) = match &line.kind {
             LogLineKind::DiffStatFile {
                 blob_oid,
@@ -1131,7 +1168,7 @@ impl super::View for LogView {
             _ => (None, false, false),
         };
         Some(super::SelectedFileTarget::File {
-            path: path.to_string(),
+            path,
             commit_id: Some(line.commit_id),
             blob_oid,
             line: None,
@@ -1142,7 +1179,9 @@ impl super::View for LogView {
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         if let Some((path, _)) = self.selected_file() {
-            ctx.file = Some(path.to_string());
+            ctx.file = (self.selected_raw_path_override().is_none()
+                && tigrs_core::ansi::strip_control_chars(path) == path)
+                .then(|| path.to_string());
         }
         if let Some(line) = self.selected_line() {
             ctx.text = Some(line.raw_text.clone());

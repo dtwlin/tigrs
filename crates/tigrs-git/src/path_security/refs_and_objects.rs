@@ -3,14 +3,15 @@
 
 //! Non-blocking validation for refs, symrefs, refspecs, reftables, loose objects, packs, MIDX, and alternates.
 
+use super::MAX_GIT_CONFIG_OVERRIDES;
 use super::config_scanner::ConfigSanitizationScanner;
 use super::git_discovery::{
     discover_git_metadata_dirs_with_watched, is_forbidden_magic_include_path,
 };
-use super::index_guard::resolve_authoritative_common_dir_for_index;
+use super::index_guard::resolve_common_dir_candidates_for_index;
 use super::io_helpers::{
     ConfigReadOutcome, MAX_CONFIG_FILE_BYTES, expand_with_precomposed_paths,
-    is_git_fsmonitor_ipc_socket, latin1_to_bytes, open_readonly_nonblocking,
+    is_git_fsmonitor_ipc_socket, is_same_existing_path, latin1_to_bytes, open_readonly_nonblocking,
     os_eq_ignore_ascii_case, os_starts_with_ignore_ascii_case, raw_bytes_to_path_buf,
     read_raw_bytes_checked, record_metadata_pre_read, verify_regular_git_metadata_file,
 };
@@ -433,6 +434,18 @@ pub(super) fn verify_midx_pnam_nonblocking(
     Ok(())
 }
 
+fn path_contains_nul(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt as _;
+        path.as_os_str().as_bytes().contains(&0)
+    }
+    #[cfg(not(unix))]
+    {
+        path.to_string_lossy().as_bytes().contains(&0)
+    }
+}
+
 /// Validates `objects/pack/*` (including Git 2.47+ `multi-pack-index.d/*` and `PNAM` entries),
 /// `objects/info/*`, and recursive `objects/info/alternates` chains (supporting ANSI-C quoting,
 /// raw/CR-stripped lines, and both C-Git immediate-relative and `gix-odb` root-relative alternate
@@ -636,10 +649,38 @@ pub(crate) fn verify_objects_and_alternates_nonblocking(
                 )
             })?;
             let fname = oe.file_name();
-            let Some(fname_str) = fname.to_str() else {
-                continue;
-            };
-            if fname_str.len() != 2 || !fname_str.bytes().all(|b| b.is_ascii_hexdigit()) {
+            let is_two_hex = fname
+                .to_str()
+                .is_some_and(|s| s.len() == 2 && s.bytes().all(|b| b.is_ascii_hexdigit()));
+            if !is_two_hex {
+                // `info/` and `pack/` are validated explicitly above; inspect any other direct
+                // entry under `objects/` so FIFO/device/symlink traps (e.g. `objects/trap`
+                // reachable via wildcard refspec `+refs/heads/*:*`) fail closed non-blockingly.
+                if !os_eq_ignore_ascii_case(&fname, "info")
+                    && !os_eq_ignore_ascii_case(&fname, "pack")
+                {
+                    let entry_path = oe.path();
+                    if is_forbidden_magic_include_path("", &entry_path) {
+                        return Err(format!(
+                            "Untrusted repository objects entry '{}' resolves through forbidden procfs/fd path",
+                            entry_path.display()
+                        ));
+                    }
+                    let ft = oe.file_type().map_err(|e| {
+                        format!(
+                            "Failed to inspect objects directory entry '{}': {e}",
+                            entry_path.display()
+                        )
+                    })?;
+                    if ft.is_symlink() {
+                        verify_regular_git_metadata_file(&entry_path, Some(64 * 1024 * 1024))?;
+                    } else if !ft.is_file() && !ft.is_dir() {
+                        return Err(format!(
+                            "Untrusted repository objects entry '{}' is not a regular file or directory (FIFO/device/socket rejected)",
+                            entry_path.display()
+                        ));
+                    }
+                }
                 continue;
             }
             let fanout_path = oe.path();
@@ -728,6 +769,12 @@ pub(crate) fn verify_objects_and_alternates_nonblocking(
                     //    preserving trailing `\r`).
                     if let Ok(gix_paths) = gix::odb::alternate::parse(&raw) {
                         for alt_path in gix_paths {
+                            if path_contains_nul(&alt_path) {
+                                return Err(format!(
+                                    "Untrusted repository alternates entry in '{}' decodes to forbidden NUL byte",
+                                    alternates_file.display()
+                                ));
+                            }
                             gix_alt_entries += 1;
                             if gix_alt_entries > MAX_ALTERNATE_ENTRIES {
                                 return Err(format!(
@@ -739,7 +786,8 @@ pub(crate) fn verify_objects_and_alternates_nonblocking(
                             }
                         }
                     }
-                    // 2. C-Git `\r`-stripped line fallback.
+                    // 2. C-Git `\r`-stripped line fallback (including ANSI-C unquoting so
+                    //    `\000` NUL escapes fail closed even if another line breaks `gix` parsing).
                     for line in raw.split(|&b| b == b'\n') {
                         let line_cr = line.strip_suffix(b"\r").unwrap_or(line);
                         if line_cr.is_empty() || line_cr.starts_with(b"#") {
@@ -751,6 +799,27 @@ pub(crate) fn verify_objects_and_alternates_nonblocking(
                                 "Untrusted repository alternates exceeds maximum safe entry count ({MAX_ALTERNATE_ENTRIES})"
                             ));
                         }
+                        if line_cr.starts_with(b"\"")
+                            && let Ok((unquoted, _)) =
+                                gix::quote::ansi_c::undo(gix::bstr::BStr::new(line_cr))
+                        {
+                            if unquoted.as_ref().contains(&0) {
+                                return Err(format!(
+                                    "Untrusted repository alternates entry in '{}' decodes to forbidden NUL byte",
+                                    alternates_file.display()
+                                ));
+                            }
+                            let unquoted_path = raw_bytes_to_path_buf(unquoted.as_ref());
+                            if path_contains_nul(&unquoted_path) {
+                                return Err(format!(
+                                    "Untrusted repository alternates entry in '{}' decodes to forbidden NUL byte",
+                                    alternates_file.display()
+                                ));
+                            }
+                            if seen_alt.insert(unquoted_path.clone()) {
+                                parsed_paths.push(unquoted_path);
+                            }
+                        }
                         let stripped = if line_cr.len() >= 2
                             && line_cr[0] == b'"'
                             && line_cr[line_cr.len() - 1] == b'"'
@@ -760,6 +829,12 @@ pub(crate) fn verify_objects_and_alternates_nonblocking(
                             line_cr
                         };
                         let alt_path = raw_bytes_to_path_buf(stripped);
+                        if path_contains_nul(&alt_path) {
+                            return Err(format!(
+                                "Untrusted repository alternates entry in '{}' decodes to forbidden NUL byte",
+                                alternates_file.display()
+                            ));
+                        }
                         if seen_alt.insert(alt_path.clone()) {
                             parsed_paths.push(alt_path);
                         }
@@ -846,6 +921,52 @@ pub(crate) fn verify_loose_object_in_repo_nonblocking(
     Ok(())
 }
 
+fn resolve_ref_lookup_paths(
+    ref_bytes: &[u8],
+    git_dir: &Path,
+    common_dir: &Path,
+) -> Result<(PathBuf, Vec<u8>)> {
+    if let Some(rest) = ref_bytes.strip_prefix(b"main-worktree/") {
+        if !is_safe_raw_ref_rel_bytes(rest) {
+            return Err(TigError::Security(
+                "Untrusted main-worktree symbolic ref target".to_string(),
+            ));
+        }
+        Ok((common_dir.join(raw_bytes_to_path_buf(rest)), rest.to_vec()))
+    } else if let Some(after_wt) = ref_bytes.strip_prefix(b"worktrees/")
+        && let Some(slash) = after_wt.iter().position(|&b| b == b'/')
+    {
+        let rest = &after_wt[slash + 1..];
+        if !is_safe_raw_ref_rel_bytes(rest) {
+            return Err(TigError::Security(
+                "Untrusted linked-worktree symbolic ref target".to_string(),
+            ));
+        }
+        let is_shared = rest.starts_with(b"refs/")
+            && !rest.starts_with(b"refs/worktree/")
+            && !rest.starts_with(b"refs/bisect/")
+            && !rest.starts_with(b"refs/rewritten/");
+        if is_shared {
+            Ok((common_dir.join(raw_bytes_to_path_buf(rest)), rest.to_vec()))
+        } else {
+            Ok((
+                common_dir.join(raw_bytes_to_path_buf(ref_bytes)),
+                ref_bytes.to_vec(),
+            ))
+        }
+    } else {
+        let is_shared = ref_bytes.starts_with(b"refs/")
+            && !ref_bytes.starts_with(b"refs/worktree/")
+            && !ref_bytes.starts_with(b"refs/bisect/")
+            && !ref_bytes.starts_with(b"refs/rewritten/");
+        let base = if is_shared { common_dir } else { git_dir };
+        Ok((
+            base.join(raw_bytes_to_path_buf(ref_bytes)),
+            ref_bytes.to_vec(),
+        ))
+    }
+}
+
 /// Resolves `HEAD` to its raw target OID using ONLY exact non-blocking loose-ref reads and
 /// non-DWIM `packed-refs` lookups (never opening `repo.objects` or calling DWIM `try_find`).
 pub(super) fn resolve_head_raw_oid_nonblocking(
@@ -853,6 +974,10 @@ pub(super) fn resolve_head_raw_oid_nonblocking(
 ) -> Result<Option<gix::ObjectId>> {
     let git_dir = repo.git_dir();
     let common_dir = repo.common_dir();
+    let precompose_unicode = repo
+        .config_snapshot()
+        .boolean("core.precomposeUnicode")
+        .unwrap_or(false);
     let mut cur_path = git_dir.join("HEAD");
 
     for _hop in 0..16 {
@@ -937,60 +1062,98 @@ pub(super) fn resolve_head_raw_oid_nonblocking(
         };
 
         // Determine exact loose path (non-DWIM) and packed-refs full name.
-        let (loose_path, packed_lookup_bytes): (PathBuf, Vec<u8>) =
-            if let Some(rest) = ref_bytes.strip_prefix(b"main-worktree/") {
-                if !is_safe_raw_ref_rel_bytes(rest) {
-                    return Err(TigError::Security(
-                        "Untrusted main-worktree symbolic ref target".to_string(),
-                    ));
-                }
-                (common_dir.join(raw_bytes_to_path_buf(rest)), rest.to_vec())
-            } else if let Some(after_wt) = ref_bytes.strip_prefix(b"worktrees/")
-                && let Some(slash) = after_wt.iter().position(|&b| b == b'/')
-            {
-                let rest = &after_wt[slash + 1..];
-                if !is_safe_raw_ref_rel_bytes(rest) {
-                    return Err(TigError::Security(
-                        "Untrusted linked-worktree symbolic ref target".to_string(),
-                    ));
-                }
-                let is_shared = rest.starts_with(b"refs/")
-                    && !rest.starts_with(b"refs/worktree/")
-                    && !rest.starts_with(b"refs/bisect/")
-                    && !rest.starts_with(b"refs/rewritten/");
-                if is_shared {
-                    (common_dir.join(raw_bytes_to_path_buf(rest)), rest.to_vec())
-                } else {
-                    (
-                        common_dir.join(raw_bytes_to_path_buf(&ref_bytes)),
-                        ref_bytes.clone(),
-                    )
-                }
-            } else {
-                let is_shared = ref_bytes.starts_with(b"refs/")
-                    && !ref_bytes.starts_with(b"refs/worktree/")
-                    && !ref_bytes.starts_with(b"refs/bisect/")
-                    && !ref_bytes.starts_with(b"refs/rewritten/");
-                let base = if is_shared { common_dir } else { git_dir };
-                (
-                    base.join(raw_bytes_to_path_buf(&ref_bytes)),
-                    ref_bytes.clone(),
-                )
-            };
+        let (raw_loose, raw_packed) = resolve_ref_lookup_paths(&ref_bytes, git_dir, common_dir)?;
+        let raw_loose_exists = raw_loose.symlink_metadata().is_ok();
 
-        if loose_path.symlink_metadata().is_ok() {
-            verify_regular_git_metadata_file(&loose_path, Some(MAX_CONFIG_FILE_BYTES))
+        if precompose_unicode {
+            let pre = gix::utils::str::precompose_bstr(std::borrow::Cow::Borrowed(
+                gix::bstr::BStr::new(&ref_bytes),
+            ));
+            if pre.as_ref() != ref_bytes.as_slice() {
+                if !is_safe_raw_ref_rel_bytes(pre.as_ref()) {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository precomposed symbolic ref target '{}' is unsafe",
+                        String::from_utf8_lossy(pre.as_ref())
+                    )));
+                }
+                let (pre_loose, pre_packed) =
+                    resolve_ref_lookup_paths(pre.as_ref(), git_dir, common_dir)?;
+                let pre_loose_exists = pre_loose.symlink_metadata().is_ok();
+                if raw_loose_exists
+                    && pre_loose_exists
+                    && !is_same_existing_path(&raw_loose, &pre_loose)
+                {
+                    return Err(TigError::Security(
+                        "Untrusted repository contains conflicting raw and Unicode-precomposed loose refs"
+                            .to_string(),
+                    ));
+                }
+
+                let packed_buf = repo.refs.open_packed_buffer().ok().flatten();
+                let raw_packed_target = if raw_packed.starts_with(b"refs/") {
+                    packed_buf
+                        .as_ref()
+                        .and_then(|p| p.try_find(gix::bstr::BStr::new(&raw_packed)).ok().flatten())
+                        .map(|r| r.target())
+                } else {
+                    None
+                };
+                let pre_packed_target = if pre_packed.starts_with(b"refs/") {
+                    packed_buf
+                        .as_ref()
+                        .and_then(|p| p.try_find(gix::bstr::BStr::new(&pre_packed)).ok().flatten())
+                        .map(|r| r.target())
+                } else {
+                    None
+                };
+
+                // Detect raw-vs-precomposed split-brain conflicts between loose refs and
+                // `packed-refs` (on normalization-sensitive filesystems such as Linux, `gix-ref`
+                // queries `pre_loose`/`pre_packed` whenever `packed-refs` exists while C Git
+                // reads `raw_loose`/`raw_packed`).
+                if (raw_loose_exists && !pre_loose_exists && pre_packed_target.is_some())
+                    || (pre_loose_exists && !raw_loose_exists && raw_packed_target.is_some())
+                    || (raw_packed_target.is_some()
+                        && pre_packed_target.is_some()
+                        && raw_packed_target != pre_packed_target)
+                {
+                    return Err(TigError::Security(
+                        "Untrusted repository contains conflicting raw and Unicode-precomposed ref targets"
+                            .to_string(),
+                    ));
+                }
+
+                if pre_loose_exists && (packed_buf.is_some() || !raw_loose_exists) {
+                    verify_regular_git_metadata_file(&pre_loose, Some(MAX_CONFIG_FILE_BYTES))
+                        .map_err(TigError::Security)?;
+                    cur_path = pre_loose;
+                    continue;
+                }
+                if raw_loose_exists {
+                    verify_regular_git_metadata_file(&raw_loose, Some(MAX_CONFIG_FILE_BYTES))
+                        .map_err(TigError::Security)?;
+                    cur_path = raw_loose;
+                    continue;
+                }
+                if let Some(oid) = raw_packed_target.or(pre_packed_target) {
+                    return Ok(Some(oid));
+                }
+                return Ok(None);
+            }
+        }
+
+        if raw_loose_exists {
+            verify_regular_git_metadata_file(&raw_loose, Some(MAX_CONFIG_FILE_BYTES))
                 .map_err(TigError::Security)?;
-            cur_path = loose_path;
+            cur_path = raw_loose;
             continue;
         }
 
         // Not present as a loose ref: look up exact `refs/...` name in in-memory `packed-refs`
         // (zero loose filesystem I/O, zero DWIM).
-        if packed_lookup_bytes.starts_with(b"refs/")
+        if raw_packed.starts_with(b"refs/")
             && let Ok(Some(packed)) = repo.refs.open_packed_buffer()
-            && let Ok(Some(packed_ref)) =
-                packed.try_find(gix::bstr::BStr::new(&packed_lookup_bytes))
+            && let Ok(Some(packed_ref)) = packed.try_find(gix::bstr::BStr::new(&raw_packed))
         {
             return Ok(Some(packed_ref.target()));
         }
@@ -1330,13 +1493,26 @@ pub(crate) fn verify_loose_object_hexes_for_dir_nonblocking(
     if let Some(msg) = sec_err {
         return Err(TigError::Security(msg));
     }
-    let Some(git_dir) = meta.primary_repo_dir.clone() else {
+    let Some(git_dir) = meta.dirs.last().cloned().or(meta.primary_repo_dir.clone()) else {
         return Ok(());
     };
-    let common_dir =
-        resolve_authoritative_common_dir_for_index(&git_dir).map_err(TigError::Security)?;
-    let obj_dirs = verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
-        .map_err(TigError::Security)?;
+    let mut common_dirs =
+        resolve_common_dir_candidates_for_index(&git_dir).map_err(TigError::Security)?;
+    if let Some(ref primary) = meta.primary_repo_dir
+        && !common_dirs.contains(primary)
+    {
+        common_dirs.push(primary.clone());
+    }
+    let mut obj_dirs = Vec::new();
+    for common_dir in expand_with_precomposed_paths(&common_dirs) {
+        for od in verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
+            .map_err(TigError::Security)?
+        {
+            if !obj_dirs.contains(&od) {
+                obj_dirs.push(od);
+            }
+        }
+    }
     for &hex in hexes {
         verify_loose_object_hex_nonblocking(&obj_dirs, hex).map_err(TigError::Security)?;
     }
@@ -1750,6 +1926,15 @@ pub(super) fn verify_legacy_remotes_dir_refspecs_nonblocking(
     git_dir: &Path,
     common_dir: &Path,
 ) -> std::result::Result<(), String> {
+    verify_legacy_remotes_dir_refspecs_inner(remotes_parent, git_dir, common_dir, None)
+}
+
+fn verify_legacy_remotes_dir_refspecs_inner(
+    remotes_parent: &Path,
+    git_dir: &Path,
+    common_dir: &Path,
+    mut out_specs: Option<&mut Vec<Vec<u8>>>,
+) -> std::result::Result<(), String> {
     use std::io::Read as _;
     const MAX_LEGACY_REMOTE_FILES: usize = 256;
     const MAX_LEGACY_REMOTE_DIRS: usize = 256;
@@ -1898,9 +2083,318 @@ pub(super) fn verify_legacy_remotes_dir_refspecs_nonblocking(
                 };
                 if let Some(spec) = refspec {
                     verify_config_refspec_bytes_nonblocking(spec, git_dir, common_dir)?;
+                    if let Some(out) = out_specs.as_deref_mut()
+                        && !spec.is_empty()
+                    {
+                        out.push(spec.to_vec());
+                    }
                 }
             }
         }
+    }
+    Ok(())
+}
+
+struct WildcardRefspec {
+    lhs_pre: Vec<u8>,
+    lhs_suf: Vec<u8>,
+    rhs_pre: Vec<u8>,
+    rhs_suf: Vec<u8>,
+}
+
+fn parse_refspec_wildcards_and_seeds(
+    raw_val: &[u8],
+    wildcards: &mut Vec<WildcardRefspec>,
+    concrete_seeds: &mut Vec<Vec<u8>>,
+) {
+    fn strip_prefix_ops(mut s: &[u8]) -> &[u8] {
+        while let Some(&b) = s.first() {
+            if b == b'+' || b == b'^' {
+                s = &s[1..];
+            } else {
+                break;
+            }
+        }
+        s
+    }
+
+    let before_nul = raw_val.split(|&b| b == 0).next().unwrap_or(raw_val);
+    let val = trim_git_config_ws_bytes(before_nul);
+    if val.is_empty() {
+        return;
+    }
+    let mut push_seed = |s: &[u8]| {
+        let mut cleaned = s;
+        while cleaned.last() == Some(&b'/') {
+            cleaned = &cleaned[..cleaned.len() - 1];
+        }
+        if !cleaned.is_empty()
+            && !cleaned.contains(&b'*')
+            && !concrete_seeds.iter().any(|existing| existing == cleaned)
+        {
+            concrete_seeds.push(cleaned.to_vec());
+        }
+    };
+
+    if let Some(colon) = val.iter().position(|&b| b == b':') {
+        let lhs = strip_prefix_ops(&val[..colon]);
+        let rhs = strip_prefix_ops(&val[colon + 1..]);
+        if let Some(l_star) = lhs.iter().position(|&b| b == b'*')
+            && let Some(r_star) = rhs.iter().position(|&b| b == b'*')
+        {
+            let lhs_suf = &lhs[l_star + 1..];
+            let rhs_suf = &rhs[r_star + 1..];
+            if !lhs_suf.contains(&b'*') && !rhs_suf.contains(&b'*') {
+                wildcards.push(WildcardRefspec {
+                    lhs_pre: lhs[..l_star].to_vec(),
+                    lhs_suf: lhs_suf.to_vec(),
+                    rhs_pre: rhs[..r_star].to_vec(),
+                    rhs_suf: rhs_suf.to_vec(),
+                });
+            }
+        } else {
+            push_seed(lhs);
+            push_seed(rhs);
+        }
+    } else {
+        push_seed(strip_prefix_ops(val));
+    }
+}
+
+fn map_seed_through_wildcard(rs: &WildcardRefspec, seed: &[u8]) -> Option<Vec<u8>> {
+    if seed.len() < rs.lhs_pre.len() + rs.lhs_suf.len()
+        || !seed.starts_with(&rs.lhs_pre)
+        || !seed.ends_with(&rs.lhs_suf)
+    {
+        return None;
+    }
+    let cap = &seed[rs.lhs_pre.len()..seed.len() - rs.lhs_suf.len()];
+    let mut mapped = Vec::with_capacity(rs.rhs_pre.len() + cap.len() + rs.rhs_suf.len());
+    mapped.extend_from_slice(&rs.rhs_pre);
+    mapped.extend_from_slice(cap);
+    mapped.extend_from_slice(&rs.rhs_suf);
+    while mapped.last() == Some(&b'/') {
+        mapped.pop();
+    }
+    (!mapped.is_empty()).then_some(mapped)
+}
+
+/// Collects bounded loose `refs/heads/**` ref names (up to `MAX_LOOSE_HEAD_SEEDS`), returning
+/// `true` if the cap was exceeded so non-`refs/` wildcard refspecs can fail closed.
+fn collect_loose_head_seeds_bounded(
+    git_dir: &Path,
+    common_dir: &Path,
+    out: &mut Vec<Vec<u8>>,
+) -> bool {
+    const MAX_LOOSE_HEAD_SEEDS: usize = 4_096;
+    const MAX_LOOSE_HEAD_DEPTH: usize = 32;
+
+    let mut roots = vec![common_dir.join("refs/heads")];
+    if git_dir != common_dir {
+        roots.push(git_dir.join("refs/heads"));
+    }
+    let mut visited_dirs: std::collections::HashSet<DirVisitKey> = std::collections::HashSet::new();
+    let mut seen_refs: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut queue: std::collections::VecDeque<(PathBuf, Vec<u8>, usize)> =
+        std::collections::VecDeque::new();
+
+    for root in expand_with_precomposed_paths(&roots) {
+        if let Some(k) = dir_visit_key(&root)
+            && visited_dirs.insert(k)
+        {
+            queue.push_back((root, b"refs/heads".to_vec(), 0));
+        }
+    }
+
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
+        if depth > MAX_LOOSE_HEAD_DEPTH {
+            return true;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry_res in entries {
+            let Ok(entry) = entry_res else {
+                continue;
+            };
+            let fname = entry.file_name();
+            #[cfg(unix)]
+            let name_bytes = {
+                use std::os::unix::ffi::OsStrExt as _;
+                fname.as_bytes()
+            };
+            #[cfg(not(unix))]
+            let name_str = fname.to_string_lossy();
+            #[cfg(not(unix))]
+            let name_bytes = name_str.as_bytes();
+
+            let mut full_ref = Vec::with_capacity(prefix.len() + 1 + name_bytes.len());
+            full_ref.extend_from_slice(&prefix);
+            full_ref.push(b'/');
+            full_ref.extend_from_slice(name_bytes);
+
+            let ep = entry.path();
+            if ep.is_dir() {
+                if let Some(k) = dir_visit_key(&ep)
+                    && visited_dirs.insert(k)
+                {
+                    queue.push_back((ep, full_ref, depth + 1));
+                }
+            } else if seen_refs.insert(full_ref.clone()) {
+                if out.len() >= MAX_LOOSE_HEAD_SEEDS {
+                    return true;
+                }
+                out.push(full_ref);
+            }
+        }
+    }
+    false
+}
+
+/// Validates every configured ref/refspec value AND every concrete target produced by applying
+/// wildcard refspecs (from `.git/config` and legacy `.git/remotes/*`) to known branch/ref seeds
+/// (`targets`, `HEAD` symref, `extra_branch_seeds`, and bounded loose `refs/heads/**`), closing
+/// wildcard exemptions for `objects/`, `modules/`, and `lfs/`.
+pub(super) fn verify_config_refspec_targets_nonblocking<I, S>(
+    targets: I,
+    extra_branch_seeds: &[Vec<u8>],
+    git_dir: &Path,
+    common_dir: &Path,
+) -> std::result::Result<(), String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    const MAX_SECOND_HOP_SEEDS: usize = 512;
+
+    let mut raw_specs: Vec<Vec<u8>> = Vec::new();
+    for target in targets {
+        let target_str = target.as_ref();
+        verify_config_refspec_value_nonblocking(target_str, git_dir, common_dir)?;
+        raw_specs.push(latin1_to_bytes(target_str));
+    }
+    verify_legacy_remotes_dir_refspecs_inner(
+        common_dir,
+        git_dir,
+        common_dir,
+        Some(&mut raw_specs),
+    )?;
+    if git_dir != common_dir {
+        verify_legacy_remotes_dir_refspecs_inner(
+            git_dir,
+            git_dir,
+            common_dir,
+            Some(&mut raw_specs),
+        )?;
+    }
+
+    let mut wildcards: Vec<WildcardRefspec> = Vec::new();
+    let mut priority_seeds: Vec<Vec<u8>> = Vec::new();
+    for spec in &raw_specs {
+        parse_refspec_wildcards_and_seeds(spec, &mut wildcards, &mut priority_seeds);
+    }
+    if wildcards.is_empty() {
+        return Ok(());
+    }
+
+    // Add extra caller-supplied branch seeds (e.g. `<branch>` prefix before `@{u}` / `@{push}`).
+    for seed in extra_branch_seeds {
+        if !seed.is_empty() && !priority_seeds.iter().any(|s| s == seed) {
+            priority_seeds.push(seed.clone());
+        }
+    }
+
+    // Add `HEAD` symref target (both `ref:` text files and legacy `HEAD -> refs/...` symlinks).
+    let head_path = git_dir.join("HEAD");
+    if let Ok(lmeta) = std::fs::symlink_metadata(&head_path) {
+        if lmeta.file_type().is_symlink()
+            && let Ok(link_target) = std::fs::read_link(&head_path)
+        {
+            #[cfg(unix)]
+            let link_bytes = {
+                use std::os::unix::ffi::OsStrExt as _;
+                link_target.as_os_str().as_bytes().to_vec()
+            };
+            #[cfg(not(unix))]
+            let link_bytes = link_target.to_string_lossy().as_bytes().to_vec();
+            if link_bytes.starts_with(b"refs/") && !priority_seeds.contains(&link_bytes) {
+                priority_seeds.push(link_bytes);
+            }
+        }
+        if let Some(head_target) = read_symref_target_if_symref(&head_path)?
+            && !head_target.is_empty()
+            && !priority_seeds.contains(&head_target)
+        {
+            priority_seeds.push(head_target);
+        }
+    }
+
+    let has_non_refs_wildcard = wildcards.iter().any(|rs| !rs.rhs_pre.starts_with(b"refs/"));
+    let mut loose_head_seeds: Vec<Vec<u8>> = Vec::new();
+    let loose_cap_exceeded =
+        collect_loose_head_seeds_bounded(git_dir, common_dir, &mut loose_head_seeds);
+    if loose_cap_exceeded && has_non_refs_wildcard {
+        return Err(
+            "Untrusted repository with non-refs wildcard refspec exceeds maximum safe loose branch count (4096)"
+                .to_string(),
+        );
+    }
+
+    let mut checked_mapped: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
+    let mut second_hop_seeds: Vec<Vec<u8>> = Vec::new();
+    let mut apply_seed = |seed: &[u8],
+                          is_priority: bool,
+                          collect_next_hop: bool,
+                          next_hop_out: &mut Vec<Vec<u8>>|
+     -> std::result::Result<(), String> {
+        let mut seed_forms: Vec<Vec<u8>> = Vec::with_capacity(2);
+        seed_forms.push(seed.to_vec());
+        if !seed.starts_with(b"refs/") {
+            let mut full = Vec::with_capacity(b"refs/heads/".len() + seed.len());
+            full.extend_from_slice(b"refs/heads/");
+            full.extend_from_slice(seed);
+            seed_forms.push(full);
+        }
+        for form in &seed_forms {
+            for rs in &wildcards {
+                if let Some(mapped) = map_seed_through_wildcard(rs, form) {
+                    if collect_next_hop
+                        && next_hop_out.len() < MAX_SECOND_HOP_SEEDS
+                        && !next_hop_out.contains(&mapped)
+                    {
+                        next_hop_out.push(mapped.clone());
+                    }
+                    if !checked_mapped.insert(mapped.clone()) {
+                        continue;
+                    }
+                    let must_verify = if is_priority || !mapped.starts_with(b"refs/") {
+                        true
+                    } else {
+                        let rel = raw_bytes_to_path_buf(&mapped);
+                        [common_dir, git_dir].iter().any(|base| {
+                            base.join(&rel).symlink_metadata().is_ok()
+                                || base.join("logs").join(&rel).symlink_metadata().is_ok()
+                        })
+                    };
+                    if must_verify {
+                        verify_symref_targets_nonblocking(vec![mapped], git_dir, common_dir)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    let want_second_hop = wildcards.len() > 1;
+    for seed in &priority_seeds {
+        apply_seed(seed, true, want_second_hop, &mut second_hop_seeds)?;
+    }
+    for seed in &loose_head_seeds {
+        apply_seed(seed, false, want_second_hop, &mut second_hop_seeds)?;
+    }
+    let mut ignored = Vec::new();
+    for seed in &second_hop_seeds {
+        apply_seed(seed, true, false, &mut ignored)?;
     }
     Ok(())
 }
@@ -1990,10 +2484,6 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
     if rev_spec.contains("@{") {
         verify_head_reflog_checkout_targets_nonblocking(git_dir, common_dir)
             .map_err(TigError::Security)?;
-        for base in [common_dir, git_dir] {
-            verify_legacy_remotes_dir_refspecs_nonblocking(base, git_dir, common_dir)
-                .map_err(TigError::Security)?;
-        }
         let mut scanner = ConfigSanitizationScanner::default();
         if common_dir != git_dir {
             scanner.scan_git_dir(common_dir, git_dir, true, false);
@@ -2002,10 +2492,34 @@ pub(crate) fn verify_single_ref_spec_nonblocking(
         if let Some(msg) = scanner.security_error {
             return Err(TigError::Security(msg));
         }
-        for target in &scanner.config_ref_targets {
-            verify_config_refspec_value_nonblocking(target, git_dir, common_dir)
-                .map_err(TigError::Security)?;
+        if scanner.override_budget_exceeded {
+            return Err(TigError::Security(format!(
+                "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
+            )));
         }
+        let mut extra_branch_seeds: Vec<Vec<u8>> = Vec::new();
+        for part in rev_spec.split("..") {
+            let part = part
+                .strip_prefix('.')
+                .unwrap_or(part)
+                .trim_start_matches('^');
+            if let Some(at_pos) = part.find("@{") {
+                let prefix = part[..at_pos].trim();
+                if !prefix.is_empty() {
+                    let b = prefix.as_bytes().to_vec();
+                    if !extra_branch_seeds.contains(&b) {
+                        extra_branch_seeds.push(b);
+                    }
+                }
+            }
+        }
+        verify_config_refspec_targets_nonblocking(
+            &scanner.config_ref_targets,
+            &extra_branch_seeds,
+            git_dir,
+            common_dir,
+        )
+        .map_err(TigError::Security)?;
     }
     Ok(())
 }

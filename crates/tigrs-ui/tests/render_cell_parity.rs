@@ -520,6 +520,7 @@ fn build_all_13_views_app() -> AppState {
         entries: vec![TreeEntry {
             name: "README.md".to_string(),
             path: "README.md".to_string(),
+            raw_path: None,
             oid: make_oid(10),
             kind: TreeEntryKind::Blob,
             mode: 0o100_644,
@@ -570,6 +571,7 @@ fn build_all_13_views_app() -> AppState {
         "hello",
         vec![GrepMatch {
             path: "src/lib.rs".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "pub fn hello() -> usize { 42 }".to_string(),
         }],

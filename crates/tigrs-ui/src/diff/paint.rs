@@ -1269,16 +1269,17 @@ pub(crate) fn external_formatter_plain_line(raw: &str, tab_size: usize) -> Strin
 /// Slices visible grapheme clusters by display-column offset (`col_offset`) up to `max_cols`,
 /// matching [`Canvas::put_sgr_str`] cell-for-cell.
 ///
-/// Returns `(clusters, char_start, lead_pad_cols, display_width, truncated)`.
+/// Returns `(clusters_with_orig_char_idx, char_start, char_end, lead_pad_cols, display_width, truncated)`.
 fn slice_visible_clusters_by_display_col(
     text: &str,
     col_offset: usize,
     max_cols: usize,
-) -> (Vec<&str>, usize, usize, usize, bool) {
-    let mut clusters: Vec<&str> = Vec::new();
+) -> (Vec<(&str, usize)>, usize, usize, usize, usize, bool) {
+    let mut clusters: Vec<(&str, usize)> = Vec::new();
     let mut src_col = 0usize;
     let mut char_idx = 0usize;
     let mut first_char_idx: Option<usize> = None;
+    let mut last_char_end: Option<usize> = None;
     let mut lead_pad_cols = 0usize;
     let mut dw = 0usize;
     let mut truncated = false;
@@ -1312,13 +1313,19 @@ fn slice_visible_clusters_by_display_col(
         if first_char_idx.is_none() {
             first_char_idx = Some(char_idx);
         }
-        clusters.push(g);
+        clusters.push((g, char_idx));
         dw += gw;
         src_col += gw;
         char_idx += g_chars;
+        last_char_end = Some(char_idx);
     }
     let char_start = first_char_idx.unwrap_or(char_idx);
-    (clusters, char_start, lead_pad_cols, dw, truncated)
+    let char_end = if truncated {
+        last_char_end.unwrap_or(char_start)
+    } else {
+        char_idx
+    };
+    (clusters, char_start, char_end, lead_pad_cols, dw, truncated)
 }
 
 /// Paints a single unified row directly onto `canvas` at row `y`, returning its
@@ -1492,10 +1499,9 @@ fn paint_unified_row(
             max_avail,
         );
         let expanded = external_formatter_plain_line(raw_text, options.tab_size);
-        let (clusters, skipped_chars, lead_pad_cols, dw, truncated) =
+        let (clusters, skipped_chars, char_end, lead_pad_cols, dw, truncated) =
             slice_visible_clusters_by_display_col(&expanded, params.col_offset, max_avail);
         let text_start = used_cols + lead_pad_cols;
-        let vis_chars: usize = clusters.iter().map(|g| g.chars().count()).sum();
         if let Some((sel_s, sel_e, show_empty)) = params.selection {
             if clusters.is_empty() && show_empty {
                 if text_start < params.width {
@@ -1503,15 +1509,12 @@ fn paint_unified_row(
                 }
             } else {
                 let mut col = 0usize;
-                let mut idx = skipped_chars;
-                for &g in &clusters {
+                for &(g, orig_idx) in &clusters {
                     let cw = cluster_width(g);
-                    let gc = g.chars().count();
-                    if idx >= sel_s && idx < sel_e {
+                    if orig_idx < sel_e && orig_idx + g.chars().count() > sel_s {
                         canvas.restyle_span(text_start + col, y, cw, sel_style);
                     }
                     col += cw;
-                    idx += gc;
                 }
             }
         }
@@ -1519,7 +1522,7 @@ fn paint_unified_row(
             text_start_x: u16::try_from(text_start).unwrap_or(u16::MAX),
             text_cols: u16::try_from(dw).unwrap_or(u16::MAX),
             char_start: u32::try_from(skipped_chars).unwrap_or(u32::MAX),
-            char_end: u32::try_from(skipped_chars.saturating_add(vis_chars)).unwrap_or(u32::MAX),
+            char_end: u32::try_from(char_end).unwrap_or(u32::MAX),
             reaches_eol: !truncated,
             is_continuation: false,
         });
@@ -3088,6 +3091,159 @@ mod tests {
             blank_cell.bg,
             ctx.selection_style().bg,
             "horizontally scrolled blank DiffAdd line must keep selection bg aligned at x=1"
+        );
+    }
+
+    /// BUG-26: External-formatter painting drops zero-width clusters from `char_end` and
+    /// selection highlight indices, shifting highlights right and truncating copied characters.
+    #[test]
+    fn bug_26_external_formatter_zero_width_clusters_selection_and_hit_test() {
+        let options = ViewOptions {
+            line_number: false,
+            syntax_highlighting: false,
+            ..Default::default()
+        };
+        let caps = TerminalCapabilities::default();
+        let palette = options.ui_palette();
+        let theme = DiffTheme::from_options(&options, &caps);
+        let ctx = RenderContext {
+            options: &options,
+            palette: &palette,
+            diff_theme: &theme,
+            caps: &caps,
+            is_active_pane: true,
+        };
+
+        // Case 1: Highlight alignment with leading BOM (`\u{feff}`) in external-formatter row.
+        // Plain text is `"+\u{feff}abc"` (chars: 0='+', 1='\u{feff}', 2='a', 3='b', 4='c').
+        // Selecting chars 2..4 (`"ab"`) must highlight screen cols 1 (`'a'`) and 2 (`'b'`) ONLY.
+        let doc_hi = DiffDocument::new(
+            vec![RowPair::unified(
+                RowCell::new(LineMarker::None, "\x1b[32m+\u{feff}abc\x1b[0m", None),
+                None,
+                DiffLineType::DiffAdd,
+            )],
+            vec![],
+            vec![],
+            vec![None],
+            vec![None],
+        );
+        let sel = DiffCodeSelection {
+            doc_identity: 0,
+            side: DiffSelectionSide::Unified,
+            is_fallback: false,
+            code_only: true,
+            line_mode: false,
+            anchor: DiffSelectionPoint {
+                row: 0,
+                char_start: 2,
+                char_end: 3,
+                past_eol: false,
+            },
+            active: DiffSelectionPoint {
+                row: 0,
+                char_start: 3,
+                char_end: 4,
+                past_eol: false,
+            },
+        };
+        let mut grid_hi = ScreenGrid::new(20, 6);
+        let mut graphemes_hi = GraphemeTable::new();
+        {
+            let mut canvas = Canvas::new(&mut grid_hi, &mut graphemes_hi);
+            paint_diff_recording(
+                &mut canvas,
+                &doc_hi,
+                &ctx,
+                &DiffViewport {
+                    width: 20,
+                    height: 6,
+                    scroll_offset: 0,
+                    col_offset: 0,
+                    cursor: 99,
+                    is_external_formatter: true,
+                },
+                false,
+                Some(&sel),
+                None,
+            );
+        }
+        let sel_bg = ctx.selection_style().bg;
+        assert_ne!(
+            grid_hi.cell(0, 1).expect("col 0 '+'").bg,
+            sel_bg,
+            "BUG-26 Case 1: col 0 ('+') must not be highlighted"
+        );
+        assert_eq!(
+            grid_hi.cell(1, 1).expect("col 1 'a'").bg,
+            sel_bg,
+            "BUG-26 Case 1: col 1 ('a') must carry selection highlight bg"
+        );
+        assert_eq!(
+            grid_hi.cell(2, 1).expect("col 2 'b'").bg,
+            sel_bg,
+            "BUG-26 Case 1: col 2 ('b') must carry selection highlight bg"
+        );
+        assert_ne!(
+            grid_hi.cell(3, 1).expect("col 3 'c'").bg,
+            sel_bg,
+            "BUG-26 Case 1: col 3 ('c') must not be highlighted"
+        );
+
+        // Case 2: Horizontally truncated external-formatter row with BOM on width 4.
+        // Visible 4 columns: '+' (0), 'a' (2), 'b' (3), 'c' (4) -> char_start=0, char_end=5.
+        let doc_trunc = DiffDocument::new(
+            vec![RowPair::unified(
+                RowCell::new(LineMarker::None, "\x1b[32m+\u{feff}abcdef\x1b[0m", None),
+                None,
+                DiffLineType::DiffAdd,
+            )],
+            vec![],
+            vec![],
+            vec![None],
+            vec![None],
+        );
+        let mut grid_tr = ScreenGrid::new(4, 6);
+        let mut graphemes_tr = GraphemeTable::new();
+        let mut recorded = Vec::new();
+        {
+            let mut canvas = Canvas::new(&mut grid_tr, &mut graphemes_tr);
+            paint_diff_recording(
+                &mut canvas,
+                &doc_trunc,
+                &ctx,
+                &DiffViewport {
+                    width: 4,
+                    height: 6,
+                    scroll_offset: 0,
+                    col_offset: 0,
+                    cursor: 99,
+                    is_external_formatter: true,
+                },
+                false,
+                None,
+                Some(&mut recorded),
+            );
+        }
+        let span = match recorded.first() {
+            Some(PaintedDiffRow::Document {
+                left_span: Some(s), ..
+            }) => *s,
+            other => panic!("expected recorded Document span, got {other:?}"),
+        };
+        assert_eq!(span.char_start, 0, "BUG-26 Case 2: char_start must be 0");
+        assert_eq!(
+            span.char_end, 5,
+            "BUG-26 Case 2: char_end must account for zero-width BOM and reach char 5 (past 'c')"
+        );
+        assert!(
+            !span.reaches_eol,
+            "BUG-26 Case 2: truncated external-formatter row must set reaches_eol = false"
+        );
+        assert_eq!(
+            hit_test_text_span("+\u{feff}abcdef", span, 3),
+            (4, 5, false),
+            "BUG-26 Case 2: col 3 must hit `'c'` (char 4..5)"
         );
     }
 }

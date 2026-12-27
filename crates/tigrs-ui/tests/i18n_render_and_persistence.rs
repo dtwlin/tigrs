@@ -338,6 +338,7 @@ fn all_13_views_and_popover_render_cleanly_across_all_8_locales_and_sizes() {
                         TreeEntry {
                             name: "i18n".to_string(),
                             path: "src/i18n".to_string(),
+                            raw_path: None,
                             mode: 0o040_000,
                             kind: TreeEntryKind::Tree,
                             oid: make_oid(0x41),
@@ -346,6 +347,7 @@ fn all_13_views_and_popover_render_cleanly_across_all_8_locales_and_sizes() {
                         TreeEntry {
                             name: "main.rs".to_string(),
                             path: "src/main.rs".to_string(),
+                            raw_path: None,
                             mode: 0o100_644,
                             kind: TreeEntryKind::Blob,
                             oid: make_oid(0x42),
@@ -398,6 +400,7 @@ fn all_13_views_and_popover_render_cleanly_across_all_8_locales_and_sizes() {
                         is_hunk_start: true,
                         parent_commit_id: None,
                         source_path: None,
+                        raw_source_path: None,
                         source_line_number: 1,
                     }],
                 };
@@ -461,6 +464,7 @@ fn all_13_views_and_popover_render_cleanly_across_all_8_locales_and_sizes() {
                     "render".to_string(),
                     vec![GrepMatch {
                         path: "src/main.rs".to_string(),
+                        raw_path: None,
                         line_num: 10,
                         content: "fn render() {}".to_string(),
                     }],

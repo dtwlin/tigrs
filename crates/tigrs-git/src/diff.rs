@@ -406,6 +406,39 @@ fn find_func_context(
     result
 }
 
+/// Validates a single loose object OID non-blockingly across `obj_dirs` when its
+/// two-hex-digit fanout directory exists on disk.
+#[inline]
+fn verify_loose_oid(
+    obj_dirs: &[std::path::PathBuf],
+    has_loose_bucket: &[bool; 256],
+    oid: ObjectId,
+) -> Result<()> {
+    if !has_loose_bucket[usize::from(oid.as_bytes()[0])] {
+        return Ok(());
+    }
+    crate::path_security::verify_loose_object_nonblocking(obj_dirs, oid).map_err(TigError::Security)
+}
+
+/// Returns `true` when `objects/info/alternates` exists (as any filesystem entry) under
+/// `repo.common_dir()` or `repo.git_dir()`.
+#[inline]
+fn repo_has_alternates_file(repo: &gix::Repository) -> bool {
+    repo.common_dir()
+        .join("objects")
+        .join("info")
+        .join("alternates")
+        .symlink_metadata()
+        .is_ok()
+        || repo
+            .git_dir()
+            .join("objects")
+            .join("info")
+            .join("alternates")
+            .symlink_metadata()
+            .is_ok()
+}
+
 /// Returns `true` when `oid` refers to a blob whose declared object header
 /// exceeds `max_bytes`, avoiding zlib inflation of oversized blobs.
 fn blob_header_exceeds_limit(
@@ -417,37 +450,40 @@ fn blob_header_exceeds_limit(
         .is_some_and(|h| h.kind() == gix::object::Kind::Blob && h.size() > max_bytes as u64)
 }
 
-/// Builds a whole-file add or delete hunk for a single blob, checking the
-/// object header size, per-file line limit, and cumulative `CommitDiff` budget
+/// Builds a whole-file add or delete hunk for a single blob, validating loose-object
+/// safety, object header size, per-file line limit, and cumulative `CommitDiff` budget
 /// before inflating/rendering the payload.
 fn whole_blob_hunks_checked(
     repo: &gix::Repository,
+    obj_dirs: &[std::path::PathBuf],
+    has_loose_bucket: &[bool; 256],
     oid: Option<ObjectId>,
     is_add: bool,
     remaining_lines: &mut usize,
     remaining_bytes: &mut usize,
-) -> (bool, Vec<DiffHunk>, usize) {
+) -> Result<(bool, Vec<DiffHunk>, usize)> {
     let Some(id) = oid else {
-        return (false, Vec::new(), 0);
+        return Ok((false, Vec::new(), 0));
     };
+    verify_loose_oid(obj_dirs, has_loose_bucket, id)?;
     if *remaining_lines == 0 || *remaining_bytes == 0 {
-        return (false, Vec::new(), 0);
+        return Ok((false, Vec::new(), 0));
     }
     if blob_header_exceeds_limit(repo, Some(id), MAX_DIFF_BLOB_BYTES) {
-        return (true, Vec::new(), 0);
+        return Ok((true, Vec::new(), 0));
     }
     let Ok(obj) = repo.find_object(id) else {
-        return (false, Vec::new(), 0);
+        return Ok((false, Vec::new(), 0));
     };
     if obj.data.len() > MAX_DIFF_BLOB_BYTES
         || crate::tree::is_binary_data(&obj.data)
         || count_lines_exceeds(&obj.data, MAX_DIFF_LINES_PER_FILE)
     {
-        return (true, Vec::new(), 0);
+        return Ok((true, Vec::new(), 0));
     }
     let (hunks, count) =
         whole_file_hunk_bounded(&obj.data, is_add, remaining_lines, remaining_bytes);
-    (false, hunks, count)
+    Ok((false, hunks, count))
 }
 
 /// Builds a single-line submodule add or delete hunk.
@@ -809,6 +845,14 @@ pub(crate) fn resolve_rename_source_between_commits(
 ) -> Option<String> {
     use gix::objs::FindHeader as _;
 
+    let obj_dirs = crate::path_security::verify_objects_and_alternates_nonblocking(
+        repo.git_dir(),
+        repo.common_dir(),
+    )
+    .ok()?;
+    crate::path_security::verify_loose_object_nonblocking(&obj_dirs, parent_oid).ok()?;
+    crate::path_security::verify_loose_object_nonblocking(&obj_dirs, commit_oid).ok()?;
+
     let parent_commit = crate::path_security::peel_object_to_kind_bounded(
         repo,
         parent_oid,
@@ -817,6 +861,9 @@ pub(crate) fn resolve_rename_source_between_commits(
     .ok()?
     .try_into_commit()
     .ok()?;
+    if parent_commit.id != parent_oid {
+        crate::path_security::verify_loose_object_nonblocking(&obj_dirs, parent_commit.id).ok()?;
+    }
     let commit = crate::path_security::peel_object_to_kind_bounded(
         repo,
         commit_oid,
@@ -825,17 +872,37 @@ pub(crate) fn resolve_rename_source_between_commits(
     .ok()?
     .try_into_commit()
     .ok()?;
+    if commit.id != commit_oid {
+        crate::path_security::verify_loose_object_nonblocking(&obj_dirs, commit.id).ok()?;
+    }
 
-    let old_tree = parent_commit.tree().ok()?;
-    let new_tree = commit.tree().ok()?;
+    let old_tree_id = parent_commit.tree_id().ok()?.detach();
+    let new_tree_id = commit.tree_id().ok()?.detach();
+    if old_tree_id == new_tree_id {
+        return None;
+    }
+
     let cancel = tigrs_core::CancellationToken::none();
     crate::path_security::verify_tree_diff_dag_bounded_in_repo(
         repo,
-        old_tree.id,
-        new_tree.id,
+        old_tree_id,
+        new_tree_id,
         &cancel,
     )
     .ok()?;
+
+    let has_loose_bucket = crate::blame::scan_loose_object_buckets(&obj_dirs);
+
+    let old_tree = if old_tree_id.is_empty_tree() {
+        repo.empty_tree()
+    } else {
+        repo.find_tree(old_tree_id).ok()?
+    };
+    let new_tree = if new_tree_id.is_empty_tree() {
+        repo.empty_tree()
+    } else {
+        repo.find_tree(new_tree_id).ok()?
+    };
 
     let empty_index = gix::index::State::new(repo.object_hash());
     let rewrite_attr_stack = repo
@@ -886,8 +953,7 @@ pub(crate) fn resolve_rename_source_between_commits(
                     over_budget = true;
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
-                if crate::path_security::verify_loose_object_in_repo_nonblocking(repo, oid).is_err()
-                {
+                if verify_loose_oid(&obj_dirs, &has_loose_bucket, oid).is_err() {
                     pre_sec_err = true;
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
@@ -943,7 +1009,9 @@ pub(crate) fn resolve_rename_source_between_commits(
             && location.as_ref() as &[u8] == target_bytes
             && (source_entry_mode.is_blob() || source_entry_mode.is_link())
         {
-            found = Some(strip_control_chars(&source_location.to_str_lossy()).into_owned());
+            found = std::str::from_utf8(source_location.as_ref())
+                .ok()
+                .map(str::to_string);
             return Ok(std::ops::ControlFlow::Break(()));
         }
         Ok(std::ops::ControlFlow::Continue(()))
@@ -963,6 +1031,32 @@ pub fn compute_commit_diff_cancellable(
     cancel: &tigrs_core::CancellationToken,
 ) -> Result<CommitDiff> {
     cancel.check_cancelled()?;
+    // When `objects/info/alternates` is present, resolve and validate all reachable object
+    // directories up front so `commit_id` and `first_parent` loose objects in alternates are
+    // checked against `MAX_LOOSE_OBJ_BYTES`. When no alternates file exists, validate them
+    // directly in repo `objects/` so empty commits (`old_tree_id == new_tree_id`) short-circuit
+    // without touching unrelated loose objects.
+    let mut prechecked_obj_dirs = if repo_has_alternates_file(repo) {
+        Some(
+            crate::path_security::verify_objects_and_alternates_nonblocking(
+                repo.git_dir(),
+                repo.common_dir(),
+            )
+            .map_err(TigError::Security)?,
+        )
+    } else {
+        None
+    };
+    let verify_commit_loose = |oid: ObjectId, dirs: Option<&[std::path::PathBuf]>| -> Result<()> {
+        if let Some(obj_dirs) = dirs {
+            crate::path_security::verify_loose_object_nonblocking(obj_dirs, oid)
+                .map_err(TigError::Security)
+        } else {
+            crate::path_security::verify_loose_object_in_repo_nonblocking(repo, oid)
+                .map_err(TigError::Security)
+        }
+    };
+    verify_commit_loose(commit_id, prechecked_obj_dirs.as_deref())?;
     let commit_obj = crate::path_security::peel_object_to_kind_bounded(
         repo,
         commit_id,
@@ -971,6 +1065,9 @@ pub fn compute_commit_diff_cancellable(
     let commit = commit_obj
         .try_into_commit()
         .map_err(|e| TigError::Git(format!("Commit {commit_id} not found: {e}")))?;
+    if commit.id != commit_id {
+        verify_commit_loose(commit.id, prechecked_obj_dirs.as_deref())?;
+    }
     let commit_id = commit.id;
 
     let raw_message = commit
@@ -1032,25 +1129,87 @@ pub fn compute_commit_diff_cancellable(
     }
 
     // In Git / tig, diff is computed against the first parent, or empty tree for root commits.
-    let old_tree = match parent_ids.first() {
-        Some(first_parent) => match repo.find_commit(*first_parent) {
-            Ok(parent_commit) => parent_commit
-                .tree()
-                .map_err(|e| TigError::Git(format!("Failed to read parent tree: {e}")))?,
-            Err(e) if repo.is_shallow().unwrap_or(false) && e.is_not_found() => {
-                return build_shallow_diff();
-            }
-            Err(e) => {
+    let old_tree_id = match parent_ids.first() {
+        Some(first_parent) => {
+            verify_commit_loose(*first_parent, prechecked_obj_dirs.as_deref())?;
+            if let Err(e) = repo.find_header(*first_parent) {
+                if repo.is_shallow().unwrap_or(false) && e.is_not_found() {
+                    return build_shallow_diff();
+                }
                 return Err(TigError::Git(format!(
                     "Parent commit {first_parent} not found: {e}"
                 )));
             }
-        },
-        None => repo.empty_tree(),
+            let parent_commit = crate::path_security::peel_object_to_kind_bounded(
+                repo,
+                *first_parent,
+                gix::objs::Kind::Commit,
+            )?
+            .try_into_commit()
+            .map_err(|e| TigError::Git(format!("Parent commit {first_parent} not found: {e}")))?;
+            if parent_commit.id != *first_parent {
+                verify_commit_loose(parent_commit.id, prechecked_obj_dirs.as_deref())?;
+            }
+            parent_commit
+                .tree_id()
+                .map_err(|e| TigError::Git(format!("Failed to read parent tree: {e}")))?
+                .detach()
+        }
+        None => ObjectId::empty_tree(repo.object_hash()),
     };
-    let new_tree = commit
-        .tree()
-        .map_err(|e| TigError::Git(format!("Failed to read commit tree: {e}")))?;
+    let new_tree_id = commit
+        .tree_id()
+        .map_err(|e| TigError::Git(format!("Failed to read commit tree: {e}")))?
+        .detach();
+
+    if old_tree_id == new_tree_id {
+        return Ok(CommitDiff {
+            commit_id,
+            parent_ids,
+            author_name,
+            author_email,
+            author_date,
+            committer_name,
+            committer_email,
+            committer_date,
+            title,
+            body,
+            files: Vec::new(),
+            stats: DiffSummaryStats::default(),
+            is_shallow: false,
+            synthetic_kind: None,
+        });
+    }
+
+    crate::path_security::verify_tree_diff_dag_bounded_in_repo(
+        repo,
+        old_tree_id,
+        new_tree_id,
+        cancel,
+    )?;
+
+    let obj_dirs = match prechecked_obj_dirs.take() {
+        Some(dirs) => dirs,
+        None => crate::path_security::verify_objects_and_alternates_nonblocking(
+            repo.git_dir(),
+            repo.common_dir(),
+        )
+        .map_err(TigError::Security)?,
+    };
+    let has_loose_bucket = crate::blame::scan_loose_object_buckets(&obj_dirs);
+
+    let old_tree = if old_tree_id.is_empty_tree() {
+        repo.empty_tree()
+    } else {
+        repo.find_tree(old_tree_id)
+            .map_err(|e| TigError::Git(format!("Failed to read parent tree: {e}")))?
+    };
+    let new_tree = if new_tree_id.is_empty_tree() {
+        repo.empty_tree()
+    } else {
+        repo.find_tree(new_tree_id)
+            .map_err(|e| TigError::Git(format!("Failed to read commit tree: {e}")))?
+    };
 
     let empty_index = gix::index::State::new(repo.object_hash());
     let mut checked_attr_dirs = std::collections::HashSet::new();
@@ -1088,13 +1247,6 @@ pub fn compute_commit_diff_cancellable(
     // Lazily constructed `IdMapping`-only resource cache used when a historical changed path's
     // parent directory is currently a symlink or `.git` in the worktree.
     let mut id_only_cache: Option<gix::diff::blob::Platform> = None;
-
-    crate::path_security::verify_tree_diff_dag_bounded_in_repo(
-        repo,
-        old_tree.id,
-        new_tree.id,
-        cancel,
-    )?;
 
     // Explicit `IdMapping`-only rewrite resource cache backed by an empty index so
     // `for_each_to_obtain_tree_with_cache` never invokes `repo.diff_resource_cache()` ->
@@ -1159,10 +1311,8 @@ pub fn compute_commit_diff_cancellable(
                     over_budget = true;
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
-                if let Err(msg) =
-                    crate::path_security::verify_loose_object_in_repo_nonblocking(repo, oid)
-                {
-                    pre_sec_err = Some(TigError::Security(msg));
+                if let Err(err) = verify_loose_oid(&obj_dirs, &has_loose_bucket, oid) {
+                    pre_sec_err = Some(err);
                     return Ok(std::ops::ControlFlow::Break(()));
                 }
                 match repo.objects.try_header(&oid) {
@@ -1390,13 +1540,25 @@ pub fn compute_commit_diff_cancellable(
                         (false, Vec::new(), 0)
                     }
                 } else {
-                    whole_blob_hunks_checked(
+                    match whole_blob_hunks_checked(
                         repo,
+                        &obj_dirs,
+                        &has_loose_bucket,
                         old_id,
                         false,
                         &mut remaining_diff_lines,
                         &mut remaining_diff_bytes,
-                    )
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            security_err = Some(err);
+                            cache.clear_resource_cache_keep_allocation();
+                            if let Some(ref mut id_cache) = id_only_cache {
+                                id_cache.clear_resource_cache_keep_allocation();
+                            }
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                    }
                 };
 
                 let (add_is_binary, add_hunks, add_count) = if new_is_sub {
@@ -1406,13 +1568,25 @@ pub fn compute_commit_diff_cancellable(
                         (false, Vec::new(), 0)
                     }
                 } else {
-                    whole_blob_hunks_checked(
+                    match whole_blob_hunks_checked(
                         repo,
+                        &obj_dirs,
+                        &has_loose_bucket,
                         new_id,
                         true,
                         &mut remaining_diff_lines,
                         &mut remaining_diff_bytes,
-                    )
+                    ) {
+                        Ok(res) => res,
+                        Err(err) => {
+                            security_err = Some(err);
+                            cache.clear_resource_cache_keep_allocation();
+                            if let Some(ref mut id_cache) = id_only_cache {
+                                id_cache.clear_resource_cache_keep_allocation();
+                            }
+                            return Ok(std::ops::ControlFlow::Break(()));
+                        }
+                    }
                 };
 
                 total_deletions += del_count;
@@ -1490,146 +1664,162 @@ pub fn compute_commit_diff_cancellable(
             } else if remaining_diff_lines == 0 || remaining_diff_bytes == 0 {
                 // Cumulative CommitDiff line/byte budget reached; emit file summary without
                 // inflating further blobs or accumulating unbounded `HunkLine` allocations.
-            } else if blob_header_exceeds_limit(repo, old_id, MAX_DIFF_BLOB_BYTES)
-                || blob_header_exceeds_limit(repo, new_id, MAX_DIFF_BLOB_BYTES)
-            {
-                is_binary = true;
             } else {
-                let active_cache: Option<&mut gix::diff::blob::Platform> = if use_primary_cache {
-                    Some(&mut cache)
-                } else {
-                    if id_only_cache.is_none()
-                        && let Ok(id_stack) = repo.attributes_only(
-                            &empty_index,
-                            gix::worktree::stack::state::attributes::Source::IdMapping,
-                        )
-                        && let Ok(c) = gix::diff::resource_cache(
-                            repo,
-                            gix::diff::blob::pipeline::Mode::ToGit,
-                            id_stack.detach(),
-                            gix::diff::blob::pipeline::WorktreeRoots::default(),
-                        )
-                    {
-                        id_only_cache = Some(c);
+                for oid in [old_id, new_id].into_iter().flatten() {
+                    if let Err(err) = verify_loose_oid(&obj_dirs, &has_loose_bucket, oid) {
+                        security_err = Some(err);
+                        cache.clear_resource_cache_keep_allocation();
+                        if let Some(ref mut id_cache) = id_only_cache {
+                            id_cache.clear_resource_cache_keep_allocation();
+                        }
+                        return Ok(std::ops::ControlFlow::Break(()));
                     }
-                    id_only_cache.as_mut()
-                };
-                if let Some(active_cache) = active_cache
-                    && let Ok(diff_platform) = change.diff(active_cache)
+                }
+                if blob_header_exceeds_limit(repo, old_id, MAX_DIFF_BLOB_BYTES)
+                    || blob_header_exceeds_limit(repo, new_id, MAX_DIFF_BLOB_BYTES)
                 {
-                    diff_platform
-                        .resource_cache
-                        .options
-                        .skip_internal_diff_if_external_is_configured = false;
-                    if let Ok(prep) = diff_platform.resource_cache.prepare_diff() {
-                        match prep.operation {
-                            Operation::InternalDiff { algorithm, .. } => {
-                                // Git only prints `\ No newline at end of file` for
-                                // the final line of a side, so the collector needs
-                                // both the line count and the terminator state of
-                                // each blob to place the marker correctly.
-                                let old_buf = prep.old.data.as_slice().unwrap_or_default();
-                                let new_buf = prep.new.data.as_slice().unwrap_or_default();
+                    is_binary = true;
+                } else {
+                    let active_cache: Option<&mut gix::diff::blob::Platform> = if use_primary_cache
+                    {
+                        Some(&mut cache)
+                    } else {
+                        if id_only_cache.is_none()
+                            && let Ok(id_stack) = repo.attributes_only(
+                                &empty_index,
+                                gix::worktree::stack::state::attributes::Source::IdMapping,
+                            )
+                            && let Ok(c) = gix::diff::resource_cache(
+                                repo,
+                                gix::diff::blob::pipeline::Mode::ToGit,
+                                id_stack.detach(),
+                                gix::diff::blob::pipeline::WorktreeRoots::default(),
+                            )
+                        {
+                            id_only_cache = Some(c);
+                        }
+                        id_only_cache.as_mut()
+                    };
+                    if let Some(active_cache) = active_cache
+                        && let Ok(diff_platform) = change.diff(active_cache)
+                    {
+                        diff_platform
+                            .resource_cache
+                            .options
+                            .skip_internal_diff_if_external_is_configured = false;
+                        if let Ok(prep) = diff_platform.resource_cache.prepare_diff() {
+                            match prep.operation {
+                                Operation::InternalDiff { algorithm, .. } => {
+                                    // Git only prints `\ No newline at end of file` for
+                                    // the final line of a side, so the collector needs
+                                    // both the line count and the terminator state of
+                                    // each blob to place the marker correctly.
+                                    let old_buf = prep.old.data.as_slice().unwrap_or_default();
+                                    let new_buf = prep.new.data.as_slice().unwrap_or_default();
 
-                                if old_buf.len() > MAX_DIFF_BLOB_BYTES
-                                    || new_buf.len() > MAX_DIFF_BLOB_BYTES
-                                    || count_lines_exceeds(old_buf, MAX_DIFF_LINES_PER_FILE)
-                                    || count_lines_exceeds(new_buf, MAX_DIFF_LINES_PER_FILE)
-                                {
-                                    is_binary = true;
-                                } else if old_buf.is_empty() {
-                                    let (h, a) = whole_file_hunk_bounded(
-                                        new_buf,
-                                        true,
-                                        &mut remaining_diff_lines,
-                                        &mut remaining_diff_bytes,
-                                    );
-                                    hunks = h;
-                                    additions = a;
-                                } else if new_buf.is_empty() {
-                                    let (h, d) = whole_file_hunk_bounded(
-                                        old_buf,
-                                        false,
-                                        &mut remaining_diff_lines,
-                                        &mut remaining_diff_bytes,
-                                    );
-                                    hunks = h;
-                                    deletions = d;
-                                } else {
-                                    let old_lines = split_lines(old_buf);
-                                    let new_lines = split_lines(new_buf);
-                                    let old_tokens = split_lines_inclusive(old_buf);
-                                    let new_tokens = split_lines_inclusive(new_buf);
+                                    if old_buf.len() > MAX_DIFF_BLOB_BYTES
+                                        || new_buf.len() > MAX_DIFF_BLOB_BYTES
+                                        || count_lines_exceeds(old_buf, MAX_DIFF_LINES_PER_FILE)
+                                        || count_lines_exceeds(new_buf, MAX_DIFF_LINES_PER_FILE)
+                                    {
+                                        is_binary = true;
+                                    } else if old_buf.is_empty() {
+                                        let (h, a) = whole_file_hunk_bounded(
+                                            new_buf,
+                                            true,
+                                            &mut remaining_diff_lines,
+                                            &mut remaining_diff_bytes,
+                                        );
+                                        hunks = h;
+                                        additions = a;
+                                    } else if new_buf.is_empty() {
+                                        let (h, d) = whole_file_hunk_bounded(
+                                            old_buf,
+                                            false,
+                                            &mut remaining_diff_lines,
+                                            &mut remaining_diff_bytes,
+                                        );
+                                        hunks = h;
+                                        deletions = d;
+                                    } else {
+                                        let old_lines = split_lines(old_buf);
+                                        let new_lines = split_lines(new_buf);
+                                        let old_tokens = split_lines_inclusive(old_buf);
+                                        let new_tokens = split_lines_inclusive(new_buf);
 
-                                    // Tokenize here rather than using `prep.interned_input()`:
-                                    // `gix`'s line tokenizer strips a trailing `\r` along with
-                                    // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
-                                    // token and a pure LF->CRLF conversion produces no hunks at
-                                    // all. Git treats `\r` as ordinary content, so the lines
-                                    // must differ. Furthermore, keeping the trailing `\n` on
-                                    // each token ensures that an EOF line without a trailing
-                                    // newline (`"foo"`) does not intern to the same token as a
-                                    // newline-terminated line (`"foo\n"`).
-                                    let mut input: InternedInput<&[u8]> = InternedInput::default();
-                                    input.update_before(old_tokens.iter().copied());
-                                    input.update_after(new_tokens.iter().copied());
+                                        // Tokenize here rather than using `prep.interned_input()`:
+                                        // `gix`'s line tokenizer strips a trailing `\r` along with
+                                        // the `\n`, so `foo\r\n` and `foo\n` intern to the *same*
+                                        // token and a pure LF->CRLF conversion produces no hunks at
+                                        // all. Git treats `\r` as ordinary content, so the lines
+                                        // must differ. Furthermore, keeping the trailing `\n` on
+                                        // each token ensures that an EOF line without a trailing
+                                        // newline (`"foo"`) does not intern to the same token as a
+                                        // newline-terminated line (`"foo\n"`).
+                                        let mut input: InternedInput<&[u8]> =
+                                            InternedInput::default();
+                                        input.update_before(old_tokens.iter().copied());
+                                        input.update_after(new_tokens.iter().copied());
 
-                                    let diff = gix::diff::blob::diff_with_slider_heuristics(
-                                        algorithm, &input,
-                                    );
-                                    let matcher = match drivers.try_matcher_for_bytes(loc_bytes) {
-                                        Ok(m) => m,
-                                        Err(err) => {
-                                            security_err = Some(err);
-                                            active_cache.clear_resource_cache_keep_allocation();
-                                            return Ok(std::ops::ControlFlow::Break(()));
-                                        }
-                                    };
-                                    let collector = HunkCollector {
-                                        hunks: Vec::new(),
-                                        additions: 0,
-                                        deletions: 0,
-                                        old_total_lines: count_lines(old_buf),
-                                        new_total_lines: count_lines(new_buf),
-                                        old_no_newline: lacks_trailing_newline(old_buf),
-                                        new_no_newline: lacks_trailing_newline(new_buf),
-                                        old_lines,
-                                        new_lines,
-                                        matcher,
-                                        last_func_scan: None,
-                                        cancel,
-                                        remaining_lines: &mut remaining_diff_lines,
-                                        remaining_bytes: &mut remaining_diff_bytes,
-                                    };
-                                    let unified = gix::diff::blob::UnifiedDiff::new(
-                                        &diff,
-                                        &input,
-                                        collector,
-                                        ContextSize::symmetrical(3),
-                                    );
-
-                                    match unified.consume() {
-                                        Ok((h, a, d)) => {
-                                            hunks = h;
-                                            additions = a;
-                                            deletions = d;
-                                        }
-                                        Err(err)
-                                            if err.kind() == std::io::ErrorKind::Interrupted
-                                                || cancel.is_cancelled() =>
+                                        let diff = gix::diff::blob::diff_with_slider_heuristics(
+                                            algorithm, &input,
+                                        );
+                                        let matcher = match drivers.try_matcher_for_bytes(loc_bytes)
                                         {
-                                            cancelled = true;
-                                            active_cache.clear_resource_cache_keep_allocation();
-                                            return Ok(std::ops::ControlFlow::Break(()));
+                                            Ok(m) => m,
+                                            Err(err) => {
+                                                security_err = Some(err);
+                                                active_cache.clear_resource_cache_keep_allocation();
+                                                return Ok(std::ops::ControlFlow::Break(()));
+                                            }
+                                        };
+                                        let collector = HunkCollector {
+                                            hunks: Vec::new(),
+                                            additions: 0,
+                                            deletions: 0,
+                                            old_total_lines: count_lines(old_buf),
+                                            new_total_lines: count_lines(new_buf),
+                                            old_no_newline: lacks_trailing_newline(old_buf),
+                                            new_no_newline: lacks_trailing_newline(new_buf),
+                                            old_lines,
+                                            new_lines,
+                                            matcher,
+                                            last_func_scan: None,
+                                            cancel,
+                                            remaining_lines: &mut remaining_diff_lines,
+                                            remaining_bytes: &mut remaining_diff_bytes,
+                                        };
+                                        let unified = gix::diff::blob::UnifiedDiff::new(
+                                            &diff,
+                                            &input,
+                                            collector,
+                                            ContextSize::symmetrical(3),
+                                        );
+
+                                        match unified.consume() {
+                                            Ok((h, a, d)) => {
+                                                hunks = h;
+                                                additions = a;
+                                                deletions = d;
+                                            }
+                                            Err(err)
+                                                if err.kind()
+                                                    == std::io::ErrorKind::Interrupted
+                                                    || cancel.is_cancelled() =>
+                                            {
+                                                cancelled = true;
+                                                active_cache.clear_resource_cache_keep_allocation();
+                                                return Ok(std::ops::ControlFlow::Break(()));
+                                            }
+                                            Err(_) => {}
                                         }
-                                        Err(_) => {}
                                     }
                                 }
+                                Operation::SourceOrDestinationIsBinary => {
+                                    is_binary = true;
+                                }
+                                Operation::ExternalCommand { .. } | Operation::NeitherExists => {}
                             }
-                            Operation::SourceOrDestinationIsBinary => {
-                                is_binary = true;
-                            }
-                            Operation::ExternalCommand { .. } | Operation::NeitherExists => {}
                         }
                     }
                 }

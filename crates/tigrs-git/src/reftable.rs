@@ -29,26 +29,18 @@ pub struct HeadState {
     pub is_detached: bool,
 }
 
-/// Resolves both the `HEAD` commit and its branch name in a single `git` invocation.
-///
-/// `git rev-parse HEAD^{commit} --symbolic-full-name HEAD` prints the full hash on the
-/// first line and the full symbolic ref name (e.g. `refs/heads/main`, or `HEAD` when
-/// detached) on the second, avoiding branch/tag ambiguity and halving the process-spawn
-/// cost compared with issuing two separate queries.
+/// Resolves both the `HEAD` commit (header-first via `cat-file --batch-check`, enforcing
+/// `<= 16 MiB` on peeled annotated tags and the commit before any object inflation) and its
+/// symbolic branch name (via `git symbolic-ref -q HEAD`).
 ///
 /// An unborn `HEAD` is reported as `Ok` with `commit: None` rather than as an
 /// error, so a freshly initialized repository opens and renders an empty log
 /// exactly like one using the files ref backend.
 pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
-    let output = crate::path_security::safe_git_command_metadata_only(repo_dir)?
-        .args(["rev-parse", "HEAD^{commit}", "--symbolic-full-name", "HEAD"])
-        .output()
-        .map_err(|err| TigError::Git(format!("Failed to execute 'git rev-parse': {err}")))?;
-
-    if !output.status.success() {
-        // `git rev-parse HEAD` also fails when the repository simply has no
-        // commits. A resolvable symref is git's own definition of that state,
-        // and costs an extra spawn only on this cold path.
+    let cancel = tigrs_core::cancel::CancellationToken::none();
+    let Some(hex) =
+        crate::path_security::resolve_commit_header_first_for_dir(repo_dir, "HEAD", &cancel)?
+    else {
         if let Some(branch) = symbolic_head_via_cli(repo_dir) {
             return Ok(HeadState {
                 commit: None,
@@ -56,37 +48,17 @@ pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
                 is_detached: false,
             });
         }
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(TigError::Git(format!(
-            "git rev-parse failed: {}",
-            stderr.trim()
-        )));
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-
-    let mut lines = stdout.lines();
-
-    let hex = lines
-        .next()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| TigError::Git("git rev-parse returned no commit hash".to_string()))?;
+        return Err(TigError::Git(
+            "HEAD does not resolve to a commit or symbolic branch".to_string(),
+        ));
+    };
 
     let commit = ObjectId::from_hex(hex.as_bytes())
         .map_err(|err| TigError::Git(format!("Failed to parse commit hash '{hex}': {err}")))?;
 
-    // A detached HEAD makes `--symbolic-full-name HEAD` echo "HEAD" (or empty);
-    // fall back to the short hash and record `is_detached = true`.
-    let (branch, is_detached) = match lines.next().map(str::trim) {
-        Some(full_ref) if !full_ref.is_empty() && full_ref != "HEAD" => {
-            let short = full_ref.strip_prefix("refs/heads/").unwrap_or(full_ref);
-            (
-                tigrs_core::ansi::strip_control_chars(short).into_owned(),
-                false,
-            )
-        }
-        _ => (hex.chars().take(7).collect(), true),
+    let (branch, is_detached) = match symbolic_head_via_cli(repo_dir) {
+        Some(branch) => (branch, false),
+        None => (hex.chars().take(7).collect(), true),
     };
 
     Ok(HeadState {
@@ -101,11 +73,13 @@ pub fn resolve_head_state_via_cli(repo_dir: &Path) -> Result<HeadState> {
 /// Succeeds for an unborn branch (the ref does not exist yet) and fails for a
 /// detached `HEAD` or outside a repository.
 fn symbolic_head_via_cli(repo_dir: &Path) -> Option<String> {
-    let output = crate::path_security::safe_git_command_metadata_only(repo_dir)
-        .ok()?
-        .args(["symbolic-ref", "-q", "HEAD"])
-        .output()
-        .ok()?;
+    let mut cmd = crate::path_security::safe_git_command_metadata_only(repo_dir).ok()?;
+    cmd.args(["symbolic-ref", "-q", "HEAD"]);
+    let output = crate::status::run_command_cancellable(
+        &mut cmd,
+        &tigrs_core::cancel::CancellationToken::none(),
+    )
+    .ok()?;
 
     if !output.status.success() {
         return None;
@@ -130,6 +104,36 @@ pub fn resolve_rev_via_cli(repo_dir: &Path, rev: &str) -> Result<ObjectId> {
     // Validate arbitrary direct-path / reflog / upstream revspecs non-blockingly even when
     // `resolve_rev_via_cli` is invoked directly outside `GitEngine::resolve_revision`.
     crate::path_security::verify_work_dir_single_ref_spec_nonblocking(repo_dir, rev)?;
+
+    let cancel = tigrs_core::cancel::CancellationToken::none();
+    // Direct header-first fast path for `<base>^{commit}` without invoking unbounded `rev-parse`.
+    if let Some(base) = rev.strip_suffix("^{commit}")
+        && !base.is_empty()
+        && !base.contains(['~', '^', ':'])
+    {
+        let Some(hex) =
+            crate::path_security::resolve_commit_header_first_for_dir(repo_dir, base, &cancel)?
+        else {
+            return Err(TigError::Git(format!(
+                "git rev-parse failed for '{rev}': revision does not resolve to a commit"
+            )));
+        };
+        return ObjectId::from_hex(hex.as_bytes())
+            .map_err(|err| TigError::Git(format!("Failed to parse commit hash '{hex}': {err}")));
+    }
+
+    // For peel or ancestry revisions (`~`, `^`, `:`), verify base-object and tag-chain header
+    // sizes (`<= 16 MiB` for tags/commits, `<= 64 MiB` for trees) before `git rev-parse` inflates
+    // the target object.
+    if let Some(op_idx) = rev.find(['~', '^', ':']) {
+        let base_ref = &rev[..op_idx];
+        if !base_ref.is_empty() {
+            crate::path_security::verify_rev_base_header_bounded_for_dir(
+                repo_dir, base_ref, &cancel,
+            )?;
+        }
+    }
+
     // Revspecs that peel to or look up inside trees (`^{tree}`, `^{blob}`, `<rev>:<path>`)
     // cause C Git's `rev-parse` to inflate tree objects; validate `HEAD^{tree}` bounds via
     // full-scope sanitization before running `rev-parse`, while pure commit/ref specs stay
@@ -140,23 +144,17 @@ pub fn resolve_rev_via_cli(repo_dir: &Path, rev: &str) -> Result<ObjectId> {
         || rev.contains("^{}")
         || rev.contains("^{object}")
     {
-        crate::path_security::verify_head_tree_dag_for_dir_nonblocking(
-            repo_dir,
-            &tigrs_core::cancel::CancellationToken::none(),
-        )?;
+        crate::path_security::verify_head_tree_dag_for_dir_nonblocking(repo_dir, &cancel)?;
         crate::path_security::safe_git_command(repo_dir)?
     } else {
         crate::path_security::safe_git_command_metadata_only(repo_dir)?
     };
     cmd.args(["rev-parse", "--verify", "--end-of-options", rev]);
-    let output = crate::status::run_command_cancellable(
-        &mut cmd,
-        &tigrs_core::cancel::CancellationToken::none(),
-    )
-    .map_err(|err| match err {
-        TigError::Security(_) => err,
-        other => TigError::Git(format!("Failed to execute 'git rev-parse': {other}")),
-    })?;
+    let output =
+        crate::status::run_command_cancellable(&mut cmd, &cancel).map_err(|err| match err {
+            TigError::Security(_) => err,
+            other => TigError::Git(format!("Failed to execute 'git rev-parse': {other}")),
+        })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

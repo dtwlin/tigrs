@@ -29,8 +29,8 @@ pub enum BlobSource {
 pub struct BlobView {
     /// Commit ID the file was loaded from.
     commit_oid: ObjectId,
-    /// Sanitized path of the file relative to repository root.
-    path: String,
+    /// Sanitized display path of the file relative to repository root (for terminal rendering only).
+    display_path: String,
     /// Shared decoded blob payload (OID, size, binary flag, contiguous line buffer).
     blob: Arc<BlobContent>,
     /// Shared lazy, frame-budgeted syntax-span cache.
@@ -56,7 +56,7 @@ impl BlobView {
         options: &crate::options::ViewOptions,
     ) -> Self {
         let blob = blob.into();
-        let path = tigrs_core::ansi::strip_control_chars(&blob.path).into_owned();
+        let display_path = tigrs_core::ansi::strip_control_chars(&blob.path).into_owned();
         let syntax_cache = LazySyntaxCache::new();
         syntax_cache.refresh(
             &blob.path,
@@ -69,7 +69,7 @@ impl BlobView {
         );
         Self {
             commit_oid,
-            path,
+            display_path,
             blob,
             syntax_cache,
             nav: ViewportCursor::new(),
@@ -114,7 +114,7 @@ impl BlobView {
     pub fn refresh_highlighting(&mut self, options: &crate::options::ViewOptions) {
         let initial = self.scroll_offset() + INITIAL_HIGHLIGHT_LINES;
         self.syntax_cache.refresh(
-            &self.path,
+            &self.blob.path,
             &options.syntax_theme,
             options.syntax_highlighting,
             self.blob.is_binary,
@@ -145,7 +145,7 @@ impl BlobView {
 
     /// Returns the file path.
     pub fn path(&self) -> &str {
-        &self.path
+        &self.blob.path
     }
 
     /// Returns the blob OID.
@@ -316,7 +316,7 @@ impl BlobView {
             crate::i18n::fmt::fmt3(
                 cat.views.blob_title_binary,
                 &short_oid,
-                &self.path,
+                &self.display_path,
                 &formatted_sz,
             )
         } else {
@@ -329,7 +329,7 @@ impl BlobView {
             crate::i18n::fmt::fmt4(
                 tmpl,
                 &short_oid,
-                &self.path,
+                &self.display_path,
                 &total_lines.to_string(),
                 &formatted_sz,
             )
@@ -418,14 +418,18 @@ impl BlobView {
         let pct = (current * 100).checked_div(total).unwrap_or(100);
 
         let status_left = if self.blob.is_binary {
-            crate::i18n::fmt::fmt2(cat.views.blob_status_binary, &formatted_sz, &self.path)
+            crate::i18n::fmt::fmt2(
+                cat.views.blob_status_binary,
+                &formatted_sz,
+                &self.display_path,
+            )
         } else {
             crate::i18n::fmt::fmt4(
                 cat.views.blob_status_lines,
                 &current.to_string(),
                 &total.to_string(),
                 &pct.to_string(),
-                &self.path,
+                &self.display_path,
             )
         };
 
@@ -506,7 +510,7 @@ impl super::View for BlobView {
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
-        ctx.file = Some(self.path().to_string());
+        ctx.file = (self.blob.path == self.display_path).then(|| self.blob.path.clone());
         ctx.lineno = Some(self.cursor() + 1);
         if let Some(line) = self.blob.lines.get(self.cursor()) {
             ctx.text = Some(line.to_string());

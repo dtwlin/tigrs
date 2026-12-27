@@ -660,12 +660,15 @@ impl GitEngine {
                     out
                 })
             };
+            if !local_ref.starts_with(b"refs/") {
+                return None;
+            }
             let mut r = self
                 .repo
                 .try_find_reference(local_ref.as_bstr())
                 .ok()
                 .flatten()?;
-            return r.peel_to_id().ok().map(gix::Id::detach);
+            return r.follow_to_object().ok().map(gix::Id::detach);
         }
 
         let mut fallback = BString::new(Vec::with_capacity(
@@ -678,7 +681,7 @@ impl GitEngine {
             .try_find_reference(fallback.as_bstr())
             .ok()
             .flatten()?;
-        r.peel_to_id().ok().map(gix::Id::detach)
+        r.follow_to_object().ok().map(gix::Id::detach)
     }
 
     /// Streams commits starting from `start_id` (or `HEAD` if None) in chunked batches.
@@ -1770,7 +1773,11 @@ impl GitEngine {
             Ok(meta) if meta.is_dir() => {
                 if safe_path.join(".git").symlink_metadata().is_ok() {
                     let head_hex =
-                        crate::path_security::resolve_nested_head_oid_locked(&safe_path).ok();
+                        match crate::path_security::resolve_nested_head_oid_locked(&safe_path) {
+                            Ok(hex) => Some(hex),
+                            Err(err @ TigError::Security(_)) => return Err(err),
+                            Err(_) => None,
+                        };
                     WorktreeFileState::Submodule { head_hex }
                 } else {
                     WorktreeFileState::Directory
@@ -1892,6 +1899,7 @@ impl GitEngine {
     /// returning a synthetic `"Subproject commit <oid>"` blob for staged submodule gitlinks.
     pub fn read_index_blob(&self, path: &str) -> Result<Arc<crate::tree::BlobContent>> {
         let clean_path = crate::path_security::verify_relative_path(path)?;
+        crate::path_security::verify_git_index_and_shared_indexes_nonblocking(self.repo.git_dir())?;
         let index = self
             .repo
             .open_index()
@@ -1914,6 +1922,13 @@ impl GitEngine {
                 )]),
             }));
         }
+        let obj_dirs = crate::path_security::verify_objects_and_alternates_nonblocking(
+            self.repo.git_dir(),
+            self.repo.common_dir(),
+        )
+        .map_err(TigError::Security)?;
+        crate::path_security::verify_loose_object_nonblocking(&obj_dirs, entry.id)
+            .map_err(TigError::Security)?;
         self.read_blob(entry.id, &clean_path)
     }
 

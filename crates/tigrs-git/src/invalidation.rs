@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
-use tigrs_core::error::Result;
+use tigrs_core::error::{Result, TigError};
 
 /// Monotonic generation counter tracking repository state revisions.
 #[derive(Debug, Clone)]
@@ -152,46 +152,98 @@ impl CacheInvalidator {
     ///    promoted safe config (`core.symlinks`, trusted `core.excludesFile`).
     /// 4. Increments the monotonic generation counter.
     pub fn purge_caches(&self, repo: &mut gix::Repository) -> Result<u64> {
-        repo.objects.reset_object_memory();
-        let _ = repo.refs.force_refresh_packed_buffer();
         let prev_workdir = repo.workdir().map(Path::to_path_buf);
         let prev_git_dir = repo.git_dir().to_path_buf();
-        let reloaded = if let Some(ref wd) = prev_workdir
-            && self.promoted_excludes.is_some()
-        {
+        let prev_common_dir = repo.common_dir().to_path_buf();
+
+        let verify_root = prev_workdir.as_deref().unwrap_or(&prev_git_dir);
+        crate::path_security::verify_discovery_metadata_nonblocking(verify_root)?;
+        let canon_wd = match prev_workdir.as_deref() {
+            Some(wd) => Some(crate::discovery::resolve_path_even_if_missing(wd)?),
+            None => None,
+        };
+        crate::discovery::verify_untrusted_core_worktree(
+            &prev_git_dir,
+            &prev_common_dir,
+            canon_wd.as_deref(),
+        )?;
+
+        let reloaded = if let Some(ref wd) = prev_workdir {
             if let Some(reopened) = crate::discovery::reopen_worktree_repository(
                 wd,
                 &prev_git_dir,
                 self.promoted_excludes.clone(),
-            ) {
+            )? {
                 *repo = reopened;
                 true
             } else {
                 // Only fall back to `repo.reload()` when `prev_git_dir` can reconstruct
                 // its worktree without `core.worktree` (standard `.git` dir or linked
                 // worktree with `gitdir` backpointer); never overwrite a submodule or
-                // `--separate-git-dir` handle with a worktree-less handle.
-                let can_preserve_wt = prev_git_dir.file_name()
-                    == Some(std::ffi::OsStr::new(".git"))
-                    || prev_git_dir.join("gitdir").exists();
-                can_preserve_wt && repo.reload().is_ok()
+                // `--separate-git-dir` handle with a worktree-less handle, and never allow
+                // a post-open `commondir` + `gitdir` worktree redirect.
+                let is_dot_git = prev_git_dir.file_name() == Some(std::ffi::OsStr::new(".git"));
+                if is_dot_git
+                    && (prev_git_dir.join("commondir").symlink_metadata().is_ok()
+                        || prev_git_dir.join("gitdir").symlink_metadata().is_ok())
+                {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository '{}' gained unexpected 'commondir'/'gitdir' worktree redirect",
+                        prev_git_dir.display()
+                    )));
+                }
+                crate::path_security::verify_discovery_metadata_nonblocking(&prev_git_dir)?;
+                let can_preserve_wt =
+                    is_dot_git || prev_git_dir.join("gitdir").symlink_metadata().is_ok();
+                if can_preserve_wt {
+                    let mut candidate = repo.clone();
+                    if candidate.reload().is_ok() {
+                        let reloaded_wd = candidate
+                            .workdir()
+                            .map(crate::discovery::resolve_path_even_if_missing)
+                            .transpose()?;
+                        if reloaded_wd.as_deref() != canon_wd.as_deref() {
+                            return Err(TigError::Security(format!(
+                                "Untrusted repository reload redirected worktree from '{}' to '{}'",
+                                wd.display(),
+                                reloaded_wd.as_deref().map_or_else(
+                                    || "<bare>".to_string(),
+                                    |p| p.display().to_string(),
+                                ),
+                            )));
+                        }
+                        *repo = candidate;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
             }
-        } else if let Some(ref wd) = prev_workdir {
-            let can_preserve_wt = prev_git_dir.file_name() == Some(std::ffi::OsStr::new(".git"))
-                || prev_git_dir.join("gitdir").exists();
-            if can_preserve_wt {
-                repo.reload().is_ok()
-            } else if let Some(reopened) =
-                crate::discovery::reopen_worktree_repository(wd, &prev_git_dir, None)
-            {
-                *repo = reopened;
+        } else {
+            if prev_git_dir.join("gitdir").symlink_metadata().is_ok() {
+                return Err(TigError::Security(format!(
+                    "Bare repository '{}' unexpectedly gained a 'gitdir' worktree link",
+                    prev_git_dir.display()
+                )));
+            }
+            let mut candidate = repo.clone();
+            if candidate.reload().is_ok() {
+                if candidate.workdir().is_some() {
+                    return Err(TigError::Security(format!(
+                        "Bare repository '{}' unexpectedly attached a worktree on reload",
+                        prev_git_dir.display()
+                    )));
+                }
+                *repo = candidate;
                 true
             } else {
                 false
             }
-        } else {
-            repo.reload().is_ok()
         };
+        repo.objects.reset_object_memory();
+        let _ = repo.refs.force_refresh_packed_buffer();
         if reloaded
             && let Ok(excludes) = crate::discovery::promote_safe_gix_config(repo)
             && let Some(ref shared) = self.promoted_excludes

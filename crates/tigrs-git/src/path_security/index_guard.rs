@@ -4,13 +4,14 @@
 //! Non-blocking binary `.git/index` and `sharedindex.*` validation, extension guards, and C-config helpers.
 
 use super::git_discovery::{
-    is_git_config_ws, trim_git_config_ws, verify_git_dir_metadata_nonblocking,
+    is_git_config_ws, resolve_commondir, trim_git_config_ws, verify_git_dir_metadata_nonblocking,
 };
 use super::io_helpers::{
     ConfigReadOutcome, bytes_to_latin1, encode_hex_lower, expand_with_precomposed_paths,
-    open_readonly_nonblocking, os_starts_with_ignore_ascii_case, raw_bytes_to_path_buf,
-    read_raw_bytes_checked, verify_regular_git_metadata_file,
+    open_readonly_nonblocking, os_starts_with_ignore_ascii_case, read_raw_bytes_checked,
+    verify_regular_git_metadata_file,
 };
+use super::paths::normalize_lexical_path;
 use super::refs_and_objects::verify_objects_and_alternates_nonblocking;
 use super::tree_dag::{
     TreeDagMemo, open_hardened_fallback_odb, verify_sha256_trees_dag_bounded_nonblocking,
@@ -516,43 +517,86 @@ pub(super) fn detect_sha256_in_c_config_bytes(raw: &[u8]) -> bool {
     repo_format_version >= 1 && is_sha256
 }
 
-/// Resolves the authoritative common directory for `git_dir` using raw-byte `commondir`
-/// handling (matching Git `setup.c` and `gix` linked-worktree semantics), failing closed on
-/// planted FIFOs/devices/oversized metadata files.
+fn detect_config_bytes_hash_len(raw: &[u8]) -> usize {
+    if let Ok(cfg) = gix::config::File::from_bytes_no_includes(
+        raw,
+        gix::config::file::Metadata::api(),
+        gix::config::file::init::Options::default(),
+    ) {
+        let ver = cfg
+            .string("core.repositoryformatversion")
+            .and_then(|s| {
+                std::str::from_utf8(s.as_ref())
+                    .ok()
+                    .and_then(parse_git_config_int)
+            })
+            .unwrap_or(0);
+        if ver >= 1
+            && cfg
+                .string("extensions.objectformat")
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"sha256"))
+        {
+            return 32;
+        }
+    } else if detect_sha256_in_c_config_bytes(raw) {
+        return 32;
+    }
+    20
+}
+
+/// Resolves the authoritative common directory for `git_dir` through
+/// [`super::git_discovery::resolve_commondir`] (matching Git `setup.c` NUL-truncation and
+/// forbidden procfs/fd checks), failing closed on planted FIFOs/devices/oversized metadata files.
+#[cfg(test)]
 pub(super) fn resolve_authoritative_common_dir_for_index(
     git_dir: &Path,
 ) -> std::result::Result<PathBuf, String> {
-    let commondir_path = git_dir.join("commondir");
-    if commondir_path.symlink_metadata().is_ok() {
-        match read_raw_bytes_checked(&commondir_path) {
-            ConfigReadOutcome::Bytes(raw) => {
-                let mut trimmed = raw.as_slice();
-                while let Some(&last) = trimmed.last() {
-                    if last == b'\n' || last == b'\r' {
-                        trimmed = &trimmed[..trimmed.len() - 1];
-                    } else {
-                        break;
-                    }
-                }
-                if !trimmed.is_empty() {
-                    let rel = raw_bytes_to_path_buf(trimmed);
-                    return Ok(if rel.is_absolute() {
-                        rel
-                    } else {
-                        git_dir.join(rel)
-                    });
-                }
-            }
-            ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
-            ConfigReadOutcome::MissingOrSkipped => {}
+    let mut sec_err = None;
+    let mut watched = Vec::new();
+    let mut pre_reads = Vec::new();
+    let common = resolve_commondir(git_dir, &mut sec_err, &mut watched, &mut pre_reads);
+    if let Some(msg) = sec_err {
+        return Err(msg);
+    }
+    Ok(common
+        .authoritative
+        .unwrap_or_else(|| git_dir.to_path_buf()))
+}
+
+/// Resolves all deduplicated candidate common directories for `git_dir` via
+/// [`super::git_discovery::resolve_commondir`] (covering both C Git's authoritative NUL-truncated
+/// `commondir` target and `gix-discover`'s trailing-whitespace-trimmed `scan_dirs`), falling back
+/// to `[git_dir]` ONLY when both `authoritative` is `None` and `scan_dirs` is empty so a linked
+/// worktree's stray `<git_dir>/config` can never spoof hash length or mask the real common dir.
+pub(super) fn resolve_common_dir_candidates_for_index(
+    git_dir: &Path,
+) -> std::result::Result<Vec<PathBuf>, String> {
+    let mut sec_err = None;
+    let mut watched = Vec::new();
+    let mut pre_reads = Vec::new();
+    let common = resolve_commondir(git_dir, &mut sec_err, &mut watched, &mut pre_reads);
+    if let Some(msg) = sec_err {
+        return Err(msg);
+    }
+    let mut candidates = Vec::new();
+    if let Some(auth) = common.authoritative {
+        candidates.push(auth);
+    }
+    for dir in common.scan_dirs {
+        if !candidates.contains(&dir) {
+            candidates.push(dir);
         }
     }
-    Ok(git_dir.to_path_buf())
+    if candidates.is_empty() {
+        candidates.push(git_dir.to_path_buf());
+    }
+    Ok(candidates)
 }
 
 /// Detects whether the Git directory containing an index file uses SHA-256 (`32` bytes) or
 /// SHA-1 (`20` bytes) by inspecting ONLY the authoritative `<common_dir>/config` (never a
 /// linked worktree's stray `<git_dir>/config`), non-blockingly and without following `[include]`.
+#[cfg(test)]
 pub(super) fn detect_git_dir_hash_len(
     git_dir_opt: Option<&Path>,
 ) -> std::result::Result<usize, String> {
@@ -562,35 +606,41 @@ pub(super) fn detect_git_dir_hash_len(
     let auth_dir = resolve_authoritative_common_dir_for_index(git_dir)?;
     let cfg_path = auth_dir.join("config");
     match read_raw_bytes_checked(&cfg_path) {
-        ConfigReadOutcome::Bytes(raw) => {
-            if let Ok(cfg) = gix::config::File::from_bytes_no_includes(
-                &raw,
-                gix::config::file::Metadata::api(),
-                gix::config::file::init::Options::default(),
-            ) {
-                let ver = cfg
-                    .string("core.repositoryformatversion")
-                    .and_then(|s| {
-                        std::str::from_utf8(s.as_ref())
-                            .ok()
-                            .and_then(parse_git_config_int)
-                    })
-                    .unwrap_or(0);
-                if ver >= 1
-                    && cfg
-                        .string("extensions.objectformat")
-                        .is_some_and(|s| s.eq_ignore_ascii_case(b"sha256"))
-                {
-                    return Ok(32);
-                }
-            } else if detect_sha256_in_c_config_bytes(&raw) {
-                return Ok(32);
-            }
-        }
-        ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
-        ConfigReadOutcome::MissingOrSkipped => {}
+        ConfigReadOutcome::Bytes(raw) => Ok(detect_config_bytes_hash_len(&raw)),
+        ConfigReadOutcome::SecurityViolation(msg) => Err(msg),
+        ConfigReadOutcome::MissingOrSkipped => Ok(20),
     }
-    Ok(20)
+}
+
+/// Detects all active object-hash lengths (`20` for SHA-1, `32` for SHA-256) across every
+/// candidate common directory resolved from `commondir` (for both C Git and `gix-discover`
+/// parity). Records `20`/`32` strictly for candidates whose `config` exists on disk, defaulting
+/// to `[20]` only when no candidate `config` exists.
+pub(super) fn detect_git_dir_hash_lens(
+    git_dir_opt: Option<&Path>,
+) -> std::result::Result<Vec<usize>, String> {
+    let Some(git_dir) = git_dir_opt else {
+        return Ok(vec![20]);
+    };
+    let candidates = resolve_common_dir_candidates_for_index(git_dir)?;
+    let mut hash_lens = Vec::new();
+    for cand in expand_with_precomposed_paths(&candidates) {
+        let cfg_path = cand.join("config");
+        match read_raw_bytes_checked(&cfg_path) {
+            ConfigReadOutcome::Bytes(raw) => {
+                let hl = detect_config_bytes_hash_len(&raw);
+                if !hash_lens.contains(&hl) {
+                    hash_lens.push(hl);
+                }
+            }
+            ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
+            ConfigReadOutcome::MissingOrSkipped => {}
+        }
+    }
+    if hash_lens.is_empty() {
+        hash_lens.push(20);
+    }
+    Ok(hash_lens)
 }
 
 /// Pure iterative (zero-recursion) binary pre-validator for `.git/index` and `sharedindex.*`
@@ -615,10 +665,6 @@ pub(super) fn verify_index_binary_with_sparse_trees(
 ) -> std::result::Result<(), String> {
     use std::io::Read as _;
     const MAX_INDEX_OR_TABLE_BYTES: u64 = 256 * 1024 * 1024;
-    const MAX_INDEX_PATH_BACKING_BYTES: usize = 128 * 1024 * 1024;
-    const MAX_SINGLE_INDEX_PATH_BYTES: usize = 65_536;
-    const MAX_INDEX_ENTRIES: usize = 1_048_576;
-    const MAX_SPARSE_INDEX_TREES: usize = 1_024;
 
     verify_regular_git_metadata_file(path, Some(MAX_INDEX_OR_TABLE_BYTES))?;
     let Ok(lmeta) = std::fs::symlink_metadata(path) else {
@@ -676,10 +722,36 @@ pub(super) fn verify_index_binary_with_sparse_trees(
         None
     };
 
-    let hash_len = match expected_oid {
-        Some(oid) => oid.kind().len_in_bytes(),
-        None => detect_git_dir_hash_len(path.parent())?,
+    let hash_lens = match expected_oid {
+        Some(oid) => vec![oid.kind().len_in_bytes()],
+        None => detect_git_dir_hash_lens(path.parent())?,
     };
+    for hash_len in hash_lens {
+        verify_index_binary_for_hash_len(
+            &bytes,
+            path,
+            is_shared_index,
+            expected_oid,
+            hash_len,
+            out_sparse_trees,
+        )?;
+    }
+    Ok(())
+}
+
+fn verify_index_binary_for_hash_len(
+    bytes: &[u8],
+    path: &Path,
+    is_shared_index: bool,
+    expected_oid: Option<gix::ObjectId>,
+    hash_len: usize,
+    out_sparse_trees: &mut Vec<String>,
+) -> std::result::Result<(), String> {
+    const MAX_INDEX_PATH_BACKING_BYTES: usize = 128 * 1024 * 1024;
+    const MAX_SINGLE_INDEX_PATH_BYTES: usize = 65_536;
+    const MAX_INDEX_ENTRIES: usize = 1_048_576;
+    const MAX_SPARSE_INDEX_TREES: usize = 1_024;
+
     if bytes.len() < 12 + hash_len {
         if is_shared_index && expected_oid.is_some() {
             return Err(format!(
@@ -995,14 +1067,8 @@ pub(super) fn verify_sparse_tree_oids_for_git_dir(
     git_dir: &Path,
     sparse_trees: &[String],
 ) -> Result<()> {
-    let common_dir =
-        resolve_authoritative_common_dir_for_index(git_dir).map_err(TigError::Security)?;
-    let objects_dir = common_dir.join("objects");
-    if !objects_dir.is_dir() {
-        return Ok(());
-    }
-    let obj_dirs = verify_objects_and_alternates_nonblocking(git_dir, &common_dir)
-        .map_err(TigError::Security)?;
+    let common_dirs =
+        resolve_common_dir_candidates_for_index(git_dir).map_err(TigError::Security)?;
     let cancel = tigrs_core::cancel::CancellationToken::none();
     let mut sha1_oids: Vec<gix::ObjectId> = Vec::new();
     let mut sha256_hexes: Vec<&str> = Vec::new();
@@ -1019,31 +1085,47 @@ pub(super) fn verify_sparse_tree_oids_for_git_dir(
             )));
         }
     }
-    if !sha1_oids.is_empty() {
-        let odb = open_hardened_fallback_odb(&objects_dir, gix::hash::Kind::Sha1)?;
-        let mut memo = TreeDagMemo::new();
-        let mut cum_bytes = 0u64;
-        for tid in sha1_oids {
-            let _ = verify_tree_diff_dag_bounded_with_odb(
-                &odb,
-                None,
-                Some(&obj_dirs),
-                None,
-                Some(tid),
-                &mut memo,
-                &mut cum_bytes,
-                &cancel,
+    let mut seen_objects_dirs: std::collections::BTreeSet<PathBuf> =
+        std::collections::BTreeSet::new();
+    for common_dir in expand_with_precomposed_paths(&common_dirs) {
+        let objects_dir = common_dir.join("objects");
+        if !objects_dir.is_dir() {
+            continue;
+        }
+        let canon_obj = objects_dir
+            .canonicalize()
+            .unwrap_or_else(|_| normalize_lexical_path(&objects_dir));
+        if !seen_objects_dirs.insert(canon_obj) {
+            continue;
+        }
+        let obj_dirs = verify_objects_and_alternates_nonblocking(git_dir, &common_dir)
+            .map_err(TigError::Security)?;
+        if !sha1_oids.is_empty() {
+            let odb = open_hardened_fallback_odb(&objects_dir, gix::hash::Kind::Sha1)?;
+            let mut memo = TreeDagMemo::new();
+            let mut cum_bytes = 0u64;
+            for &tid in &sha1_oids {
+                let _ = verify_tree_diff_dag_bounded_with_odb(
+                    &odb,
+                    None,
+                    Some(&obj_dirs),
+                    None,
+                    Some(tid),
+                    &mut memo,
+                    &mut cum_bytes,
+                    &cancel,
+                )?;
+            }
+        }
+        if !sha256_hexes.is_empty() {
+            verify_sha256_trees_dag_bounded_nonblocking(
+                git_dir,
+                &common_dir,
+                &obj_dirs,
+                &sha256_hexes,
+                false,
             )?;
         }
-    }
-    if !sha256_hexes.is_empty() {
-        verify_sha256_trees_dag_bounded_nonblocking(
-            git_dir,
-            &common_dir,
-            &obj_dirs,
-            &sha256_hexes,
-            false,
-        )?;
     }
     Ok(())
 }

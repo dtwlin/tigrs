@@ -26,6 +26,7 @@ use super::refs_and_objects::{
 };
 use super::tree_dag::{
     MAX_TREE_DAG_DEPTH, MAX_TREE_DAG_UNIQUE_PAIRS, TreeDagMemo, open_hardened_fallback_odb,
+    resolve_head_commit_and_tree_header_first,
     verify_sha256_trees_dag_and_collect_gitlinks_nonblocking, verify_tree_dag_bounded_in_repo,
     verify_tree_diff_dag_bounded_with_odb,
 };
@@ -1348,15 +1349,61 @@ impl ConfigSanitizationScanner {
         let is_partial = self.has_partial_clone_config() || obj_dirs_have_promisor_pack(obj_dirs);
 
         let mut head_tree_hex: Option<String> = None;
+        let mut head_tree_present = false;
         let mut blob_oids: Vec<String> = Vec::new();
         let mut sparse_trees: Vec<(String, Vec<u8>)> = Vec::new();
         let mut seen_sparse_oids: std::collections::BTreeSet<(String, Vec<u8>)> =
             std::collections::BTreeSet::new();
         let mut remaining_probe_bytes: u64 = MAX_PROBE_LIST_BYTES;
 
-        // 1. Single `cat-file --batch-check` queries `HEAD^{tree}`, `HEAD:.gitmodules`,
-        //    and `:0:.gitmodules` in one ~2 ms spawn.
-        if need_head || need_index {
+        // 1. Header-first `HEAD` resolution (`cat-file --batch-check` before inflating any tag,
+        //    commit, or tree), enforcing `<= 16 MiB` on tags/commit and `<= 64 MiB` on
+        //    `HEAD^{tree}` before querying `<tree_oid>:.gitmodules` or `:0:.gitmodules`.
+        if need_head {
+            match resolve_head_commit_and_tree_header_first(
+                obj_dirs,
+                |args, stdin_bytes, max_bytes| {
+                    let mut cmd =
+                        self.build_locked_probe_git_command(&git_bin, git_dir, common_dir, None)?;
+                    cmd.args(args);
+                    Self::run_locked_probe_command(cmd, stdin_bytes, max_bytes, deadline).map_err(
+                        |msg| {
+                            TigError::Security(format!(
+                                "Untrusted repository metadata probe failed for '{}': {msg}",
+                                git_dir.display()
+                            ))
+                        },
+                    )
+                },
+            ) {
+                Ok(Some(verified)) => {
+                    head_tree_hex = Some(verified.tree_hex);
+                    head_tree_present = verified.tree_present;
+                }
+                Ok(None) => {}
+                Err(TigError::Security(msg)) => {
+                    self.security_error = Some(msg);
+                    return;
+                }
+                Err(e) => {
+                    self.security_error = Some(e.to_string());
+                    return;
+                }
+            }
+        }
+
+        let mut gm_queries = String::new();
+        if need_head
+            && head_tree_present
+            && let Some(ref tree_hex) = head_tree_hex
+        {
+            gm_queries.push_str(tree_hex);
+            gm_queries.push_str(":.gitmodules\n");
+        }
+        if need_index {
+            gm_queries.push_str(":0:.gitmodules\n");
+        }
+        if !gm_queries.is_empty() {
             let mut cmd =
                 match self.build_locked_probe_git_command(&git_bin, git_dir, common_dir, None) {
                     Ok(c) => c,
@@ -1368,7 +1415,7 @@ impl ConfigSanitizationScanner {
             cmd.args(["cat-file", "--batch-check"]);
             let batch_out = match Self::run_locked_probe_command(
                 cmd,
-                Some(b"HEAD^{tree}\nHEAD:.gitmodules\n:0:.gitmodules\n"),
+                Some(gm_queries.as_bytes()),
                 64 * 1024,
                 deadline,
             ) {
@@ -1382,13 +1429,11 @@ impl ConfigSanitizationScanner {
                 }
             };
             let text = String::from_utf8_lossy(&batch_out);
-            for (line_idx, line) in text.lines().enumerate() {
+            for line in text.lines() {
                 let parts: Vec<&str> = line.split_ascii_whitespace().collect();
                 if parts.len() == 3 {
                     let (oid, kind, size_str) = (parts[0], parts[1], parts[2]);
-                    if line_idx == 0 && kind == "tree" {
-                        head_tree_hex = Some(oid.to_string());
-                    } else if (line_idx == 1 || line_idx == 2) && kind == "blob" {
+                    if kind == "blob" {
                         let Ok(sz) = size_str.parse::<u64>() else {
                             self.security_error = Some(
                                 "Repository .gitmodules object reported invalid size".to_string(),

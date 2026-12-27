@@ -280,21 +280,20 @@ pub(crate) fn isolated_hardened_open_options() -> gix::open::Options {
 /// while `allow_only_api_config_source` filters local `core.worktree`) would otherwise
 /// discard the worktree.
 ///
-/// Returns `None` if discovery metadata validation fails, reopening fails, the reopened
-/// repository does not retain a worktree, or its canonical `git_dir` no longer matches
-/// `expected_git_dir`.
+/// Returns `Err(TigError::Security(_))` if discovery metadata validation fails, `core.worktree`
+/// escapes the worktree, or the reopened repository redirects its worktree away from `work_dir`.
+/// Returns `Ok(None)` if reopening fails non-fatally, the reopened repository does not retain a
+/// worktree, or its canonical `git_dir` no longer matches `expected_git_dir`.
 pub(crate) fn reopen_worktree_repository(
     work_dir: &Path,
     expected_git_dir: &Path,
     promoted_excludes: Option<SharedPromotedExcludes>,
-) -> Option<gix::Repository> {
-    if crate::path_security::verify_discovery_metadata_nonblocking(work_dir).is_err() {
-        return None;
-    }
+) -> Result<Option<gix::Repository>> {
+    crate::path_security::verify_discovery_metadata_nonblocking(work_dir)?;
     let shared =
         promoted_excludes.unwrap_or_else(|| std::sync::Arc::new(parking_lot::RwLock::new(None)));
     let related = std::sync::Arc::clone(&shared);
-    let reopened: gix::Repository = gix::ThreadSafeRepository::discover_opts(
+    let Ok(ts_repo) = gix::ThreadSafeRepository::discover_opts(
         work_dir,
         gix::discover::upwards::Options::default(),
         move |options, trust| {
@@ -304,22 +303,34 @@ pub(crate) fn reopen_worktree_repository(
                 std::sync::Arc::clone(&related),
             )
         },
-    )
-    .ok()?
-    .into();
+    ) else {
+        return Ok(None);
+    };
+    let reopened: gix::Repository = ts_repo.into();
 
-    reopened.workdir()?;
-    let expected_canon = expected_git_dir
-        .canonicalize()
-        .unwrap_or_else(|_| expected_git_dir.to_path_buf());
-    let actual_canon = reopened
-        .git_dir()
-        .canonicalize()
-        .unwrap_or_else(|_| reopened.git_dir().to_path_buf());
-    if actual_canon != expected_canon {
-        return None;
+    let Some(reopened_wd) = reopened.workdir() else {
+        return Ok(None);
+    };
+    let expected_wd_canon = resolve_path_even_if_missing(work_dir)?;
+    let actual_wd_canon = resolve_path_even_if_missing(reopened_wd)?;
+    if actual_wd_canon != expected_wd_canon {
+        return Err(TigError::Security(format!(
+            "Untrusted repository reload redirected worktree from '{}' to '{}'",
+            expected_wd_canon.display(),
+            actual_wd_canon.display()
+        )));
     }
-    Some(reopened)
+    verify_untrusted_core_worktree(
+        reopened.git_dir(),
+        reopened.common_dir(),
+        Some(&expected_wd_canon),
+    )?;
+    let expected_canon = resolve_path_even_if_missing(expected_git_dir)?;
+    let actual_canon = resolve_path_even_if_missing(reopened.git_dir())?;
+    if actual_canon != expected_canon {
+        return Ok(None);
+    }
+    Ok(Some(reopened))
 }
 
 /// Discovers and opens a Git repository starting from `path` (or current working directory).
@@ -471,7 +482,7 @@ pub(crate) fn discover_repository_with_shared_excludes(
 /// and dangling-symlink escapes (`../dangling -> /outside/missing`).
 ///
 /// Fails closed with [`TigError::Security`] if symlink resolution exceeds 40 hops.
-fn resolve_path_even_if_missing(path: &Path) -> Result<std::path::PathBuf> {
+pub(crate) fn resolve_path_even_if_missing(path: &Path) -> Result<std::path::PathBuf> {
     use std::collections::VecDeque;
     use std::path::{Component, PathBuf};
 
@@ -663,7 +674,7 @@ fn verify_discovered_worktree_anchor(
 /// discovered `work_dir` (or inside `.git` metadata), preventing differential worktree
 /// resolution between in-process `gix` (`reject_all_config_sources`) and external `git` CLI
 /// subprocesses.
-fn verify_untrusted_core_worktree(
+pub(crate) fn verify_untrusted_core_worktree(
     git_dir: &Path,
     common_dir: &Path,
     work_dir: Option<&Path>,
@@ -1475,10 +1486,13 @@ mod tests {
             Some(repo_root.canonicalize().unwrap().as_path())
         );
 
-        // 3. `reopen_worktree_repository` returns None when `expected_git_dir` does not match.
+        // 3. `reopen_worktree_repository` returns Ok(None) when `expected_git_dir` does not match.
         let wrong_git_dir = temp.path().join("wrong_git");
         std::fs::create_dir_all(&wrong_git_dir).unwrap();
-        assert!(reopen_worktree_repository(&repo_root, &wrong_git_dir, None).is_none());
+        assert!(matches!(
+            reopen_worktree_repository(&repo_root, &wrong_git_dir, None),
+            Ok(None)
+        ));
 
         // 4. Bare repository specifying `core.worktree` fails closed with Security error.
         let bare_root = temp.path().join("bare.git");

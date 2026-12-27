@@ -338,25 +338,54 @@ pub(crate) fn harden_external_command(
     tigrs_git::apply_untrusted_repo_env(cmd, &dir).map_err(|e| e.to_string())
 }
 
+/// Maximum recursion depth for nested internal prompt commands (`:` chaining).
+const MAX_RUN_COMMAND_DEPTH: u8 = 8;
+
+/// Canonical English security-block notice when an unquoted `INTERNAL` command
+/// expansion attempts to dispatch a shell or external run command.
+const UNQUOTED_INTERNAL_SHELL_BLOCKED_MSG: &str =
+    "Command blocked: unquoted internal command cannot execute shell commands";
+
 /// Returns `true` when an `INTERNAL` binding runs a pure built-in colon command (not a
-/// shell/run command prefixed with `!`, `+`, `@`, `<`, or `>`, even after leading `:`).
+/// shell/run command prefixed with `!`, `+`, `@`, `<`, or `>`, even after repeated leading `:`).
 pub(crate) fn is_internal_non_shell_command(cmd: &RunCommand, template: &str) -> bool {
     if !cmd.flags.contains(RunFlags::INTERNAL) {
         return false;
     }
-    let s = template.trim_start().trim_start_matches(':').trim_start();
+    let s = template.trim_start_matches(|c: char| c.is_whitespace() || c == ':');
     !matches!(s.as_bytes().first(), Some(b'!' | b'+' | b'@' | b'<' | b'>'))
 }
 
 /// Executes an external shell or internal command.
 pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunCommand) -> Flow {
+    execute_run_command_inner(app, command_line, cmd, false, 0)
+}
+
+fn execute_run_command_inner(
+    app: &mut AppState,
+    command_line: &str,
+    cmd: &RunCommand,
+    disallow_shell: bool,
+    depth: u8,
+) -> Flow {
+    if depth >= MAX_RUN_COMMAND_DEPTH {
+        app.ui.status_message =
+            Some("Command blocked: maximum internal command recursion depth exceeded".to_string());
+        return Flow::Continue;
+    }
+
     if cmd.flags.contains(RunFlags::INTERNAL) {
+        let disallow_shell = disallow_shell || is_internal_non_shell_command(cmd, &cmd.command);
         let parsed = ParsedCommand::parse(command_line);
         if let ParsedCommand::Shell {
             command,
             foreground,
         } = parsed
         {
+            if disallow_shell {
+                app.ui.status_message = Some(UNQUOTED_INTERNAL_SHELL_BLOCKED_MSG.to_string());
+                return Flow::Continue;
+            }
             // Macros (including `%(prompt)` and `RunFlags::CONFIRM`) were already expanded once
             // by the caller before reaching `execute_run_command`; execute the shell command
             // directly instead of re-entering `handle_run_command_action` (which would double-expand).
@@ -370,9 +399,22 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
                 flags: shell_flags,
                 command,
             };
-            return execute_run_command(app, &shell_cmd.command, &shell_cmd);
+            return execute_run_command_inner(
+                app,
+                &shell_cmd.command,
+                &shell_cmd,
+                disallow_shell,
+                depth + 1,
+            );
         }
         if let ParsedCommand::Builtin(crate::keymap::Action::Run(inner)) = parsed {
+            if disallow_shell
+                && (!inner.flags.contains(RunFlags::INTERNAL)
+                    || inner.flags.contains(RunFlags::CONFIRM))
+            {
+                app.ui.status_message = Some(UNQUOTED_INTERNAL_SHELL_BLOCKED_MSG.to_string());
+                return Flow::Continue;
+            }
             // Prevent double macro expansion for `:@...` / `:<...` / `:>...` internal bindings,
             // while still enforcing read-only mode and any inner `RunFlags::CONFIRM` (`?`).
             let mut merged = (*inner).clone();
@@ -395,7 +437,13 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
                 ));
                 return Flow::Continue;
             }
-            return execute_run_command(app, &merged.command, &merged);
+            return execute_run_command_inner(
+                app,
+                &merged.command,
+                &merged,
+                disallow_shell,
+                depth + 1,
+            );
         }
         let visible_height = app
             .ui
@@ -412,6 +460,11 @@ pub fn execute_run_command(app: &mut AppState, command_line: &str, cmd: &RunComm
             }
         }
         return flow;
+    }
+
+    if disallow_shell {
+        app.ui.status_message = Some(UNQUOTED_INTERNAL_SHELL_BLOCKED_MSG.to_string());
+        return Flow::Continue;
     }
 
     if app.check_read_only_blocked("external command") {
@@ -661,7 +714,7 @@ pub(crate) fn handle_interactive_macro_submit(
                     ));
                     Flow::Continue
                 } else {
-                    execute_run_command(app, &expanded, cmd)
+                    execute_run_command_inner(app, &expanded, cmd, is_internal_non_shell, 0)
                 }
             }
             Err(e) => {

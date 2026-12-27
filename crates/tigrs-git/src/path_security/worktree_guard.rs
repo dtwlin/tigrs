@@ -3,6 +3,7 @@
 
 //! Worktree `.gitattributes`, `.gitignore`, status-file, `.git/modules/`, and nested submodule validation.
 
+use super::MAX_GIT_CONFIG_OVERRIDES;
 use super::command::{ensure_git_config_count_supported, resolve_safe_git_binary};
 use super::config_scanner::ConfigSanitizationScanner;
 use super::git_discovery::{
@@ -20,9 +21,9 @@ use super::paths::{
 };
 use super::refs_and_objects::{
     DirVisitKey, dir_visit_key, is_git_root_ref_name, resolve_head_commit_oid_nonblocking,
-    verify_loose_object_nonblocking,
+    verify_loose_object_nonblocking, verify_objects_and_alternates_nonblocking,
 };
-use super::tree_dag::verify_tree_dag_bounded_in_repo;
+use super::tree_dag::{resolve_commit_header_first, verify_tree_dag_bounded_in_repo};
 use std::path::{Path, PathBuf};
 use tigrs_core::error::{Result, TigError};
 
@@ -1502,15 +1503,21 @@ pub(super) fn verify_nested_git_path_nonblocking(
         if let Some(msg) = cfg_scanner.security_error {
             return Err(TigError::Security(msg));
         }
+        if cfg_scanner.override_budget_exceeded {
+            return Err(TigError::Security(format!(
+                "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
+            )));
+        }
     }
     Ok(all_obj_dirs)
 }
 
 /// Resolves the `HEAD` commit OID of a nested repository (including reftable, SHA-256, or
-/// bare-`\r`-config submodules where `gix::open_opts` fails) using a locked, read-only,
-/// timeout-bounded `git rev-parse --verify HEAD^{commit}` subprocess.
+/// bare-`\r`-config submodules where `gix::open_opts` fails) header-first via locked, read-only,
+/// timeout-bounded `git cat-file --batch-check` (enforcing `<= 16 MiB` on tags and commits before
+/// inflating any object).
 pub(crate) fn resolve_nested_head_oid_locked(sub_wt: &Path) -> Result<String> {
-    verify_nested_git_nonblocking(sub_wt)?;
+    let mut obj_dirs = verify_nested_git_nonblocking(sub_wt)?;
     let dot_git = sub_wt.join(".git");
     let mut sec_err = None;
     let mut watched = Vec::new();
@@ -1534,6 +1541,13 @@ pub(crate) fn resolve_nested_head_oid_locked(sub_wt: &Path) -> Result<String> {
     if let Some(msg) = sec_err {
         return Err(TigError::Security(msg));
     }
+    for od in verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
+        .map_err(TigError::Security)?
+    {
+        if !obj_dirs.contains(&od) {
+            obj_dirs.push(od);
+        }
+    }
     let git_bin = resolve_safe_git_binary()?;
     ensure_git_config_count_supported(&git_bin)?;
     let mut scanner = ConfigSanitizationScanner::default();
@@ -1545,21 +1559,36 @@ pub(crate) fn resolve_nested_head_oid_locked(sub_wt: &Path) -> Result<String> {
     if let Some(msg) = scanner.security_error {
         return Err(TigError::Security(msg));
     }
-    let mut cmd =
-        scanner.build_locked_probe_git_command(&git_bin, &git_dir, &common_dir, Some(sub_wt))?;
-    cmd.args(["rev-parse", "--verify", "HEAD^{commit}"]);
-    let deadline = scanner.ensure_probe_deadline();
-    let out = ConfigSanitizationScanner::run_locked_probe_command(cmd, None, 256, deadline)
-        .map_err(TigError::Git)?;
-    let oid = String::from_utf8_lossy(&out).trim().to_string();
-    if (oid.len() == 40 || oid.len() == 64) && oid.bytes().all(|b| b.is_ascii_hexdigit()) {
-        Ok(oid)
-    } else {
-        Err(TigError::Git(format!(
-            "Nested repository '{}' returned invalid HEAD commit OID '{oid}'",
-            sub_wt.display()
-        )))
+    if scanner.override_budget_exceeded {
+        return Err(TigError::Security(format!(
+            "Repository configuration exceeds maximum safe Git config override cap ({MAX_GIT_CONFIG_OVERRIDES})"
+        )));
     }
+    let deadline = scanner.ensure_probe_deadline();
+    let Some(oid) =
+        resolve_commit_header_first(&obj_dirs, "HEAD", |args, stdin_bytes, max_bytes| {
+            let mut cmd = scanner.build_locked_probe_git_command(
+                &git_bin,
+                &git_dir,
+                &common_dir,
+                Some(sub_wt),
+            )?;
+            cmd.args(args);
+            ConfigSanitizationScanner::run_locked_probe_command(
+                cmd,
+                stdin_bytes,
+                max_bytes,
+                deadline,
+            )
+            .map_err(TigError::Git)
+        })?
+    else {
+        return Err(TigError::Git(format!(
+            "Nested repository '{}' HEAD does not resolve to a commit",
+            sub_wt.display()
+        )));
+    };
+    Ok(oid)
 }
 
 /// Collects `.gitattributes`, `.gitignore`, and any nested `<subdir>/.git` entries (for untracked

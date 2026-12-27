@@ -52,8 +52,10 @@ impl TreeEntryKind {
 pub struct TreeEntry {
     /// Entry filename without path (e.g. `main.rs` or `view`).
     pub name: String,
-    /// Full path from repository root (e.g. `crates/tigrs-ui/src/view`).
+    /// Sanitized full path from repository root for terminal display (e.g. `crates/tigrs-ui/src/view`).
     pub path: String,
+    /// Original unsanitized raw path bytes when they differ from `path.as_bytes()`.
+    pub raw_path: Option<Box<[u8]>>,
     /// Entry kind (tree, blob, executable, link, commit).
     pub kind: TreeEntryKind,
     /// Raw Git filemode (e.g., 0o100644).
@@ -68,6 +70,27 @@ impl TreeEntry {
     /// Returns true if this entry represents a directory/subtree.
     pub fn is_dir(&self) -> bool {
         self.kind.is_tree()
+    }
+
+    /// Returns the exact raw repository-relative path bytes for this entry.
+    #[must_use]
+    pub fn raw_path_bytes(&self) -> &[u8] {
+        self.raw_path.as_deref().unwrap_or(self.path.as_bytes())
+    }
+
+    /// Returns the exact repository-relative path as UTF-8, or `None` if the raw
+    /// path contains non-UTF-8 bytes.
+    #[must_use]
+    pub fn exact_utf8_path(&self) -> Option<&str> {
+        std::str::from_utf8(self.raw_path_bytes()).ok()
+    }
+
+    /// Returns `true` when [`Self::path`] is byte-exact and free of terminal control
+    /// or `BiDi` override characters.
+    #[must_use]
+    pub fn has_exact_display_path(&self) -> bool {
+        self.raw_path.is_none()
+            && tigrs_core::ansi::strip_control_chars(&self.path) == self.path.as_str()
     }
 
     /// Returns the standard Unix-style permission string (e.g. `drwxr-xr-x`).
@@ -206,6 +229,7 @@ pub fn read_tree_at_path_cancellable(
     };
 
     let mut entries = Vec::new();
+    let display_dir = strip_control_chars(&clean_path);
 
     for (idx, entry_result) in target_tree.iter().enumerate() {
         if idx % 256 == 0 {
@@ -229,13 +253,25 @@ pub fn read_tree_at_path_cancellable(
             TreeEntryKind::Other(mode_u32)
         };
 
+        let raw_filename_bytes: &[u8] = entry.filename().as_ref();
+        let mut raw_full_path_bytes = Vec::with_capacity(
+            clean_path.len() + usize::from(!clean_path.is_empty()) + raw_filename_bytes.len(),
+        );
+        if !clean_path.is_empty() {
+            raw_full_path_bytes.extend_from_slice(clean_path.as_bytes());
+            raw_full_path_bytes.push(b'/');
+        }
+        raw_full_path_bytes.extend_from_slice(raw_filename_bytes);
+
         let raw_filename = entry.filename().to_str_lossy();
         let filename = strip_control_chars(&raw_filename);
-        let full_path = if clean_path.is_empty() {
+        let full_path = if display_dir.is_empty() {
             filename.to_string()
         } else {
-            format!("{clean_path}/{filename}")
+            format!("{display_dir}/{filename}")
         };
+        let raw_path = (raw_full_path_bytes.as_slice() != full_path.as_bytes())
+            .then(|| raw_full_path_bytes.into_boxed_slice());
 
         let oid = entry.id().detach();
         let size = if kind.is_tree() || kind == TreeEntryKind::Commit {
@@ -253,6 +289,7 @@ pub fn read_tree_at_path_cancellable(
         entries.push(TreeEntry {
             name: filename.into_owned(),
             path: full_path,
+            raw_path,
             kind,
             mode: mode_u32,
             oid,
@@ -716,6 +753,7 @@ mod tests {
         let tree_entry = TreeEntry {
             name: "dir".to_string(),
             path: "dir".to_string(),
+            raw_path: None,
             kind: TreeEntryKind::Tree,
             mode: 0o040_000,
             oid: dummy_oid,
@@ -727,6 +765,7 @@ mod tests {
         let blob_no_size = TreeEntry {
             name: "file.txt".to_string(),
             path: "file.txt".to_string(),
+            raw_path: None,
             kind: TreeEntryKind::Blob,
             mode: 0o100_644,
             oid: dummy_oid,
@@ -738,6 +777,7 @@ mod tests {
         let blob_with_size = TreeEntry {
             name: "file.txt".to_string(),
             path: "file.txt".to_string(),
+            raw_path: None,
             kind: TreeEntryKind::Blob,
             mode: 0o100_644,
             oid: dummy_oid,
@@ -997,5 +1037,100 @@ mod tests {
             read_worktree_raw_lines(root, "../outside.txt"),
             Err(TigError::Security(_))
         ));
+    }
+
+    #[test]
+    fn test_read_tree_preserves_raw_path_for_bidi_ansi_and_non_utf8() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .status()
+                .expect("git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+
+        fs::create_dir_all(root.join("dir\u{202E}")).expect("mkdir bidi dir");
+        fs::write(root.join("dir\u{202E}/sub.txt"), "secret\n").expect("write bidi file");
+        fs::create_dir_all(root.join("src")).expect("mkdir src");
+        fs::write(root.join("src/app.rs"), "clean\n").expect("write clean app.rs");
+        fs::write(root.join("src/\x1b[31mapp.rs"), "ansi\n").expect("write ansi app.rs");
+        run(&["add", "."]);
+        run(&["commit", "-qm", "seed"]);
+
+        let out = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(root)
+            .output()
+            .expect("rev-parse");
+        let head = ObjectId::from_hex(String::from_utf8(out.stdout).unwrap().trim().as_bytes())
+            .expect("head oid");
+        let repo = gix::open(root).expect("open repo");
+
+        let root_listing = read_tree_at_path(&repo, head, "").expect("root listing");
+        let debug_str = format!("{root_listing:?}");
+        assert!(
+            !debug_str.contains('\u{202E}') && !debug_str.contains('\x1b'),
+            "TreeListing Debug output must stay terminal-safe: {debug_str}"
+        );
+        let bidi_entry = root_listing
+            .entries
+            .iter()
+            .find(|e| e.exact_utf8_path() == Some("dir\u{202E}"))
+            .expect("bidi dir entry");
+        assert_eq!(bidi_entry.name, "dir");
+        assert_eq!(bidi_entry.path, "dir");
+        assert!(!bidi_entry.has_exact_display_path());
+
+        let bidi_sub = read_tree_at_path(&repo, head, "dir\u{202E}").expect("bidi subdir");
+        assert_eq!(bidi_sub.entries.len(), 1);
+        assert_eq!(bidi_sub.entries[0].path, "dir/sub.txt");
+        assert_eq!(
+            bidi_sub.entries[0].exact_utf8_path(),
+            Some("dir\u{202E}/sub.txt")
+        );
+        assert!(!bidi_sub.entries[0].has_exact_display_path());
+
+        let src_listing = read_tree_at_path(&repo, head, "src").expect("src listing");
+        let clean_entry = src_listing
+            .entries
+            .iter()
+            .find(|e| e.has_exact_display_path())
+            .expect("clean entry");
+        assert_eq!(clean_entry.path, "src/app.rs");
+        assert_eq!(clean_entry.raw_path, None);
+
+        let ansi_entry = src_listing
+            .entries
+            .iter()
+            .find(|e| e.exact_utf8_path() == Some("src/\x1b[31mapp.rs"))
+            .expect("ansi entry");
+        assert_eq!(ansi_entry.path, "src/app.rs");
+        assert!(!ansi_entry.has_exact_display_path());
+
+        let non_utf8_entry = TreeEntry {
+            name: "note_\u{FFFD}.txt".to_string(),
+            path: "src/note_\u{FFFD}.txt".to_string(),
+            raw_path: Some(Box::from(&b"src/note_\x80.txt"[..])),
+            kind: TreeEntryKind::Blob,
+            mode: 0o100_644,
+            oid: head,
+            size: Some(4),
+        };
+        assert_eq!(non_utf8_entry.raw_path_bytes(), b"src/note_\x80.txt");
+        assert_eq!(non_utf8_entry.exact_utf8_path(), None);
+        assert!(!non_utf8_entry.has_exact_display_path());
     }
 }

@@ -11,12 +11,12 @@ use super::git_discovery::{
     discover_git_metadata_dirs_with_watched, verify_config_includes_nonblocking,
 };
 use super::index_guard::{
-    resolve_authoritative_common_dir_for_index, verify_git_index_and_shared_indexes_nonblocking,
+    resolve_common_dir_candidates_for_index, verify_git_index_and_shared_indexes_nonblocking,
 };
 use super::io_helpers::{
-    ConfigReadOutcome, ProbeChildGuard, ProbeWatchdogGuard, SHA256_EMPTY_TREE_HEX,
-    encode_hex_lower, expand_with_precomposed_paths, kill_pid_and_pgrp, read_raw_bytes_checked,
-    verify_regular_git_metadata_file,
+    ConfigReadOutcome, ProbeChildGuard, ProbeWatchdogGuard, SHA1_EMPTY_TREE_HEX,
+    SHA256_EMPTY_TREE_HEX, encode_hex_lower, expand_with_precomposed_paths, kill_pid_and_pgrp,
+    read_raw_bytes_checked, verify_regular_git_metadata_file,
 };
 use super::refs_and_objects::{
     obj_dirs_have_promisor_pack, resolve_head_commit_oid_nonblocking,
@@ -521,7 +521,8 @@ fn verify_sha256_trees_dag_bounded_inner(
             } else {
                 base_nodes = base_nodes.saturating_add(1);
                 base_path_bytes = base_path_bytes.saturating_add(name_len);
-                if collect_gitlinks && mode_val == 0o160_000 {
+                let is_gitlink = !matches!(mode_val & 0o170_000, 0o040_000 | 0o100_000 | 0o120_000);
+                if collect_gitlinks && is_gitlink {
                     frame_gitlinks.push(name.to_vec());
                     if frame_gitlinks.len() > max_gitlinks_cap {
                         return Err(TigError::Security(format!(
@@ -749,6 +750,28 @@ pub(crate) fn peel_object_to_kind_bounded(
 ) -> Result<gix::Object<'_>> {
     const MAX_TAG_PEEL_HOPS: usize = 16;
     const MAX_TAG_OR_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
+    let has_alternates = repo
+        .common_dir()
+        .join("objects")
+        .join("info")
+        .join("alternates")
+        .symlink_metadata()
+        .is_ok()
+        || repo
+            .git_dir()
+            .join("objects")
+            .join("info")
+            .join("alternates")
+            .symlink_metadata()
+            .is_ok();
+    let alt_obj_dirs = if has_alternates {
+        Some(
+            verify_objects_and_alternates_nonblocking(repo.git_dir(), repo.common_dir())
+                .map_err(TigError::Security)?,
+        )
+    } else {
+        None
+    };
     let mut cur_oid = start_oid;
     let mut seen: std::collections::HashSet<gix::ObjectId> = std::collections::HashSet::new();
 
@@ -758,7 +781,11 @@ pub(crate) fn peel_object_to_kind_bounded(
                 "Untrusted repository tag chain starting at {start_oid} contains a cycle"
             )));
         }
-        verify_loose_object_in_repo_nonblocking(repo, cur_oid).map_err(TigError::Security)?;
+        if let Some(ref obj_dirs) = alt_obj_dirs {
+            verify_loose_object_nonblocking(obj_dirs, cur_oid).map_err(TigError::Security)?;
+        } else {
+            verify_loose_object_in_repo_nonblocking(repo, cur_oid).map_err(TigError::Security)?;
+        }
         let hdr = repo
             .find_header(cur_oid)
             .map_err(|e| TigError::Git(format!("Failed to find object {cur_oid}: {e}")))?;
@@ -1667,6 +1694,528 @@ where
     Ok(Some(out))
 }
 
+/// Result of header-first `HEAD` commit & root-tree verification via locked Git plumbing.
+pub(super) struct VerifiedHeadCommitAndTree {
+    pub(super) commit_hex: String,
+    pub(super) tree_hex: String,
+    pub(super) tree_present: bool,
+}
+
+enum BatchCheckLine {
+    Missing,
+    Ambiguous,
+    Object {
+        oid: String,
+        kind: String,
+        size: u64,
+    },
+}
+
+fn parse_batch_check_single_line(output: &[u8]) -> Result<BatchCheckLine> {
+    let text = String::from_utf8_lossy(output);
+    let Some(line) = text.lines().next() else {
+        return Err(TigError::Security(
+            "Locked git cat-file --batch-check returned empty response".to_string(),
+        ));
+    };
+    let parts: Vec<&str> = line.split_ascii_whitespace().collect();
+    if parts.len() == 2 && parts[1] == "missing" {
+        return Ok(BatchCheckLine::Missing);
+    }
+    if parts.last().is_some_and(|&s| s == "ambiguous") {
+        return Ok(BatchCheckLine::Ambiguous);
+    }
+    if parts.len() == 3 {
+        let (oid, kind, size_str) = (parts[0], parts[1], parts[2]);
+        if (oid.len() != 40 && oid.len() != 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(TigError::Security(format!(
+                "Untrusted repository cat-file --batch-check returned invalid object id '{oid}'"
+            )));
+        }
+        let size = size_str.parse::<u64>().map_err(|_| {
+            TigError::Security(format!(
+                "Untrusted repository cat-file --batch-check returned invalid size '{size_str}'"
+            ))
+        })?;
+        return Ok(BatchCheckLine::Object {
+            oid: oid.to_ascii_lowercase(),
+            kind: kind.to_string(),
+            size,
+        });
+    }
+    Err(TigError::Security(format!(
+        "Untrusted repository cat-file --batch-check returned malformed response '{line}'"
+    )))
+}
+
+const MAX_LOCKED_TAG_PEEL_HOPS: usize = 16;
+const MAX_LOCKED_TAG_OR_COMMIT_BYTES: u64 = 16 * 1024 * 1024;
+
+enum PeeledObjectHeader {
+    Missing,
+    Object {
+        oid: String,
+        kind: String,
+        size: u64,
+    },
+}
+
+fn peel_rev_to_non_tag_header_first(
+    obj_dirs: &[PathBuf],
+    rev_query: &str,
+    run_locked_git: &mut impl FnMut(&[&str], Option<&[u8]>, u64) -> Result<Vec<u8>>,
+) -> Result<PeeledObjectHeader> {
+    if rev_query.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
+        return Err(TigError::Security(
+            "Untrusted repository revision query contains forbidden control characters".to_string(),
+        ));
+    }
+    if rev_query.is_empty() {
+        return Ok(PeeledObjectHeader::Missing);
+    }
+
+    let initial_query = format!("{rev_query}\n");
+    let initial_check = run_locked_git(
+        &["cat-file", "--batch-check"],
+        Some(initial_query.as_bytes()),
+        4096,
+    )?;
+    let (mut cur_oid, mut cur_kind, mut cur_size) =
+        match parse_batch_check_single_line(&initial_check)? {
+            BatchCheckLine::Missing => return Ok(PeeledObjectHeader::Missing),
+            BatchCheckLine::Ambiguous => {
+                return Err(TigError::Security(format!(
+                    "Repository reference '{rev_query}' is ambiguous"
+                )));
+            }
+            BatchCheckLine::Object { oid, kind, size } => (oid, kind, size),
+        };
+
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for hop in 0..=MAX_LOCKED_TAG_PEEL_HOPS {
+        if !seen.insert(cur_oid.clone()) {
+            return Err(TigError::Security(format!(
+                "Untrusted repository tag chain for '{rev_query}' contains a cycle at {cur_oid}"
+            )));
+        }
+        verify_loose_object_hex_nonblocking(obj_dirs, &cur_oid).map_err(TigError::Security)?;
+        if cur_kind != "tag" {
+            return Ok(PeeledObjectHeader::Object {
+                oid: cur_oid,
+                kind: cur_kind,
+                size: cur_size,
+            });
+        }
+        if hop == MAX_LOCKED_TAG_PEEL_HOPS {
+            return Err(TigError::Security(format!(
+                "Untrusted repository tag chain for '{rev_query}' exceeds maximum safe peel depth ({MAX_LOCKED_TAG_PEEL_HOPS})"
+            )));
+        }
+        if cur_size > MAX_LOCKED_TAG_OR_COMMIT_BYTES {
+            return Err(TigError::Security(format!(
+                "Untrusted repository tag object {cur_oid} exceeds maximum safe size ({MAX_LOCKED_TAG_OR_COMMIT_BYTES} bytes)"
+            )));
+        }
+        let batch_query = format!("{cur_oid}\n");
+        let raw_tag = run_locked_git(
+            &["cat-file", "--batch"],
+            Some(batch_query.as_bytes()),
+            MAX_LOCKED_TAG_OR_COMMIT_BYTES.saturating_add(256),
+        )?;
+        let Some(nl_pos) = memchr::memchr(b'\n', &raw_tag) else {
+            return Err(TigError::Security(format!(
+                "Untrusted repository tag object {cur_oid} returned malformed batch response"
+            )));
+        };
+        let payload = &raw_tag[nl_pos + 1..];
+        let first_line = payload.split(|&b| b == b'\n').next().unwrap_or(payload);
+        let Some(target_bytes) = first_line.strip_prefix(b"object ") else {
+            return Err(TigError::Security(format!(
+                "Untrusted repository tag object {cur_oid} is missing target object header"
+            )));
+        };
+        let target_hex = std::str::from_utf8(target_bytes)
+            .ok()
+            .map(str::trim)
+            .filter(|s| {
+                (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+            .ok_or_else(|| {
+                TigError::Security(format!(
+                    "Untrusted repository tag object {cur_oid} has invalid target object id"
+                ))
+            })?
+            .to_ascii_lowercase();
+        let next_query = format!("{target_hex}\n");
+        let next_check = run_locked_git(
+            &["cat-file", "--batch-check"],
+            Some(next_query.as_bytes()),
+            4096,
+        )?;
+        match parse_batch_check_single_line(&next_check)? {
+            BatchCheckLine::Missing => return Ok(PeeledObjectHeader::Missing),
+            BatchCheckLine::Ambiguous => {
+                return Err(TigError::Security(format!(
+                    "Repository tag target {target_hex} is ambiguous"
+                )));
+            }
+            BatchCheckLine::Object { oid, kind, size } => {
+                cur_oid = oid;
+                cur_kind = kind;
+                cur_size = size;
+            }
+        }
+    }
+    Err(TigError::Security(format!(
+        "Untrusted repository tag chain for '{rev_query}' exceeds maximum safe peel depth ({MAX_LOCKED_TAG_PEEL_HOPS})"
+    )))
+}
+
+/// Resolves `rev_query` to a commit OID header-first via locked Git plumbing
+/// (`cat-file --batch-check` before any object inflation), peeling annotated tags up to 16 hops
+/// with cycle detection and enforcing `<= 16 MiB` on every peeled tag and on the final commit —
+/// without inspecting `HEAD^{tree}` or `.git/index` (preserving `R27 P0-4g` open-time semantics).
+pub(super) fn resolve_commit_header_first(
+    obj_dirs: &[PathBuf],
+    rev_query: &str,
+    mut run_locked_git: impl FnMut(&[&str], Option<&[u8]>, u64) -> Result<Vec<u8>>,
+) -> Result<Option<String>> {
+    match peel_rev_to_non_tag_header_first(obj_dirs, rev_query, &mut run_locked_git)? {
+        PeeledObjectHeader::Missing => Ok(None),
+        PeeledObjectHeader::Object { oid, kind, size } => {
+            if kind == "commit" {
+                if size > MAX_LOCKED_TAG_OR_COMMIT_BYTES {
+                    return Err(TigError::Security(format!(
+                        "Untrusted repository commit object {oid} exceeds maximum safe size ({MAX_LOCKED_TAG_OR_COMMIT_BYTES} bytes)"
+                    )));
+                }
+                Ok(Some(oid))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Validates header size bounds on `rev_query` (and any annotated tag chain up to 16 hops) via
+/// locked `cat-file --batch-check` before `git rev-parse` inflates objects to evaluate peel or
+/// ancestry operators (`~`, `^`, `:`). Enforces `<= 16 MiB` on tags and commits and `<= 64 MiB`
+/// (`MAX_SINGLE_TREE_OBJECT_BYTES`) on trees; returns `Ok(())` if `rev_query` is missing.
+pub(super) fn verify_rev_base_header_bounded(
+    obj_dirs: &[PathBuf],
+    rev_query: &str,
+    mut run_locked_git: impl FnMut(&[&str], Option<&[u8]>, u64) -> Result<Vec<u8>>,
+) -> Result<()> {
+    match peel_rev_to_non_tag_header_first(obj_dirs, rev_query, &mut run_locked_git)? {
+        PeeledObjectHeader::Missing => Ok(()),
+        PeeledObjectHeader::Object { oid, kind, size } => {
+            if kind == "commit" && size > MAX_LOCKED_TAG_OR_COMMIT_BYTES {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository commit object {oid} exceeds maximum safe size ({MAX_LOCKED_TAG_OR_COMMIT_BYTES} bytes)"
+                )));
+            }
+            if kind == "tree" && size > MAX_SINGLE_TREE_OBJECT_BYTES {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository tree object {oid} exceeds maximum safe size ({MAX_SINGLE_TREE_OBJECT_BYTES} bytes)"
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Resolves `HEAD` to its peeled commit OID and root `tree` OID header-first via locked Git
+/// plumbing (`cat-file --batch-check` before any object inflation), enforcing
+/// `<= 16 MiB` on every peeled tag and the `HEAD` commit and `<= 64 MiB` on `HEAD^{tree}`
+/// before callers run `rev-list`, `HEAD:.gitmodules`, or tree-DAG expansion.
+pub(super) fn resolve_head_commit_and_tree_header_first(
+    obj_dirs: &[PathBuf],
+    mut run_locked_git: impl FnMut(&[&str], Option<&[u8]>, u64) -> Result<Vec<u8>>,
+) -> Result<Option<VerifiedHeadCommitAndTree>> {
+    let Some(commit_hex) = resolve_commit_header_first(obj_dirs, "HEAD", &mut run_locked_git)?
+    else {
+        return Ok(None);
+    };
+    let rev_out = run_locked_git(
+        &["rev-list", "-n", "1", "--format=%T", commit_hex.as_str()],
+        None,
+        4096,
+    )?;
+    let rev_text = String::from_utf8_lossy(&rev_out);
+    let tree_hex = rev_text
+        .lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|s| (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| {
+            TigError::Security(format!(
+                "Untrusted repository HEAD commit {commit_hex} returned unexpected tree id"
+            ))
+        })?
+        .to_ascii_lowercase();
+
+    verify_loose_object_hex_nonblocking(obj_dirs, &tree_hex).map_err(TigError::Security)?;
+    if tree_hex == SHA1_EMPTY_TREE_HEX || tree_hex == SHA256_EMPTY_TREE_HEX {
+        return Ok(Some(VerifiedHeadCommitAndTree {
+            commit_hex,
+            tree_hex,
+            tree_present: true,
+        }));
+    }
+
+    let tree_query = format!("{tree_hex}\n");
+    let tree_check = run_locked_git(
+        &["cat-file", "--batch-check"],
+        Some(tree_query.as_bytes()),
+        4096,
+    )?;
+    match parse_batch_check_single_line(&tree_check)? {
+        BatchCheckLine::Missing => Ok(Some(VerifiedHeadCommitAndTree {
+            commit_hex,
+            tree_hex,
+            tree_present: false,
+        })),
+        BatchCheckLine::Ambiguous => Err(TigError::Security(format!(
+            "Repository HEAD tree object {tree_hex} is ambiguous"
+        ))),
+        BatchCheckLine::Object { kind, size, .. } => {
+            if kind != "tree" {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository HEAD tree object {tree_hex} has unexpected kind '{kind}'"
+                )));
+            }
+            if size > MAX_SINGLE_TREE_OBJECT_BYTES {
+                return Err(TigError::Security(format!(
+                    "Untrusted repository HEAD tree object {tree_hex} exceeds maximum safe size ({MAX_SINGLE_TREE_OBJECT_BYTES} bytes)"
+                )));
+            }
+            Ok(Some(VerifiedHeadCommitAndTree {
+                commit_hex,
+                tree_hex,
+                tree_present: true,
+            }))
+        }
+    }
+}
+
+fn run_locked_git_with_stdin_cancellable(
+    mut cmd: std::process::Command,
+    stdin_bytes: Option<&[u8]>,
+    max_bytes: u64,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<Vec<u8>> {
+    use std::io::{Read as _, Write as _};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    struct ReapGuard(Option<std::process::Child>);
+    impl Drop for ReapGuard {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                kill_pid_and_pgrp(c.id());
+                let _ = c.kill();
+                let _ = c.wait();
+            }
+        }
+    }
+
+    const PER_CMD_TIMEOUT: Duration = Duration::from_secs(10);
+    cancel.check_cancelled()?;
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        cmd.process_group(0);
+    }
+    let mut guard = ReapGuard(Some(cmd.spawn().map_err(|e| {
+        TigError::Security(format!("Failed to spawn locked git metadata probe: {e}"))
+    })?));
+    if let Some(input) = stdin_bytes
+        && let Some(mut stdin) = guard.0.as_mut().and_then(|c| c.stdin.take())
+    {
+        let _ = stdin.write_all(input);
+    }
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let reader_handle = guard
+        .0
+        .as_mut()
+        .and_then(|c| c.stdout.take())
+        .map(|stdout| {
+            std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let res = stdout
+                    .take(max_bytes.saturating_add(1))
+                    .read_to_end(&mut out)
+                    .map(|_| out);
+                let _ = tx.send(res);
+            })
+        });
+
+    let deadline = Instant::now() + PER_CMD_TIMEOUT;
+    let out = if let Some(handle) = reader_handle {
+        let buf = loop {
+            if cancel.is_cancelled() {
+                drop(guard);
+                let _ = handle.join();
+                return Err(TigError::Cancelled);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                drop(guard);
+                let _ = handle.join();
+                return Err(TigError::Security(
+                    "Locked git metadata probe timed out".to_string(),
+                ));
+            }
+            let slice = (deadline - now).min(Duration::from_millis(20));
+            match rx.recv_timeout(slice) {
+                Ok(Ok(buf)) => break buf,
+                Ok(Err(e)) => {
+                    drop(guard);
+                    let _ = handle.join();
+                    return Err(TigError::Security(format!(
+                        "Failed to read locked git metadata probe output: {e}"
+                    )));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    drop(guard);
+                    let _ = handle.join();
+                    return Err(TigError::Security(
+                        "Locked git metadata probe reader closed unexpectedly".to_string(),
+                    ));
+                }
+            }
+        };
+        let _ = handle.join();
+        buf
+    } else {
+        Vec::new()
+    };
+
+    if out.len() as u64 > max_bytes {
+        return Err(TigError::Security(format!(
+            "Repository metadata probe output exceeds maximum safe size ({max_bytes} bytes)"
+        )));
+    }
+    let status = loop {
+        if cancel.is_cancelled() {
+            return Err(TigError::Cancelled);
+        }
+        let Some(child) = guard.0.as_mut() else {
+            return Err(TigError::Security(
+                "Locked git metadata probe child missing".to_string(),
+            ));
+        };
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                guard.0 = None;
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    return Err(TigError::Security(
+                        "Locked git metadata probe timed out waiting for exit".to_string(),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            Err(e) => {
+                return Err(TigError::Security(format!(
+                    "Failed waiting for locked git metadata probe: {e}"
+                )));
+            }
+        }
+    };
+    if !status.success() {
+        return Err(TigError::Security(format!(
+            "Locked git metadata probe failed with status {status}"
+        )));
+    }
+    Ok(out)
+}
+
+fn discover_obj_dirs_for_dir_metadata_only(
+    work_dir: &Path,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<Vec<PathBuf>> {
+    cancel.check_cancelled()?;
+    let mut sec_err = None;
+    let meta = discover_git_metadata_dirs_with_watched(work_dir, &mut sec_err);
+    if let Some(msg) = sec_err {
+        return Err(TigError::Security(msg));
+    }
+    let Some(git_dir) = meta.dirs.last().cloned().or(meta.primary_repo_dir.clone()) else {
+        return Err(TigError::Git(format!(
+            "Not a git repository: '{}'",
+            work_dir.display()
+        )));
+    };
+    let common_dirs =
+        resolve_common_dir_candidates_for_index(&git_dir).map_err(TigError::Security)?;
+    let mut obj_dirs = Vec::new();
+    for cd in expand_with_precomposed_paths(&common_dirs) {
+        for od in
+            verify_objects_and_alternates_nonblocking(&git_dir, &cd).map_err(TigError::Security)?
+        {
+            if !obj_dirs.contains(&od) {
+                obj_dirs.push(od);
+            }
+        }
+    }
+    Ok(obj_dirs)
+}
+
+/// Resolves `rev_query` in `work_dir` to a commit OID header-first via locked metadata-only Git
+/// plumbing (`cat-file --batch-check`), enforcing `<= 16 MiB` on tags and commits without
+/// inspecting `.git/index` or `HEAD^{tree}` (preserving `R27 P0-4g`).
+pub(crate) fn resolve_commit_header_first_for_dir(
+    work_dir: &Path,
+    rev_query: &str,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<Option<String>> {
+    let obj_dirs = discover_obj_dirs_for_dir_metadata_only(work_dir, cancel)?;
+    resolve_commit_header_first(&obj_dirs, rev_query, |args, stdin_bytes, max_bytes| {
+        let mut cmd = safe_git_command_metadata_only(work_dir)?;
+        cmd.args(args);
+        run_locked_git_with_stdin_cancellable(cmd, stdin_bytes, max_bytes, cancel)
+    })
+}
+
+/// Validates header size bounds on `base_rev` (and any tag chain up to 16 hops) in `work_dir`
+/// via locked metadata-only Git plumbing (`cat-file --batch-check`) before `git rev-parse`
+/// evaluates peel or ancestry operators (`~`, `^`, `:`), without inspecting `.git/index` or
+/// `HEAD^{tree}`.
+pub(crate) fn verify_rev_base_header_bounded_for_dir(
+    work_dir: &Path,
+    base_rev: &str,
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<()> {
+    let obj_dirs = discover_obj_dirs_for_dir_metadata_only(work_dir, cancel)?;
+    verify_rev_base_header_bounded(&obj_dirs, base_rev, |args, stdin_bytes, max_bytes| {
+        let mut cmd = safe_git_command_metadata_only(work_dir)?;
+        cmd.args(args);
+        run_locked_git_with_stdin_cancellable(cmd, stdin_bytes, max_bytes, cancel)
+    })
+}
+
+fn resolve_head_commit_and_tree_for_work_dir_header_first(
+    work_dir: &Path,
+    obj_dirs: &[PathBuf],
+    cancel: &tigrs_core::cancel::CancellationToken,
+) -> Result<Option<VerifiedHeadCommitAndTree>> {
+    resolve_head_commit_and_tree_header_first(obj_dirs, |args, stdin_bytes, max_bytes| {
+        let mut cmd = safe_git_command_metadata_only(work_dir)?;
+        cmd.args(args);
+        run_locked_git_with_stdin_cancellable(cmd, stdin_bytes, max_bytes, cancel)
+    })
+}
+
 /// Validates `HEAD^{tree}`'s tree DAG (plus `.git/index` and `sharedindex.*` sparse-directory
 /// entries) non-blockingly for any repository format (SHA-1 files, reftable, bare-`\r`, SHA-256,
 /// or annotated-tag detached `HEAD`) before C Git commands such as `git status`, `git diff --cached`,
@@ -1684,14 +2233,34 @@ pub(crate) fn verify_head_tree_dag_for_dir_nonblocking(
     let Some(git_dir) = meta.dirs.last().cloned().or(meta.primary_repo_dir.clone()) else {
         return Ok(());
     };
-    let common_dir =
-        resolve_authoritative_common_dir_for_index(&git_dir).map_err(TigError::Security)?;
-    let obj_dirs = verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
-        .map_err(TigError::Security)?;
+    let common_dirs =
+        resolve_common_dir_candidates_for_index(&git_dir).map_err(TigError::Security)?;
+    let common_dir = common_dirs
+        .iter()
+        .find(|d| d.join("objects").is_dir())
+        .cloned()
+        .unwrap_or_else(|| {
+            common_dirs
+                .first()
+                .cloned()
+                .unwrap_or_else(|| git_dir.clone())
+        });
+    let mut obj_dirs = Vec::new();
+    for cd in expand_with_precomposed_paths(&common_dirs) {
+        for od in
+            verify_objects_and_alternates_nonblocking(&git_dir, &cd).map_err(TigError::Security)?
+        {
+            if !obj_dirs.contains(&od) {
+                obj_dirs.push(od);
+            }
+        }
+    }
     verify_git_index_and_shared_indexes_nonblocking(&git_dir)?;
 
     let is_reftable = git_dir.join("reftable").symlink_metadata().is_ok()
-        || common_dir.join("reftable").symlink_metadata().is_ok();
+        || common_dirs
+            .iter()
+            .any(|cd| cd.join("reftable").symlink_metadata().is_ok());
     if !is_reftable
         && let Ok(repo) = gix::open_opts(
             &git_dir,
@@ -1717,24 +2286,15 @@ pub(crate) fn verify_head_tree_dag_for_dir_nonblocking(
         return Ok(());
     }
 
-    // Reftable, bare-`\r`, or SHA-256 repository: resolve `HEAD^{tree}` OID via `rev-list
-    // --format=%T` (which reads only the commit header and never opens/inflates the tree object)
-    // and validate the tree DAG via hardened SHA-1 fallback ODB or isolated SHA-256 `cat-file`.
-    let mut cmd = safe_git_command_metadata_only(work_dir)?;
-    cmd.args(["rev-list", "-n", "1", "--format=%T", "HEAD^{commit}"]);
-    let out = crate::status::run_command_cancellable(&mut cmd, cancel)?;
-    if !out.status.success() {
-        return Ok(());
-    }
-    let stdout_str = String::from_utf8_lossy(&out.stdout);
-    let Some(hex) = stdout_str
-        .lines()
-        .nth(1)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+    // Reftable, bare-`\r`, or SHA-256 repository: verify `HEAD` tag/commit (`<= 16 MiB`) and
+    // `HEAD^{tree}` (`<= 64 MiB`) header-first via `cat-file --batch-check` before inflating,
+    // then validate the tree DAG via hardened SHA-1 fallback ODB or isolated SHA-256 `cat-file`.
+    let Some(verified) =
+        resolve_head_commit_and_tree_for_work_dir_header_first(work_dir, &obj_dirs, cancel)?
     else {
         return Ok(());
     };
+    let hex = verified.tree_hex.as_str();
     if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         let require_present = !obj_dirs_have_promisor_pack(&obj_dirs);
         verify_sha256_trees_dag_bounded_nonblocking_with_cancel(
@@ -1835,12 +2395,29 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
     let Some(git_dir) = meta.dirs.last().cloned().or(meta.primary_repo_dir.clone()) else {
         return Ok(());
     };
-    let common_dir = meta
-        .primary_repo_dir
-        .clone()
+    let mut common_dirs =
+        resolve_common_dir_candidates_for_index(&git_dir).map_err(TigError::Security)?;
+    if let Some(ref primary) = meta.primary_repo_dir
+        && !common_dirs.contains(primary)
+    {
+        common_dirs.push(primary.clone());
+    }
+    let common_dir = common_dirs
+        .iter()
+        .find(|d| d.join("objects").is_dir())
+        .cloned()
+        .or_else(|| meta.primary_repo_dir.clone())
         .unwrap_or_else(|| git_dir.clone());
-    let obj_dirs = verify_objects_and_alternates_nonblocking(&git_dir, &common_dir)
-        .map_err(TigError::Security)?;
+    let mut obj_dirs = Vec::new();
+    for cd in expand_with_precomposed_paths(&common_dirs) {
+        for od in
+            verify_objects_and_alternates_nonblocking(&git_dir, &cd).map_err(TigError::Security)?
+        {
+            if !obj_dirs.contains(&od) {
+                obj_dirs.push(od);
+            }
+        }
+    }
 
     // Resolve `clean_path` relative to the repository worktree root when `cwd` is a subdirectory.
     let effective_rel_bytes: Vec<u8> = if let Some(ref wt_root) = meta.repo_worktree_root
@@ -1868,7 +2445,9 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
     )
     .ok();
     let is_reftable = git_dir.join("reftable").symlink_metadata().is_ok()
-        || common_dir.join("reftable").symlink_metadata().is_ok();
+        || common_dirs
+            .iter()
+            .any(|cd| cd.join("reftable").symlink_metadata().is_ok());
 
     let start_commit = match commit_oid {
         Some(cid) => cid,
@@ -1881,14 +2460,12 @@ pub(crate) fn verify_blame_cli_history_tree_dags_nonblocking(
                     None => return Ok(()),
                 }
             } else {
-                let mut cmd = safe_git_command_metadata_only(cwd)?;
-                cmd.args(["rev-parse", "--verify", "-q", "HEAD^{commit}"]);
-                let out = crate::status::run_command_cancellable(&mut cmd, cancel)?;
-                if !out.status.success() {
+                let Some(verified) =
+                    resolve_head_commit_and_tree_for_work_dir_header_first(cwd, &obj_dirs, cancel)?
+                else {
                     return Ok(());
-                }
-                let hex_str = String::from_utf8_lossy(&out.stdout);
-                let hex = hex_str.trim();
+                };
+                let hex = verified.commit_hex.as_str();
                 if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                     // SHA-256 repository: walk reachable commit headers from HEAD (plus any
                     // `.git/MERGE_HEAD` parents appended by C Git worktree blame) with no

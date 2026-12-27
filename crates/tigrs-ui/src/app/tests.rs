@@ -1103,6 +1103,7 @@ fn test_app_search_in_diff_and_tree_view() {
                 oid: ObjectId::empty_tree(gix::hash::Kind::Sha1),
                 name: "Cargo.toml".to_string(),
                 path: "Cargo.toml".to_string(),
+                raw_path: None,
                 kind: tigrs_git::TreeEntryKind::Blob,
                 mode: 0o100_644,
                 size: Some(100),
@@ -1111,6 +1112,7 @@ fn test_app_search_in_diff_and_tree_view() {
                 oid: ObjectId::empty_tree(gix::hash::Kind::Sha1),
                 name: "src".to_string(),
                 path: "src".to_string(),
+                raw_path: None,
                 kind: tigrs_git::TreeEntryKind::Tree,
                 mode: 0o040_000,
                 size: None,
@@ -1630,6 +1632,7 @@ fn test_search_in_all_remaining_views() {
                 is_hunk_start: true,
                 parent_commit_id: None,
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: 1,
             },
             tigrs_git::BlameLine {
@@ -1643,6 +1646,7 @@ fn test_search_in_all_remaining_views() {
                 is_hunk_start: true,
                 parent_commit_id: None,
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: 2,
             },
         ],
@@ -1702,11 +1706,13 @@ fn test_search_in_all_remaining_views() {
     let grep_matches = vec![
         GrepMatch {
             path: "src/a.rs".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "nothing".to_string(),
         },
         GrepMatch {
             path: "src/b.rs".to_string(),
+            raw_path: None,
             line_num: 10,
             content: "found keyword here".to_string(),
         },
@@ -3946,6 +3952,7 @@ fn test_view_ref_view_mut_and_clear_view_all_13_kinds() {
         "line".to_string(),
         vec![crate::view::GrepMatch {
             path: "file.txt".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "line 1".to_string(),
         }],
@@ -4102,6 +4109,7 @@ fn test_view_transitions_from_secondary_views_and_commands_coverage() {
         "line".to_string(),
         vec![crate::view::GrepMatch {
             path: "sub/file.txt".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "line 1".to_string(),
         }],
@@ -4267,6 +4275,7 @@ fn test_half_page_navigation_in_tree_blob_and_blame_views() {
         .map(|i| tigrs_git::TreeEntry {
             name: format!("file_{i:02}.rs"),
             path: format!("file_{i:02}.rs"),
+            raw_path: None,
             kind: tigrs_git::TreeEntryKind::Blob,
             oid: commit_id,
             mode: 0o100_644,
@@ -5327,6 +5336,7 @@ fn test_async_worker_completion_handlers_and_epoch_rejection() {
             content: "pub fn hello() {}".to_string(),
             is_hunk_start: true,
             source_path: None,
+            raw_source_path: None,
             source_line_number: 1,
         }],
     };
@@ -5427,11 +5437,13 @@ fn test_split_view_tree_and_grep_blob_sync_and_parent_stepping() {
     let matches = vec![
         GrepMatch {
             path: "alpha.rs".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "fn alpha() {}".to_string(),
         },
         GrepMatch {
             path: "beta.rs".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "fn beta() {}".to_string(),
         },
@@ -5990,6 +6002,7 @@ fn test_on_blame_result_highlights_once_and_skips_when_disabled() {
             is_hunk_start: true,
             parent_commit_id: None,
             source_path: None,
+            raw_source_path: None,
             source_line_number: 1,
         }],
     };
@@ -6758,6 +6771,7 @@ fn test_phase5a_horizontal_scroll_across_views_and_steps() {
         "TAIL".to_string(),
         vec![GrepMatch {
             path: "a.rs".to_string(),
+            raw_path: None,
             line_num: 1,
             content: long_line.to_string(),
         }],
@@ -6788,6 +6802,7 @@ fn test_phase5a_horizontal_scroll_across_views_and_steps() {
             is_hunk_start: true,
             parent_commit_id: None,
             source_path: None,
+            raw_source_path: None,
             source_line_number: 1,
         }],
     };
@@ -7169,6 +7184,7 @@ fn test_phase5_p0_ambiguous_replay_forwards_trailing_keys_into_modal_and_checks_
             pattern: "foo".to_string(),
             result: Ok(vec![tigrs_git::GrepMatch {
                 path: "a.rs".to_string(),
+                raw_path: None,
                 line_num: 1,
                 content: "foo".to_string(),
             }]),
@@ -10282,6 +10298,7 @@ fn test_round18_ui_p0_and_p1_regressions() {
         "BETA_TWO",
         vec![GrepMatch {
             path: "b.txt".to_string(),
+            raw_path: None,
             line_num: 7,
             content: "BETA_TWO".to_string(),
         }],
@@ -10536,6 +10553,7 @@ fn test_round19_ui_p0_and_p1_regressions() {
         "x",
         vec![GrepMatch {
             path: "buried_stale.txt".to_string(),
+            raw_path: None,
             line_num: 1,
             content: "x".to_string(),
         }],
@@ -11174,6 +11192,7 @@ fn test_round20_ui_p0_and_p1_regressions() {
             "hello",
             vec![tigrs_git::grep::GrepMatch {
                 path: "src/secret_path.rs".to_string(),
+                raw_path: None,
                 line_num: 42,
                 content: "hello world".to_string(),
             }],
@@ -12699,6 +12718,7 @@ fn test_round1_d9_d26_d27_d28_d29_d30_views_splits_and_async_refresh_regressions
         split_app.config.options.vertical_split = crate::options::VerticalSplitMode::Horizontal;
         let matches = vec![tigrs_git::grep::GrepMatch {
             path: "alpha.txt".to_string(),
+            raw_path: None,
             line_num: 25,
             content: "line 25".to_string(),
         }];
@@ -13291,6 +13311,7 @@ fn test_round3_resize_diff_refresh_goto_split_open_and_editor_blob_sync() {
         let matches: Vec<tigrs_git::GrepMatch> = (1..=30)
             .map(|ln| tigrs_git::GrepMatch {
                 path: "a.txt".to_string(),
+                raw_path: None,
                 line_num: ln,
                 content: format!("match line {ln}"),
             })
@@ -15274,4 +15295,497 @@ fn test_round10_buried_staging_maximized_grep_refs_and_unmaximize_preservation()
         );
         std::fs::write(repo_dir.join("a.txt"), &long_a).unwrap();
     }
+}
+
+/// BUG-30 (`app/mod.rs:5025` refresh sync): `RefreshWorkerPayload::Blame` must match `BlameView`
+/// by exact raw path rather than stripped display path, rejecting lookalike results and accepting
+/// exact raw-path results.
+#[test]
+fn bug_30_app_blame_refresh_matches_raw_path() {
+    let commit_oid = ObjectId::from_bytes_or_panic(&[0x63u8; 20]);
+    let raw_path = "src/\x1b[31mapp.rs".to_string();
+    let blob = tigrs_git::BlobContent {
+        oid: ObjectId::from_bytes_or_panic(&[0x64u8; 20]),
+        path: raw_path.clone(),
+        size: 12,
+        is_binary: false,
+        lines: tigrs_core::LineBuffer::from(vec!["fn main() {}".to_string()]),
+    };
+
+    let mut app = AppState::default();
+    app.views.open_blame(BlameView::from_blob(commit_oid, blob));
+    assert!(app.views.blame().unwrap().is_loading());
+
+    // Deliver a refresh payload for the stripped lookalike `"src/app.rs"` -> MUST NOT match/clobber!
+    let (req_wrong, _, _) = app.tasks.refresh_task.begin_request();
+    let wrong_res = tigrs_git::BlameResult {
+        commit_id: commit_oid,
+        path: "src/app.rs".to_string(),
+        is_binary: false,
+        lines: vec![tigrs_git::BlameLine {
+            line_number: 1,
+            commit_id: commit_oid,
+            short_commit_id: Arc::from("6363636"),
+            author: Arc::from("Alice Developer"),
+            author_date: Arc::from("2026-09-01"),
+            summary: Arc::from("wrong lookalike file"),
+            content: "WRONG".to_string(),
+            is_hunk_start: true,
+            parent_commit_id: None,
+            source_path: None,
+            raw_source_path: None,
+            source_line_number: 1,
+        }],
+    };
+    let _ = crate::app::on_refresh_result(
+        &mut app,
+        crate::app::tasks::RefreshWorkerResponse {
+            request_id: req_wrong,
+            generation: 0,
+            payload: crate::app::tasks::RefreshWorkerPayload::Blame {
+                commit_oid,
+                path: "src/app.rs".to_string(),
+                result: Ok(Arc::new(wrong_res)),
+                status_report: None,
+                visible_height: 20,
+            },
+        },
+    );
+    assert!(
+        app.views.blame().unwrap().is_loading(),
+        "BUG-30: RefreshWorkerPayload::Blame for stripped lookalike `src/app.rs` must NOT apply to raw-path BlameView"
+    );
+
+    // Deliver a refresh payload for the exact raw path -> MUST apply and clear `is_loading`.
+    let (req_right, _, _) = app.tasks.refresh_task.begin_request();
+    let right_res = tigrs_git::BlameResult {
+        commit_id: commit_oid,
+        path: raw_path.clone(),
+        is_binary: false,
+        lines: vec![tigrs_git::BlameLine {
+            line_number: 1,
+            commit_id: commit_oid,
+            short_commit_id: Arc::from("6363636"),
+            author: Arc::from("Alice Developer"),
+            author_date: Arc::from("2026-09-01"),
+            summary: Arc::from("exact raw path"),
+            content: "fn main() {}".to_string(),
+            is_hunk_start: true,
+            parent_commit_id: None,
+            source_path: None,
+            raw_source_path: None,
+            source_line_number: 1,
+        }],
+    };
+    let _ = crate::app::on_refresh_result(
+        &mut app,
+        crate::app::tasks::RefreshWorkerResponse {
+            request_id: req_right,
+            generation: 0,
+            payload: crate::app::tasks::RefreshWorkerPayload::Blame {
+                commit_oid,
+                path: raw_path,
+                result: Ok(Arc::new(right_res)),
+                status_report: None,
+                visible_height: 20,
+            },
+        },
+    );
+    assert!(
+        !app.views.blame().unwrap().is_loading(),
+        "BUG-30: RefreshWorkerPayload::Blame for exact raw path must clear is_loading"
+    );
+}
+
+/// BUG-33: Read-Only Mode guard bypass in `is_path_inside_repo` / `canonicalize_existing_prefix`
+/// via dangling symlinks or linked worktree `common_dir`.
+#[test]
+fn bug_33_read_only_guard_dangling_symlinks_and_worktree_common_dir() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let run_git = |dir: &std::path::Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+            .env("GIT_CONFIG_VALUE_0", "true")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    run_git(&repo, &["init", "--initial-branch=main"]);
+    run_git(&repo, &["config", "user.name", "Alice Developer"]);
+    run_git(&repo, &["config", "user.email", "alice@example.com"]);
+    std::fs::write(repo.join("README.md"), "hello\n").expect("write README");
+    run_git(&repo, &["add", "README.md"]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    // Part 1 (Unix): Dangling symlinks outside the repository pointing inside worktree or `.git`.
+    #[cfg(unix)]
+    {
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).expect("mkdir outside");
+
+        let link_wt = outside.join("link_wt.toml");
+        let target_wt = repo.join("injected.toml");
+        std::os::unix::fs::symlink(&target_wt, &link_wt).expect("symlink wt");
+
+        let link_sub = outside.join("link_sub.toml");
+        let target_sub = repo.join("new_sub/injected.toml");
+        std::os::unix::fs::symlink(&target_sub, &link_sub).expect("symlink sub");
+
+        let link_git = outside.join("link_git.toml");
+        let target_git = repo.join(".git/injected.toml");
+        std::os::unix::fs::symlink(&target_git, &link_git).expect("symlink git");
+
+        let link_rel = outside.join("link_rel.toml");
+        let target_rel = repo.join("rel.toml");
+        std::os::unix::fs::symlink("../repo/rel.toml", &link_rel).expect("symlink rel");
+
+        let chain_b = outside.join("chain_b.toml");
+        let target_chain = repo.join("chained.toml");
+        std::os::unix::fs::symlink(&target_chain, &chain_b).expect("symlink chain_b");
+        let chain_a = outside.join("chain_a.toml");
+        std::os::unix::fs::symlink(&chain_b, &chain_a).expect("symlink chain_a");
+
+        let eng = tigrs_git::GitEngine::open(Some(&repo)).expect("open repo");
+        let mut app = AppState::with_engine_and_config(Some(eng), None);
+        app.config.options.read_only = true;
+        app.sync_read_only_state();
+
+        for (label, link, target) in [
+            ("worktree root", &link_wt, &target_wt),
+            ("new subdir", &link_sub, &target_sub),
+            (".git dir", &link_git, &target_git),
+            ("relative target", &link_rel, &target_rel),
+            ("2-hop chain", &chain_a, &target_chain),
+        ] {
+            assert!(
+                app.is_path_inside_repo(link),
+                "BUG-33 ({label}): dangling symlink `{}` pointing inside repo must be detected by is_path_inside_repo",
+                link.display()
+            );
+            app.save_config_to_toml(Some(link.to_str().expect("utf8 link")), true);
+            assert!(
+                !target.exists(),
+                "BUG-33 ({label}): save_config_to_toml in read-only mode must NOT create `{}`",
+                target.display()
+            );
+        }
+    }
+
+    // Part 2: Linked worktree writing into shared main `common_dir` (`main_repo/.git/injected.toml`).
+    let wt = tmp.path().join("linked_wt");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-branch",
+            wt.to_str().expect("utf8 wt"),
+        ],
+    );
+    let wt_eng = tigrs_git::GitEngine::open(Some(&wt)).expect("open linked worktree");
+    let mut wt_app = AppState::with_engine_and_config(Some(wt_eng), None);
+    wt_app.config.options.read_only = true;
+    wt_app.sync_read_only_state();
+
+    let common_target = repo.join(".git/injected_from_wt.toml");
+    assert!(
+        wt_app.is_path_inside_repo(&common_target),
+        "BUG-33 Part 2: linked worktree must classify main common_dir `{}` as inside repo",
+        common_target.display()
+    );
+    wt_app.save_config_to_toml(Some(common_target.to_str().expect("utf8 target")), true);
+    assert!(
+        !common_target.exists(),
+        "BUG-33 Part 2: save_config_to_toml in read-only linked worktree must NOT write into common_dir"
+    );
+}
+
+/// BUG-34: Shell command injection (RCE) via unquoted `INTERNAL` macro expansion reaching
+/// `/bin/sh -c` (`: : : !...`, `:%(prompt) %(file)`, `:%(file)`).
+#[test]
+fn bug_34_internal_command_macro_shell_injection_rce() {
+    // Test A: Repeated colon/whitespace prefix (`: : : !echo %(file)`) must NOT be classified
+    // as an internal non-shell command and must shell-quote `%(file)` before reaching handover.
+    let mut app_a = AppState::default();
+    app_a.config.options.read_only = false;
+    app_a
+        .views
+        .set_status(StatusView::new(tigrs_git::StatusReport {
+            staged: Vec::new(),
+            unstaged: vec![tigrs_git::StatusItem::new(
+                'M',
+                StatusSection::Unstaged,
+                "a; echo PWNED",
+                None,
+            )],
+            untracked: Vec::new(),
+            unmerged: Vec::new(),
+            branch: "main".to_string(),
+            head_commit: None,
+        }));
+
+    let action_a = Action::parse(": : : !echo %(file)").expect("parse : : : !echo %(file)");
+    let Action::Run(ref cmd_a) = action_a else {
+        panic!("expected Action::Run, got {action_a:?}");
+    };
+    assert!(
+        !commands::is_internal_non_shell_command(cmd_a, &cmd_a.command),
+        "BUG-34 Test A: `: : : !echo %(file)` must NOT be treated as an internal non-shell command"
+    );
+    let _ = execute_action(&mut app_a, &action_a, 20);
+    let (handover_cmd, _) = app_a
+        .ui
+        .pending_handover
+        .as_ref()
+        .expect("BUG-34 Test A: expected pending_handover for shell command");
+    assert_eq!(
+        handover_cmd, "echo 'a; echo PWNED'",
+        "BUG-34 Test A: `%(file)` must be safely single-quoted in handover command, got `{handover_cmd}`"
+    );
+
+    // Test B: Macro-leading internal binding `:%(prompt) %(file)` where interactive prompt injects
+    // a shell command prefix must fail closed without reaching `pending_handover` or confirm modal.
+    let action_b = Action::parse(":%(prompt) %(file)").expect("parse :%(prompt) %(file)");
+    let Action::Run(ref cmd_b) = action_b else {
+        panic!("expected Action::Run, got {action_b:?}");
+    };
+    for payload in ["!echo", "+echo", "@echo", ": !echo", "<?:!echo"] {
+        app_a.ui.pending_handover = None;
+        app_a.ui.status_message = None;
+        app_a.modal = None;
+        let _ = execute_action(&mut app_a, &action_b, 20);
+        let (template, answers, run_cmd, saved_ctx) = match app_a.modal.take() {
+            Some(ModalState::Prompt(p)) => match p.kind {
+                PromptKind::InteractiveMacro {
+                    template,
+                    answers,
+                    run_command,
+                    context,
+                    ..
+                } => (template, answers, run_command, context),
+                other => panic!("expected InteractiveMacro prompt, got {other:?}"),
+            },
+            other => panic!("expected Prompt modal for :%(prompt) %(file), got {other:?}"),
+        };
+        let _ = commands::handle_interactive_macro_submit(
+            &mut app_a,
+            &template,
+            answers,
+            payload,
+            run_cmd.as_deref().or(Some(cmd_b)),
+            saved_ctx,
+        );
+        assert!(
+            app_a.ui.pending_handover.is_none(),
+            "BUG-34 Test B (`{payload}`): unquoted internal macro expansion must NOT schedule shell handover: {:?}",
+            app_a.ui.pending_handover
+        );
+        assert!(
+            app_a.modal.is_none(),
+            "BUG-34 Test B (`{payload}`): unquoted internal macro expansion must NOT open confirm modal: {:?}",
+            app_a.modal
+        );
+        assert!(
+            app_a
+                .ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("blocked")),
+            "BUG-34 Test B (`{payload}`): expected blocked status message, got {:?}",
+            app_a.ui.status_message
+        );
+    }
+
+    // Test C: Non-interactive `:%(file)` on repository filenames starting with `!` or `@`.
+    let action_c = Action::parse(":%(file)").expect("parse :%(file)");
+    for hostile_name in ["!echo PWNED", "@echo PWNED"] {
+        let mut app_c = AppState::default();
+        app_c.config.options.read_only = false;
+        app_c
+            .views
+            .set_status(StatusView::new(tigrs_git::StatusReport {
+                staged: Vec::new(),
+                unstaged: vec![tigrs_git::StatusItem::new(
+                    'M',
+                    StatusSection::Unstaged,
+                    hostile_name,
+                    None,
+                )],
+                untracked: Vec::new(),
+                unmerged: Vec::new(),
+                branch: "main".to_string(),
+                head_commit: None,
+            }));
+        let _ = execute_action(&mut app_c, &action_c, 20);
+        assert!(
+            app_c.ui.pending_handover.is_none(),
+            "BUG-34 Test C (`{hostile_name}`): :%(file) must NOT execute filename as shell command"
+        );
+        assert!(
+            app_c.modal.is_none(),
+            "BUG-34 Test C (`{hostile_name}`): :%(file) must NOT open confirm modal"
+        );
+        assert!(
+            app_c
+                .ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.to_ascii_lowercase().contains("blocked")),
+            "BUG-34 Test C (`{hostile_name}`): expected blocked status message, got {:?}",
+            app_c.ui.status_message
+        );
+    }
+}
+
+/// BUG-35: `handle_status_revert` in `DiffView` bypasses the empty-diff guard and destroys
+/// unseen worktree edits on an emptied typechange (`T`) diff.
+#[cfg(unix)]
+#[test]
+fn bug_35_diff_view_status_revert_on_emptied_typechange_preserves_unseen_work() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("mkdir repo");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+            .env("GIT_CONFIG_VALUE_0", "true")
+            .env("GIT_AUTHOR_NAME", "Alice Developer")
+            .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+            .env("GIT_COMMITTER_NAME", "Alice Developer")
+            .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_git(&["init", "--initial-branch=main"]);
+    run_git(&["config", "user.name", "Alice Developer"]);
+    run_git(&["config", "user.email", "alice@example.com"]);
+    std::fs::write(repo.join("f"), "v1\n").expect("write f");
+    run_git(&["add", "f"]);
+    run_git(&["commit", "-m", "commit regular file f"]);
+
+    // Replace `f` in worktree with a symlink -> unstaged typechange (`'T'`).
+    std::fs::remove_file(repo.join("f")).expect("remove regular f");
+    std::os::unix::fs::symlink("target", repo.join("f")).expect("symlink f -> target");
+
+    let eng = tigrs_git::GitEngine::open(Some(&repo)).expect("open repo");
+    let item = tigrs_git::StatusItem::new('T', StatusSection::Unstaged, "f", None);
+    let diff = eng
+        .compute_status_item_diff(&item)
+        .expect("compute typechange diff");
+    assert!(
+        !diff.files.is_empty(),
+        "initial typechange diff must be non-empty"
+    );
+
+    let mut app = AppState::with_engine_and_config(Some(eng), None);
+    let dv = app.create_status_diff_view(diff, item);
+    app.views.set_diff(dv);
+    assert_eq!(app.views.stack_len(), 1);
+
+    // First revert: restores regular file `"v1\n"` and empties sole-view `DiffView`.
+    let _ = execute_action(&mut app, &Action::StatusRevert, 20);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("f")).expect("read restored f"),
+        "v1\n"
+    );
+    assert!(
+        app.views
+            .diff()
+            .expect("sole DiffView")
+            .diff()
+            .files
+            .is_empty(),
+        "sole-view DiffView should now hold an emptied diff"
+    );
+
+    // User edits `f` externally while sole-view DiffView still shows empty diff.
+    std::fs::write(repo.join("f"), "UNSEEN_WORK\n").expect("write unseen work");
+
+    // Second revert on emptied DiffView MUST refuse instead of wiping `UNSEEN_WORK\n`.
+    let _ = execute_action(&mut app, &Action::StatusRevert, 20);
+    assert_eq!(
+        std::fs::read_to_string(repo.join("f")).expect("read f after 2nd revert"),
+        "UNSEEN_WORK\n",
+        "BUG-35: StatusRevert on emptied typechange DiffView must NOT destroy unseen worktree edits"
+    );
+    let expected_notice = crate::i18n::catalog(app.config.options.locale())
+        .notices
+        .no_diff_hunk_selected;
+    assert_eq!(
+        app.ui.status_message.as_deref(),
+        Some(expected_notice),
+        "BUG-35: expected no_diff_hunk_selected notice on emptied DiffView revert"
+    );
+}
+
+/// BUG-36: Pressing `s` / `S` (`view-status`) when `StatusView` is the sole view on the stack
+/// (`tigrs status`) abruptly quits the application.
+#[test]
+fn bug_36_view_status_sole_view_does_not_quit() {
+    // Sole StatusView (`stack_len() == 1`) must stay open on `OpenView(Status)`, `'s'`, `'S'`.
+    let mut app = AppState::default();
+    app.views
+        .set_status(StatusView::new(sample_status_report()));
+    assert_eq!(app.views.stack_len(), 1);
+
+    assert_eq!(
+        execute_action(&mut app, &Action::OpenView(ViewKind::Status), 20),
+        Flow::Continue,
+        "BUG-36: Action::OpenView(ViewKind::Status) in sole StatusView must return Flow::Continue"
+    );
+    assert_eq!(app.active_view(), Some(ViewKind::Status));
+    assert_eq!(app.views.stack_len(), 1);
+
+    for ch in ['s', 'S'] {
+        assert_eq!(
+            handle_event(&key(KeyCode::Char(ch)), &mut app, 20),
+            Flow::Continue,
+            "BUG-36: pressing `{ch}` in sole StatusView must NOT quit"
+        );
+        assert_eq!(app.active_view(), Some(ViewKind::Status));
+        assert_eq!(app.views.stack_len(), 1);
+    }
+
+    // Stacked `[Main, Status]` (`stack_len() == 2`) must still toggle back to `Main`.
+    let mut stacked = app_with(5);
+    stacked
+        .views
+        .set_status(StatusView::new(sample_status_report()));
+    assert_eq!(stacked.views.stack_len(), 2);
+    assert_eq!(
+        handle_event(&key(KeyCode::Char('s')), &mut stacked, 20),
+        Flow::Continue
+    );
+    assert_eq!(stacked.active_view(), Some(ViewKind::Main));
+    assert_eq!(stacked.views.stack_len(), 1);
 }

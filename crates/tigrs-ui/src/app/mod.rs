@@ -236,8 +236,10 @@ impl AppState {
         self.invalidate_screen();
     }
 
-    /// Returns `true` if `candidate` resolves inside the active repository's working tree or `.git` metadata directory,
-    /// even when `candidate` or its parent directories do not yet exist on disk.
+    /// Returns `true` if `candidate` resolves inside the active repository's working tree,
+    /// `.git` directory, or shared `common_dir` (for linked worktrees), even when `candidate`
+    /// or its parent directories do not yet exist on disk or traverse dangling symlinks.
+    /// Fails closed (`true`) if symlink or path resolution encounters a loop or unexpected I/O error.
     #[must_use]
     pub fn is_path_inside_repo(&self, candidate: &std::path::Path) -> bool {
         let Some(ref eng) = self.engine else {
@@ -245,18 +247,34 @@ impl AppState {
         };
         let work_dir = eng.work_dir();
         let git_dir = &eng.info().git_dir;
+        let common_dir = &eng.info().common_dir;
         let work_canon = work_dir
             .canonicalize()
             .unwrap_or_else(|_| work_dir.to_path_buf());
         let git_canon = git_dir.canonicalize().unwrap_or_else(|_| git_dir.clone());
+        let common_canon = common_dir
+            .canonicalize()
+            .unwrap_or_else(|_| common_dir.clone());
 
-        let cand_canon = canonicalize_existing_prefix(candidate);
-        if cand_canon.starts_with(&work_canon) || cand_canon.starts_with(&git_canon) {
+        let is_inside = |resolved: &std::path::Path| {
+            resolved.starts_with(&work_canon)
+                || resolved.starts_with(&git_canon)
+                || resolved.starts_with(&common_canon)
+        };
+
+        let Some(cand_canon) = canonicalize_existing_prefix(candidate, &is_inside) else {
+            return true;
+        };
+        if is_inside(&cand_canon) {
             return true;
         }
         if candidate.is_relative() {
-            let rel_to_work = canonicalize_existing_prefix(&work_dir.join(candidate));
-            if rel_to_work.starts_with(&work_canon) || rel_to_work.starts_with(&git_canon) {
+            let Some(rel_to_work) =
+                canonicalize_existing_prefix(&work_dir.join(candidate), &is_inside)
+            else {
+                return true;
+            };
+            if is_inside(&rel_to_work) {
                 return true;
             }
         }
@@ -1463,8 +1481,12 @@ impl AppState {
                 | tigrs_git::StatusSection::Untracked
                 | tigrs_git::StatusSection::Unmerged
         );
+        let mut reviewed_fp = None;
         let (doc, is_ext, cached_blobs) =
             with_engine_diff_blob_source(self.engine.as_ref(), is_worktree, |source| {
+                if crate::view::diff_view::needs_reviewed_worktree_fingerprint(&diff_arc, &item) {
+                    reviewed_fp = source.fingerprint_provider.and_then(|f| f(&item));
+                }
                 DiffView::build_documents_with_source(
                     &diff_arc,
                     &effective_opts,
@@ -1481,6 +1503,7 @@ impl AppState {
             &effective_opts,
             cached_blobs,
         );
+        view.set_reviewed_worktree_fingerprint(reviewed_fp);
         view.set_source_generation(source_gen);
         view.set_caps(self.config.caps.clone());
         view
@@ -1529,6 +1552,9 @@ impl AppState {
                     dv.set_excludes_unmerged(new_excludes_unmerged);
                     if same_status_item {
                         dv.set_status_item(new_view.status_item().cloned());
+                        if let Some(fp) = new_view.reviewed_worktree_fingerprint() {
+                            dv.set_reviewed_worktree_fingerprint(Some(fp.clone()));
+                        }
                     }
                 }
                 return;
@@ -1538,6 +1564,7 @@ impl AppState {
             let is_worktree = new_view.is_worktree_backed();
             let diff_arc = Arc::clone(new_view.diff_arc());
             let new_item = new_view.status_item().cloned();
+            let new_reviewed_fp = new_view.reviewed_worktree_fingerprint().cloned();
             let effective_opts = self.effective_diff_options();
             let caps = &self.config.caps;
             let eng_ref = self.engine.as_ref();
@@ -1562,6 +1589,9 @@ impl AppState {
                         );
                     }
                 });
+                if let Some(fp) = new_reviewed_fp {
+                    dv.set_reviewed_worktree_fingerprint(Some(fp));
+                }
                 dv.set_source_generation(new_gen);
                 dv.set_excludes_unmerged(new_excludes_unmerged);
             }
@@ -2268,10 +2298,17 @@ pub(crate) fn with_engine_diff_blob_source<R>(
                 .ok()
                 .filter(|lines| !lines.is_empty())
         };
+        let fingerprint_provider =
+            |item: &StatusItem| -> Option<tigrs_git::WorktreeTargetFingerprint> {
+                engine
+                    .inspect_worktree_target_fingerprint_os(item.os_path(), item.os_old_path())
+                    .ok()
+            };
         let source = crate::view::diff_view::DiffBlobSource {
             oid_provider: Some(&oid_provider),
             worktree_provider: is_worktree_backed
                 .then_some(&worktree_provider as crate::diff::layout::WorktreeLineProvider<'_>),
+            fingerprint_provider: Some(&fingerprint_provider),
         };
         f(source)
     } else {
@@ -2279,35 +2316,96 @@ pub(crate) fn with_engine_diff_blob_source<R>(
     }
 }
 
-/// Canonicalizes the longest existing ancestor prefix of `path` and appends
-/// any remaining non-existent path components, normalizing `.` and `..`.
-fn canonicalize_existing_prefix(path: &std::path::Path) -> std::path::PathBuf {
-    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut cur: &std::path::Path = &abs;
-    let mut tail = Vec::new();
-    loop {
-        if let Ok(canon) = cur.canonicalize() {
-            let mut result = canon;
-            for comp in tail.into_iter().rev() {
-                match comp {
-                    std::path::Component::Normal(c) => result.push(c),
-                    std::path::Component::ParentDir => {
-                        let _ = result.pop();
+/// Canonicalizes the longest existing ancestor prefix of `path`, following dangling
+/// symlinks up to 40 hops and appending any remaining non-existent path components.
+/// Returns `None` if symlink/path resolution encounters a loop or unexpected I/O error,
+/// or if any non-existent intermediate component pushed onto the canonicalized ancestor
+/// satisfies `is_forbidden` (preventing `..` traversals from creating directories inside
+/// a read-only repository before escaping back out).
+fn canonicalize_existing_prefix(
+    path: &std::path::Path,
+    mut is_forbidden: impl FnMut(&std::path::Path) -> bool,
+) -> Option<std::path::PathBuf> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+    const MAX_PARENT_NORMALIZATIONS: usize = 64;
+
+    let mut abs: std::path::PathBuf = std::path::absolute(path).ok()?.components().collect();
+    let mut hops = 0usize;
+    let mut parent_resets = 0usize;
+
+    'outer: loop {
+        let mut cur: &std::path::Path = &abs;
+        let mut tail = Vec::new();
+        loop {
+            if let Ok(canon) = cur.canonicalize() {
+                let mut result = canon;
+                let mut tail_iter = tail.into_iter().rev();
+                while let Some(comp) = tail_iter.next() {
+                    match comp {
+                        std::path::Component::Normal(c) => {
+                            result.push(c);
+                            if is_forbidden(&result) {
+                                return None;
+                            }
+                        }
+                        std::path::Component::ParentDir => {
+                            let _ = result.pop();
+                            for rest in tail_iter {
+                                result.push(rest.as_os_str());
+                            }
+                            parent_resets += 1;
+                            if parent_resets > MAX_PARENT_NORMALIZATIONS {
+                                return None;
+                            }
+                            abs = result;
+                            continue 'outer;
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+                return Some(result);
             }
-            return result;
-        }
-        if let Some(parent) = cur.parent()
-            && parent != cur
-        {
-            if let Some(comp) = cur.components().next_back() {
-                tail.push(comp);
+
+            match std::fs::read_link(cur) {
+                Ok(target) => {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return None;
+                    }
+                    let mut next = if target.is_absolute() {
+                        target
+                    } else if let Some(parent) = cur.parent() {
+                        let base = parent
+                            .canonicalize()
+                            .unwrap_or_else(|_| parent.to_path_buf());
+                        base.join(target)
+                    } else {
+                        target
+                    };
+                    for comp in tail.into_iter().rev() {
+                        next.push(comp.as_os_str());
+                    }
+                    abs = std::path::absolute(&next).ok()?.components().collect();
+                    continue 'outer;
+                }
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
+                    ) => {}
+                Err(_) => return None,
             }
-            cur = parent;
-        } else {
-            return abs;
+
+            if let Some(parent) = cur.parent()
+                && parent != cur
+            {
+                if let Some(comp) = cur.components().next_back() {
+                    tail.push(comp);
+                }
+                cur = parent;
+            } else {
+                return None;
+            }
         }
     }
 }
@@ -5019,10 +5117,9 @@ fn on_refresh_result(app: &mut AppState, resp: RefreshWorkerResponse) -> bool {
         } => {
             let maximized_focused_diff =
                 app.views.is_maximized() && app.active_view() == Some(ViewKind::Diff);
-            let clean_path = tigrs_core::ansi::strip_control_chars(&path);
             if let Some(blame) = app.views.blame_mut()
                 && blame.commit_oid() == commit_oid
-                && blame.path() == clean_path.as_ref()
+                && blame.path() == path
             {
                 blame.apply_blame_result_with_options(res, &app.config.options);
                 if !maximized_focused_diff {

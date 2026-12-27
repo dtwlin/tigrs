@@ -159,6 +159,38 @@ pub(crate) struct ReviewedDiffFingerprint {
     pub selected_hunk: Option<DiffHunk>,
     /// Selected line indices when a line mutation was offered.
     pub selected_line_indices: Option<Vec<usize>>,
+    /// Diff-load worktree/index fingerprint captured for untracked, binary, or empty-hunk/truncated diffs.
+    pub worktree_fingerprint: Option<WorktreeTargetFingerprint>,
+}
+
+/// Returns `true` when a context menu must establish and verify an open-time
+/// working-tree/index baseline before permitting staging or discard mutations.
+#[must_use]
+pub(crate) fn needs_open_time_baseline(
+    pane_kind: ViewKind,
+    status_item: Option<&StatusItem>,
+    reviewed: Option<&ReviewedDiffFingerprint>,
+) -> bool {
+    pane_kind == ViewKind::Status
+        || (pane_kind == ViewKind::Diff
+            && (status_item.is_some_and(|s| s.section == StatusSection::Untracked)
+                || reviewed.is_some_and(|r| {
+                    r.files
+                        .iter()
+                        .any(|f| f.new_id.is_none() && (f.is_binary || f.hunks.is_empty()))
+                })))
+}
+
+/// Returns the maximum number of context-menu rows that fit inside a terminal of height `term_height`,
+/// matching [`render_context_menu_to_canvas`]'s popup geometry.
+#[must_use]
+pub(crate) fn max_visible_items_for_height(term_height: usize, item_count: usize) -> usize {
+    let usable_h = if term_height > 3 {
+        term_height - 1
+    } else {
+        term_height
+    };
+    item_count.min(usable_h.saturating_sub(2).max(1)).max(1)
 }
 
 /// Snapshot of the semantic target selected when the context menu opened.
@@ -441,8 +473,8 @@ impl ContextMenuState {
         let vis = max_visible.max(1);
         if idx < self.first_visible {
             self.first_visible = idx;
-        } else if idx >= self.first_visible + vis {
-            self.first_visible = idx + 1 - vis;
+        } else if idx >= self.first_visible.saturating_add(vis) {
+            self.first_visible = idx.saturating_add(1).saturating_sub(vis);
         }
     }
 
@@ -457,11 +489,20 @@ impl ContextMenuState {
         }
     }
 
-    /// Returns the clamped first visible item index for a menu window of `max_visible` rows.
+    /// Returns the clamped first visible item index for a menu window of `max_visible` rows,
+    /// scrolling forward if [`Self::active_highlight`] would otherwise fall below the window.
     #[must_use]
     pub(crate) fn effective_first_visible(&self, max_visible: usize) -> usize {
-        self.first_visible
-            .min(self.items.len().saturating_sub(max_visible))
+        let vis = max_visible.max(1);
+        let max_top = self.items.len().saturating_sub(vis);
+        let mut first_vis = self.first_visible.min(max_top);
+        if let Some(idx) = self.active_highlight()
+            && idx < self.items.len()
+            && idx >= first_vis.saturating_add(vis)
+        {
+            first_vis = idx.saturating_add(1).saturating_sub(vis).min(max_top);
+        }
+        first_vis
     }
 
     /// Scrolls the menu window by `delta` rows (clamped, never wrapping).
@@ -471,7 +512,7 @@ impl ContextMenuState {
             return false;
         }
         let max_top = self.items.len().saturating_sub(vis);
-        let cur = self.first_visible.min(max_top);
+        let cur = self.effective_first_visible(vis);
         let next = if delta > 0 {
             cur.saturating_add(delta.unsigned_abs()).min(max_top)
         } else {
@@ -1033,6 +1074,7 @@ pub(crate) fn build_context_menu(
                             files: dv.diff().files.clone(),
                             selected_hunk: dv.selected_hunk().map(|(_, h)| h.clone()),
                             selected_line_indices: dv.selected_lines().map(|(_, _, idx)| idx),
+                            worktree_fingerprint: dv.reviewed_worktree_fingerprint().cloned(),
                         });
                     }
 
@@ -1252,7 +1294,9 @@ pub(crate) fn build_context_menu(
                                     false,
                                     ContextMenuPayload::AppAction(Action::Enter),
                                 );
-                                if let Some(exact) = exact_copyable_path_str(&entry.path) {
+                                if entry.has_exact_display_path()
+                                    && let Some(exact) = exact_copyable_path_str(&entry.path)
+                                {
                                     push_action(
                                         &mut items,
                                         ContextMenuActionId::CopyPath,
@@ -1276,7 +1320,9 @@ pub(crate) fn build_context_menu(
                                     false,
                                     ContextMenuPayload::AppAction(Action::Enter),
                                 );
-                                if let Some(exact) = exact_copyable_path_str(&entry.path) {
+                                if entry.has_exact_display_path()
+                                    && let Some(exact) = exact_copyable_path_str(&entry.path)
+                                {
                                     push_action(
                                         &mut items,
                                         ContextMenuActionId::CopyPath,
@@ -1455,7 +1501,9 @@ pub(crate) fn build_context_menu(
                         false,
                         ContextMenuPayload::AppAction(Action::Enter),
                     );
-                    if let Some(exact) = exact_copyable_path_str(&m.path) {
+                    if m.has_exact_display_path()
+                        && let Some(exact) = exact_copyable_path_str(&m.path)
+                    {
                         push_action(
                             &mut items,
                             ContextMenuActionId::CopyPath,
@@ -1830,8 +1878,12 @@ pub(crate) fn prepare_confirm_discard_with_engine(
         _ => return Err(stale()),
     }
 
-    // Status-row menu: verify live worktree + index still match the open-time baseline.
-    if target.pane_kind == ViewKind::Status {
+    // Status-row or unhashed DiffView menu: verify live worktree + index still match open-time baseline.
+    if needs_open_time_baseline(
+        target.pane_kind,
+        target.status_item.as_ref(),
+        target.reviewed_diff.as_ref(),
+    ) {
         let StatusBaselineState::Ready(ref base) = *status_baseline else {
             return Err(stale());
         };
@@ -1840,11 +1892,25 @@ pub(crate) fn prepare_confirm_discard_with_engine(
         }
     }
 
-    // DiffView menu: verify live diff still contains the exact reviewed hunk/file patch.
+    // DiffView menu: verify live diff still contains the exact reviewed hunk/file patch
+    // (and that whole-file mutations still match the diff-load worktree fingerprint when captured).
     if target.pane_kind == ViewKind::Diff {
         let Some(ref reviewed) = target.reviewed_diff else {
             return Err(stale());
         };
+        let is_whole_file_op = matches!(
+            op,
+            CheckedMutationOp::StageFile { .. }
+                | CheckedMutationOp::UnstageFile { .. }
+                | CheckedMutationOp::DiscardFile { .. }
+                | CheckedMutationOp::DeleteUntrackedFile { .. }
+        );
+        if is_whole_file_op
+            && let Some(ref reviewed_fp) = reviewed.worktree_fingerprint
+            && reviewed_fp != &live_fp
+        {
+            return Err(stale());
+        }
         let live_diff = engine
             .compute_status_item_diff_cancellable(&live_item, cancel)
             .map_err(|_| stale())?;
@@ -1927,7 +1993,11 @@ pub(crate) fn validate_mutation_with_engine(
         return Err(stale());
     }
 
-    if target.pane_kind == ViewKind::Status {
+    if needs_open_time_baseline(
+        target.pane_kind,
+        target.status_item.as_ref(),
+        target.reviewed_diff.as_ref(),
+    ) {
         let StatusBaselineState::Ready(ref base) = *status_baseline else {
             return Err(stale());
         };
@@ -1940,6 +2010,19 @@ pub(crate) fn validate_mutation_with_engine(
         let Some(ref reviewed) = target.reviewed_diff else {
             return Err(stale());
         };
+        let is_whole_file_op = matches!(
+            op,
+            CheckedMutationOp::StageFile { .. }
+                | CheckedMutationOp::UnstageFile { .. }
+                | CheckedMutationOp::DiscardFile { .. }
+                | CheckedMutationOp::DeleteUntrackedFile { .. }
+        );
+        if is_whole_file_op
+            && let Some(ref reviewed_fp) = reviewed.worktree_fingerprint
+            && reviewed_fp != &live_fp
+        {
+            return Err(stale());
+        }
         let live_diff = engine
             .compute_status_item_diff_cancellable(&live_item, cancel)
             .map_err(|_| stale())?;
@@ -2419,9 +2502,10 @@ pub(crate) fn render_context_menu_to_canvas(
         usable_h.saturating_sub(box_h)
     };
 
+    let active_hi = menu.active_highlight();
     let first_vis = menu.effective_first_visible(visible_items);
     let has_scroll_up = first_vis > 0;
-    let has_scroll_down = first_vis + visible_items < menu.items.len();
+    let has_scroll_down = first_vis.saturating_add(visible_items) < menu.items.len();
 
     // Thick top border with embedded title badge and optional scroll-up cue.
     draw_top_border_with_title(
@@ -2451,7 +2535,6 @@ pub(crate) fn render_context_menu_to_canvas(
     }
     canvas.put_char(box_x + box_w - 1, bottom_y, glyphs.br, styles.border);
 
-    let active_hi = menu.active_highlight();
     let mut rows = Vec::with_capacity(visible_items);
 
     for rel in 0..visible_items {

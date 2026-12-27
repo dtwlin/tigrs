@@ -310,14 +310,24 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
             let bare_config = dir.join("config");
             let bare_commondir = dir.join("commondir");
             let bare_objects = dir.join("objects");
+            let bare_refs = dir.join("refs");
+            let bare_reftable = dir.join("reftable");
             record_metadata_pre_read(bare_config.clone(), &mut watched, &mut pre_reads);
             record_metadata_pre_read(bare_commondir.clone(), &mut watched, &mut pre_reads);
             record_metadata_pre_read(bare_objects.clone(), &mut watched, &mut pre_reads);
+            record_metadata_pre_read(bare_refs.clone(), &mut watched, &mut pre_reads);
+            record_metadata_pre_read(bare_reftable.clone(), &mut watched, &mut pre_reads);
             if bare_config.symlink_metadata().is_ok()
                 || bare_commondir.symlink_metadata().is_ok()
                 || bare_objects.symlink_metadata().is_ok()
             {
-                for probe in [bare_head, bare_objects, dir.join("refs")] {
+                for probe in [
+                    bare_head,
+                    bare_config,
+                    bare_objects,
+                    bare_refs,
+                    bare_reftable,
+                ] {
                     if probe.symlink_metadata().is_ok()
                         && is_forbidden_magic_include_path("", &probe)
                     {
@@ -333,17 +343,42 @@ pub(super) fn discover_git_metadata_dirs_with_watched_inner(
                 if security_error.is_none() {
                     let common =
                         resolve_commondir(dir, security_error, &mut watched, &mut pre_reads);
-                    let valid = is_valid_git_dir(
-                        dir,
-                        &common,
-                        security_error,
-                        &mut watched,
-                        &mut pre_reads,
-                    );
-                    for c in &common.scan_dirs {
-                        dirs.push(c.clone());
+                    if bare_commondir.symlink_metadata().is_ok() {
+                        let bare_gitdir = dir.join("gitdir");
+                        record_metadata_pre_read(bare_gitdir.clone(), &mut watched, &mut pre_reads);
+                        if bare_gitdir.symlink_metadata().is_ok()
+                            && let Err(msg) = verify_regular_git_metadata_file(
+                                &bare_gitdir,
+                                Some(MAX_CONFIG_FILE_BYTES),
+                            )
+                            && security_error.is_none()
+                        {
+                            *security_error = Some(msg);
+                        }
                     }
-                    dirs.push(dir.to_path_buf());
+                    let valid = if security_error.is_none() {
+                        is_valid_git_dir(dir, &common, security_error, &mut watched, &mut pre_reads)
+                    } else {
+                        false
+                    };
+                    let dir_buf = dir.to_path_buf();
+                    let has_bare_repo_layout = valid
+                        || common
+                            .authoritative
+                            .iter()
+                            .chain(common.scan_dirs.iter())
+                            .chain(std::iter::once(&dir_buf))
+                            .any(|base| {
+                                base.join("objects").is_dir()
+                                    && (base.join("refs").is_dir()
+                                        || base.join("reftable").is_dir())
+                            });
+                    if security_error.is_none() && has_bare_repo_layout {
+                        for c in &common.scan_dirs {
+                            dirs.push(c.clone());
+                        }
+                        dirs.push(dir_buf);
+                    }
                     if valid {
                         if is_start_dir {
                             work_dir_is_valid_bare = true;
@@ -638,6 +673,12 @@ pub(super) fn verify_config_includes_nonblocking(
         ConfigReadOutcome::SecurityViolation(msg) => return Err(msg),
         ConfigReadOutcome::MissingOrSkipped => return Ok(()),
     };
+    if raw_bytes.contains(&0) {
+        return Err(format!(
+            "Untrusted repository config '{}' contains forbidden NUL byte",
+            cfg_path.display()
+        ));
+    }
     node_bytes.insert(visit_key.clone(), raw_bytes.len() as u64);
     let config_dir = cfg_path.parent().unwrap_or(git_dir);
     let mut unique_includes: std::collections::BTreeSet<PathBuf> =

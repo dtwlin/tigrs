@@ -31,8 +31,10 @@ pub struct BlameView {
     commit_oid: ObjectId,
     /// Shared blame result payload.
     result: Arc<BlameResult>,
-    /// Sanitized path of the file relative to repository root.
+    /// Exact path of the file relative to repository root.
     path: String,
+    /// Sanitized display path of the file relative to repository root (for terminal rendering only).
+    display_path: String,
     /// Shared lazy, frame-budgeted syntax-span cache.
     syntax_cache: LazySyntaxCache,
     /// Active cursor line index and viewport scroll.
@@ -63,11 +65,13 @@ impl BlameView {
     ) -> Self {
         let result = result.into();
         let commit_oid = result.commit_id;
-        let path = tigrs_core::ansi::strip_control_chars(&result.path).into_owned();
+        let path = result.path.clone();
+        let display_path = tigrs_core::ansi::strip_control_chars(&path).into_owned();
         let mut view = Self {
             commit_oid,
             result,
             path,
+            display_path,
             syntax_cache: LazySyntaxCache::new(),
             nav: ViewportCursor::new(),
             col_offset: 0,
@@ -96,7 +100,8 @@ impl BlameView {
         options: &crate::options::ViewOptions,
     ) -> Self {
         let is_binary = blob.is_binary;
-        let path = tigrs_core::ansi::strip_control_chars(&blob.path).into_owned();
+        let path = blob.path.clone();
+        let display_path = tigrs_core::ansi::strip_control_chars(&path).into_owned();
         let placeholder_lines: Vec<BlameLine> = blob
             .lines
             .iter()
@@ -112,6 +117,7 @@ impl BlameView {
                 is_hunk_start: idx == 0,
                 parent_commit_id: None,
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: idx + 1,
             })
             .collect();
@@ -126,6 +132,7 @@ impl BlameView {
             commit_oid,
             result,
             path,
+            display_path,
             syntax_cache: LazySyntaxCache::new(),
             nav: ViewportCursor::new(),
             col_offset: 0,
@@ -151,9 +158,7 @@ impl BlameView {
         options: &crate::options::ViewOptions,
     ) {
         let result = result.into();
-        if result.commit_id != self.commit_oid
-            || tigrs_core::ansi::strip_control_chars(&result.path) != self.path
-        {
+        if result.commit_id != self.commit_oid || result.path != self.path {
             return;
         }
 
@@ -322,10 +327,8 @@ impl BlameView {
     pub fn navigate_to(&mut self, commit_oid: ObjectId, path: String, target_line: usize) {
         self.push_history();
         self.commit_oid = commit_oid;
-        self.path = match tigrs_core::ansi::strip_control_chars(&path) {
-            std::borrow::Cow::Borrowed(_) => path,
-            std::borrow::Cow::Owned(clean) => clean,
-        };
+        self.display_path = tigrs_core::ansi::strip_control_chars(&path).into_owned();
+        self.path = path;
         self.nav = ViewportCursor::with_coordinates(target_line, target_line.saturating_sub(5));
         self.is_loading = true;
         self.clear_status_message();
@@ -355,6 +358,7 @@ impl BlameView {
         visible_height: usize,
     ) {
         self.commit_oid = prev.commit_oid;
+        self.display_path = tigrs_core::ansi::strip_control_chars(&prev.path).into_owned();
         self.path = prev.path;
         self.clear_status_message();
         self.nav = ViewportCursor::with_coordinates(prev.cursor_line, prev.scroll_offset);
@@ -508,7 +512,7 @@ impl BlameView {
             crate::i18n::fmt::fmt3(
                 cat.views.blame_title_binary,
                 &short_oid,
-                &self.path,
+                &self.display_path,
                 loading_str,
             )
         } else {
@@ -521,7 +525,7 @@ impl BlameView {
             crate::i18n::fmt::fmt4(
                 tmpl,
                 &short_oid,
-                &self.path,
+                &self.display_path,
                 &total_lines.to_string(),
                 loading_str,
             )
@@ -673,7 +677,7 @@ impl BlameView {
         let status_left = if let Some(msg) = &self.status_message {
             crate::i18n::fmt::fmt1(cat.views.blame_status_msg, msg)
         } else if self.result.is_binary {
-            crate::i18n::fmt::fmt1(cat.views.blame_status_binary, &self.path)
+            crate::i18n::fmt::fmt1(cat.views.blame_status_binary, &self.display_path)
         } else {
             let summary = self.selected_line().map_or("", |l| &l.summary);
             if !summary.is_empty() && w >= 80 {
@@ -690,7 +694,7 @@ impl BlameView {
                     &cur_s,
                     &tot_s,
                     &pct_s,
-                    &self.path,
+                    &self.display_path,
                 )
             }
         };
@@ -748,13 +752,15 @@ impl super::View for BlameView {
     }
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
-        ctx.file = Some(self.path().to_string());
+        ctx.file = (self.path == self.display_path).then(|| self.path.clone());
         ctx.lineno = Some(self.cursor() + 1);
         if let Some(line) = self.selected_line() {
             ctx.text = Some(line.content.clone());
-            if let Some(ref src) = line.source_path {
-                ctx.file_old = Some(src.clone());
-            }
+            ctx.file_old = if line.has_exact_display_source_path() {
+                line.source_path.clone()
+            } else {
+                None
+            };
             if line.source_line_number > 0 {
                 ctx.lineno_old = Some(line.source_line_number);
             }
@@ -869,6 +875,7 @@ mod tests {
                     is_hunk_start: true,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 1,
                 },
                 BlameLine {
@@ -882,6 +889,7 @@ mod tests {
                     is_hunk_start: true,
                     parent_commit_id: Some(oid1),
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 2,
                 },
                 BlameLine {
@@ -895,6 +903,7 @@ mod tests {
                     is_hunk_start: true,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 2,
                 },
             ],
@@ -981,6 +990,7 @@ mod tests {
                 is_hunk_start: i % 10 == 0,
                 parent_commit_id: None,
                 source_path: None,
+                raw_source_path: None,
                 source_line_number: i + 1,
             })
             .collect();
@@ -1075,6 +1085,7 @@ mod tests {
                     is_hunk_start: true,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 1,
                 },
                 BlameLine {
@@ -1088,6 +1099,7 @@ mod tests {
                     is_hunk_start: false,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 2,
                 },
             ],

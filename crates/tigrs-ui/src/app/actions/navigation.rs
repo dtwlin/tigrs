@@ -38,24 +38,28 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                     }
                     TreeRow::Entry(entry) => {
                         if entry.is_dir() {
-                            let subpath = entry.path.clone();
+                            let Some(subpath) = entry.exact_utf8_path() else {
+                                return Flow::Continue;
+                            };
                             if let Some(engine) = &app.engine
-                                && let Ok(listing) = engine.read_tree(commit_id, &subpath)
+                                && let Ok(listing) = engine.read_tree(commit_id, subpath)
                                 && let Some(tree) = app.views.tree_mut()
                             {
                                 tree.set_listing(listing);
                                 crate::app::dispatch::sync_split_tree_blob_if_open(app);
                             }
                         } else {
+                            let Some(file_path) = entry.exact_utf8_path() else {
+                                return Flow::Continue;
+                            };
                             app.tasks.blob_preview.cancel_and_clear(false);
                             let oid = entry.oid;
-                            let file_path = entry.path.clone();
                             let is_commit_entry = entry.kind == tigrs_git::TreeEntryKind::Commit;
                             if let Some(engine) = &app.engine {
                                 let blob_res = if is_commit_entry {
                                     Ok(Arc::new(tigrs_git::BlobContent {
                                         oid,
-                                        path: file_path,
+                                        path: file_path.to_string(),
                                         size: 0,
                                         is_binary: false,
                                         lines: tigrs_core::LineBuffer::from(vec![format!(
@@ -63,7 +67,7 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
                                         )]),
                                     }))
                                 } else {
-                                    engine.read_blob(oid, &file_path)
+                                    engine.read_blob(oid, file_path)
                                 };
                                 if let Ok(blob) = blob_res {
                                     let bv = BlobView::new_with_options(
@@ -103,12 +107,17 @@ pub fn handle_enter(app: &mut AppState, visible_height: usize) -> Flow {
             app.tasks.blob_preview.cancel_and_clear(false);
             let m = app.views.grep().and_then(|g| g.selected_match().cloned());
             if let (Some(m), Some(engine)) = (m, &app.engine) {
+                let Some(exact_path) = m.exact_utf8_path() else {
+                    app.ui.status_message =
+                        Some(format!("Cannot open '{}': non-UTF-8 path", m.path));
+                    return Flow::Continue;
+                };
                 let head_opt = engine.head_commit_id().ok();
-                let (blob_res, is_worktree) = match engine.read_worktree_blob(&m.path) {
+                let (blob_res, is_worktree) = match engine.read_worktree_blob(exact_path) {
                     Ok(blob) => (Ok(Arc::new(blob)), true),
                     Err(wt_err) => {
                         if let Some(head_id) = head_opt {
-                            (engine.read_blob_at_commit_path(head_id, &m.path), false)
+                            (engine.read_blob_at_commit_path(head_id, exact_path), false)
                         } else {
                             (Err(wt_err), false)
                         }
@@ -193,16 +202,28 @@ pub fn handle_parent(app: &mut AppState, visible_height: usize) -> Flow {
             }
         }
         Some(ViewKind::Blame) => {
-            let blame_info = app.views.blame().and_then(|b| {
+            let blame_info = match app.views.blame().and_then(|b| {
                 let line = b.selected_line()?;
                 let parent = line.parent_commit_id?;
-                let raw_path = line
-                    .source_path
-                    .clone()
-                    .unwrap_or_else(|| b.path().to_string());
+                let raw_path = if line.source_path.is_some() || line.raw_source_path.is_some() {
+                    line.exact_utf8_source_path().map(str::to_string).ok_or(())
+                } else {
+                    Ok(b.path().to_string())
+                };
                 let target_cursor = line.source_line_number.saturating_sub(1);
-                Some((parent, line.commit_id, raw_path, target_cursor))
-            });
+                Some(raw_path.map(|p| (parent, line.commit_id, p, target_cursor)))
+            }) {
+                Some(Ok(info)) => Some(info),
+                Some(Err(())) => {
+                    if let Some(blame) = app.views.blame_mut() {
+                        blame.set_status_message(
+                            "Cannot blame parent: non-UTF-8 source path".to_string(),
+                        );
+                    }
+                    return Flow::Continue;
+                }
+                None => None,
+            };
             if let Some((parent_id, blamed_commit_id, raw_path, cursor)) = blame_info {
                 let path = app.engine.as_ref().map_or(raw_path.clone(), |eng| {
                     eng.resolve_parent_blame_path(parent_id, blamed_commit_id, &raw_path)

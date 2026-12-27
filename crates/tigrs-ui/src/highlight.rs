@@ -77,6 +77,11 @@ const THEME_ALIASES: &[(&str, &str)] = &[
 /// Larger files fall back to plain text for instant rendering and bounded memory.
 pub const MAX_HIGHLIGHT_LINES: usize = 10_000;
 
+/// Maximum byte length of a single line (excluding trailing `\r`/`\n`) to highlight.
+/// Longer lines (such as minified bundles) are returned unhighlighted without growing
+/// the internal line buffer or advancing `syntect` parser state.
+pub const MAX_HIGHLIGHT_LINE_BYTES: usize = 16_384;
+
 /// Initial number of lines eagerly highlighted when opening a blob or blame view.
 pub const INITIAL_HIGHLIGHT_LINES: usize = 128;
 
@@ -269,6 +274,17 @@ fn find_core_diff_syntax(
     Some((syntax, core))
 }
 
+/// Strips at most a single trailing `\r\n` or `\n` line ending.
+///
+/// Using a single-ending strip instead of `trim_end_matches` prevents an unbounded flood
+/// of trailing `\r`/`\n` bytes from bypassing [`MAX_HIGHLIGHT_LINE_BYTES`].
+#[inline]
+fn strip_single_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
 /// Context for incremental, streaming syntax highlighting across sequential lines.
 pub struct IncrementalHighlighter {
     theme: &'static Theme,
@@ -345,32 +361,48 @@ impl IncrementalHighlighter {
         Some(Self::from_syntax_and_theme(syntax, ss, theme))
     }
 
+    fn prepare_line_buf(&mut self, trimmed: &str) {
+        self.line_buf.clear();
+        let needed = trimmed.len() + 1;
+        if self.line_buf.capacity() < needed {
+            let target = self
+                .line_buf
+                .capacity()
+                .saturating_mul(2)
+                .max(needed)
+                .min(MAX_HIGHLIGHT_LINE_BYTES + 1);
+            self.line_buf.reserve_exact(target);
+        }
+        self.line_buf.push_str(trimmed);
+        self.line_buf.push('\n');
+    }
+
     /// Highlights the next line in the sequence, returning structured `SyntaxSpan` tokens.
     pub fn highlight_line_spans(&mut self, line: &str) -> Vec<SyntaxSpan> {
-        let line_str: &str = if line.ends_with('\n') {
+        let trimmed = strip_single_line_ending(line);
+        if trimmed.len() > MAX_HIGHLIGHT_LINE_BYTES || line.len() > MAX_HIGHLIGHT_LINE_BYTES + 2 {
+            return Vec::new();
+        }
+        let line_str: &str = if line.ends_with('\n') && line.len() <= trimmed.len() + 2 {
             line
         } else {
-            self.line_buf.clear();
-            self.line_buf.push_str(line);
-            self.line_buf.push('\n');
+            self.prepare_line_buf(trimmed);
             &self.line_buf
         };
 
         let Ok(ops) = self.parse_state.parse_line(line_str, self.syntax_set) else {
             return Vec::new();
         };
-        let ranges: Vec<_> = HighlightIterator::new(
+
+        let mut spans = Vec::new();
+        let mut char_offset: u32 = 0;
+        for (style, piece) in HighlightIterator::new(
             &mut self.highlight_state,
             &ops[..],
             line_str,
             &self.highlighter,
-        )
-        .collect();
-
-        let mut spans = Vec::with_capacity(ranges.len());
-        let mut char_offset: u32 = 0;
-        for (style, piece) in ranges {
-            let piece_trimmed = piece.trim_end_matches(&['\r', '\n'][..]);
+        ) {
+            let piece_trimmed = piece.trim_end_matches(['\r', '\n']);
             let char_len = piece_trimmed.chars().count() as u32;
             if char_len > 0 {
                 let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
@@ -391,12 +423,14 @@ impl IncrementalHighlighter {
 
     /// Highlights the next line in the sequence, preserving parser state and returning ANSI escaped string.
     pub fn highlight_next(&mut self, line: &str) -> String {
-        let line_str: &str = if line.ends_with('\n') {
+        let trimmed = strip_single_line_ending(line);
+        if trimmed.len() > MAX_HIGHLIGHT_LINE_BYTES || line.len() > MAX_HIGHLIGHT_LINE_BYTES + 2 {
+            return trimmed.to_string();
+        }
+        let line_str: &str = if line.ends_with('\n') && line.len() <= trimmed.len() + 2 {
             line
         } else {
-            self.line_buf.clear();
-            self.line_buf.push_str(line);
-            self.line_buf.push('\n');
+            self.prepare_line_buf(trimmed);
             &self.line_buf
         };
 
@@ -869,5 +903,32 @@ mod tests {
         assert!(fresh.is_empty());
         let mut inc = IncrementalHighlighter::new("src/lib.rs");
         assert!(!inc.highlight_line_spans("fn hi() {}").is_empty());
+    }
+
+    #[test]
+    fn test_oversized_line_does_not_grow_line_buf() {
+        let mut inc = IncrementalHighlighter::with_theme("bundle.min.js", DEFAULT_SYNTAX_THEME);
+        let huge = "const a = 1;".repeat(4_000); // 48,000 bytes > MAX_HIGHLIGHT_LINE_BYTES
+        assert!(inc.highlight_line_spans(&huge).is_empty());
+        assert_eq!(inc.line_buf.capacity(), 0);
+        assert_eq!(inc.highlight_next(&huge), huge);
+        assert_eq!(inc.line_buf.capacity(), 0);
+
+        let cr_flood = format!("const a = 1;{}\n", "\r".repeat(50_000));
+        let lf_flood = format!("const a = 1;{}", "\n".repeat(50_000));
+        assert!(inc.highlight_line_spans(&cr_flood).is_empty());
+        assert!(!inc.highlight_next(&cr_flood).contains("\x1b["));
+        assert!(inc.highlight_line_spans(&lf_flood).is_empty());
+        assert!(!inc.highlight_next(&lf_flood).contains("\x1b["));
+        assert_eq!(inc.line_buf.capacity(), 0);
+
+        let exact = "x".repeat(MAX_HIGHLIGHT_LINE_BYTES);
+        assert!(!inc.highlight_line_spans(&exact).is_empty());
+        assert!(inc.line_buf.capacity() <= MAX_HIGHLIGHT_LINE_BYTES + 2);
+        let cap_after_exact = inc.line_buf.capacity();
+
+        // Subsequent oversized lines must never grow `line_buf`.
+        assert!(inc.highlight_line_spans(&huge).is_empty());
+        assert_eq!(inc.line_buf.capacity(), cap_after_exact);
     }
 }

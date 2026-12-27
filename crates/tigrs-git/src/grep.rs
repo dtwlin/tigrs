@@ -20,12 +20,37 @@ pub const MAX_GREP_MATCHES: usize = 20_000;
 /// A single repository text search match returned by `git grep`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepMatch {
-    /// Repository-relative path of the matched file.
+    /// Sanitized repository-relative path of the matched file for terminal display.
     pub path: String,
+    /// Original unsanitized raw path bytes when they differ from `path.as_bytes()`.
+    pub raw_path: Option<Box<[u8]>>,
     /// 1-based line number of the match.
     pub line_num: usize,
     /// Sanitized text content of the matched line.
     pub content: String,
+}
+
+impl GrepMatch {
+    /// Returns the exact raw repository-relative path bytes for this match.
+    #[must_use]
+    pub fn raw_path_bytes(&self) -> &[u8] {
+        self.raw_path.as_deref().unwrap_or(self.path.as_bytes())
+    }
+
+    /// Returns the exact repository-relative path as UTF-8, or `None` if the raw
+    /// path contains non-UTF-8 bytes.
+    #[must_use]
+    pub fn exact_utf8_path(&self) -> Option<&str> {
+        std::str::from_utf8(self.raw_path_bytes()).ok()
+    }
+
+    /// Returns `true` when [`Self::path`] is byte-exact and free of terminal control
+    /// or `BiDi` override characters.
+    #[must_use]
+    pub fn has_exact_display_path(&self) -> bool {
+        self.raw_path.is_none()
+            && tigrs_core::ansi::strip_control_chars(&self.path) == self.path.as_str()
+    }
 }
 
 /// Runs a sandboxed `git grep` in `work_dir` and returns sanitized [`GrepMatch`] entries.
@@ -183,6 +208,9 @@ fn parse_git_grep_output_bytes(raw_stdout: &[u8]) -> (Vec<GrepMatch>, Vec<&[u8]>
                     unique_raw_paths.push(raw_path);
                 }
                 let path_lossy = String::from_utf8_lossy(raw_path);
+                let display_path = sanitize_grep_field(&path_lossy, None);
+                let raw_path_opt =
+                    (display_path.as_bytes() != raw_path).then(|| Box::<[u8]>::from(raw_path));
                 let content_bounded = if raw_content.len() > MAX_GREP_LINE_BYTES + 4 {
                     &raw_content[..MAX_GREP_LINE_BYTES + 4]
                 } else {
@@ -190,7 +218,8 @@ fn parse_git_grep_output_bytes(raw_stdout: &[u8]) -> (Vec<GrepMatch>, Vec<&[u8]>
                 };
                 let content_lossy = String::from_utf8_lossy(content_bounded);
                 matches.push(GrepMatch {
-                    path: sanitize_grep_field(&path_lossy, None),
+                    path: display_path,
+                    raw_path: raw_path_opt,
                     line_num,
                     content: sanitize_grep_field(&content_lossy, Some(MAX_GREP_LINE_BYTES)),
                 });
@@ -222,6 +251,9 @@ fn parse_git_grep_output_bytes(raw_stdout: &[u8]) -> (Vec<GrepMatch>, Vec<&[u8]>
                 unique_raw_paths.push(raw_path);
             }
             let path_lossy = String::from_utf8_lossy(raw_path);
+            let display_path = sanitize_grep_field(&path_lossy, None);
+            let raw_path_opt =
+                (display_path.as_bytes() != raw_path).then(|| Box::<[u8]>::from(raw_path));
             let content_bounded = if raw_content.len() > MAX_GREP_LINE_BYTES {
                 &raw_content[..MAX_GREP_LINE_BYTES]
             } else {
@@ -229,7 +261,8 @@ fn parse_git_grep_output_bytes(raw_stdout: &[u8]) -> (Vec<GrepMatch>, Vec<&[u8]>
             };
             let content_lossy = String::from_utf8_lossy(content_bounded);
             matches.push(GrepMatch {
-                path: sanitize_grep_field(&path_lossy, None),
+                path: display_path,
+                raw_path: raw_path_opt,
                 line_num,
                 content: sanitize_grep_field(&content_lossy, Some(MAX_GREP_LINE_BYTES)),
             });
@@ -261,8 +294,12 @@ pub fn parse_git_grep_output(stdout: &str) -> Vec<GrepMatch> {
             if let Ok(line_num) = line_num_str.parse::<usize>()
                 && !path.is_empty()
             {
+                let display_path = sanitize_grep_field(path, None);
+                let raw_path = (display_path.as_bytes() != path.as_bytes())
+                    .then(|| Box::<[u8]>::from(path.as_bytes()));
                 matches.push(GrepMatch {
-                    path: sanitize_grep_field(path, None),
+                    path: display_path,
+                    raw_path,
                     line_num,
                     content: sanitize_grep_field(content, Some(MAX_GREP_LINE_BYTES)),
                 });
@@ -282,8 +319,12 @@ pub fn parse_git_grep_output(stdout: &str) -> Vec<GrepMatch> {
         };
         let c = parts.next().unwrap_or_default();
         if !p.is_empty() {
+            let display_path = sanitize_grep_field(p, None);
+            let raw_path =
+                (display_path.as_bytes() != p.as_bytes()).then(|| Box::<[u8]>::from(p.as_bytes()));
             matches.push(GrepMatch {
-                path: sanitize_grep_field(p, None),
+                path: display_path,
+                raw_path,
                 line_num: ln,
                 content: sanitize_grep_field(c, Some(MAX_GREP_LINE_BYTES)),
             });
@@ -487,5 +528,39 @@ mod tests {
         let empty_pfx =
             run_git_grep_in_prefix("NEEDLE", Some(root), Some(Path::new(""))).expect("empty pfx");
         assert_eq!(empty_pfx.len(), 3);
+    }
+
+    #[test]
+    fn test_grep_match_raw_path_helpers_for_clean_ansi_and_non_utf8() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"src/clean.rs\x001\0ok\n");
+        raw.extend_from_slice(b"src/\x1b[31mapp.rs\x002\0ansi\n");
+        raw.extend_from_slice(b"note_\x80.txt\x003\0nonutf8\n");
+
+        let (matches, _) = parse_git_grep_output_bytes(&raw);
+        assert_eq!(matches.len(), 3);
+
+        assert_eq!(matches[0].path, "src/clean.rs");
+        assert_eq!(matches[0].raw_path, None);
+        assert_eq!(matches[0].raw_path_bytes(), b"src/clean.rs");
+        assert_eq!(matches[0].exact_utf8_path(), Some("src/clean.rs"));
+        assert!(matches[0].has_exact_display_path());
+
+        assert_eq!(matches[1].path, "src/app.rs");
+        assert_eq!(matches[1].raw_path_bytes(), b"src/\x1b[31mapp.rs");
+        assert_eq!(matches[1].exact_utf8_path(), Some("src/\x1b[31mapp.rs"));
+        assert!(!matches[1].has_exact_display_path());
+
+        assert_eq!(matches[2].path, "note_\u{FFFD}.txt");
+        assert_eq!(matches[2].raw_path_bytes(), b"note_\x80.txt");
+        assert_eq!(matches[2].exact_utf8_path(), None);
+        assert!(!matches[2].has_exact_display_path());
+
+        // Colon-delimited parser preserves raw_path for control chars too.
+        let colon = parse_git_grep_output("src/\x1b[31mapp.rs:5:hit\n");
+        assert_eq!(colon.len(), 1);
+        assert_eq!(colon[0].path, "src/app.rs");
+        assert_eq!(colon[0].exact_utf8_path(), Some("src/\x1b[31mapp.rs"));
+        assert!(!colon[0].has_exact_display_path());
     }
 }

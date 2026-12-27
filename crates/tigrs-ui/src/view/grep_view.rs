@@ -319,8 +319,9 @@ impl super::View for GrepView {
 
     fn selected_file_target(&self) -> Option<super::SelectedFileTarget> {
         let m = self.selected_match()?;
+        let path = m.exact_utf8_path()?.to_string();
         Some(super::SelectedFileTarget::File {
-            path: m.path.clone(),
+            path,
             commit_id: None,
             blob_oid: None,
             line: Some(m.line_num as u32),
@@ -331,7 +332,7 @@ impl super::View for GrepView {
 
     fn populate_macro_context(&self, ctx: &mut tigrs_core::macro_ctx::MacroContext) {
         if let Some(m) = self.selected_match() {
-            ctx.file = Some(m.path.clone());
+            ctx.file = m.has_exact_display_path().then(|| m.path.clone());
             ctx.lineno = Some(m.line_num);
             ctx.text = Some(m.content.clone());
         }
@@ -346,11 +347,13 @@ mod tests {
         vec![
             GrepMatch {
                 path: "src/main.rs".to_string(),
+                raw_path: None,
                 line_num: 42,
                 content: "fn main() { println!(\"hello\"); }".to_string(),
             },
             GrepMatch {
                 path: "src/lib.rs".to_string(),
+                raw_path: None,
                 line_num: 15,
                 content: "pub fn hello() -> &'static str { \"world\" }".to_string(),
             },
@@ -423,6 +426,7 @@ mod tests {
         let matches: Vec<GrepMatch> = (0..15)
             .map(|i| GrepMatch {
                 path: format!("src/file_{i}.rs"),
+                raw_path: None,
                 line_num: i * 10 + 1,
                 content: format!("let value_{i} = calculate({i});"),
             })
@@ -451,6 +455,7 @@ mod tests {
         let matches: Vec<GrepMatch> = (0..20)
             .map(|i| GrepMatch {
                 path: format!("src/module_{i}.rs"),
+                raw_path: None,
                 line_num: i + 1,
                 content: format!("println!(\"hit {i}\");"),
             })
@@ -472,6 +477,7 @@ mod tests {
     fn test_grep_view_zero_visible_height_and_truncation() {
         let matches = vec![GrepMatch {
             path: "deep/nested/path/to/very/long/filename_example.rs".to_string(),
+            raw_path: None,
             line_num: 12345,
             content: "very long line content with search term ".repeat(6),
         }];

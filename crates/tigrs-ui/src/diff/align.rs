@@ -11,6 +11,12 @@ use crate::options::WordDiffPairing;
 /// Maximum line run length for O(N*M) similarity alignment to adhere to the <= 1ms budget.
 pub const MAX_ALIGN_RUN_LEN: usize = 64;
 
+/// Maximum single-line byte length for similarity alignment before falling back to positional alignment.
+const MAX_ALIGN_LINE_BYTES: usize = 4096;
+
+/// Maximum tokens extracted per line for similarity scoring.
+const MAX_ALIGN_TOKENS_PER_LINE: usize = 256;
+
 /// Strategy used to pair removed lines with added lines in a hunk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AlignPolicy {
@@ -29,7 +35,8 @@ impl From<WordDiffPairing> for AlignPolicy {
     }
 }
 
-/// Tokenizes a line into lightweight word slices for similarity comparison.
+/// Tokenizes a line into sorted lightweight word slices (capped at `MAX_ALIGN_TOKENS_PER_LINE`)
+/// for O(|a| + |b|) multiset Jaccard similarity comparison.
 fn tokenize(s: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     let mut start = None;
@@ -40,24 +47,24 @@ fn tokenize(s: &str) -> Vec<&str> {
             }
         } else if let Some(st) = start.take() {
             tokens.push(&s[st..i]);
+            if tokens.len() >= MAX_ALIGN_TOKENS_PER_LINE {
+                break;
+            }
         }
     }
-    if let Some(st) = start {
+    if let Some(st) = start
+        && tokens.len() < MAX_ALIGN_TOKENS_PER_LINE
+    {
         tokens.push(&s[st..]);
     }
+    tokens.sort_unstable();
     tokens
 }
 
-/// Computes normalized token overlap similarity between two pre-tokenized lines in `0.0..=1.0`,
-/// reusing `b_used` as scratch memory to avoid per-pair heap allocations.
+/// Computes normalized multiset Jaccard token overlap similarity between two pre-tokenized,
+/// sorted lines in `0.0..=1.0` via an O(|a| + |b|) two-pointer merge.
 #[allow(clippy::cast_precision_loss)]
-fn token_similarity(
-    a: &str,
-    tok_a: &[&str],
-    b: &str,
-    tok_b: &[&str],
-    b_used: &mut Vec<bool>,
-) -> f64 {
+fn token_similarity(a: &str, tok_a: &[&str], b: &str, tok_b: &[&str]) -> f64 {
     if a == b {
         return 1.0;
     }
@@ -68,17 +75,18 @@ fn token_similarity(
         return 0.0;
     }
 
-    b_used.clear();
-    b_used.resize(tok_b.len(), false);
     let mut matches = 0usize;
-
-    for ta in tok_a {
-        for (j, tb) in tok_b.iter().enumerate() {
-            if !b_used[j] && ta == tb {
-                b_used[j] = true;
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    while ia < tok_a.len() && ib < tok_b.len() {
+        match tok_a[ia].cmp(tok_b[ib]) {
+            std::cmp::Ordering::Equal => {
                 matches += 1;
-                break;
+                ia += 1;
+                ib += 1;
             }
+            std::cmp::Ordering::Less => ia += 1,
+            std::cmp::Ordering::Greater => ib += 1,
         }
     }
 
@@ -109,10 +117,12 @@ pub fn align_runs(
         return (0..old_lines.len()).map(|i| (Some(i), None)).collect();
     }
 
-    // Fall back to positional if run is excessive or if positional policy is requested
+    // Fall back to positional if run is excessive, any line is oversized, or positional policy is requested
     if policy == AlignPolicy::Positional
         || old_lines.len() > MAX_ALIGN_RUN_LEN
         || new_lines.len() > MAX_ALIGN_RUN_LEN
+        || old_lines.iter().any(|l| l.len() > MAX_ALIGN_LINE_BYTES)
+        || new_lines.iter().any(|l| l.len() > MAX_ALIGN_LINE_BYTES)
     {
         return align_positional(old_lines.len(), new_lines.len());
     }
@@ -152,7 +162,6 @@ fn align_similarity(old_lines: &[&str], new_lines: &[&str]) -> Vec<(Option<usize
     let gap_penalty = -0.25;
     let mut dp = vec![0.0f64; (n + 1) * cols];
     let mut sims = vec![0.0f64; n * m];
-    let mut b_used = Vec::new();
 
     for i in 1..=n {
         #[allow(clippy::cast_precision_loss)]
@@ -173,13 +182,7 @@ fn align_similarity(old_lines: &[&str], new_lines: &[&str]) -> Vec<(Option<usize
         let dp_prev = (i - 1) * cols;
 
         for j in 1..=m {
-            let sim = token_similarity(
-                old_line,
-                tok_a,
-                new_lines[j - 1],
-                &new_tokens[j - 1],
-                &mut b_used,
-            );
+            let sim = token_similarity(old_line, tok_a, new_lines[j - 1], &new_tokens[j - 1]);
             sims[sim_row + (j - 1)] = sim;
             let match_score = if sim >= MIN_SIMILARITY_THRESHOLD {
                 sim
@@ -297,11 +300,10 @@ mod tests {
         );
         assert_eq!(res, vec![(Some(0), Some(0)), (Some(1), Some(1))]);
 
-        // Repeated identical tokens obey multiset matching (b_used scratch buffer reset).
-        let mut scratch = Vec::new();
+        // Repeated identical tokens obey exact multiset Jaccard matching.
         let ta = tokenize("foo foo bar");
         let tb = tokenize("foo baz qux");
-        let sim = token_similarity("foo foo bar", &ta, "foo baz qux", &tb, &mut scratch);
+        let sim = token_similarity("foo foo bar", &ta, "foo baz qux", &tb);
         // 1 match out of (3 + 3 - 1) = 5 union tokens
         assert!((sim - 0.2).abs() < 1e-9);
 

@@ -128,8 +128,10 @@ pub(super) fn build_side_by_side_lines(
         let alignment = align_runs(&old_slices, &new_slices, opts.word_diff_pairing.into());
         // Side-by-side mode always computes intra-line word diff on paired modification rows
         // (Gerrit-style two-tone row + word background highlighting).
-        let run_word_diff =
-            (opts.word_diff || opts.diff_layout == DiffLayout::SideBySide) && *wd_budget > 0;
+        let run_word_diff = (opts.word_diff || opts.diff_layout == DiffLayout::SideBySide)
+            && !old_texts.is_empty()
+            && !new_texts.is_empty()
+            && *wd_budget > 0;
         if run_word_diff {
             *wd_budget = wd_budget.saturating_sub(old_texts.len() + new_texts.len());
         }

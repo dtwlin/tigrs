@@ -454,6 +454,7 @@ mod tests {
         let mut app = AppState::default();
         let matches = vec![crate::view::GrepMatch {
             path: "crates/tigrs-ui/src/lib.rs".to_string(),
+            raw_path: None,
             line_num: 42,
             content: "pub mod editor;".to_string(),
         }];
@@ -476,6 +477,7 @@ mod tests {
                 tigrs_git::TreeEntry {
                     name: "src".to_string(),
                     path: "src".to_string(),
+                    raw_path: None,
                     kind: tigrs_git::TreeEntryKind::Tree,
                     mode: 0o040_000,
                     oid: ObjectId::null(gix::hash::Kind::Sha1),
@@ -484,6 +486,7 @@ mod tests {
                 tigrs_git::TreeEntry {
                     name: "Cargo.toml".to_string(),
                     path: "Cargo.toml".to_string(),
+                    raw_path: None,
                     kind: tigrs_git::TreeEntryKind::Blob,
                     mode: 0o100_644,
                     oid: ObjectId::null(gix::hash::Kind::Sha1),
@@ -554,6 +557,7 @@ mod tests {
                     is_hunk_start: true,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 1,
                 },
                 tigrs_git::BlameLine {
@@ -567,6 +571,7 @@ mod tests {
                     is_hunk_start: false,
                     parent_commit_id: None,
                     source_path: None,
+                    raw_source_path: None,
                     source_line_number: 2,
                 },
             ],
@@ -586,6 +591,7 @@ mod tests {
         let mut app = AppState::default();
         let matches = vec![crate::view::GrepMatch {
             path: "crates/tigrs-ui/src/app.rs".to_string(),
+            raw_path: None,
             line_num: 120,
             content: "pub fn run_app".to_string(),
         }];
