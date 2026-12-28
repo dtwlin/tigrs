@@ -596,4 +596,69 @@ mod tests {
             }
         }
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_resolve_symlink_exact_40_hop_dangling_and_notdir_and_mkdir_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        struct RestoreDirMode(PathBuf);
+        impl Drop for RestoreDirMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 40-hop symlink chain terminating at a non-existent path exercises the
+        // post-loop `NotFound` arm of `resolve_symlink_target`.
+        let dangling_leaf = dir.path().join("missing_after_40.txt");
+        let mut prev_dangling = dangling_leaf.clone();
+        for i in 1..=MAX_SYMLINK_HOPS {
+            let link = dir.path().join(format!("d_hop_{i}"));
+            std::os::unix::fs::symlink(&prev_dangling, &link).unwrap();
+            prev_dangling = link;
+        }
+        assert_eq!(
+            resolve_symlink_target(&prev_dangling).unwrap(),
+            dangling_leaf
+        );
+
+        // 40-hop symlink chain terminating under a regular file exercises the
+        // post-loop non-`InvalidInput`/non-`NotFound` (`ENOTDIR`) error return.
+        let blocker = dir.path().join("hop_blocker");
+        fs::write(&blocker, b"file").unwrap();
+        let blocked_leaf = blocker.join("child.txt");
+        let mut prev_blocked = blocked_leaf;
+        for i in 1..=MAX_SYMLINK_HOPS {
+            let link = dir.path().join(format!("b_hop_{i}"));
+            std::os::unix::fs::symlink(&prev_blocked, &link).unwrap();
+            prev_blocked = link;
+        }
+        let err = resolve_symlink_target(&prev_blocked).unwrap_err();
+        assert!(!matches!(
+            err.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
+        ));
+
+        // Creating a missing parent directory inside a read-only parent exercises
+        // `DirBuilder::create` failure after `symlink_metadata` returns `NotFound`.
+        let ro_parent = dir.path().join("ro_parent");
+        fs::create_dir(&ro_parent).unwrap();
+        fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o555)).unwrap();
+        let _restore = RestoreDirMode(ro_parent.clone());
+
+        if tempfile::NamedTempFile::new_in(&ro_parent).is_err() {
+            let nested = ro_parent.join("missing_sub").join("config.toml");
+            let mkdir_err =
+                atomic_write_private_resolved(&nested, b"data", "config.toml", "config")
+                    .unwrap_err();
+            assert_eq!(mkdir_err.kind(), io::ErrorKind::PermissionDenied);
+            assert!(
+                mkdir_err.to_string().contains("Failed to create"),
+                "{mkdir_err}"
+            );
+        }
+    }
 }

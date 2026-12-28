@@ -3246,4 +3246,382 @@ mod tests {
             "BUG-26 Case 2: col 3 must hit `'c'` (char 4..5)"
         );
     }
+
+    #[test]
+    fn test_paint_selection_helpers_recording_sbs_wrap_and_cjk_truncation() {
+        let pt = |row, char_start, char_end, past_eol| DiffSelectionPoint {
+            row,
+            char_start,
+            char_end,
+            past_eol,
+        };
+        let make_sel = |side, code_only, line_mode, anchor, active| DiffCodeSelection {
+            doc_identity: 1,
+            is_fallback: false,
+            side,
+            code_only,
+            line_mode,
+            anchor,
+            active,
+        };
+
+        // `split_wrap_slices`, `wrapped_row_height_with_key`, `slice_chars`, `slice_visible_clusters_by_display_col`.
+        assert_eq!(split_wrap_slices("", 10, 10), vec![(0, Vec::new(), 0)]);
+        assert_eq!(split_wrap_slices("abc", 0, 0), vec![(0, Vec::new(), 0)]);
+        let caps = TerminalCapabilities::default();
+        let mut opts = ViewOptions {
+            wrap_lines: false,
+            ..Default::default()
+        };
+        let mut dt = opts.diff_theme(&caps);
+        let nowrap_key = WrapLayoutKey::from_context(false, 80, &opts, &dt);
+        let sample_row = RowPair::unified(
+            RowCell::new(LineMarker::Add, "hello", Some(1)),
+            None,
+            DiffLineType::DiffAdd,
+        );
+        assert_eq!(wrapped_row_height_with_key(&sample_row, nowrap_key, 4), 1);
+        // `unified_wrap_widths_with` clamps `first_w >= 1`, so `"hello"` wraps to 5 rows at `w = 0`;
+        // `count_wrap_slices` directly returns `1` for empty text or `first_max_width == 0`.
+        assert_eq!(wrapped_row_height(&sample_row, false, &dt, &opts, 0, 4), 5);
+        assert_eq!(count_wrap_slices("", 10, 10), 1);
+        assert_eq!(count_wrap_slices("hello", 0, 0), 1);
+        assert_eq!(slice_chars("abc", 10, 20), "");
+        assert_eq!(slice_chars("a中b", 1, 2), "中");
+        let (_, _, _, _, _, trunc) = slice_visible_clusters_by_display_col("中a", 1, 0);
+        assert!(trunc);
+
+        // `row_char_range` edge branches.
+        let sel_eol = make_sel(
+            DiffSelectionSide::Unified,
+            false,
+            false,
+            pt(0, 5, 5, true),
+            pt(0, 5, 5, true),
+        );
+        assert_eq!(
+            sel_eol.row_char_range(0, DiffLineType::DiffAdd, DiffSelectionSide::Unified, 5),
+            None
+        );
+        let sel_empty = make_sel(
+            DiffSelectionSide::Unified,
+            false,
+            false,
+            pt(0, 2, 2, false),
+            pt(0, 2, 2, false),
+        );
+        assert_eq!(
+            sel_empty.row_char_range(0, DiffLineType::DiffAdd, DiffSelectionSide::Unified, 5),
+            None
+        );
+        assert_eq!(
+            sel_empty.row_char_range(0, DiffLineType::DiffAdd, DiffSelectionSide::Left, 5),
+            None
+        );
+        let sel_code = make_sel(
+            DiffSelectionSide::Unified,
+            true,
+            false,
+            pt(0, 0, 1, false),
+            pt(2, 0, 0, false),
+        );
+        assert_eq!(
+            sel_code.row_char_range(1, DiffLineType::HunkHeader, DiffSelectionSide::Unified, 8),
+            None
+        );
+        assert_eq!(
+            sel_code.row_char_range(2, DiffLineType::DiffAdd, DiffSelectionSide::Unified, 8),
+            None
+        );
+
+        // `hit_test_text_span` edge branches (gutter, truncated span end, loop exit).
+        let span_trunc = PaintedTextSpan {
+            text_start_x: 4,
+            text_cols: 10,
+            char_start: 1,
+            char_end: 3,
+            reaches_eol: false,
+            is_continuation: true,
+        };
+        assert_eq!(hit_test_text_span("abcdef", span_trunc, 1), (1, 1, false));
+        assert_eq!(hit_test_text_span("abcdef", span_trunc, 20), (3, 3, false));
+        assert_eq!(hit_test_text_span("abcdef", span_trunc, 9), (3, 3, false));
+        let span_eol = PaintedTextSpan {
+            reaches_eol: true,
+            is_continuation: false,
+            ..span_trunc
+        };
+        assert_eq!(hit_test_text_span("abcdef", span_eol, 1), (0, 0, false));
+        assert_eq!(hit_test_text_span("abcdef", span_eol, 9), (6, 6, true));
+
+        // `paint_diff_recording` zero-size clear, unified wrap + null-cell + moved + overflow + ext empty.
+        let mut gt = GraphemeTable::new();
+        let pal = opts.ui_palette();
+        opts.wrap_lines = true;
+        opts.line_number = true;
+        opts.color_moved = true;
+        opts.commit_title_overflow = Some(5);
+        dt = opts.diff_theme(&caps);
+        let ctx = RenderContext {
+            options: &opts,
+            palette: &pal,
+            diff_theme: &dt,
+            caps: &caps,
+            is_active_pane: true,
+        };
+
+        let mut moved_cell = RowCell::new(LineMarker::Add, "moved_line", Some(1));
+        moved_cell.is_moved = true;
+        let mut ws_empty_cell = RowCell::new(LineMarker::Add, "   ", Some(2));
+        ws_empty_cell.is_empty_line = true;
+        let null_row = RowPair {
+            left: None,
+            right: None,
+            anchor: None,
+            paired_anchor: None,
+            row_type: DiffLineType::DiffAdd,
+            search_text: std::sync::Arc::from(""),
+        };
+        let u_rows = vec![
+            RowPair::unified(
+                RowCell::new(LineMarker::None, "    very long commit subject line", None),
+                None,
+                DiffLineType::MessageTitle,
+            ),
+            RowPair::unified(
+                RowCell::new(LineMarker::None, "src/lib.rs", None),
+                None,
+                DiffLineType::FileHeader,
+            ),
+            RowPair::unified(moved_cell, None, DiffLineType::DiffAdd),
+            RowPair::unified(ws_empty_cell, None, DiffLineType::DiffAdd),
+            null_row,
+        ];
+        let u_doc = DiffDocument::new(
+            u_rows,
+            vec![1],
+            vec![],
+            vec![None, Some(0), Some(0), Some(0), Some(0)],
+            vec![None; 5],
+        );
+        let u_sel = make_sel(
+            DiffSelectionSide::Unified,
+            false,
+            true,
+            pt(0, 0, 0, false),
+            pt(4, 0, 0, true),
+        );
+        let mut rec = vec![PaintedDiffRow::Empty];
+        let mut g0 = ScreenGrid::new(0, 0);
+        let vp0 = DiffViewport {
+            width: 0,
+            height: 0,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        paint_diff_recording(
+            &mut Canvas::new(&mut g0, &mut gt),
+            &u_doc,
+            &ctx,
+            &vp0,
+            false,
+            Some(&u_sel),
+            Some(&mut rec),
+        );
+        assert!(rec.is_empty());
+
+        let mut gu = ScreenGrid::new(40, 12);
+        let vpu = DiffViewport {
+            width: 40,
+            height: 12,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        paint_diff_recording(
+            &mut Canvas::new(&mut gu, &mut gt),
+            &u_doc,
+            &ctx,
+            &vpu,
+            false,
+            Some(&u_sel),
+            Some(&mut rec),
+        );
+        assert!(rec.iter().any(|r| matches!(r, PaintedDiffRow::Empty)));
+
+        // `max_avail == 0` after line-number gutter.
+        let mut g_tiny = ScreenGrid::new(4, 5);
+        let vp_tiny = DiffViewport {
+            width: 4,
+            height: 5,
+            scroll_offset: 2,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        paint_diff_recording(
+            &mut Canvas::new(&mut g_tiny, &mut gt),
+            &u_doc,
+            &ctx,
+            &vp_tiny,
+            false,
+            None,
+            Some(&mut rec),
+        );
+
+        // External formatter empty row with `show_empty_sel`.
+        let ext_doc = DiffDocument::new(
+            vec![RowPair::unified(
+                RowCell::new(LineMarker::None, "", None),
+                None,
+                DiffLineType::DiffContext,
+            )],
+            vec![],
+            vec![],
+            vec![None],
+            vec![None],
+        );
+        let mut g_ext = ScreenGrid::new(20, 4);
+        let vp_ext = DiffViewport {
+            width: 20,
+            height: 4,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: true,
+        };
+        paint_diff_recording(
+            &mut Canvas::new(&mut g_ext, &mut gt),
+            &ext_doc,
+            &ctx,
+            &vp_ext,
+            false,
+            Some(&u_sel),
+            Some(&mut rec),
+        );
+
+        // SBS asymmetric soft-wrap with `show_signs` + selection + `screen_row >= visible_height`.
+        opts.diff_layout = DiffLayout::SideBySide;
+        opts.side_by_side_min_width = 20;
+        opts.line_graphics = LineGraphics::Utf8;
+        opts.diff_indicator = DiffIndicator::Yes;
+        let mut dt_sbs = (*opts.diff_theme(&caps)).clone();
+        dt_sbs.strip_signs = false;
+        let ctx_sbs = RenderContext {
+            options: &opts,
+            palette: &pal,
+            diff_theme: &dt_sbs,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let sbs_doc = DiffDocument::new(
+            vec![RowPair::paired(
+                Some(RowCell::new(
+                    LineMarker::Del,
+                    "abcdefghij".repeat(6),
+                    Some(1),
+                )),
+                Some(RowCell::new(LineMarker::Add, "hi", Some(1))),
+                None,
+                DiffLineType::DiffAdd,
+            )],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        )
+        .with_side_by_side(true);
+        let sbs_sel = make_sel(
+            DiffSelectionSide::Left,
+            false,
+            false,
+            pt(0, 0, 1, false),
+            pt(0, 10, 11, false),
+        );
+        let mut g_sbs = ScreenGrid::new(36, 5);
+        let vp_sbs = DiffViewport {
+            width: 36,
+            height: 5,
+            scroll_offset: 0,
+            col_offset: 0,
+            cursor: 99,
+            is_external_formatter: false,
+        };
+        paint_diff_recording(
+            &mut Canvas::new(&mut g_sbs, &mut gt),
+            &sbs_doc,
+            &ctx_sbs,
+            &vp_sbs,
+            false,
+            Some(&sbs_sel),
+            Some(&mut rec),
+        );
+        assert!(rec.iter().any(|r| matches!(
+            r,
+            PaintedDiffRow::Document {
+                is_sbs: true,
+                right_span: Some(PaintedTextSpan {
+                    is_continuation: true,
+                    text_cols: 0,
+                    reaches_eol: true,
+                    ..
+                }),
+                ..
+            }
+        )));
+
+        // SBS horizontal scroll (`col_offset > 0`, UTF-8 `‹`, `is_cursor = true`) + CJK truncation pad.
+        opts.wrap_lines = false;
+        let ctx_sbs_hs = RenderContext {
+            options: &opts,
+            palette: &pal,
+            diff_theme: &dt_sbs,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let cjk_doc = DiffDocument::new(
+            vec![RowPair::paired(
+                Some(RowCell::new(
+                    LineMarker::Del,
+                    "abcd中中中中中中中中",
+                    Some(1),
+                )),
+                Some(RowCell::new(
+                    LineMarker::Add,
+                    "abcde中中中中中中中",
+                    Some(1),
+                )),
+                None,
+                DiffLineType::DiffAdd,
+            )],
+            vec![],
+            vec![],
+            vec![Some(0)],
+            vec![None],
+        )
+        .with_side_by_side(true);
+        for w in [30usize, 31] {
+            let mut g_cjk = ScreenGrid::new(w, 4);
+            let vp_cjk = DiffViewport {
+                width: w as u16,
+                height: 4,
+                scroll_offset: 0,
+                col_offset: 2,
+                cursor: 0,
+                is_external_formatter: false,
+            };
+            paint_diff_recording(
+                &mut Canvas::new(&mut g_cjk, &mut gt),
+                &cjk_doc,
+                &ctx_sbs_hs,
+                &vp_cjk,
+                false,
+                None,
+                None,
+            );
+        }
+    }
 }

@@ -3536,4 +3536,398 @@ Signed-off-by: Alice Developer <alice@example.com>\n";
         assert_eq!(update_diff.files[0].additions, 1);
         assert_eq!(update_diff.files[0].deletions, 1);
     }
+
+    #[test]
+    fn test_diff_helpers_empty_budgets_non_utf8_and_func_context_miss() {
+        let cancel = tigrs_core::CancellationToken::none();
+        assert_eq!(count_lines(b""), 0);
+        assert!(split_lines(b"").is_empty());
+        assert!(split_lines_inclusive(b"").is_empty());
+
+        let mut rl = 10usize;
+        let mut rb = 1024usize;
+        let (empty_hunks, empty_cnt) = whole_file_hunk_bounded(b"", true, &mut rl, &mut rb);
+        assert!(empty_hunks.is_empty());
+        assert_eq!(empty_cnt, 0);
+
+        // Non-UTF-8 line records raw bytes in `whole_file_hunk_bounded`.
+        let (raw_hunks, raw_cnt) = whole_file_hunk_bounded(b"bad \xff\n", true, &mut rl, &mut rb);
+        assert_eq!(raw_cnt, 1);
+        assert_eq!(raw_hunks[0].raw_line_bytes(0), b"bad \xff");
+
+        // `find_func_context` returns `None` when reaching index 0 or when pre-cancelled.
+        let matcher = FuncMatcher::default_matcher();
+        let mut last_scan = None;
+        assert_eq!(
+            find_func_context(&matcher, &[b"  a", b"  b"], 3, &mut last_scan, &cancel),
+            None
+        );
+        let (cancel_src, cancelled_tok) = tigrs_core::CancellationToken::new();
+        cancel_src.cancel();
+        let mut last_scan_cancel = None;
+        assert_eq!(
+            find_func_context(
+                &matcher,
+                &[b"fn main()"],
+                2,
+                &mut last_scan_cancel,
+                &cancelled_tok
+            ),
+            None
+        );
+
+        let hdr = HunkHeader {
+            before_hunk_start: 1,
+            before_hunk_len: 0,
+            after_hunk_start: 1,
+            after_hunk_len: 1,
+        };
+
+        // `HunkCollector` skips when `remaining_lines == 0`.
+        let mut zero_lines = 0usize;
+        let mut big_bytes = 1024usize;
+        let mut col_zero = HunkCollector {
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            old_lines: Vec::new(),
+            new_lines: vec![b"abc"],
+            old_total_lines: 0,
+            new_total_lines: 1,
+            old_no_newline: false,
+            new_no_newline: false,
+            matcher: Rc::new(FuncMatcher::default_matcher()),
+            last_func_scan: None,
+            cancel: &cancel,
+            remaining_lines: &mut zero_lines,
+            remaining_bytes: &mut big_bytes,
+        };
+        col_zero
+            .consume_hunk(hdr, &[(GixDiffLineKind::Add, b"abc\n")])
+            .unwrap();
+        assert!(col_zero.hunks.is_empty());
+
+        // `HunkCollector` drops empty hunk when first line exceeds `remaining_bytes`.
+        let mut ten_lines = 10usize;
+        let mut tiny_bytes = 2usize;
+        let mut col_tiny = HunkCollector {
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            old_lines: Vec::new(),
+            new_lines: vec![b"abcdef"],
+            old_total_lines: 0,
+            new_total_lines: 1,
+            old_no_newline: false,
+            new_no_newline: false,
+            matcher: Rc::new(FuncMatcher::default_matcher()),
+            last_func_scan: None,
+            cancel: &cancel,
+            remaining_lines: &mut ten_lines,
+            remaining_bytes: &mut tiny_bytes,
+        };
+        col_tiny
+            .consume_hunk(hdr, &[(GixDiffLineKind::Add, b"abcdef\n")])
+            .unwrap();
+        assert!(col_tiny.hunks.is_empty());
+        assert_eq!(tiny_bytes, 0);
+
+        // `HunkCollector` retains raw bytes for non-UTF-8 added lines.
+        let mut ten_lines2 = 10usize;
+        let mut big_bytes2 = 1024usize;
+        let mut col_raw = HunkCollector {
+            hunks: Vec::new(),
+            additions: 0,
+            deletions: 0,
+            old_lines: Vec::new(),
+            new_lines: vec![b"hi \xff"],
+            old_total_lines: 0,
+            new_total_lines: 1,
+            old_no_newline: false,
+            new_no_newline: false,
+            matcher: Rc::new(FuncMatcher::default_matcher()),
+            last_func_scan: None,
+            cancel: &cancel,
+            remaining_lines: &mut ten_lines2,
+            remaining_bytes: &mut big_bytes2,
+        };
+        col_raw
+            .consume_hunk(hdr, &[(GixDiffLineKind::Add, b"hi \xff\n")])
+            .unwrap();
+        assert_eq!(col_raw.hunks[0].raw_line_bytes(0), b"hi \xff");
+
+        // `whole_blob_hunks_checked` covers `oid = None`, exhausted budget, and missing OID.
+        let (dir, _, _) = create_test_repo();
+        let repo = gix::open(dir.path()).unwrap();
+        let buckets = [false; 256];
+        let mut budget_lines = 10usize;
+        let mut budget_bytes = 1024usize;
+        let (bin_none, hunks_none, count_none) = whole_blob_hunks_checked(
+            &repo,
+            &[],
+            &buckets,
+            None,
+            true,
+            &mut budget_lines,
+            &mut budget_bytes,
+        )
+        .unwrap();
+        assert!(!bin_none && hunks_none.is_empty() && count_none == 0);
+
+        let null_oid = ObjectId::null(gix::hash::Kind::Sha1);
+        let mut zero_budget_lines = 0usize;
+        let (bin_zero, hunks_zero, count_zero) = whole_blob_hunks_checked(
+            &repo,
+            &[],
+            &buckets,
+            Some(null_oid),
+            true,
+            &mut zero_budget_lines,
+            &mut budget_bytes,
+        )
+        .unwrap();
+        assert!(!bin_zero && hunks_zero.is_empty() && count_zero == 0);
+
+        let (bin_miss, hunks_miss, count_miss) = whole_blob_hunks_checked(
+            &repo,
+            &[],
+            &buckets,
+            Some(null_oid),
+            true,
+            &mut budget_lines,
+            &mut budget_bytes,
+        )
+        .unwrap();
+        assert!(!bin_miss && hunks_miss.is_empty() && count_miss == 0);
+    }
+
+    #[test]
+    fn test_resolve_rename_source_edge_cases_and_missing_parent_diff() {
+        use std::fmt::Write as _;
+
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        let run = |args: &[&str], stdin_data: Option<&[u8]>| -> String {
+            let mut cmd = Command::new("git");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Alice Developer")
+                .env("GIT_AUTHOR_EMAIL", "alice@example.com")
+                .env("GIT_COMMITTER_NAME", "Alice Developer")
+                .env("GIT_COMMITTER_EMAIL", "alice@example.com")
+                .args(args)
+                .current_dir(root)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if stdin_data.is_some() {
+                cmd.stdin(std::process::Stdio::piped());
+            } else {
+                cmd.stdin(std::process::Stdio::null());
+            }
+            let mut child = cmd.spawn().expect("spawn git");
+            if let Some(bytes) = stdin_data {
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+            }
+            let out = child.wait_with_output().expect("wait git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let oid_of = |hex: &str| ObjectId::from_hex(hex.as_bytes()).unwrap();
+
+        run(&["init", "-b", "main"], None);
+        run(&["config", "user.name", "Alice Developer"], None);
+        run(&["config", "user.email", "alice@example.com"], None);
+        run(&["commit", "--allow-empty", "-m", "empty"], None);
+        let c_empty_hex = run(&["rev-parse", "HEAD"], None);
+        let c_empty = oid_of(&c_empty_hex);
+
+        let blob_a = run(
+            &["hash-object", "-w", "--stdin"],
+            Some(b"l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n"),
+        );
+        let blob_a_sim = run(
+            &["hash-object", "-w", "--stdin"],
+            Some(b"l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8_mod\n"),
+        );
+        let tree_alpha = run(
+            &["mktree"],
+            Some(format!("100644 blob {blob_a}\ta.txt\n").as_bytes()),
+        );
+        let tree_beta = run(
+            &["mktree"],
+            Some(format!("100644 blob {blob_a}\tb.txt\n").as_bytes()),
+        );
+        let commit_alpha_hex = run(&["commit-tree", &tree_alpha, "-m", "a"], None);
+        let commit_alpha_dup_hex = run(&["commit-tree", &tree_alpha, "-m", "a2"], None);
+        let commit_beta_hex = run(&["commit-tree", &tree_beta, "-m", "b"], None);
+        let commit_alpha = oid_of(&commit_alpha_hex);
+        let commit_alpha_dup = oid_of(&commit_alpha_dup_hex);
+        let commit_beta = oid_of(&commit_beta_hex);
+
+        run(&["tag", "-a", "tp", "-m", "tag p", &commit_alpha_hex], None);
+        run(&["tag", "-a", "tc", "-m", "tag c", &commit_beta_hex], None);
+        let parent_tag = oid_of(&run(&["rev-parse", "tp"], None));
+        let child_tag = oid_of(&run(&["rev-parse", "tc"], None));
+
+        let repo = gix::open(root).unwrap();
+
+        // Same tree, empty parent, empty child all return `None`; annotated tags peel.
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, commit_alpha, commit_alpha_dup, "a.txt"),
+            None
+        );
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, c_empty, commit_alpha, "a.txt"),
+            None
+        );
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, commit_alpha, c_empty, "a.txt"),
+            None
+        );
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, parent_tag, child_tag, "b.txt").as_deref(),
+            Some("a.txt")
+        );
+
+        // Non-UTF-8 source filename returns `None` (created via `mktree`, no FS write).
+        let t_raw_old = run(
+            &["mktree"],
+            Some(format!("100644 blob {blob_a}\t\"old_\\377.txt\"\n").as_bytes()),
+        );
+        let c_raw_old = oid_of(&run(&["commit-tree", &t_raw_old, "-m", "raw"], None));
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, c_raw_old, commit_beta, "b.txt"),
+            None
+        );
+
+        // Submodule `160000` rename is ignored.
+        let t_sub_old = run(
+            &["mktree"],
+            Some(format!("160000 commit {c_empty_hex}\told_sub\n").as_bytes()),
+        );
+        let t_sub_new = run(
+            &["mktree"],
+            Some(format!("160000 commit {c_empty_hex}\tnew_sub\n").as_bytes()),
+        );
+        let c_sub_old = oid_of(&run(&["commit-tree", &t_sub_old, "-m", "so"], None));
+        let c_sub_new = oid_of(&run(&["commit-tree", &t_sub_new, "-m", "sn"], None));
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, c_sub_old, c_sub_new, "new_sub"),
+            None
+        );
+
+        // Exceeding `MAX_SIMILARITY_RENAME_ITEMS` degrades to exact-OID-only rename matching.
+        let mut old_many = format!("100644 blob {blob_a}\tsim_old.txt\n");
+        let mut new_many = format!("100644 blob {blob_a_sim}\tsim_new.txt\n");
+        let blob_exact = run(&["hash-object", "-w", "--stdin"], Some(b"unique exact\n"));
+        let blob_pad_old = run(&["hash-object", "-w", "--stdin"], Some(b"pad_old\n"));
+        let blob_pad_new = run(&["hash-object", "-w", "--stdin"], Some(b"pad_new\n"));
+        let _ = writeln!(old_many, "100644 blob {blob_exact}\tex_old.txt");
+        let _ = writeln!(new_many, "100644 blob {blob_exact}\tex_new.txt");
+        for i in 0..=(MAX_SIMILARITY_RENAME_ITEMS / 2) {
+            let _ = writeln!(old_many, "100644 blob {blob_pad_old}\tdel_{i:03}.txt");
+            let _ = writeln!(new_many, "100644 blob {blob_pad_new}\tadd_{i:03}.txt");
+        }
+        let t_many_old = run(&["mktree"], Some(old_many.as_bytes()));
+        let t_many_new = run(&["mktree"], Some(new_many.as_bytes()));
+        let c_many_old = oid_of(&run(&["commit-tree", &t_many_old, "-m", "mo"], None));
+        let c_many_new = oid_of(&run(&["commit-tree", &t_many_new, "-m", "mn"], None));
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, c_many_old, c_many_new, "ex_new.txt")
+                .as_deref(),
+            Some("ex_old.txt")
+        );
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, c_many_old, c_many_new, "sim_new.txt"),
+            None
+        );
+
+        // Single candidate blob exceeding `MAX_SIMILARITY_SINGLE_BLOB_BYTES` also disables similarity.
+        let big_zeros = vec![b'z'; usize::try_from(MAX_SIMILARITY_SINGLE_BLOB_BYTES).unwrap() + 1];
+        let blob_big = run(&["hash-object", "-w", "--stdin"], Some(&big_zeros));
+        let t_big_old = run(
+            &["mktree"],
+            Some(
+                format!("100644 blob {blob_big}\tbig.bin\n100644 blob {blob_a}\tsim_old.txt\n")
+                    .as_bytes(),
+            ),
+        );
+        let t_big_new = run(
+            &["mktree"],
+            Some(format!("100644 blob {blob_a_sim}\tsim_new.txt\n").as_bytes()),
+        );
+        let c_big_old = oid_of(&run(&["commit-tree", &t_big_old, "-m", "bo"], None));
+        let c_big_new = oid_of(&run(&["commit-tree", &t_big_new, "-m", "bn"], None));
+        assert_eq!(
+            resolve_rename_source_between_commits(&repo, c_big_old, c_big_new, "sim_new.txt"),
+            None
+        );
+
+        // Non-shallow missing parent commit returns `TigError::Git`.
+        let c_gone_hex = run(&["commit-tree", &tree_alpha, "-m", "gone"], None);
+        let c_orphan = oid_of(&run(
+            &["commit-tree", &tree_beta, "-p", &c_gone_hex, "-m", "child"],
+            None,
+        ));
+        let gone_path = root
+            .join(".git/objects")
+            .join(&c_gone_hex[..2])
+            .join(&c_gone_hex[2..]);
+        fs::remove_file(&gone_path).unwrap();
+        let miss_err = compute_commit_diff(&repo, c_orphan).expect_err("missing parent");
+        assert!(matches!(miss_err, TigError::Git(_)), "{miss_err:?}");
+
+        // Unix-only: FIFO loose candidate blob fails closed to `None`, and worktree symlink
+        // replacing a historical file's parent dir falls back cleanly to `IdMappingOnly`.
+        #[cfg(unix)]
+        {
+            let fifo_blob = run(&["hash-object", "-w", "--stdin"], Some(b"fifo target\n"));
+            let tree_fifo_old = run(
+                &["mktree"],
+                Some(format!("100644 blob {fifo_blob}\tf.txt\n").as_bytes()),
+            );
+            let tree_fifo_new = run(
+                &["mktree"],
+                Some(format!("100644 blob {blob_a}\tg.txt\n").as_bytes()),
+            );
+            let commit_fifo_old = oid_of(&run(&["commit-tree", &tree_fifo_old, "-m", "fo"], None));
+            let commit_fifo_new = oid_of(&run(&["commit-tree", &tree_fifo_new, "-m", "fn"], None));
+            let fifo_obj = root
+                .join(".git/objects")
+                .join(&fifo_blob[..2])
+                .join(&fifo_blob[2..]);
+            fs::remove_file(&fifo_obj).unwrap();
+            let mk = Command::new("mkfifo").arg(&fifo_obj).status().unwrap();
+            assert!(mk.success());
+            assert_eq!(
+                resolve_rename_source_between_commits(
+                    &repo,
+                    commit_fifo_old,
+                    commit_fifo_new,
+                    "g.txt"
+                ),
+                None
+            );
+            let _ = fs::remove_file(&fifo_obj);
+
+            fs::create_dir_all(root.join("hist")).unwrap();
+            fs::write(root.join("hist/file.txt"), "v1\n").unwrap();
+            run(&["add", "hist/file.txt"], None);
+            run(&["commit", "-m", "h1"], None);
+            fs::write(root.join("hist/file.txt"), "v2\n").unwrap();
+            run(&["add", "hist/file.txt"], None);
+            run(&["commit", "-m", "h2"], None);
+            let h2 = oid_of(&run(&["rev-parse", "HEAD"], None));
+            fs::remove_dir_all(root.join("hist")).unwrap();
+            let outside = TempDir::new().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("hist")).unwrap();
+            let h2_diff = compute_commit_diff(&repo, h2).expect("id-mapping fallback");
+            assert_eq!(h2_diff.files.len(), 1);
+        }
+    }
 }

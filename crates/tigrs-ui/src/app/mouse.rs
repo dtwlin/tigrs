@@ -11926,4 +11926,3142 @@ mod tests {
             "BUG-48: TreeView context menu must NOT offer CopyPath for confusable path `src/\\x1b[31mapp.rs`"
         );
     }
+
+    fn mouse_ev(kind: MouseEventKind, col: u16, row: u16, modifiers: KeyModifiers) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers,
+        }
+    }
+
+    fn mouse_run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+            .env("GIT_CONFIG_VALUE_0", "true")
+            .args([
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn wait_cm_response(
+        app: &AppState,
+        rx: &crossbeam_channel::Receiver<()>,
+        expected_req_id: u64,
+    ) -> crate::app::tasks::ContextMenuTaskResponse {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(resp) = app.tasks.context_menu_task.take_latest()
+                && resp.request_id == expected_req_id
+            {
+                return resp;
+            }
+            let rem = deadline
+                .checked_duration_since(Instant::now())
+                .expect("timed out waiting for context-menu worker response");
+            rx.recv_timeout(rem).expect("context-menu worker wakeup");
+        }
+    }
+
+    #[test]
+    fn test_option_menu_mouse_confirm_reset_compact_footer_search_and_stale_guards() {
+        use crate::options::OptionMenuState;
+        use crate::options::menu::{DrawerFooterControlHit, DrawerRowHit};
+
+        let cfg_tmp = tempfile::tempdir().expect("tempdir");
+        let cfg_path = cfg_tmp.path().join("cfg.toml");
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.wrap_lines = !app.config.options.wrap_lines;
+        app.config.config_file_path = Some(cfg_path.clone());
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "init")]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+
+        let t0 = Instant::now();
+        app.modal = Some(ModalState::OptionMenu(OptionMenuState::new()));
+        let _ = render_and_rev(&app, 80, 24);
+        let base_drawer = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .expect("drawer layout");
+        assert!(!base_drawer.is_compact_fallback);
+        assert!(base_drawer.start_y > 0);
+
+        // Stale-layout guards: missing modal, mode mismatch, filter mismatch, notice mismatch.
+        let saved = app.modal.take();
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    1,
+                    base_drawer.start_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &base_drawer,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        app.modal = saved;
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .mode = OptionMenuMode::Search;
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::ScrollDown,
+                    1,
+                    base_drawer.start_y + 1,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &base_drawer,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        {
+            let m = app
+                .modal
+                .as_mut()
+                .and_then(ModalState::as_option_menu_mut)
+                .unwrap();
+            m.mode = OptionMenuMode::Browse;
+            m.filter_query = "mouse".to_string();
+        }
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::ScrollDown,
+                    1,
+                    base_drawer.start_y + 1,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &base_drawer,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        {
+            let m = app
+                .modal
+                .as_mut()
+                .and_then(ModalState::as_option_menu_mut)
+                .unwrap();
+            m.filter_query.clear();
+            m.notice = Some("n".to_string());
+        }
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    1,
+                    base_drawer.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &base_drawer,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = None;
+
+        // ConfirmResetAll mode: wheel/modifiers/right-in/other-button ignored; No & outside cancel; Yes resets.
+        let mut d_confirm = base_drawer.clone();
+        d_confirm.mode = OptionMenuMode::ConfirmResetAll;
+        d_confirm.footer_controls = vec![
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::ConfirmResetYes,
+                span: ColSpan { start: 0, end: 5 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::ConfirmResetNo,
+                span: ColSpan { start: 6, end: 10 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::Close,
+                span: ColSpan { start: 11, end: 15 },
+            },
+        ];
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .mode = OptionMenuMode::ConfirmResetAll;
+        for ev in [
+            mouse_ev(
+                MouseEventKind::ScrollDown,
+                2,
+                d_confirm.list_start_y,
+                KeyModifiers::NONE,
+            ),
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                1,
+                d_confirm.footer_y,
+                KeyModifiers::CONTROL,
+            ),
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Right),
+                1,
+                0,
+                KeyModifiers::SHIFT,
+            ),
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Right),
+                1,
+                d_confirm.footer_y,
+                KeyModifiers::NONE,
+            ),
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                12,
+                d_confirm.footer_y,
+                KeyModifiers::NONE,
+            ),
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Middle),
+                1,
+                d_confirm.footer_y,
+                KeyModifiers::NONE,
+            ),
+        ] {
+            assert_eq!(
+                handle_option_menu_mouse(ev, t0, 1, &d_confirm, &mut app, 22),
+                EventOutcome::IGNORED
+            );
+        }
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    7,
+                    d_confirm.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d_confirm,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .mode,
+            OptionMenuMode::Browse
+        );
+        for btn in [MouseButton::Right, MouseButton::Left] {
+            app.modal
+                .as_mut()
+                .and_then(ModalState::as_option_menu_mut)
+                .unwrap()
+                .mode = OptionMenuMode::ConfirmResetAll;
+            assert_eq!(
+                handle_option_menu_mouse(
+                    mouse_ev(MouseEventKind::Down(btn), 1, 0, KeyModifiers::NONE),
+                    t0,
+                    1,
+                    &d_confirm,
+                    &mut app,
+                    22
+                )
+                .repaint,
+                Repaint::Immediate
+            );
+            assert_eq!(
+                app.modal
+                    .as_ref()
+                    .and_then(ModalState::as_option_menu)
+                    .unwrap()
+                    .mode,
+                OptionMenuMode::Browse
+            );
+        }
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .mode = OptionMenuMode::ConfirmResetAll;
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    1,
+                    d_confirm.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d_confirm,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .mode,
+            OptionMenuMode::Browse
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = None;
+
+        // Compact fallback: scroll, ctrl/alt, notice/search ignore, notice dismiss, value click, 400ms suppression.
+        app.modal = Some(ModalState::OptionMenu(OptionMenuState::new()));
+        let mut d_cmp = DrawerLayout {
+            start_y: 5,
+            height: 1,
+            width: 25,
+            is_compact_fallback: true,
+            mode: OptionMenuMode::Browse,
+            has_notice: false,
+            compact_item_idx: Some(0),
+            compact_value_span: Some(ColSpan { start: 10, end: 20 }),
+            ..DrawerLayout::default()
+        };
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(MouseEventKind::ScrollDown, 5, 5, KeyModifiers::CONTROL),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(MouseEventKind::ScrollDown, 5, 5, KeyModifiers::NONE),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Paced
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected,
+            1
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(MouseEventKind::ScrollUp, 5, 5, KeyModifiers::NONE),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Paced
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected,
+            0
+        );
+        d_cmp.has_notice = true;
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = Some("note".to_string());
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(MouseEventKind::ScrollDown, 5, 5, KeyModifiers::NONE),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    2,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .notice
+                .is_none()
+        );
+        d_cmp.has_notice = false;
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    2,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        d_cmp.compact_item_idx = Some(999);
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    12,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        d_cmp.compact_item_idx = Some(0);
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    12,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = None;
+        let _ = handle_option_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                12,
+                5,
+                KeyModifiers::NONE,
+            ),
+            t0 + Duration::from_millis(10),
+            1,
+            &d_cmp,
+            &mut app,
+            22,
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    12,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_millis(100),
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        d_cmp.mode = OptionMenuMode::Search;
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .mode = OptionMenuMode::Search;
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(MouseEventKind::ScrollDown, 5, 5, KeyModifiers::NONE),
+                t0,
+                1,
+                &d_cmp,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+
+        // Full drawer: drag edge cases, right-click in/out, footer controls, search bar, scrollbar track, rows.
+        app.config.options.mouse = true;
+        app.modal = Some(ModalState::OptionMenu(OptionMenuState::new()));
+        let _ = render_and_rev(&app, 80, 24);
+        let mut d = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        app.ui.mouse.drawer_scrollbar_drag = Some(DrawerScrollbarDrag {
+            grab_offset: 0,
+            track_start_y: d.list_start_y,
+            track_height: 4,
+            thumb_size: 4,
+            total_items: 20,
+        });
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    5,
+                    d.list_start_y + 2,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        app.ui.mouse.drawer_scrollbar_drag = Some(DrawerScrollbarDrag {
+            grab_offset: 0,
+            track_start_y: d.list_start_y,
+            track_height: 6,
+            thumb_size: 2,
+            total_items: 30,
+        });
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    5,
+                    d.list_start_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        app.ui.mouse.drawer_scrollbar_drag = None;
+
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    2,
+                    d.list_start_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    2,
+                    0,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert!(app.modal.is_none());
+
+        app.modal = Some(ModalState::OptionMenu(OptionMenuState::new()));
+        let _ = render_and_rev(&app, 80, 24);
+        d = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .drawer_layout
+            .clone()
+            .unwrap();
+        d.footer_controls = vec![
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::Search,
+                span: ColSpan { start: 0, end: 6 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::Done,
+                span: ColSpan { start: 6, end: 12 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::Clear,
+                span: ColSpan { start: 12, end: 18 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::Reset,
+                span: ColSpan { start: 18, end: 24 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::Save,
+                span: ColSpan { start: 24, end: 30 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::ConfirmResetYes,
+                span: ColSpan { start: 30, end: 36 },
+            },
+            DrawerFooterControlHit {
+                control: DrawerFooterControl::Close,
+                span: ColSpan { start: 36, end: 42 },
+            },
+        ];
+        // Footer notice dismiss + footer miss.
+        d.has_notice = true;
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = Some("saved".to_string());
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    1,
+                    d.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        d.has_notice = false;
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    70,
+                    d.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        // Search -> Done (clears whitespace filter).
+        let _ = handle_option_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                1,
+                d.footer_y,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            &d,
+            &mut app,
+            22,
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .mode,
+            OptionMenuMode::Search
+        );
+        d.mode = OptionMenuMode::Search;
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .filter_query = "   ".to_string();
+        let _ = handle_option_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                7,
+                d.footer_y,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            &d,
+            &mut app,
+            22,
+        );
+        {
+            let m = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap();
+            assert_eq!(m.mode, OptionMenuMode::Browse);
+            assert!(m.filter_query.is_empty());
+        }
+        // Reset with empty visible -> IGNORED; Clear restores filter.
+        d.mode = OptionMenuMode::Browse;
+        d.has_filter = true;
+        {
+            let m = app
+                .modal
+                .as_mut()
+                .and_then(ModalState::as_option_menu_mut)
+                .unwrap();
+            m.filter_query = "zzz_no_such_option_999".to_string();
+            m.sync_selection_to_visible();
+        }
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    19,
+                    d.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        let _ = handle_option_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                13,
+                d.footer_y,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            &d,
+            &mut app,
+            22,
+        );
+        assert!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .filter_query
+                .is_empty()
+        );
+        d.has_filter = false;
+        // Reset with non-empty visible, Save to temp cfg_path, ConfirmResetYes ignored, Close.
+        let _ = handle_option_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                19,
+                d.footer_y,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            &d,
+            &mut app,
+            22,
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = None;
+        let _ = handle_option_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                25,
+                d.footer_y,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            &d,
+            &mut app,
+            22,
+        );
+        assert!(cfg_path.exists());
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = None;
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    31,
+                    d.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        // Tab bar search_bar_span + empty tab click.
+        let tab_y = d.tab_row_y.expect("tab row");
+        d.search_bar_span = Some(ColSpan { start: 50, end: 60 });
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    79,
+                    tab_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    52,
+                    tab_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .mode,
+            OptionMenuMode::Search
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .mode = OptionMenuMode::Browse;
+        // Scrollbar track page-down, page-up, and unscrollable thumb.
+        if let Some(mut sb) = d.scrollbar {
+            sb.thumb_start = 1;
+            sb.thumb_size = 2;
+            sb.height = 6;
+            d.scrollbar = Some(sb);
+            assert_eq!(
+                handle_option_menu_mouse(
+                    mouse_ev(
+                        MouseEventKind::Down(MouseButton::Left),
+                        sb.col,
+                        sb.start_y + 5,
+                        KeyModifiers::NONE
+                    ),
+                    t0,
+                    1,
+                    &d,
+                    &mut app,
+                    22
+                )
+                .repaint,
+                Repaint::Immediate
+            );
+            d.scroll_top = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .effective_scroll_top(usize::from(d.list_rows), app.config.options.locale());
+            assert_eq!(
+                handle_option_menu_mouse(
+                    mouse_ev(
+                        MouseEventKind::Down(MouseButton::Left),
+                        sb.col,
+                        sb.start_y,
+                        KeyModifiers::NONE
+                    ),
+                    t0,
+                    1,
+                    &d,
+                    &mut app,
+                    22
+                )
+                .repaint,
+                Repaint::Immediate
+            );
+            d.scroll_top = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .effective_scroll_top(usize::from(d.list_rows), app.config.options.locale());
+            sb.thumb_start = 0;
+            sb.thumb_size = sb.height;
+            d.scrollbar = Some(sb);
+            assert_eq!(
+                handle_option_menu_mouse(
+                    mouse_ev(
+                        MouseEventKind::Down(MouseButton::Left),
+                        sb.col,
+                        sb.start_y,
+                        KeyModifiers::NONE
+                    ),
+                    t0,
+                    1,
+                    &d,
+                    &mut app,
+                    22
+                ),
+                EventOutcome::IGNORED
+            );
+            assert!(app.ui.mouse.drawer_scrollbar_drag.is_none());
+        }
+        // Row clicks: missing row, non-visible item_idx, padding, Search mode row, left_arrow on selected, unselected label.
+        let sel_idx = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_option_menu)
+            .unwrap()
+            .selected;
+        let other_idx = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_option_menu)
+            .unwrap()
+            .visible_indices()
+            .into_iter()
+            .find(|&i| i != sel_idx)
+            .expect("second visible item");
+        d.scrollbar = None;
+        d.rows = vec![
+            DrawerRowHit {
+                y: d.list_start_y,
+                item_idx: sel_idx,
+                label_span: ColSpan { start: 2, end: 10 },
+                left_arrow: Some(ColSpan { start: 10, end: 12 }),
+                value_span: Some(ColSpan { start: 12, end: 18 }),
+                right_arrow: Some(ColSpan { start: 18, end: 20 }),
+            },
+            DrawerRowHit {
+                y: d.list_start_y + 1,
+                item_idx: 999,
+                label_span: ColSpan { start: 2, end: 10 },
+                left_arrow: None,
+                value_span: None,
+                right_arrow: None,
+            },
+            DrawerRowHit {
+                y: d.list_start_y + 2,
+                item_idx: other_idx,
+                label_span: ColSpan { start: 2, end: 10 },
+                left_arrow: None,
+                value_span: Some(ColSpan { start: 12, end: 18 }),
+                right_arrow: None,
+            },
+        ];
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    2,
+                    d.start_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    2,
+                    d.list_start_y + 1,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    30,
+                    d.list_start_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        d.mode = OptionMenuMode::Search;
+        {
+            let m = app
+                .modal
+                .as_mut()
+                .and_then(ModalState::as_option_menu_mut)
+                .unwrap();
+            m.mode = OptionMenuMode::Search;
+            m.filter_query = "  ".to_string();
+        }
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    30,
+                    d.list_start_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    4,
+                    d.list_start_y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                &d,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .mode,
+            OptionMenuMode::Browse
+        );
+        d.mode = OptionMenuMode::Browse;
+        // Left arrow on already-selected item invokes current_prev_action.
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    10,
+                    d.list_start_y,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_secs(1),
+                1,
+                &d,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_option_menu_mut)
+            .unwrap()
+            .notice = None;
+        // Unselected label selects without activating.
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    4,
+                    d.list_start_y + 2,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_secs(2),
+                1,
+                &d,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_option_menu)
+                .unwrap()
+                .selected,
+            other_idx
+        );
+        assert!(!app.ui.mouse.last_option_click.unwrap().activated);
+        // Close footer control.
+        assert_eq!(
+            handle_option_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    37,
+                    d.footer_y,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_secs(3),
+                1,
+                &d,
+                &mut app,
+                22
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn test_context_menu_async_workers_mouse_keyboard_and_stale_guards() {
+        use crate::app::actions::staging::CheckedMutationOp;
+        use crate::app::tasks::{ContextMenuTaskOutcome, ContextMenuTaskResponse};
+        use crate::context_menu::{
+            ConfirmButton, ContextMenuActionId, ContextMenuItem, ContextMenuPayload,
+            ContextMenuPhase, StatusBaselineState,
+        };
+        use crossterm::event::KeyEventKind;
+        use tigrs_core::cancel::CancellationToken;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        mouse_run_git(root, &["init", "-b", "main"]);
+        std::fs::write(root.join("file.txt"), "a\nb\n").unwrap();
+        mouse_run_git(root, &["add", "."]);
+        mouse_run_git(root, &["commit", "-m", "init"]);
+        std::fs::write(root.join("file.txt"), "a_dirty\nb\n").unwrap();
+
+        let eng = tigrs_git::GitEngine::open(Some(root)).expect("open repo");
+        let (_s, tok) = CancellationToken::new();
+        let report = eng.load_status(&tok).unwrap();
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.config.options.mouse = true;
+        app.views.open_status(StatusView::new(report));
+        let wake_rx = app.tasks.context_menu_task.init_channel();
+
+        let item_row = {
+            let sv = app.views.status().unwrap();
+            (0..sv.line_count())
+                .find(
+                    |&i| matches!(sv.row_at(i), Some(StatusRow::Item(it)) if it.path == "file.txt"),
+                )
+                .expect("file.txt status row")
+        };
+        let (_, rev) = render_and_rev(&app, 100, 30);
+        let pane_y = app.ui.renderer.borrow().presented_hits().panes[0].pane.y;
+        let screen_row = pane_y + 1 + item_row as u16;
+        let t0 = Instant::now();
+
+        let open_out = handle_event_outcome_with_dimensions(
+            &right_down(2, screen_row),
+            t0,
+            1,
+            None,
+            None,
+            Some(rev),
+            &mut app,
+            100,
+            30,
+        );
+        assert_eq!(open_out.repaint, Repaint::Immediate);
+        let (menu_id, base_req) = {
+            let m = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .expect("menu");
+            let StatusBaselineState::Pending { request_id } = m.status_baseline else {
+                panic!("expected Pending status baseline");
+            };
+            (m.menu_id, request_id)
+        };
+        let base_resp = wait_cm_response(&app, &wake_rx, base_req);
+        // Stale request_id and mismatched menu_id are discarded.
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id,
+                    request_id: base_req.saturating_sub(1),
+                    outcome: None,
+                },
+                28
+            ),
+            (Flow::Continue, false)
+        );
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: menu_id + 999,
+                    request_id: base_req,
+                    outcome: None,
+                },
+                28
+            ),
+            (Flow::Continue, false)
+        );
+        assert_eq!(
+            on_context_menu_task_response(&mut app, base_resp, 28),
+            (Flow::Continue, true)
+        );
+        assert!(matches!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap()
+                .status_baseline,
+            StatusBaselineState::Ready(_)
+        ));
+
+        // Browse-phase mouse edge cases.
+        let (_, rev_b) = render_and_rev(&app, 100, 30);
+        let cm_layout = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .context_menu_layout
+            .clone()
+            .expect("cm layout");
+        let mut wrong_id_layout = cm_layout.clone();
+        wrong_id_layout.menu_id = menu_id + 1;
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    0,
+                    0,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &wrong_id_layout,
+                &mut app,
+                28
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        let mut stale_layout = cm_layout.clone();
+        stale_layout.phase_tag = 1;
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .pressed_item_id = Some(ContextMenuActionId::Refresh);
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    cm_layout.rect.x,
+                    cm_layout.rect.y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &stale_layout,
+                &mut app,
+                28
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap()
+                .pressed_item_id
+                .is_none()
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .pressed_item_id = Some(ContextMenuActionId::Refresh);
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Up(MouseButton::Left),
+                    cm_layout.rect.x,
+                    cm_layout.rect.y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &stale_layout,
+                &mut app,
+                28
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        let out_col = 99;
+        let out_row = 29;
+        assert!(!cm_layout.rect.contains(out_col, out_row));
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    out_col,
+                    out_row,
+                    KeyModifiers::SHIFT
+                ),
+                t0,
+                1,
+                rev_b,
+                &cm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::ScrollDown,
+                    out_col,
+                    out_row,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &cm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::ScrollDown,
+                cm_layout.rect.x + 1,
+                cm_layout.rect.y + 1,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            rev_b,
+            &cm_layout,
+            &mut app,
+            28,
+        );
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::ScrollUp,
+                cm_layout.rect.x + 1,
+                cm_layout.rect.y + 1,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            rev_b,
+            &cm_layout,
+            &mut app,
+            28,
+        );
+        // Moved inside/outside/stale directly on handle_context_menu_mouse.
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Moved,
+                    cm_layout.rect.x + 1,
+                    cm_layout.rect.y + 1,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &stale_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Moved,
+                cm_layout.rect.x + 1,
+                cm_layout.rect.y + 1,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            rev_b,
+            &cm_layout,
+            &mut app,
+            28,
+        );
+        let _ = handle_context_menu_mouse(
+            mouse_ev(MouseEventKind::Moved, out_col, out_row, KeyModifiers::NONE),
+            t0,
+            1,
+            rev_b,
+            &cm_layout,
+            &mut app,
+            28,
+        );
+        // Border/disabled row Down, Up without press, Up outside, Up on mismatched action_id.
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    cm_layout.rect.x + 1,
+                    cm_layout.rect.y,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &cm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Up(MouseButton::Left),
+                    cm_layout.rect.x + 1,
+                    cm_layout.rect.y + 1,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &cm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .pressed_item_id = Some(ContextMenuActionId::Refresh);
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Up(MouseButton::Left),
+                    out_col,
+                    out_row,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &cm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .pressed_item_id = Some(ContextMenuActionId::ToggleDiffLayout);
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Up(MouseButton::Left),
+                    cm_layout.rect.x + 1,
+                    cm_layout.rect.y + 1,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                rev_b,
+                &cm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+
+        // Browse keyboard nav with & without presented layout.
+        for code in [
+            KeyCode::Down,
+            KeyCode::Char('j'),
+            KeyCode::Up,
+            KeyCode::Char('k'),
+            KeyCode::Char('z'),
+        ] {
+            assert_eq!(
+                handle_context_menu_key_event(
+                    &mut app,
+                    &KeyEvent::new(code, KeyModifiers::NONE),
+                    28
+                ),
+                Flow::Continue
+            );
+        }
+        app.invalidate_presented_hits();
+        assert_eq!(
+            handle_context_menu_key_event(
+                &mut app,
+                &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                28
+            ),
+            Flow::Continue
+        );
+
+        let browse_menu = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .cloned()
+            .unwrap();
+        let file_item = StatusItem::new('M', StatusSection::Unstaged, "file.txt", None);
+        let stage_op = CheckedMutationOp::StageFile {
+            status_item: file_item.clone(),
+            from_diff: false,
+        };
+        let discard_op = CheckedMutationOp::DiscardFile {
+            status_item: file_item,
+            from_diff: false,
+        };
+
+        // Edit / CheckedMutation / CheckedDiscard blocked when read_only = true or engine = None.
+        let synthetic_items = [
+            ContextMenuPayload::AppAction(Action::Edit),
+            ContextMenuPayload::CheckedMutation(stage_op.clone()),
+            ContextMenuPayload::CheckedDiscard(discard_op.clone()),
+        ];
+        for payload in synthetic_items {
+            let mut m = browse_menu.clone();
+            m.items.push(ContextMenuItem::Action {
+                id: ContextMenuActionId::Edit,
+                label: "Test".to_string(),
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                payload: Box::new(payload),
+            });
+            let idx = m.items.len() - 1;
+            app.config.options.read_only = true;
+            app.modal = Some(ModalState::ContextMenu(Box::new(m.clone())));
+            let _ = activate_context_menu_item(&mut app, idx, None, t0, 28);
+            assert!(app.modal.is_none());
+            assert_eq!(
+                app.ui.status_message.as_deref(),
+                Some(crate::app::READ_ONLY_WARNING_MSG)
+            );
+            app.config.options.read_only = false;
+            app.engine = None;
+            app.modal = Some(ModalState::ContextMenu(Box::new(m)));
+            let _ = activate_context_menu_item(&mut app, idx, None, t0, 28);
+            assert!(app.modal.is_none());
+            app.engine = Some(eng.clone());
+        }
+
+        // Async CheckedDiscard -> Preparing -> ConfirmDiscard -> Validating -> execute.
+        app.modal = Some(ModalState::ContextMenu(Box::new(browse_menu.clone())));
+        let _ = render_and_rev(&app, 100, 30);
+        let discard_idx = browse_menu
+            .items
+            .iter()
+            .position(|it| {
+                matches!(
+                    it,
+                    ContextMenuItem::Action {
+                        id: ContextMenuActionId::DiscardMutation,
+                        enabled: true,
+                        ..
+                    }
+                )
+            })
+            .expect("DiscardMutation item");
+        let _ = activate_context_menu_item(&mut app, discard_idx, Some(5), t0, 28);
+        let ContextMenuPhase::Preparing {
+            request_id: prep_req,
+            ..
+        } = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap()
+            .phase
+        else {
+            panic!("expected Preparing phase");
+        };
+        assert_eq!(
+            handle_context_menu_key_event(
+                &mut app,
+                &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                28
+            ),
+            Flow::Continue
+        );
+        let prep_resp = wait_cm_response(&app, &wake_rx, prep_req);
+        assert_eq!(
+            on_context_menu_task_response(&mut app, prep_resp, 28),
+            (Flow::Continue, true)
+        );
+        assert!(matches!(
+            app.modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap()
+                .phase,
+            ContextMenuPhase::ConfirmDiscard(_)
+        ));
+
+        let (_, rev_c) = render_and_rev(&app, 100, 30);
+        let confirm_layout = app
+            .ui
+            .renderer
+            .borrow()
+            .presented_hits()
+            .context_menu_layout
+            .clone()
+            .expect("confirm layout");
+        assert_eq!(confirm_layout.phase_tag, 2);
+        let cancel_rect = confirm_layout.confirm_cancel_rect.expect("cancel rect");
+        let discard_rect = confirm_layout.confirm_discard_rect.expect("discard rect");
+        let confirm_menu = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .cloned()
+            .unwrap();
+        let cm_cat = &crate::i18n::catalog(app.config.options.locale()).context_menu;
+
+        // confirm_overflowed closes with too_small_confirm.
+        let mut ovf_layout = confirm_layout.clone();
+        ovf_layout.confirm_overflowed = true;
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                cancel_rect.x,
+                cancel_rect.y,
+                KeyModifiers::NONE,
+            ),
+            t0,
+            1,
+            rev_c,
+            &ovf_layout,
+            &mut app,
+            28,
+        );
+        assert!(app.modal.is_none());
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cm_cat.too_small_confirm)
+        );
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+
+        // Stale phase_tag on ConfirmDiscard clears pressed_button on Down & Up.
+        let mut stale_c = confirm_layout.clone();
+        stale_c.phase_tag = 0;
+        for kind in [
+            MouseEventKind::Down(MouseButton::Left),
+            MouseEventKind::Up(MouseButton::Left),
+        ] {
+            if let ContextMenuPhase::ConfirmDiscard(ref mut cfg) = app
+                .modal
+                .as_mut()
+                .and_then(ModalState::as_context_menu_mut)
+                .unwrap()
+                .phase
+            {
+                cfg.pressed_button = Some(ConfirmButton::Confirm);
+            }
+            let _ = handle_context_menu_mouse(
+                mouse_ev(kind, discard_rect.x, discard_rect.y, KeyModifiers::NONE),
+                t0,
+                1,
+                rev_c,
+                &stale_c,
+                &mut app,
+                28,
+            );
+            if let ContextMenuPhase::ConfirmDiscard(ref cfg) = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap()
+                .phase
+            {
+                assert!(cfg.pressed_button.is_none());
+            }
+        }
+
+        // 400 ms browse_discard_row guard prevents stray second click from arming Confirm.
+        if let ContextMenuPhase::ConfirmDiscard(ref mut cfg) = app
+            .modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .phase
+        {
+            cfg.browse_discard_row = Some(discard_rect.y);
+            cfg.initiating_click_at = t0;
+        }
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    discard_rect.x,
+                    discard_rect.y,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_millis(100),
+                1,
+                rev_c,
+                &confirm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        if let ContextMenuPhase::ConfirmDiscard(ref mut cfg) = app
+            .modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .phase
+        {
+            cfg.browse_discard_row = None;
+        }
+        // Non-button press inside ConfirmDiscard.
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    confirm_layout.rect.x,
+                    confirm_layout.rect.y,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_secs(1),
+                1,
+                rev_c,
+                &confirm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        // Cancel press + release outside stays open; press + release inside closes.
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                cancel_rect.x,
+                cancel_rect.y,
+                KeyModifiers::NONE,
+            ),
+            t0 + Duration::from_secs(1),
+            1,
+            rev_c,
+            &confirm_layout,
+            &mut app,
+            28,
+        );
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Up(MouseButton::Left),
+                    out_col,
+                    out_row,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_secs(1),
+                1,
+                rev_c,
+                &confirm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        assert!(app.modal.is_some());
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                cancel_rect.x,
+                cancel_rect.y,
+                KeyModifiers::NONE,
+            ),
+            t0 + Duration::from_secs(1),
+            1,
+            rev_c,
+            &confirm_layout,
+            &mut app,
+            28,
+        );
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Up(MouseButton::Left),
+                cancel_rect.x,
+                cancel_rect.y,
+                KeyModifiers::NONE,
+            ),
+            t0 + Duration::from_secs(1),
+            1,
+            rev_c,
+            &confirm_layout,
+            &mut app,
+            28,
+        );
+        assert!(app.modal.is_none());
+
+        // Confirm press + release outside MUST NOT discard.
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+        let _ = handle_context_menu_mouse(
+            mouse_ev(
+                MouseEventKind::Down(MouseButton::Left),
+                discard_rect.x,
+                discard_rect.y,
+                KeyModifiers::NONE,
+            ),
+            t0 + Duration::from_secs(1),
+            1,
+            rev_c,
+            &confirm_layout,
+            &mut app,
+            28,
+        );
+        assert_eq!(
+            handle_context_menu_mouse(
+                mouse_ev(
+                    MouseEventKind::Up(MouseButton::Left),
+                    out_col,
+                    out_row,
+                    KeyModifiers::NONE
+                ),
+                t0 + Duration::from_secs(1),
+                1,
+                rev_c,
+                &confirm_layout,
+                &mut app,
+                28
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("file.txt")).unwrap(),
+            "a_dirty\nb\n"
+        );
+
+        // ConfirmDiscard keyboard toggles, Cancel-Enter, Repeat-Enter, unpresented-Enter, q/Ctrl-C/Esc.
+        // Restore a fresh ConfirmDiscard modal (focused_confirm == false) because pressing Confirm
+        // above moved focus onto Confirm and releasing outside intentionally keeps it there.
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+        let mut expected_confirm = false;
+        for code in [
+            KeyCode::Tab,
+            KeyCode::BackTab,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Char('h'),
+            KeyCode::Char('l'),
+        ] {
+            let _ = handle_context_menu_key_event(
+                &mut app,
+                &KeyEvent::new(code, KeyModifiers::NONE),
+                28,
+            );
+            expected_confirm = !expected_confirm;
+            if let ContextMenuPhase::ConfirmDiscard(ref cfg) = app
+                .modal
+                .as_ref()
+                .and_then(ModalState::as_context_menu)
+                .unwrap()
+                .phase
+            {
+                assert_eq!(cfg.focused_confirm, expected_confirm);
+            }
+        }
+        // Enter on Cancel closes without discarding.
+        let _ = handle_context_menu_key_event(
+            &mut app,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            28,
+        );
+        assert!(app.modal.is_none());
+        // Repeat Enter on Confirm closes without discarding.
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+        if let ContextMenuPhase::ConfirmDiscard(ref mut cfg) = app
+            .modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .phase
+        {
+            cfg.focused_confirm = true;
+        }
+        let mut rep_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        rep_enter.kind = KeyEventKind::Repeat;
+        let _ = handle_context_menu_key_event(&mut app, &rep_enter, 28);
+        assert!(app.modal.is_none());
+        // Unpresented Enter on Confirm closes without discarding.
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+        if let ContextMenuPhase::ConfirmDiscard(ref mut cfg) = app
+            .modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .phase
+        {
+            cfg.focused_confirm = true;
+        }
+        app.invalidate_presented_hits();
+        let _ = handle_context_menu_key_event(
+            &mut app,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            28,
+        );
+        assert!(app.modal.is_none());
+        // q, Ctrl-C, Esc dismiss.
+        for key in [
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+        ] {
+            app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+            let _ = handle_context_menu_key_event(&mut app, &key, 28);
+            assert!(app.modal.is_none());
+        }
+        // authorize_confirm_discard guards: read_only and engine == None.
+        app.config.options.read_only = true;
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+        let _ = authorize_confirm_discard(&mut app, 28);
+        assert!(app.modal.is_none());
+        app.config.options.read_only = false;
+        app.engine = None;
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu.clone())));
+        let _ = authorize_confirm_discard(&mut app, 28);
+        assert!(app.modal.is_none());
+        app.engine = Some(eng.clone());
+
+        // Valid presented Enter on Confirm -> Validating -> ValidatedMutation(Ok) -> discards file.txt.
+        app.modal = Some(ModalState::ContextMenu(Box::new(confirm_menu)));
+        if let ContextMenuPhase::ConfirmDiscard(ref mut cfg) = app
+            .modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .phase
+        {
+            cfg.focused_confirm = true;
+        }
+        let _ = render_and_rev(&app, 100, 30);
+        let _ = handle_context_menu_key_event(
+            &mut app,
+            &KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+            28,
+        );
+        let ContextMenuPhase::Validating {
+            request_id: val_req,
+            ..
+        } = app
+            .modal
+            .as_ref()
+            .and_then(ModalState::as_context_menu)
+            .unwrap()
+            .phase
+        else {
+            panic!("expected Validating phase");
+        };
+        assert_eq!(
+            handle_context_menu_key_event(
+                &mut app,
+                &KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+                28
+            ),
+            Flow::Continue
+        );
+        let val_resp = wait_cm_response(&app, &wake_rx, val_req);
+        assert_eq!(
+            on_context_menu_task_response(&mut app, val_resp, 28),
+            (Flow::Continue, true)
+        );
+        assert!(app.modal.is_none());
+        assert_eq!(
+            std::fs::read_to_string(root.join("file.txt")).unwrap(),
+            "a\nb\n"
+        );
+
+        // Synthetic on_context_menu_task_response abort / error / mismatch / stale-target branches.
+        std::fs::write(root.join("file.txt"), "a_dirty2\nb\n").unwrap();
+        let rep2 = eng.load_status(&tok).unwrap();
+        app.views.open_status(StatusView::new(rep2));
+        app.views.status_mut().unwrap().set_cursor(item_row, 28);
+        let live_pane_id = pane_identity_for_view(&app, ViewKind::Status);
+        let live_row_id = live_row_identity(&app, ViewKind::Status, item_row);
+        let fresh_menu = crate::context_menu::build_context_menu(
+            &app,
+            ViewKind::Status,
+            (2, 2),
+            Some(live_row_id),
+            false,
+            false,
+            live_pane_id,
+            77,
+        )
+        .expect("fresh status menu");
+
+        // outcome: None with Pending baseline + Validating phase closes & marks handled.
+        let (r1, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        let mut m1 = fresh_menu.clone();
+        m1.status_baseline = StatusBaselineState::Pending { request_id: r1 };
+        m1.phase = ContextMenuPhase::Validating {
+            request_id: r1,
+            op: Box::new(discard_op.clone()),
+        };
+        app.modal = Some(ModalState::ContextMenu(Box::new(m1)));
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r1,
+                    outcome: None
+                },
+                28
+            ),
+            (Flow::Continue, true)
+        );
+        assert!(app.modal.is_none());
+
+        // outcome: None with Browse + NotNeeded -> unhandled (false).
+        let (r2, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        let mut m2 = fresh_menu.clone();
+        m2.status_baseline = StatusBaselineState::NotNeeded;
+        app.modal = Some(ModalState::ContextMenu(Box::new(m2)));
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r2,
+                    outcome: None
+                },
+                28
+            ),
+            (Flow::Continue, false)
+        );
+
+        // StatusBaseline(Err)
+        let (r3, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .status_baseline = StatusBaselineState::Pending { request_id: r3 };
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r3,
+                    outcome: Some(ContextMenuTaskOutcome::StatusBaseline(Err(
+                        "base err".to_string()
+                    ))),
+                },
+                28
+            ),
+            (Flow::Continue, true)
+        );
+        assert_eq!(app.ui.status_message.as_deref(), Some("base err"));
+
+        // PreparedDiscard wrong phase -> false; Err -> true & close; stale target -> stale_selection.
+        let (r4, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r4,
+                    outcome: Some(ContextMenuTaskOutcome::PreparedDiscard(Err(
+                        "wrong".to_string()
+                    ))),
+                },
+                28
+            ),
+            (Flow::Continue, false)
+        );
+        let (r5, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        let mut m5 = fresh_menu.clone();
+        m5.phase = ContextMenuPhase::Preparing {
+            request_id: r5,
+            action_id: ContextMenuActionId::DiscardMutation,
+            is_destructive: true,
+            initiating_click_at: t0,
+            browse_item_row: None,
+        };
+        app.modal = Some(ModalState::ContextMenu(Box::new(m5)));
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r5,
+                    outcome: Some(ContextMenuTaskOutcome::PreparedDiscard(Err(
+                        "prep err".to_string()
+                    ))),
+                },
+                28
+            ),
+            (Flow::Continue, true)
+        );
+        assert_eq!(app.ui.status_message.as_deref(), Some("prep err"));
+
+        // ValidatedMutation: armed_op mismatch -> false; Err -> true & close; stale target -> stale_selection.
+        let (r6, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        let mut m6 = fresh_menu.clone();
+        m6.phase = ContextMenuPhase::Validating {
+            request_id: r6,
+            op: Box::new(discard_op.clone()),
+        };
+        app.modal = Some(ModalState::ContextMenu(Box::new(m6)));
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r6,
+                    outcome: Some(ContextMenuTaskOutcome::ValidatedMutation {
+                        op: Box::new(stage_op),
+                        result: Ok(()),
+                    }),
+                },
+                28
+            ),
+            (Flow::Continue, false)
+        );
+        let (r7, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        app.modal
+            .as_mut()
+            .and_then(ModalState::as_context_menu_mut)
+            .unwrap()
+            .phase = ContextMenuPhase::Validating {
+            request_id: r7,
+            op: Box::new(discard_op.clone()),
+        };
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r7,
+                    outcome: Some(ContextMenuTaskOutcome::ValidatedMutation {
+                        op: Box::new(discard_op.clone()),
+                        result: Err("val err".to_string()),
+                    }),
+                },
+                28
+            ),
+            (Flow::Continue, true)
+        );
+        assert_eq!(app.ui.status_message.as_deref(), Some("val err"));
+
+        // Move cursor off file.txt so live target is stale for PreparedDiscard & ValidatedMutation.
+        app.views.status_mut().unwrap().set_cursor(0, 28);
+        let (r8, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        let mut m8 = fresh_menu.clone();
+        m8.phase = ContextMenuPhase::Preparing {
+            request_id: r8,
+            action_id: ContextMenuActionId::DiscardMutation,
+            is_destructive: true,
+            initiating_click_at: t0,
+            browse_item_row: None,
+        };
+        app.modal = Some(ModalState::ContextMenu(Box::new(m8)));
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r8,
+                    outcome: Some(ContextMenuTaskOutcome::PreparedDiscard(Err(
+                        "ignored".to_string()
+                    ))),
+                },
+                28
+            ),
+            (Flow::Continue, true)
+        );
+        let (r9, _, _, _) = app.tasks.context_menu_task.begin_async().unwrap();
+        let mut m9 = fresh_menu;
+        m9.phase = ContextMenuPhase::Validating {
+            request_id: r9,
+            op: Box::new(discard_op.clone()),
+        };
+        app.modal = Some(ModalState::ContextMenu(Box::new(m9)));
+        assert_eq!(
+            on_context_menu_task_response(
+                &mut app,
+                ContextMenuTaskResponse {
+                    menu_id: 77,
+                    request_id: r9,
+                    outcome: Some(ContextMenuTaskOutcome::ValidatedMutation {
+                        op: Box::new(discard_op),
+                        result: Ok(()),
+                    }),
+                },
+                28
+            ),
+            (Flow::Continue, true)
+        );
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn test_mouse_stale_preview_fast_flick_wheel_modal_popover_and_live_row_identity() {
+        use crate::app::tasks::DiffRequestTarget;
+        use crate::diff::paint::DiffSelectionSide;
+        use crate::keymap::{RunCommand, RunFlags};
+        use crate::prompt::{ConfirmState, PromptKind, PromptState};
+
+        let t0 = Instant::now();
+
+        // 1. live_row_identity returns Inert on empty AppState for all 13 views.
+        let empty = AppState::default();
+        for kind in ViewKind::ALL {
+            assert_eq!(live_row_identity(&empty, kind, 0), RowIdentity::Inert);
+        }
+        assert!(!child_preview_is_stale(&empty, ViewKind::Diff));
+
+        // 2. child_preview_is_stale across Main/Status/Refs/Stash/Reflog/Blame | Diff and Tree/Grep | Blob.
+        let mut s = AppState::default();
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![make_commit(1, "c1")]);
+        s.views.open_main(main);
+        s.open_diff_view(DiffView::new(make_diff(1, 5)), false);
+        assert!(!child_preview_is_stale(&s, ViewKind::Diff));
+        assert!(!child_preview_is_stale(&s, ViewKind::Main));
+        s.tasks.pending_diff_target = Some((DiffRequestTarget::Commit(oid(1)), t0, 1));
+        assert!(child_preview_is_stale(&s, ViewKind::Diff));
+        s.tasks.pending_diff_target = None;
+        let (in_flight_id, _, _) = s.tasks.diff_task.begin_request();
+        s.tasks.in_flight_diff_request_id = Some(in_flight_id);
+        assert!(child_preview_is_stale(&s, ViewKind::Diff));
+        s.tasks.in_flight_diff_request_id = None;
+        s.views.set_diff(DiffView::new(make_diff(2, 5)));
+        assert!(child_preview_is_stale(&s, ViewKind::Diff));
+        s.set_maximized(true);
+        assert!(!child_preview_is_stale(&s, ViewKind::Diff));
+        s.set_maximized(false);
+        // Main synthetic unstaged/untracked staleness with excludes_unmerged / untracked_dir_prefix.
+        let u_item = StatusItem::new('M', StatusSection::Unstaged, "a.rs", None);
+        let q_item = StatusItem::new('?', StatusSection::Untracked, "d/x.rs", None);
+        s.set_changes_report(StatusReport {
+            unstaged: vec![u_item.clone()],
+            untracked: vec![q_item.clone()],
+            ..StatusReport::default()
+        });
+        let _ = s.apply_changes_rows();
+        let mut u_diff = make_diff(1, 2);
+        u_diff.synthetic_kind = Some(tigrs_git::SyntheticDiffKind::UnstagedSection);
+        let mut dv_u = DiffView::new(u_diff);
+        dv_u.set_excludes_unmerged(true);
+        s.views.set_diff(dv_u);
+        for idx in 0..3 {
+            s.views.main_mut().unwrap().set_cursor(idx, 20);
+            if main_selection(&s).0 == Some(ChangesKind::Unstaged) {
+                assert!(child_preview_is_stale(&s, ViewKind::Diff));
+            }
+        }
+        let mut q_diff = make_diff(1, 2);
+        q_diff.synthetic_kind = Some(tigrs_git::SyntheticDiffKind::UntrackedSection);
+        let mut dv_q = DiffView::new(q_diff);
+        dv_q.set_untracked_dir_prefix(Some(b"d/".to_vec()));
+        s.views.set_diff(dv_q);
+        for idx in 0..3 {
+            s.views.main_mut().unwrap().set_cursor(idx, 20);
+            if main_selection(&s).0 == Some(ChangesKind::Untracked) {
+                assert!(child_preview_is_stale(&s, ViewKind::Diff));
+            }
+        }
+
+        // Status | Diff (regular item + collapsed untracked dir).
+        let mut ss = AppState::default();
+        ss.views.open_status(StatusView::new_with_options(
+            StatusReport {
+                unstaged: vec![u_item.clone()],
+                untracked: vec![q_item],
+                ..StatusReport::default()
+            },
+            true,
+            false,
+        ));
+        ss.open_diff_view(DiffView::new_status(make_diff(1, 2), u_item), false);
+        let sv_len = ss.views.status().unwrap().line_count();
+        for i in 0..sv_len {
+            ss.views.status_mut().unwrap().set_cursor(i, 20);
+            let _ = child_preview_is_stale(&ss, ViewKind::Diff);
+        }
+
+        // Refs / Stash / Reflog / Blame | Diff with mismatched commit OID.
+        let mut sr = AppState::default();
+        sr.views.open_refs(RefsView::new(vec![RefEntry {
+            full_name: "refs/heads/main".to_string(),
+            name: "main".to_string(),
+            kind: RefKind::LocalBranch,
+            commit_id: oid(1),
+            summary: "s".to_string(),
+            author_name: "Alice Developer".to_string(),
+            author_time_secs: 0,
+        }]));
+        sr.open_diff_view(DiffView::new(make_diff(2, 2)), false);
+        assert!(child_preview_is_stale(&sr, ViewKind::Diff));
+
+        let mut sst = AppState::default();
+        sst.views.open_stash(StashView::new(vec![StashEntry {
+            index: 0,
+            commit_id: oid(1),
+            summary: "wip".to_string(),
+            time_secs: 0,
+        }]));
+        sst.open_diff_view(DiffView::new(make_diff(2, 2)), false);
+        assert!(child_preview_is_stale(&sst, ViewKind::Diff));
+
+        let mut srl = AppState::default();
+        srl.views.open_reflog(ReflogView::new(
+            "HEAD".to_string(),
+            vec![ReflogEntry {
+                index: 0,
+                old_id: oid(0),
+                new_id: oid(1),
+                committer_name: "Alice Developer".to_string(),
+                time_secs: 0,
+                message: "commit".to_string(),
+            }],
+        ));
+        srl.open_diff_view(DiffView::new(make_diff(2, 2)), false);
+        assert!(child_preview_is_stale(&srl, ViewKind::Diff));
+
+        let mut sbl = AppState::default();
+        sbl.views.open_blame(BlameView::from_result(BlameResult {
+            commit_id: oid(1),
+            path: "a.rs".to_string(),
+            is_binary: false,
+            lines: vec![BlameLine {
+                line_number: 1,
+                commit_id: oid(1),
+                short_commit_id: Arc::from("01000000"),
+                author: Arc::from("Alice Developer"),
+                author_date: Arc::from("2026-01-01"),
+                summary: Arc::from("s"),
+                content: "fn main() {}".to_string(),
+                is_hunk_start: true,
+                parent_commit_id: None,
+                source_path: None,
+                raw_source_path: None,
+                source_line_number: 1,
+            }],
+        }));
+        sbl.open_diff_view(DiffView::new(make_diff(2, 2)), false);
+        assert!(child_preview_is_stale(&sbl, ViewKind::Diff));
+
+        // Tree | Blob and Grep | Blob.
+        let blob_a = Arc::new(BlobContent {
+            oid: oid(10),
+            path: "a.rs".to_string(),
+            size: 3,
+            is_binary: false,
+            lines: tigrs_core::LineBuffer::from(vec!["hi".to_string()]),
+        });
+        let mut st = AppState::default();
+        st.views.open_tree(TreeView::new(TreeListing {
+            commit_oid: oid(1),
+            path: String::new(),
+            parent_path: None,
+            entries: vec![TreeEntry {
+                name: "a.rs".to_string(),
+                path: "a.rs".to_string(),
+                raw_path: None,
+                kind: TreeEntryKind::Blob,
+                mode: 0o100_644,
+                oid: oid(11),
+                size: Some(3),
+            }],
+        }));
+        st.open_blob_view(BlobView::new(oid(1), Arc::clone(&blob_a)), false);
+        assert!(child_preview_is_stale(&st, ViewKind::Blob));
+        st.tasks.blob_preview.running_request_id = Some(42);
+        assert!(child_preview_is_stale(&st, ViewKind::Blob));
+        st.tasks.blob_preview.running_request_id = None;
+        st.set_maximized(true);
+        assert!(!child_preview_is_stale(&st, ViewKind::Blob));
+
+        let mut sg = AppState::default();
+        sg.views.open_grep(GrepView::new(
+            "hi".to_string(),
+            vec![GrepMatch {
+                path: "b.rs".to_string(),
+                raw_path: None,
+                line_num: 1,
+                content: "hi".to_string(),
+            }],
+        ));
+        sg.open_blob_view(BlobView::new(oid(1), blob_a), false);
+        assert!(child_preview_is_stale(&sg, ViewKind::Blob));
+
+        // 3. Wheel events (Ctrl/Alt ignored, !supports_horizontal_scroll, ScrollRight/Shift+ScrollRight/ScrollLeft, wheel-while-dragging).
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.wrap_lines = false;
+        app.views
+            .open_status(StatusView::new(StatusReport::default()));
+        assert_eq!(
+            handle_wheel_event(
+                mouse_ev(MouseEventKind::ScrollDown, 1, 1, KeyModifiers::CONTROL),
+                1,
+                &mut app,
+                20,
+                None
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_wheel_event(
+                mouse_ev(MouseEventKind::ScrollUp, 1, 1, KeyModifiers::ALT),
+                1,
+                &mut app,
+                20,
+                None
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_wheel_event(
+                mouse_ev(MouseEventKind::ScrollRight, 1, 1, KeyModifiers::NONE),
+                1,
+                &mut app,
+                20,
+                None
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_wheel_event(
+                mouse_ev(MouseEventKind::ScrollLeft, 1, 1, KeyModifiers::NONE),
+                1,
+                &mut app,
+                20,
+                None
+            ),
+            EventOutcome::IGNORED
+        );
+        app.views.open_diff(DiffView::new(make_diff(1, 30)));
+        app.set_maximized(true);
+        let (_, _) = render_and_rev(&app, 40, 20);
+        let r_out = handle_wheel_event(
+            mouse_ev(MouseEventKind::ScrollRight, 5, 5, KeyModifiers::NONE),
+            1,
+            &mut app,
+            18,
+            None,
+        );
+        assert_eq!(r_out.repaint, Repaint::Paced);
+        let col_after_r = app.views.diff().unwrap().col_offset();
+        assert!(col_after_r > 0);
+        let _ = handle_wheel_event(
+            mouse_ev(MouseEventKind::ScrollRight, 5, 5, KeyModifiers::SHIFT),
+            1,
+            &mut app,
+            18,
+            None,
+        );
+        assert!(app.views.diff().unwrap().col_offset() >= col_after_r);
+        let _ = handle_wheel_event(
+            mouse_ev(MouseEventKind::ScrollLeft, 5, 5, KeyModifiers::NONE),
+            1,
+            &mut app,
+            18,
+            None,
+        );
+        assert!(app.views.diff().unwrap().col_offset() <= col_after_r);
+
+        let doc_id = app.views.diff().unwrap().document_identity_hash();
+        let pane = PaneLayout {
+            kind: ViewKind::Diff,
+            x: 0,
+            y: 0,
+            width: 40,
+            height: 20,
+        };
+        let pt = DiffSelectionPoint {
+            row: 3,
+            char_start: 0,
+            char_end: 1,
+            past_eol: false,
+        };
+        let mk_sel_drag = |id: u64, moved: bool| DiffSelectionDrag {
+            pane,
+            selection: DiffCodeSelection {
+                doc_identity: id,
+                is_fallback: false,
+                side: DiffSelectionSide::Unified,
+                code_only: true,
+                line_mode: false,
+                anchor: pt,
+                active: pt,
+            },
+            start_col: 10,
+            start_row: 5,
+            moved,
+        };
+        app.ui.mouse.diff_selection_drag = Some(mk_sel_drag(doc_id, false));
+        let _ = handle_wheel_event(
+            mouse_ev(MouseEventKind::ScrollDown, 5, 5, KeyModifiers::NONE),
+            1,
+            &mut app,
+            18,
+            None,
+        );
+        assert!(app.ui.mouse.diff_selection_drag.unwrap().moved);
+        let _ = handle_wheel_event(
+            mouse_ev(MouseEventKind::ScrollUp, 5, 5, KeyModifiers::NONE),
+            1,
+            &mut app,
+            18,
+            None,
+        );
+        app.ui.mouse.diff_selection_drag = None;
+
+        // 4. handle_left_up fast_flick: doc_identity mismatch, above body_top, below body_bottom_excl, in-body.
+        let _ = render_and_rev(&app, 40, 20);
+        for (id, row) in [
+            (doc_id.wrapping_add(1), 6),
+            (doc_id, 0),
+            (doc_id, 19),
+            (doc_id, 6),
+        ] {
+            app.ui.mouse.diff_selection_drag = Some(mk_sel_drag(id, false));
+            assert_eq!(
+                handle_left_up(
+                    mouse_ev(
+                        MouseEventKind::Up(MouseButton::Left),
+                        15,
+                        row,
+                        KeyModifiers::NONE
+                    ),
+                    &mut app,
+                    Some((40, 20))
+                )
+                .repaint,
+                Repaint::Immediate
+            );
+            assert!(app.ui.mouse.diff_selection_drag.is_none());
+        }
+
+        // 5. handle_left_drag with dimensions == None and layout mismatch.
+        let mk_div_drag = |moved_axis: bool| DividerDragState {
+            axis: SplitDragAxis::Vertical,
+            primary_kind: ViewKind::Main,
+            secondary_kind: ViewKind::Diff,
+            term_width: 80,
+            term_height: 24,
+            start_col: 40,
+            start_row: 5,
+            pressed_at: t0,
+            origin_divider_pos: 40,
+            initial_size: SplitSize::Percent(50),
+            candidate_size: SplitSize::Percent(50),
+            guide_pos: 40,
+            guide_secondary_cells: 39,
+            moved_axis,
+        };
+        app.ui.mouse.divider_drag = Some(mk_div_drag(true));
+        assert_eq!(
+            handle_left_drag(
+                mouse_ev(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    42,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                None,
+                &mut app,
+                None
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        app.ui.mouse.divider_drag = Some(mk_div_drag(false));
+        assert_eq!(
+            handle_left_drag(
+                mouse_ev(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    42,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                None,
+                &mut app,
+                None
+            ),
+            EventOutcome::IGNORED
+        );
+        app.ui.mouse.divider_drag = Some(mk_div_drag(true));
+        assert_eq!(
+            handle_left_drag(
+                mouse_ev(
+                    MouseEventKind::Drag(MouseButton::Left),
+                    42,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                None,
+                &mut app,
+                Some((40, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+
+        // 6. handle_mouse_event aborts (right-down, ctrl+left-down, right-drag) + handle_left_down/right_down popover & tiny terminal.
+        app.ui.mouse.divider_drag = Some(mk_div_drag(true));
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        app.ui.mouse.divider_drag = Some(mk_div_drag(false));
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        app.ui.mouse.diff_selection_drag = Some(mk_sel_drag(doc_id, false));
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        let d_moved = mk_sel_drag(doc_id, true);
+        app.views
+            .diff_mut()
+            .unwrap()
+            .set_code_selection(Some(d_moved.selection));
+        app.ui.mouse.diff_selection_drag = Some(d_moved);
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::SHIFT
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        app.ui.mouse.divider_drag = Some(mk_div_drag(true));
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    5,
+                    KeyModifiers::CONTROL
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    5,
+                    KeyModifiers::CONTROL
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Drag(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                None,
+                None,
+                None,
+                &mut app,
+                18,
+                Some((40, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_left_down(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                None,
+                &mut app,
+                None
+            ),
+            EventOutcome::IGNORED
+        );
+
+        // File details popover dismissed on left-down and right-down without click-through.
+        app.views.diff_mut().unwrap().toggle_file_details();
+        let (_, rev_p1) = render_and_rev(&app, 80, 20);
+        assert_eq!(
+            handle_left_down(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                Some(rev_p1),
+                &mut app,
+                Some((80, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        app.views.diff_mut().unwrap().toggle_file_details();
+        let (_, rev_p2) = render_and_rev(&app, 80, 20);
+        assert_eq!(
+            handle_right_down(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                Some(rev_p2),
+                &mut app,
+                Some((80, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert!(app.modal.is_none());
+
+        // Tiny terminal right-down surfaces too_small_menu.
+        let (_, rev_tiny) = render_and_rev(&app, 10, 4);
+        assert_eq!(
+            handle_right_down(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    2,
+                    1,
+                    KeyModifiers::NONE
+                ),
+                Some(rev_tiny),
+                &mut app,
+                Some((10, 4))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(
+                crate::i18n::catalog(app.config.options.locale())
+                    .context_menu
+                    .too_small_menu
+            )
+        );
+        assert!(app.modal.is_none());
+
+        // 7. handle_modal_mouse_event: Prompt (Moved, pkt_rev 0, right-click in/out) & Confirm (in/out/invalid hits).
+        app.modal = Some(ModalState::Prompt(PromptState::new(PromptKind::Command)));
+        let (_, rev_prompt) = render_and_rev(&app, 80, 20);
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(MouseEventKind::Moved, 5, 5, KeyModifiers::NONE),
+                t0,
+                1,
+                Some(rev_prompt),
+                &mut app,
+                18,
+                Some((80, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    19,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                Some(0),
+                &mut app,
+                18,
+                Some((80, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    19,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                Some(rev_prompt),
+                &mut app,
+                18,
+                Some((80, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                Some(rev_prompt),
+                &mut app,
+                18,
+                Some((80, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert!(app.modal.is_none());
+
+        app.modal = Some(ModalState::Confirm(ConfirmState::new(
+            "Proceed? [y/N]".to_string(),
+            "true".to_string(),
+            Arc::new(RunCommand {
+                flags: RunFlags::default(),
+                command: "true".to_string(),
+            }),
+        )));
+        let (_, rev_cf) = render_and_rev(&app, 80, 20);
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    19,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                Some(rev_cf),
+                &mut app,
+                18,
+                Some((80, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Right),
+                    5,
+                    19,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                Some(rev_cf),
+                &mut app,
+                18,
+                Some((80, 20))
+            ),
+            EventOutcome::IGNORED
+        );
+        app.invalidate_presented_hits();
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                Some(rev_cf),
+                &mut app,
+                18,
+                Some((80, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        let (_, rev_cf2) = render_and_rev(&app, 80, 20);
+        assert_eq!(
+            handle_modal_mouse_event(
+                mouse_ev(
+                    MouseEventKind::Down(MouseButton::Left),
+                    5,
+                    5,
+                    KeyModifiers::NONE
+                ),
+                t0,
+                1,
+                Some(rev_cf2),
+                &mut app,
+                18,
+                Some((80, 20))
+            )
+            .repaint,
+            Repaint::Immediate
+        );
+        assert!(app.modal.is_none());
+    }
 }

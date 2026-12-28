@@ -1353,4 +1353,153 @@ mod tests {
             "scroll_line_up across Empty row at visible_height=1 must keep cursor in viewport"
         );
     }
+
+    #[test]
+    fn test_status_view_empty_rows_unmerged_no_color_select_and_macro_old_paths() {
+        use crate::canvas::{Canvas, GraphemeTable, RenderContext, ScreenGrid};
+        use crate::view::View as _;
+        use tigrs_core::macro_ctx::MacroContext;
+
+        type MacroOldPathCase<'a> = (
+            Option<&'a str>,
+            Option<Vec<u8>>,
+            StatusSection,
+            char,
+            Option<&'a str>,
+        );
+
+        // Empty-rows defensive guards and zero-size render.
+        let mut empty = StatusView::new(sample_report());
+        empty.rows.clear();
+        assert!(empty.selected_item().is_none());
+        assert!(empty.selected_section().is_none());
+        assert!(!empty.select_item(StatusSection::Staged, std::ffi::OsStr::new("missing.rs"), 5));
+        empty.move_down(1, 5);
+        empty.move_up(1, 5);
+        empty.scroll_bottom(5);
+        empty.set_cursor(3, 5);
+        assert_eq!(empty.cursor(), 0);
+
+        let opts_nc = ViewOptions {
+            no_color: true,
+            ..Default::default()
+        };
+        let caps = crate::term_cap::TerminalCapabilities::default();
+        let pal = opts_nc.ui_palette();
+        let dt = opts_nc.diff_theme(&caps);
+        let ctx_nc = RenderContext {
+            options: &opts_nc,
+            palette: &pal,
+            diff_theme: &dt,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut g0 = ScreenGrid::new(0, 0);
+        let mut gt = GraphemeTable::new();
+        {
+            let mut c0 = Canvas::new(&mut g0, &mut gt);
+            empty.render_to_canvas(&mut c0, &ctx_nc);
+        }
+        let mut g1 = ScreenGrid::new(40, 6);
+        {
+            let mut c1 = Canvas::new(&mut g1, &mut gt);
+            empty.render_to_canvas(&mut c1, &ctx_nc);
+        }
+
+        // `set_cursor` on trailing `Empty` row steps backward; `is_row_selectable` matches contract.
+        let mut view = StatusView::new(sample_report());
+        assert!(view.is_row_selectable(0)); // Header
+        assert!(view.is_row_selectable(1)); // Item
+        assert!(!view.is_row_selectable(2)); // Empty spacer
+        assert!(!view.is_row_selectable(999));
+        view.rows.push(StatusRow::Empty);
+        let last = view.rows.len() - 1;
+        view.set_cursor(last, 10);
+        assert_eq!(view.cursor(), last - 1);
+
+        // Unmerged item + `no_color` status/row rendering.
+        let mut report = StatusReport {
+            staged: vec![],
+            unstaged: vec![],
+            untracked: vec![StatusItem::new(
+                '?',
+                StatusSection::Untracked,
+                "new.txt",
+                None,
+            )],
+            unmerged: vec![StatusItem::new(
+                'U',
+                StatusSection::Unmerged,
+                "conf.rs",
+                None,
+            )],
+            branch: "main".to_string(),
+            head_commit: None,
+        };
+        let mut uv = StatusView::new(report.clone());
+        assert!(uv.select_item(StatusSection::Unmerged, std::ffi::OsStr::new("conf.rs"), 10));
+        let mut g2 = ScreenGrid::new(60, 8);
+        {
+            let mut c2 = Canvas::new(&mut g2, &mut gt);
+            uv.render_to_canvas(&mut c2, &ctx_nc);
+        }
+
+        // `populate_macro_context` covering all `(old_path, raw_old_path)` arms.
+        let cases: Vec<MacroOldPathCase<'_>> = vec![
+            (
+                Some("a.rs"),
+                Some(b"a.rs".to_vec()),
+                StatusSection::Staged,
+                'R',
+                Some("a.rs"),
+            ),
+            (
+                Some("a.rs"),
+                Some(b"b.rs".to_vec()),
+                StatusSection::Staged,
+                'R',
+                None,
+            ),
+            (Some("a\x1brs"), None, StatusSection::Staged, 'R', None),
+            (
+                Some("old.rs"),
+                None,
+                StatusSection::Staged,
+                'R',
+                Some("old.rs"),
+            ),
+            (
+                None,
+                Some(b"raw.rs".to_vec()),
+                StatusSection::Staged,
+                'R',
+                Some("raw.rs"),
+            ),
+            (None, Some(vec![0xff]), StatusSection::Staged, 'R', None),
+            (None, None, StatusSection::Untracked, '?', None),
+        ];
+        for (old_path, raw_old_path, section, code, expected) in cases {
+            let item = StatusItem {
+                path: "cur.rs".to_string(),
+                raw_path: b"cur.rs".to_vec(),
+                status_code: code,
+                section,
+                old_path: old_path.map(str::to_string),
+                raw_old_path,
+            };
+            report.staged.clear();
+            report.untracked.clear();
+            report.unmerged.clear();
+            if section == StatusSection::Untracked {
+                report.untracked.push(item);
+            } else {
+                report.staged.push(item);
+            }
+            let mut sv = StatusView::new(report.clone());
+            assert!(sv.select_item(section, std::ffi::OsStr::new("cur.rs"), 10));
+            let mut ctx = MacroContext::default();
+            sv.populate_macro_context(&mut ctx);
+            assert_eq!(ctx.file_old.as_deref(), expected);
+        }
+    }
 }

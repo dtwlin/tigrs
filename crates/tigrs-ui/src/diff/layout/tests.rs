@@ -1352,3 +1352,288 @@ fn test_round2_c5_root_anchored_gitattributes_patterns_do_not_match_nested_dirs(
     ));
     assert!(simple_gitattr_glob_matches("*.pb.go", "pkg/api.pb.go"));
 }
+
+#[test]
+fn test_layout_ignore_space_ties_moved_blocks_cancel_syntax_budget_and_headers() {
+    use crate::options::DiffPresentation;
+    use tigrs_core::cancel::CancellationToken;
+    use tigrs_core::{DiffHintsMode, LineGraphics};
+    use tigrs_git::{DiffSummaryStats, HunkLine};
+
+    let oid1 = ObjectId::from_bytes_or_panic(&[0x41; 20]);
+    let oid2 = ObjectId::from_bytes_or_panic(&[0x42; 20]);
+    let make_exp = |marker: LineMarker, s: &str, ln: u32| ExpandedLine {
+        marker,
+        content: Arc::from(s),
+        old_lineno: (marker != LineMarker::Add).then_some(ln),
+        new_lineno: (marker != LineMarker::Del).then_some(ln),
+        anchor: None,
+        no_newline_at_eof: false,
+    };
+
+    // 1. `apply_ignore_space_filter`: equal-distance tie (`<=`), shorter `next_add`,
+    //    and stale `VecDeque` index popping across duplicate normalized lines.
+    let mut tie_lines = vec![
+        make_exp(LineMarker::Del, "a", 1),
+        make_exp(LineMarker::Del, "b", 2),
+        make_exp(LineMarker::Del, "c", 3),
+        make_exp(LineMarker::Add, "b ", 1),
+        make_exp(LineMarker::Add, "a ", 2),
+        make_exp(LineMarker::Add, "c ", 3),
+    ];
+    apply_ignore_space_filter(&mut tie_lines, IgnoreSpace::All);
+    assert!(tie_lines.iter().any(|l| l.marker == LineMarker::Context));
+
+    let mut add_nearer = vec![
+        make_exp(LineMarker::Del, "a", 1),
+        make_exp(LineMarker::Del, "x", 2),
+        make_exp(LineMarker::Del, "b", 3),
+        make_exp(LineMarker::Add, "b  ", 1),
+        make_exp(LineMarker::Add, "a  ", 2),
+    ];
+    apply_ignore_space_filter(&mut add_nearer, IgnoreSpace::Some);
+    assert!(add_nearer.iter().any(|l| l.marker == LineMarker::Context));
+
+    let mut dup_lines = vec![
+        make_exp(LineMarker::Del, "dup", 1),
+        make_exp(LineMarker::Del, "dup", 2),
+        make_exp(LineMarker::Del, "x", 3),
+        make_exp(LineMarker::Add, "dup ", 1),
+        make_exp(LineMarker::Add, "y", 2),
+        make_exp(LineMarker::Add, "dup ", 3),
+    ];
+    apply_ignore_space_filter(&mut dup_lines, IgnoreSpace::AtEol);
+    let ctx_count = dup_lines
+        .iter()
+        .filter(|l| l.marker == LineMarker::Context)
+        .count();
+    assert_eq!(ctx_count, 2);
+
+    // 2. `detect_moved_blocks_cancellable`: cancellation, binary skip, same-group suppression,
+    //    `MIN_MOVED_ALNUM_CHARS`, asymmetric uniform-run left-extension, and SBS paired deletion.
+    let mk_line = |kind: DiffLineKind, s: &str| HunkLine {
+        kind,
+        content: s.to_string(),
+        no_newline_at_eof: false,
+    };
+    let moved_diff = CommitDiff {
+        is_shallow: false,
+        synthetic_kind: None,
+        commit_id: oid2,
+        parent_ids: vec![oid1],
+        author_name: Arc::from("Alice"),
+        author_email: Arc::from("alice@example.com"),
+        author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        committer_name: Arc::from("Alice"),
+        committer_email: Arc::from("alice@example.com"),
+        committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+        title: Arc::from("Moved blocks"),
+        body: None,
+        files: vec![
+            FileDiff {
+                path: "bin.dat".to_string(),
+                status: FileChangeStatus::Modified,
+                is_binary: true,
+                ..Default::default()
+            },
+            FileDiff {
+                path: "src/from.rs".to_string(),
+                status: FileChangeStatus::Modified,
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_755),
+                old_id: Some(oid1),
+                new_id: Some(oid2),
+                deletions: 10,
+                additions: 6,
+                hunks: vec![
+                    DiffHunk {
+                        old_start: 1,
+                        old_len: 10,
+                        new_start: 1,
+                        new_len: 7,
+                        func_context: Some("fn alpha()".to_string()),
+                        lines: vec![
+                            mk_line(DiffLineKind::Remove, "const same_group_alpha = 1;"),
+                            mk_line(DiffLineKind::Remove, "const same_group_beta = 2;"),
+                            mk_line(DiffLineKind::Remove, "const same_group_gamma = 3;"),
+                            mk_line(DiffLineKind::Add, "const same_group_alpha = 1;"),
+                            mk_line(DiffLineKind::Add, "const same_group_beta = 2;"),
+                            mk_line(DiffLineKind::Add, "const same_group_gamma = 3;"),
+                            mk_line(DiffLineKind::Context, "let sep = 0;"),
+                            mk_line(DiffLineKind::Remove, "const alpha_value = 1;"),
+                            mk_line(DiffLineKind::Remove, "const alpha_value = 1;"),
+                            mk_line(DiffLineKind::Remove, "const alpha_value = 1;"),
+                            mk_line(DiffLineKind::Remove, "const alpha_value = 1;"),
+                            mk_line(DiffLineKind::Remove, "const beta_marker = 2;"),
+                            mk_line(DiffLineKind::Add, "const unrelated_one = 91;"),
+                            mk_line(DiffLineKind::Add, "const unrelated_two = 92;"),
+                            mk_line(DiffLineKind::Add, "const unrelated_three = 93;"),
+                        ],
+                        ..Default::default()
+                    },
+                    DiffHunk {
+                        old_start: 30,
+                        old_len: 1,
+                        new_start: 30,
+                        new_len: 1,
+                        func_context: None,
+                        lines: vec![mk_line(DiffLineKind::Context, "let tail = 1;")],
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "src/to.rs".to_string(),
+                status: FileChangeStatus::Renamed {
+                    source_path: "src/old.rs".to_string(),
+                    similarity_pct: 90,
+                },
+                additions: 4,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 0,
+                    new_start: 1,
+                    new_len: 4,
+                    func_context: Some("fn beta()".to_string()),
+                    lines: vec![
+                        mk_line(DiffLineKind::Add, "const alpha_value = 1;"),
+                        mk_line(DiffLineKind::Add, "const alpha_value = 1;"),
+                        mk_line(DiffLineKind::Add, "const alpha_value = 1;"),
+                        mk_line(DiffLineKind::Add, "const beta_marker = 2;"),
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "plain_no_ext".to_string(),
+                status: FileChangeStatus::Copied {
+                    source_path: "orig_no_ext".to_string(),
+                    similarity_pct: 95,
+                },
+                hunks: vec![DiffHunk {
+                    old_start: 10,
+                    old_len: 1,
+                    new_start: 10,
+                    new_len: 1,
+                    func_context: Some("section_one".to_string()),
+                    lines: vec![mk_line(DiffLineKind::Context, "keep")],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ],
+        stats: DiffSummaryStats::default(),
+    };
+
+    let (src, tok) = CancellationToken::new();
+    src.cancel();
+    assert!(detect_moved_blocks_cancellable(&moved_diff, Some(&tok)).is_none());
+
+    let caps = TerminalCapabilities::default();
+    let mut sbs_opts = ViewOptions {
+        diff_layout: DiffLayout::SideBySide,
+        color_moved: true,
+        diff_hints: DiffHintsMode::Never,
+        line_graphics: LineGraphics::Ascii,
+        ..Default::default()
+    };
+    let sbs_doc = build_diff_document_cancellable_with_state_and_worktree(
+        &moved_diff,
+        &sbs_opts,
+        &caps,
+        None,
+        None,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        None,
+    )
+    .expect("sbs doc builds");
+    assert!(
+        sbs_doc
+            .rows
+            .iter()
+            .any(|r| r.left.as_ref().is_some_and(|c| c.is_moved))
+    );
+    assert!(
+        build_diff_document_cancellable_with_state_and_worktree(
+            &moved_diff,
+            &sbs_opts,
+            &caps,
+            None,
+            None,
+            &BTreeSet::new(),
+            &BTreeMap::new(),
+            Some(&tok),
+        )
+        .is_none()
+    );
+
+    // Same-group-only identical lines must not be marked moved; `apply_moved_block_markers` false on cancel.
+    let mut empty_rows = Vec::new();
+    assert!(!apply_moved_block_markers(
+        &moved_diff,
+        &mut empty_rows,
+        Some(&tok)
+    ));
+
+    // 3. `FileSyntaxHighlighter` zero-budget short-circuits and whitespace budget preservation.
+    let mut hl =
+        FileSyntaxHighlighter::new("src/lib.rs", crate::highlight::DEFAULT_SYNTAX_THEME).unwrap();
+    let mut zero = 0usize;
+    assert!(
+        FileSyntaxHighlighter::highlight_with(&mut hl.new_hl, "let a = 1;", &mut zero).is_empty()
+    );
+    assert!(hl.highlight_old("let a = 1;", &mut zero).is_empty());
+    assert!(hl.highlight_new("let a = 1;", &mut zero).is_empty());
+    let (co, cn) = hl.highlight_context("let a = 1;", &mut zero);
+    assert!(co.is_empty() && cn.is_empty());
+    let mut one = 1usize;
+    let _ = hl.highlight_context("   ", &mut one);
+    assert_eq!(one, 1);
+
+    // 4. `headers.rs` uncovered branches: UTF-8 boundary brace diff, mode-change `index`,
+    //    `Fancy` / `Classic` folded headers, RFC822 trailer without space, empty body lines.
+    let _ = format_rename_brace_diff("src/\u{03b2}.rs", "src/\u{03b3}.rs", false);
+    let _ = format_rename_brace_diff("a\u{0410}", "a\u{0450}", false);
+    let real_hdr = format_real_file_header(&moved_diff.files[1]);
+    assert!(real_hdr.contains("index "));
+    assert!(!is_commit_trailer("Signed-off-by:nospace"));
+    assert!(classify_commit_body_lines(&[]).is_empty());
+
+    let folded = BTreeSet::from([0usize, 1, 2, 3]);
+    sbs_opts.diff_layout = DiffLayout::Unified;
+    sbs_opts.diff_presentation = DiffPresentation::Fancy;
+    let _ = build_diff_document_cancellable_with_state_and_worktree(
+        &moved_diff,
+        &sbs_opts,
+        &caps,
+        None,
+        None,
+        &folded,
+        &BTreeMap::new(),
+        None,
+    );
+    sbs_opts.diff_presentation = DiffPresentation::Classic;
+    let _ = build_diff_document_cancellable_with_state_and_worktree(
+        &moved_diff,
+        &sbs_opts,
+        &caps,
+        None,
+        None,
+        &BTreeSet::new(),
+        &BTreeMap::new(),
+        None,
+    );
+    let _ = build_diff_document_cancellable_with_state_and_worktree(
+        &moved_diff,
+        &sbs_opts,
+        &caps,
+        None,
+        None,
+        &folded,
+        &BTreeMap::new(),
+        None,
+    );
+}

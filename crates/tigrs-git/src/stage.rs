@@ -3050,4 +3050,191 @@ mod tests {
         stage_file(root, "first.txt", Some("nonexistent_old_path.txt"))
             .expect("stage_file retries with just path when old_path fails");
     }
+
+    #[test]
+    fn test_stage_submodule_rename_unborn_unstage_line_patch_and_error_paths() {
+        let (_dir, root) = create_test_repo();
+        let run_in = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. Submodule rename removes missing `old_path` via `update-index --force-remove`.
+        let new_sub = root.join("new_sub");
+        fs::create_dir_all(&new_sub).unwrap();
+        run_in(&new_sub, &["init", "-b", "main"]);
+        run_in(&new_sub, &["config", "user.name", "Alice Developer"]);
+        run_in(&new_sub, &["config", "user.email", "alice@example.com"]);
+        fs::write(new_sub.join("s.txt"), "sub\n").unwrap();
+        run_in(&new_sub, &["add", "s.txt"]);
+        run_in(&new_sub, &["commit", "-m", "sub init"]);
+        let sub_oid = run_in(&new_sub, &["rev-parse", "HEAD"]);
+        run_in(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{sub_oid},old_sub"),
+            ],
+        );
+        stage_file(&root, "new_sub", Some("old_sub")).expect("stage renamed submodule");
+        let staged_list = run_in(&root, &["ls-files", "--stage"]);
+        assert!(staged_list.contains("new_sub"), "{staged_list}");
+        assert!(!staged_list.contains("old_sub"), "{staged_list}");
+
+        // 2. Missing `path` and `old_path` fail after single-path retry / discard fallback.
+        assert!(matches!(
+            stage_file(&root, "missing_a.txt", Some("missing_b.txt")),
+            Err(TigError::Git(_))
+        ));
+        assert!(matches!(
+            discard_file_changes(&root, "missing_a.txt", Some("missing_b.txt")),
+            Err(TigError::Git(_))
+        ));
+
+        // 3. Bare repo without an index passes `safe_git_command` and traverses all three unstage
+        //    commands (`restore --staged`, `reset -q HEAD`, `rm --cached`) with `old_path` before
+        //    returning `TigError::Git`; a corrupt `.git/index` fails closed with `TigError::Security`
+        //    inside `safe_git_command`'s locked index probe.
+        let bare_unstage = tempfile::tempdir().unwrap();
+        run_in(bare_unstage.path(), &["init", "--bare", "-b", "main"]);
+        let bare_err = unstage_file(bare_unstage.path(), "nope.txt", Some("nope_old.txt"));
+        assert!(
+            matches!(bare_err, Err(TigError::Git(ref msg)) if msg.contains("git unstage failed:")),
+            "{bare_err:?}"
+        );
+
+        let unborn_dir = tempfile::tempdir().unwrap();
+        run_in(unborn_dir.path(), &["init", "-b", "main"]);
+        fs::write(unborn_dir.path().join(".git/index"), b"NOT_DIRC").unwrap();
+        let unborn_err = unstage_file(unborn_dir.path(), "nope.txt", Some("nope_old.txt"));
+        assert!(
+            matches!(unborn_err, Err(TigError::Security(_))),
+            "{unborn_err:?}"
+        );
+
+        // 4. Unix-only symlink escape and unreadable-dir guards.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode(std::path::PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+                }
+            }
+
+            let outside = tempfile::tempdir().unwrap();
+            let esc_link = root.join("esc_sub");
+            std::os::unix::fs::symlink(outside.path(), &esc_link).unwrap();
+            assert!(!is_checked_out_submodule_os(
+                &root,
+                std::ffi::OsStr::new("esc_sub")
+            ));
+
+            let blocked = root.join("blocked_dir");
+            fs::create_dir(&blocked).unwrap();
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+            let _restore = RestoreMode(blocked.clone());
+            if fs::read_dir(&blocked).is_err() {
+                assert!(matches!(
+                    reject_directory_containing_nested_git(&blocked, Path::new("blocked_dir")),
+                    Err(TigError::Security(_))
+                ));
+            }
+        }
+
+        // 5. Mid-hunk unselected `no_newline_at_eof` line strips trailing no-newline marker,
+        //    full-file deletion emits `deleted file mode` with `+0,0`, `synthesize_line_patch`
+        //    delegates properly, and empty/context-only `stage_lines`/`unstage_lines` are no-ops.
+        let mod_file = FileDiff {
+            path: "a.txt".to_string(),
+            raw_path: None,
+            raw_old_path: None,
+            status: FileChangeStatus::Modified,
+            old_id: None,
+            new_id: None,
+            old_mode: Some(0o100_644),
+            new_mode: Some(0o100_644),
+            is_binary: false,
+            is_generated: false,
+            additions: 1,
+            deletions: 1,
+            hunks: Vec::new(),
+        };
+        let mid_no_nl_hunk = DiffHunk {
+            old_start: 1,
+            old_len: 2,
+            new_start: 1,
+            new_len: 2,
+            func_context: None,
+            lines: vec![
+                HunkLine {
+                    kind: DiffLineKind::Remove,
+                    content: "old".to_string(),
+                    no_newline_at_eof: true,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Add,
+                    content: "added".to_string(),
+                    no_newline_at_eof: false,
+                },
+                HunkLine {
+                    kind: DiffLineKind::Context,
+                    content: "tail".to_string(),
+                    no_newline_at_eof: false,
+                },
+            ],
+            raw_lines: Vec::new(),
+        };
+        let patch_str = synthesize_line_patch(&mod_file, &mid_no_nl_hunk, 1).expect("patch");
+        assert!(
+            !patch_str.contains("\\ No newline at end of file"),
+            "{patch_str}"
+        );
+
+        let del_file = FileDiff {
+            status: FileChangeStatus::Deleted,
+            new_mode: None,
+            additions: 0,
+            deletions: 1,
+            ..mod_file.clone()
+        };
+        let del_hunk = DiffHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 0,
+            new_len: 0,
+            func_context: None,
+            lines: vec![HunkLine {
+                kind: DiffLineKind::Remove,
+                content: "gone".to_string(),
+                no_newline_at_eof: false,
+            }],
+            raw_lines: Vec::new(),
+        };
+        let del_patch = synthesize_line_patch(&del_file, &del_hunk, 0).expect("del patch");
+        assert!(
+            del_patch.contains("deleted file mode 100644"),
+            "{del_patch}"
+        );
+        assert!(del_patch.contains("@@ -1 +0,0 @@"), "{del_patch}");
+
+        assert!(stage_lines(&root, &mod_file, &mid_no_nl_hunk, &[2]).is_ok());
+        assert!(unstage_lines(&root, &mod_file, &mid_no_nl_hunk, &[]).is_ok());
+    }
 }

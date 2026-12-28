@@ -2834,4 +2834,278 @@ mod tests {
             "e\u{0301}"
         );
     }
+
+    #[test]
+    fn test_canvas_restyle_selection_style_fill_and_grapheme_bounds() {
+        use tigrs_core::config_enums::UiThemeId;
+
+        // `GraphemeTable` compaction threshold & clear.
+        let mut gt = GraphemeTable::new();
+        assert_eq!(gt.get(0), None);
+        for i in 0..GraphemeTable::COMPACT_THRESHOLD - 1 {
+            let s = format!("e\u{0301}{i}");
+            assert_ne!(gt.intern(&s), 0);
+        }
+        assert!(!gt.needs_compaction());
+        assert_ne!(gt.intern("e\u{0301}last"), 0);
+        assert!(gt.needs_compaction());
+        gt.clear();
+        assert!(gt.is_empty());
+
+        // `RenderContext::selection_style`, `read_only_badge_style`, and `muted_style`.
+        let caps_tc = TerminalCapabilities::default();
+        let caps_mono = TerminalCapabilities {
+            color_profile: ColorProfile::Monochrome,
+            ..Default::default()
+        };
+        for theme_id in [
+            UiThemeId::Default,
+            UiThemeId::TokyoNight,
+            UiThemeId::GithubLight,
+            UiThemeId::HighContrastDark,
+            UiThemeId::HighContrastLight,
+        ] {
+            let opts = crate::options::ViewOptions {
+                ui_theme: theme_id,
+                ..Default::default()
+            };
+            let pal = opts.ui_palette();
+            let dt = opts.diff_theme(&caps_tc);
+            let ctx = RenderContext {
+                options: &opts,
+                palette: &pal,
+                diff_theme: &dt,
+                caps: &caps_tc,
+                is_active_pane: true,
+            };
+            assert_ne!(ctx.selection_style(), ctx.cursor_style());
+            assert_eq!(ctx.muted_style(true), ctx.cursor_style());
+        }
+        let mut opts_nc = crate::options::ViewOptions {
+            no_color: true,
+            ..Default::default()
+        };
+        let pal = opts_nc.ui_palette();
+        let dt = opts_nc.diff_theme(&caps_mono);
+        let ctx_nc = RenderContext {
+            options: &opts_nc,
+            palette: &pal,
+            diff_theme: &dt,
+            caps: &caps_tc,
+            is_active_pane: true,
+        };
+        assert_eq!(
+            ctx_nc.read_only_badge_style(),
+            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::BOLD)
+        );
+        assert_eq!(
+            ctx_nc.selection_style(),
+            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::UNDERLINE)
+        );
+        opts_nc.no_color = false;
+        let ctx_mono = RenderContext {
+            options: &opts_nc,
+            palette: &pal,
+            diff_theme: &dt,
+            caps: &caps_mono,
+            is_active_pane: true,
+        };
+        assert_eq!(
+            ctx_mono.selection_style(),
+            Style::attrs_only(CellAttrs::REVERSE | CellAttrs::UNDERLINE)
+        );
+
+        // `fill_row_from`, `fill_rect`, and `restyle_span` wide-glyph hygiene + OOB.
+        let mut grid = ScreenGrid::new(6, 2);
+        assert!(grid.cell_mut(9, 0).is_none());
+        let mut table = GraphemeTable::new();
+        let hl = Style::fg_bg(Color::Black, Color::Yellow, CellAttrs::BOLD);
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            assert!(canvas.cell(9, 0).is_none());
+            canvas.fill_row(9, hl);
+            canvas.fill_row_from(9, 0, hl);
+            canvas.fill_rect(9, 0, 1, 1, ' ', hl);
+            canvas.restyle_span(9, 0, 1, hl);
+            canvas.restyle_span(0, 0, 0, hl);
+
+            // Row 0: "中a界b" -> cols 0..2 '中', 2 'a', 3..5 '界', 5 'b'.
+            canvas.put_str(0, 0, "中a界b", Style::default());
+            // Restyle starting on '中' continuation (col 1) through '界' head (col 3) -> expands 0..5.
+            canvas.restyle_span(1, 0, 3, hl);
+            for col in 0..5 {
+                assert_eq!(canvas.cell(col, 0).unwrap().bg, Some(Color::Yellow));
+            }
+            assert_eq!(canvas.cell(0, 0).unwrap().ch, '中');
+            assert_eq!(canvas.cell(3, 0).unwrap().ch, '界');
+            assert_eq!(canvas.cell(5, 0).unwrap().bg, None);
+
+            // `fill_rect` with wide char replaces it with ' ' and clears straddling wide heads/tails.
+            canvas.fill_rect(1, 0, 3, 1, '中', Style::default());
+            assert_eq!(canvas.cell(0, 0).unwrap().ch, ' ');
+            assert_eq!(canvas.cell(4, 0).unwrap().ch, ' ');
+
+            // `fill_row_from` clears orphaned head on left and continuation on sub-canvas right edge.
+            canvas.put_str(0, 1, "中界x", Style::default());
+            {
+                let mut sub = canvas.sub_canvas(1, 1, 2, 1);
+                sub.fill_row_from(0, 0, hl);
+            }
+            assert_eq!(canvas.cell(0, 1).unwrap().ch, ' ');
+            assert_eq!(canvas.cell(3, 1).unwrap().ch, ' ');
+
+            // `put_char`, `put_grapheme`, `cell_grapheme`, `put_truncated`, `put_str_right_aligned`.
+            assert_eq!(canvas.put_char(0, 0, '\x07', Style::default()), 0);
+            assert_eq!(canvas.put_char(0, 0, '\u{200b}', Style::default()), 0);
+            assert_eq!(canvas.put_grapheme(0, 9, "a", Style::default()), 0);
+            assert_eq!(canvas.put_grapheme(0, 0, "", Style::default()), 0);
+            assert_eq!(canvas.put_grapheme(0, 0, "\t", Style::default()), 1);
+            assert_eq!(canvas.put_grapheme(0, 0, "\x07\x1b", Style::default()), 0);
+            assert_eq!(canvas.put_grapheme(0, 0, "\u{200b}", Style::default()), 0);
+            assert_eq!(
+                canvas.put_grapheme(0, 0, "e\u{0301}\u{202e}", Style::default()),
+                1
+            );
+            let grapheme_id = canvas.cell(0, 0).unwrap().grapheme_id;
+            assert_eq!(canvas.cell_grapheme(grapheme_id), Some("e\u{0301}"));
+            assert_eq!(
+                canvas.put_str_max_checked(0, 0, "abc", 0, Style::default()),
+                (0, true)
+            );
+            assert_eq!(
+                canvas.put_str_max_checked(0, 0, "e\u{0301}\u{200b}中界", 2, Style::default()),
+                (1, true)
+            );
+            assert_eq!(
+                canvas.put_str_max_checked(0, 0, "a\x07中\u{202e}", 2, Style::default()),
+                (1, true)
+            );
+            assert_eq!(canvas.put_truncated(0, 0, "abcdef", 3, Style::default()), 3);
+            assert_eq!(
+                canvas.put_str_right_aligned(0, 0, "hi", 0, Style::default()),
+                0
+            );
+            assert_eq!(
+                canvas.put_str_right_aligned(0, 0, "hi", 4, Style::default()),
+                4
+            );
+            assert_eq!(canvas.cell(2, 0).unwrap().ch, 'h');
+            assert_eq!(
+                canvas.put_str_right_aligned(0, 0, "abcdef", 3, Style::default()),
+                3
+            );
+        }
+    }
+
+    #[test]
+    fn test_canvas_tabs_highlighted_sgr_escapes_and_apply_sgr_params() {
+        let mut grid = ScreenGrid::new(5, 3);
+        let mut table = GraphemeTable::new();
+        let span = crate::highlight::SyntaxSpan {
+            start: 0,
+            end: 8,
+            fg: Color::Cyan,
+            bold: true,
+            italic: true,
+        };
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut table);
+            assert_eq!(canvas.put_str_tabs(9, 0, "a", 4, 0, 5, Style::default()), 0);
+            assert_eq!(
+                canvas.put_str_tabs(0, 0, "\t\u{200b}x", 8, 0, 2, Style::default()),
+                2
+            );
+            assert_eq!(
+                canvas.put_str_tabs(0, 0, "e\u{0301}\u{202e}\x07中界", 4, 0, 2, Style::default()),
+                1
+            );
+
+            assert_eq!(
+                canvas.put_highlighted_str(
+                    9,
+                    0,
+                    "a",
+                    std::slice::from_ref(&span),
+                    0,
+                    4,
+                    Style::default(),
+                    ColorProfile::TrueColor,
+                    5,
+                ),
+                0
+            );
+            assert_eq!(
+                canvas.put_highlighted_str(
+                    0,
+                    1,
+                    "\t\u{200b}a",
+                    std::slice::from_ref(&span),
+                    0,
+                    8,
+                    Style::default(),
+                    ColorProfile::TrueColor,
+                    2,
+                ),
+                2
+            );
+            let w_hl = canvas.put_highlighted_str(
+                0,
+                1,
+                "中\u{200b}e\u{0301}\u{202e}界",
+                std::slice::from_ref(&span),
+                1,
+                4,
+                Style::default(),
+                ColorProfile::TrueColor,
+                3,
+            );
+            assert_eq!(w_hl, 2);
+
+            assert_eq!(canvas.put_sgr_str(0, 2, "", 0, 4, Style::default(), 5), 0);
+            assert_eq!(
+                canvas.put_sgr_str(0, 2, "\tx", 0, 8, Style::default(), 2),
+                2
+            );
+            let _ = canvas.put_sgr_str(0, 2, "a\x07e\u{0301}\u{202e}", 0, 4, Style::default(), 5);
+        }
+        assert_eq!(display_width_graphemes("e\u{0301}\u{202e}"), 1);
+
+        // `parse_or_skip_escape` malformed/unterminated/colon sequences.
+        for seq in [
+            b"\x1b".as_slice(),
+            b"\x1b[99:1:2m",
+            b"\x1b[1!2m",
+            b"\x1b[31",
+            b"\x1b]0;unterminated",
+            b"\x1bPunterminated",
+            b"\x1b((B",
+            b"\x1b(\xff",
+        ] {
+            let mut fg = None;
+            let mut bg = None;
+            let mut attrs = CellAttrs::empty();
+            let next = parse_or_skip_escape(seq, 0, &mut fg, &mut bg, &mut attrs);
+            assert!(next > 0 && next <= seq.len(), "seq={seq:?} next={next}");
+            assert_eq!((fg, bg, attrs), (None, None, CellAttrs::empty()));
+        }
+
+        // `apply_sgr_params` covering 21, 41/43/45/47, 101, 58;5;idx, and truncated 38/48/58.
+        let mut fg = None;
+        let mut bg = None;
+        let mut attrs = CellAttrs::BOLD | CellAttrs::DIM;
+        apply_sgr_params(
+            &[21, 41, 43, 45, 47, 101, 58, 5, 12],
+            &mut fg,
+            &mut bg,
+            &mut attrs,
+        );
+        assert_eq!(attrs, CellAttrs::DIM);
+        assert_eq!(bg, Some(Color::BrightRed));
+        apply_sgr_params(&[48, 2, 1, 2], &mut fg, &mut bg, &mut attrs);
+        assert_eq!(bg, Some(Color::BrightRed));
+        apply_sgr_params(&[0, 58, 2, 1], &mut fg, &mut bg, &mut attrs);
+        assert_eq!(attrs, CellAttrs::empty());
+        apply_sgr_params(&[], &mut fg, &mut bg, &mut attrs);
+        assert_eq!((fg, bg, attrs), (None, None, CellAttrs::empty()));
+    }
 }

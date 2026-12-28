@@ -5329,4 +5329,350 @@ mod tests {
             "rename resolution must diff against `parent_oid` (P2), not only first parent (P1)"
         );
     }
+
+    #[test]
+    fn test_worktree_fingerprint_matrix_target_stages_unborn_corrupt_and_bare() {
+        use std::ffi::OsStr;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let run_in = |cwd: &Path, args: &[&str], stdin_data: Option<&[u8]>| -> String {
+            let mut cmd = Command::new("git");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if stdin_data.is_some() {
+                cmd.stdin(std::process::Stdio::piped());
+            } else {
+                cmd.stdin(std::process::Stdio::null());
+            }
+            let mut child = cmd.spawn().expect("spawn git");
+            if let Some(bytes) = stdin_data {
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+            }
+            let out = child.wait_with_output().expect("wait git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // 1. Bare repository.
+        let bare = dir.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_in(&bare, &["init", "--bare", "-b", "main"], None);
+        let bare_eng = GitEngine::open(Some(&bare)).unwrap();
+        assert!(!bare_eng.is_worktree_regular_file_fast_os(OsStr::new("a.txt"), true));
+        assert!(matches!(
+            bare_eng.inspect_worktree_entry_fingerprint_os(OsStr::new("a.txt")),
+            Err(TigError::Git(_))
+        ));
+
+        // 2. Unborn repository without `.git/index`, then with corrupt `.git/index`.
+        let unborn = dir.path().join("unborn");
+        std::fs::create_dir_all(&unborn).unwrap();
+        run_in(&unborn, &["init", "-b", "main"], None);
+        std::fs::write(unborn.join("u.txt"), b"hello\n").unwrap();
+        let unborn_eng = GitEngine::open(Some(&unborn)).unwrap();
+        let unborn_fp = unborn_eng
+            .inspect_worktree_entry_fingerprint_os(OsStr::new("u.txt"))
+            .unwrap();
+        assert!(unborn_fp.index_entries.is_empty());
+        assert!(matches!(
+            unborn_fp.worktree,
+            WorktreeFileState::RegularFile {
+                len: 6,
+                executable: false,
+                ..
+            }
+        ));
+        std::fs::write(unborn.join(".git/index"), b"NOT_DIRC").unwrap();
+        assert!(matches!(
+            unborn_eng.inspect_worktree_entry_fingerprint_os(OsStr::new("u.txt")),
+            Err(TigError::Git(_))
+        ));
+
+        // 3. Normal repository: Missing, Directory, oversized sparse file, ENOTDIR, unborn
+        //    submodule, conflict stages 1..=3, and `inspect_worktree_target_fingerprint_os`.
+        let root = dir.path().join("wt");
+        std::fs::create_dir_all(root.join("plain_dir")).unwrap();
+        run_in(&root, &["init", "-b", "main"], None);
+        run_in(&root, &["config", "user.name", "Alice Developer"], None);
+        run_in(&root, &["config", "user.email", "alice@example.com"], None);
+        std::fs::write(root.join("base.txt"), b"base\n").unwrap();
+        run_in(&root, &["add", "base.txt"], None);
+        run_in(&root, &["commit", "-m", "init"], None);
+
+        let huge = std::fs::File::create(root.join("huge.bin")).unwrap();
+        huge.set_len(crate::tree::MAX_VIEW_BLOB_BYTES as u64 + 1)
+            .unwrap();
+        drop(huge);
+
+        let empty_sub = root.join("empty_sub");
+        std::fs::create_dir_all(&empty_sub).unwrap();
+        run_in(&empty_sub, &["init", "-b", "main"], None);
+
+        let b1 = run_in(&root, &["hash-object", "-w", "--stdin"], Some(b"base\n"));
+        let b2 = run_in(&root, &["hash-object", "-w", "--stdin"], Some(b"ours\n"));
+        let b3 = run_in(&root, &["hash-object", "-w", "--stdin"], Some(b"theirs\n"));
+        let idx_info = format!(
+            "100644 {b1} 1\tconflict.txt\n100644 {b2} 2\tconflict.txt\n100644 {b3} 3\tconflict.txt\n"
+        );
+        run_in(
+            &root,
+            &["update-index", "--index-info"],
+            Some(idx_info.as_bytes()),
+        );
+
+        let eng = GitEngine::open(Some(&root)).unwrap();
+        assert!(!eng.is_worktree_regular_file_fast_os(OsStr::new("../escape"), true));
+        assert!(!eng.is_worktree_regular_file_fast_os(OsStr::new("huge.bin"), false));
+
+        assert_eq!(
+            eng.inspect_worktree_entry_fingerprint_os(OsStr::new("absent.txt"))
+                .unwrap()
+                .worktree,
+            WorktreeFileState::Missing
+        );
+        assert_eq!(
+            eng.inspect_worktree_entry_fingerprint_os(OsStr::new("plain_dir"))
+                .unwrap()
+                .worktree,
+            WorktreeFileState::Directory
+        );
+        assert_eq!(
+            eng.inspect_worktree_entry_fingerprint_os(OsStr::new("huge.bin"))
+                .unwrap()
+                .worktree,
+            WorktreeFileState::Unsupported
+        );
+        assert!(matches!(
+            eng.inspect_worktree_entry_fingerprint_os(OsStr::new("base.txt/child")),
+            Err(TigError::Git(_))
+        ));
+        assert_eq!(
+            eng.inspect_worktree_entry_fingerprint_os(OsStr::new("empty_sub"))
+                .unwrap()
+                .worktree,
+            WorktreeFileState::Submodule { head_hex: None }
+        );
+
+        let conflict_fp = eng
+            .inspect_worktree_entry_fingerprint_os(OsStr::new("conflict.txt"))
+            .unwrap();
+        let stages: Vec<u8> = conflict_fp
+            .index_entries
+            .iter()
+            .map(|&(_, _, s)| s)
+            .collect();
+        assert_eq!(stages, vec![1, 2, 3]);
+
+        let t_none = eng
+            .inspect_worktree_target_fingerprint_os(OsStr::new("base.txt"), None)
+            .unwrap();
+        assert!(t_none.old.is_none());
+        let t_some = eng
+            .inspect_worktree_target_fingerprint_os(
+                OsStr::new("base.txt"),
+                Some(OsStr::new("absent.txt")),
+            )
+            .unwrap();
+        assert_eq!(t_some.old.unwrap().worktree, WorktreeFileState::Missing);
+
+        // 4. Unix-only: symlink-parent escape, FIFO, FIFO-HEAD submodule, unreadable file.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct RestoreMode(std::path::PathBuf);
+            impl Drop for RestoreMode {
+                fn drop(&mut self) {
+                    let _ =
+                        std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o644));
+                }
+            }
+
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("link_out")).unwrap();
+            assert!(!eng.is_worktree_regular_file_fast_os(OsStr::new("link_out/x"), true));
+            assert!(matches!(
+                eng.inspect_worktree_entry_fingerprint_os(OsStr::new("link_out/x")),
+                Err(TigError::Security(_))
+            ));
+
+            let pipe = root.join("pipe_file");
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&pipe)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert_eq!(
+                eng.inspect_worktree_entry_fingerprint_os(OsStr::new("pipe_file"))
+                    .unwrap()
+                    .worktree,
+                WorktreeFileState::Unsupported
+            );
+
+            let fifo_sub = root.join("fifo_sub");
+            std::fs::create_dir_all(&fifo_sub).unwrap();
+            run_in(&fifo_sub, &["init", "-b", "main"], None);
+            let sub_head = fifo_sub.join(".git/HEAD");
+            std::fs::remove_file(&sub_head).unwrap();
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&sub_head)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            assert!(matches!(
+                eng.inspect_worktree_entry_fingerprint_os(OsStr::new("fifo_sub")),
+                Err(TigError::Security(_))
+            ));
+
+            let no_read = root.join("no_read.txt");
+            std::fs::write(&no_read, b"secret\n").unwrap();
+            std::fs::set_permissions(&no_read, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let _restore = RestoreMode(no_read.clone());
+            if std::fs::File::open(&no_read).is_err() {
+                assert!(matches!(
+                    eng.inspect_worktree_entry_fingerprint_os(OsStr::new("no_read.txt")),
+                    Err(TigError::Git(_))
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn test_engine_gitlink_blob_upstream_revargs_pack_reload_and_reftable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let run_in = |cwd: &Path, args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_in(&root, &["init", "-b", "main"]);
+        run_in(&root, &["config", "user.name", "Alice Developer"]);
+        run_in(&root, &["config", "user.email", "alice@example.com"]);
+        std::fs::write(root.join("sub/a.txt"), "hello\n").unwrap();
+        run_in(&root, &["add", "sub/a.txt"]);
+        run_in(&root, &["commit", "-m", "c1"]);
+        let c1_hex = run_in(&root, &["rev-parse", "HEAD"]);
+        run_in(
+            &root,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{c1_hex},submod"),
+            ],
+        );
+        run_in(&root, &["commit", "-m", "c2 gitlink"]);
+        let c2 = ObjectId::from_hex(run_in(&root, &["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let mut eng = GitEngine::open(Some(&root)).unwrap();
+
+        // Default `chunk_size = None` streaming path.
+        let batches: Vec<_> = eng
+            .stream_commits(None, None, tigrs_core::CancellationToken::none())
+            .unwrap()
+            .collect::<Result<Vec<_>>>()
+            .unwrap();
+        let total: usize = batches.iter().map(Vec::len).sum();
+        assert_eq!(total, 2);
+
+        // `parse_rev_args_detailed` `.` -> `"."`, trailing `/` preservation, and bare `..` error.
+        let (spec, _) = eng
+            .parse_rev_args_detailed(&["--".to_string(), ".".to_string(), "sub/".to_string()])
+            .unwrap();
+        assert_eq!(spec.pathspecs, vec![".".to_string(), "sub/".to_string()]);
+        let (bare_sub_spec, _) = eng.parse_rev_args_detailed(&["sub/".to_string()]).unwrap();
+        assert_eq!(bare_sub_spec.pathspecs, vec!["sub/".to_string()]);
+        assert!(matches!(
+            eng.parse_rev_args_detailed(&["..".to_string()]),
+            Err(TigError::Argument(_))
+        ));
+
+        // `read_blob_at_commit_path` returns synthetic single-line blob for `160000` gitlinks.
+        let gitlink_blob = eng.read_blob_at_commit_path(c2, "submod").unwrap();
+        assert_eq!(gitlink_blob.size, 0);
+        assert!(!gitlink_blob.is_binary);
+        assert_eq!(gitlink_blob.lines.len(), 1);
+
+        // `resolve_upstream_in_process`: multi-wildcard refspec and non-`refs/` target return None.
+        run_in(&root, &["config", "branch.main.remote", "origin"]);
+        run_in(&root, &["config", "branch.main.merge", "refs/heads/main"]);
+        run_in(
+            &root,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/*/*:refs/remotes/origin/*/*",
+            ],
+        );
+        eng.purge_worktree_caches().unwrap();
+        assert_eq!(eng.resolve_upstream_in_process(), None);
+
+        run_in(
+            &root,
+            &[
+                "config",
+                "remote.origin.fetch",
+                "+refs/heads/main:custom/main",
+            ],
+        );
+        eng.purge_worktree_caches().unwrap();
+        assert_eq!(eng.resolve_upstream_in_process(), None);
+
+        // Repack changes `.git/objects/pack/`, exercising pack stamp re-recording on purge.
+        run_in(&root, &["repack", "-ad"]);
+        eng.purge_worktree_caches().unwrap();
+
+        // Optional reftable `current_branch`, `purge_worktree_caches`, and detached `head_ref_name`.
+        let rt_dir = dir.path().join("reftable_repo");
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let rt_init = Command::new("git")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", "--ref-format=reftable", "-b", "main"])
+            .current_dir(&rt_dir)
+            .output()
+            .expect("git init reftable");
+        if rt_init.status.success() {
+            run_in(&rt_dir, &["config", "user.name", "Alice Developer"]);
+            run_in(&rt_dir, &["config", "user.email", "alice@example.com"]);
+            run_in(&rt_dir, &["commit", "--allow-empty", "-m", "rt init"]);
+            let rt_hex = run_in(&rt_dir, &["rev-parse", "HEAD"]);
+            let mut rt_eng = GitEngine::open(Some(&rt_dir)).unwrap();
+            *rt_eng.cached_head.write() = None;
+            assert_eq!(rt_eng.current_branch().unwrap(), "main");
+
+            run_in(&rt_dir, &["checkout", "--detach", "HEAD"]);
+            rt_eng.purge_worktree_caches().unwrap();
+            assert_eq!(rt_eng.head_ref_name().as_deref(), Some(rt_hex.as_str()));
+        }
+    }
 }

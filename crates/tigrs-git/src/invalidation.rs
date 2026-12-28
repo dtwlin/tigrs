@@ -509,4 +509,149 @@ mod tests {
         );
         assert_eq!(sep_repo.config_snapshot().integer("core.abbrev"), Some(14));
     }
+
+    #[test]
+    fn test_purge_caches_reload_fallbacks_worktree_redirect_and_pack_subdirs() {
+        let temp = tempfile::tempdir().unwrap();
+        let run = |cwd: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        let outside = temp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+
+        // 1. `with_promoted_excludes` updates shared excludes and rejects post-open `core.worktree`.
+        let std_repo_dir = temp.path().join("std_repo");
+        std::fs::create_dir_all(&std_repo_dir).unwrap();
+        run(&std_repo_dir, &["init", "-b", "main"]);
+        let (mut std_repo, _, shared) =
+            crate::discovery::discover_repository_with_shared_excludes(Some(&std_repo_dir))
+                .unwrap();
+        let inv_std = CacheInvalidator::with_promoted_excludes(shared);
+        assert_eq!(inv_std.purge_caches(&mut std_repo).unwrap(), 2);
+
+        // `core.worktree` is resolved relative to `git_dir` (`std_repo/.git`), so `../../outside`
+        // escapes `std_repo` (whereas `../outside` stays inside it).
+        run(&std_repo_dir, &["config", "core.worktree", "../../outside"]);
+        let wt_cfg_err = inv_std.purge_caches(&mut std_repo);
+        assert!(
+            matches!(wt_cfg_err, Err(TigError::Security(_))),
+            "{wt_cfg_err:?}"
+        );
+
+        // 2. `.git` fallback when `reopen_worktree_repository` returns `Ok(None)`:
+        //    rejects planted `commondir`, and cleanly returns `Ok` when `candidate.reload()` fails.
+        let dot_repo_dir = temp.path().join("dot_repo");
+        std::fs::create_dir_all(&dot_repo_dir).unwrap();
+        run(&dot_repo_dir, &["init", "-b", "main"]);
+        let (mut dot_repo, _) = crate::discovery::discover_repository(Some(&dot_repo_dir)).unwrap();
+        let inv_dot = CacheInvalidator::new();
+        std::fs::remove_file(dot_repo_dir.join(".git/HEAD")).unwrap();
+        assert_eq!(inv_dot.purge_caches(&mut dot_repo).unwrap(), 2);
+
+        std::fs::write(dot_repo_dir.join(".git/commondir"), ".\n").unwrap();
+        let commondir_err = inv_dot.purge_caches(&mut dot_repo);
+        assert!(
+            matches!(commondir_err, Err(TigError::Security(_))),
+            "{commondir_err:?}"
+        );
+
+        // 3. `--separate-git-dir` with `.git` replaced by a different repo: `reopen` returns
+        //    `Ok(None)` and `can_preserve_wt == false` preserves the existing `workdir()`.
+        let sep_wt = temp.path().join("sep_wt2");
+        let sep_git = temp.path().join("sep_git2");
+        std::fs::create_dir_all(&sep_wt).unwrap();
+        run(
+            &sep_wt,
+            &[
+                "init",
+                "-b",
+                "main",
+                "--separate-git-dir",
+                sep_git.to_str().unwrap(),
+            ],
+        );
+        let (mut sep_repo, _) = crate::discovery::discover_repository(Some(&sep_wt)).unwrap();
+        std::fs::remove_file(sep_wt.join(".git")).unwrap();
+        run(&sep_wt, &["init", "-b", "decoy"]);
+        let inv_sep = CacheInvalidator::new();
+        assert_eq!(inv_sep.purge_caches(&mut sep_repo).unwrap(), 2);
+        assert!(sep_repo.workdir().is_some());
+
+        // 4. Linked worktree whose `.git` gitfile is replaced by a decoy repo: fallback reloads
+        //    via `gitdir` while workdir matches, and rejects once `gitdir` points outside.
+        let main_wt = temp.path().join("main_wt");
+        let linked_wt = temp.path().join("linked_wt");
+        std::fs::create_dir_all(&main_wt).unwrap();
+        run(&main_wt, &["init", "-b", "main"]);
+        run(&main_wt, &["config", "user.name", "Alice Developer"]);
+        run(&main_wt, &["config", "user.email", "alice@example.com"]);
+        run(&main_wt, &["commit", "--allow-empty", "-m", "init"]);
+        run(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                linked_wt.to_str().unwrap(),
+            ],
+        );
+        let (mut wt_repo, _) = crate::discovery::discover_repository(Some(&linked_wt)).unwrap();
+        let wt_git_dir = wt_repo.git_dir().to_path_buf();
+        std::fs::remove_file(linked_wt.join(".git")).unwrap();
+        run(&linked_wt, &["init", "-b", "decoy"]);
+        let inv_wt = CacheInvalidator::new();
+        assert_eq!(inv_wt.purge_caches(&mut wt_repo).unwrap(), 2);
+
+        std::fs::write(
+            wt_git_dir.join("gitdir"),
+            format!("{}/.git\n", outside.display()),
+        )
+        .unwrap();
+        let redirect_err = inv_wt.purge_caches(&mut wt_repo);
+        assert!(
+            matches!(redirect_err, Err(TigError::Security(_))),
+            "{redirect_err:?}"
+        );
+
+        // 5. Bare repo gaining `gitdir` fails closed; missing `HEAD` causes `reload()` -> `false`.
+        let bare_dir = temp.path().join("bare2.git");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        run(&bare_dir, &["init", "--bare", "-b", "main"]);
+        let (mut bare_repo, _) = crate::discovery::discover_repository(Some(&bare_dir)).unwrap();
+        let inv_bare = CacheInvalidator::new();
+        std::fs::write(
+            bare_dir.join("gitdir"),
+            format!("{}/.git\n", outside.display()),
+        )
+        .unwrap();
+        let bare_gitdir_err = inv_bare.purge_caches(&mut bare_repo);
+        assert!(
+            matches!(bare_gitdir_err, Err(TigError::Security(_))),
+            "{bare_gitdir_err:?}"
+        );
+        std::fs::remove_file(bare_dir.join("gitdir")).unwrap();
+        std::fs::remove_file(bare_dir.join("HEAD")).unwrap();
+        assert_eq!(inv_bare.purge_caches(&mut bare_repo).unwrap(), 2);
+
+        // 6. `scan_pack_dir` and slow-path `verify_pack_stamps` ignore subdirectories.
+        let pack_dir = temp.path().join("packs");
+        std::fs::create_dir_all(pack_dir.join("nested.pack")).unwrap();
+        let inv_pack = CacheInvalidator::new();
+        inv_pack.record_pack_stamps(&pack_dir).unwrap();
+        inv_pack.pack_stamps.write().dir_stamp = None;
+        assert!(inv_pack.verify_pack_stamps(&pack_dir).unwrap());
+    }
 }

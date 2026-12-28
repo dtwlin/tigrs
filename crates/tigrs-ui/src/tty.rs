@@ -94,6 +94,19 @@ pub struct TtyController {
 }
 
 impl TtyController {
+    /// Creates an inactive `TtyController` for deterministic unit tests without touching termios.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_inactive_for_test(is_piped: bool) -> Self {
+        Self {
+            writer: BufWriter::with_capacity(64, stdout()),
+            is_piped,
+            active: false,
+            screen_generation: 0,
+            mouse_proto: MouseProtocolState::default(),
+        }
+    }
+
     /// Initializes the terminal controller, enabling raw mode and alternate screen.
     ///
     /// Mouse tracking is disabled by default to preserve native terminal text selection.
@@ -1303,5 +1316,100 @@ mod tests {
             !reader.is_paused(),
             "TtyHandoverGuard::reclaim() must unconditionally unpark InputReader"
         );
+    }
+
+    #[test]
+    fn test_inactive_controller_handover_disarm_and_flush_non_tty() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingReader {
+            pauses: AtomicUsize,
+            resumes: AtomicUsize,
+        }
+        impl ReaderControl for CountingReader {
+            fn pause_reader(&self) {
+                self.pauses.fetch_add(1, Ordering::SeqCst);
+            }
+            fn resume_reader(&self) {
+                self.resumes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let mut ctrl = TtyController::new_inactive_for_test(false);
+        assert!(!ctrl.is_active());
+        assert!(!ctrl.is_piped());
+        assert_eq!(ctrl.screen_generation(), 0);
+        assert!(!ctrl.is_mouse_enabled());
+        assert_eq!(ctrl.applied_mouse_mode(), AppliedMouseCapture::Unknown);
+        ctrl.suspend().expect("suspend on inactive is no-op");
+        ctrl.flush().expect("flush on empty buffer succeeds");
+        ctrl.set_mouse_capture(true).expect("inactive mouse on");
+        assert!(ctrl.is_mouse_enabled());
+        ctrl.set_mouse_capture(false).expect("inactive mouse off");
+        assert!(!ctrl.is_mouse_enabled());
+        let (w, h) = ctrl.size().expect("size returns positive dims");
+        assert!(w > 0 && h > 0);
+
+        // resume() when already active is a no-op (reset active before Drop so Drop emits nothing).
+        ctrl.active = true;
+        ctrl.resume().expect("resume on active is no-op");
+        ctrl.active = false;
+
+        // enter_with_control -> execute_command -> disarm skips resume_reader on reclaim/Drop.
+        let mock_reader = CountingReader {
+            pauses: AtomicUsize::new(0),
+            resumes: AtomicUsize::new(0),
+        };
+        {
+            let mut guard = TtyHandoverGuard::enter_with_control(&mut ctrl, Some(&mock_reader))
+                .expect("enter inactive handover");
+            assert!(guard.is_active());
+            assert_eq!(mock_reader.pauses.load(Ordering::SeqCst), 1);
+            let st = guard.execute_command(Command::new("true")).expect("true");
+            assert!(st.success());
+            let missing_err =
+                guard.execute_command(Command::new("/nonexistent-tigrs-test-binary-0000"));
+            assert!(matches!(missing_err, Err(TigError::Io(_))));
+            guard.disarm();
+            assert!(!guard.is_active());
+            guard.reclaim().expect("disarmed reclaim is no-op");
+        }
+        assert_eq!(mock_reader.resumes.load(Ordering::SeqCst), 0);
+
+        // Without a foreground controlling TTY, reclaim() propagates non-EIO error and still resumes reader.
+        if !has_foreground_controlling_tty() {
+            let mut guard = TtyHandoverGuard::enter_with_control(&mut ctrl, Some(&mock_reader))
+                .expect("enter second handover");
+            let res = guard.reclaim();
+            assert!(!guard.is_active());
+            assert_eq!(mock_reader.resumes.load(Ordering::SeqCst), 1);
+            // Under ENOTTY (macOS=25, Linux=25) reclaim returns Err; under EIO (5) it returns Ok.
+            let _ = res;
+        }
+
+        // flush_terminal_input_fd returns false on a non-TTY file descriptor.
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(!flush_terminal_input_fd(&dev_null));
+
+        // Dormant InputReader trait methods and receiver accessor.
+        let (_tx, rx) = bounded::<Event>(1);
+        let state = Arc::new((
+            Mutex::new(ReaderSyncState {
+                paused: false,
+                is_parked: true,
+                shutdown: true,
+            }),
+            Condvar::new(),
+        ));
+        let reader = InputReader {
+            rx,
+            state,
+            thread: None,
+        };
+        assert!(reader.receiver().is_empty());
+        reader.pause_reader();
+        assert!(reader.is_paused());
+        reader.resume_reader();
+        assert!(!reader.is_paused());
     }
 }

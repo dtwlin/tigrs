@@ -372,14 +372,14 @@ impl Drop for SignalCoordinator {
     }
 }
 
+/// Serializes tests that install process-wide signal handlers or interact with
+/// `SignalCoordinator` / `LAST_EXIT_SIGNAL`, preventing parallel test interference.
+#[cfg(test)]
+pub(crate) static SIGNAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// Serializes tests that install process-wide signal handlers and raise signals
-    /// to `getpid()`, preventing parallel test interference.
-    static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn test_ui_signal_variants() {
@@ -680,5 +680,79 @@ mod tests {
         record_exit_signal(SIGTERM);
         assert_eq!(take_last_exit_signal(), Some(SIGTERM));
         assert_eq!(take_last_exit_signal(), None);
+    }
+
+    #[test]
+    fn test_signal_priority_pipe_eof_drain_sigint_and_closed_barrier() {
+        // wait_for_pipe_byte: returns true on written byte, false on EOF.
+        let (mut rd, mut wr) = UnixStream::pair().expect("unix stream pair");
+        wr.write_all(&[1u8]).expect("write wake byte");
+        assert!(wait_for_pipe_byte(&mut rd));
+        drop(wr);
+        assert!(!wait_for_pipe_byte(&mut rd));
+
+        let _guard = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let coordinator = SignalCoordinator::new().expect("create signal coordinator");
+
+        // All four flags set simultaneously drain in strict priority order.
+        coordinator.pending_flags.store(
+            FLAG_RESIZE | FLAG_RESUME | FLAG_SUSPEND | FLAG_QUIT,
+            Ordering::SeqCst,
+        );
+        assert_eq!(
+            coordinator.take_pending(),
+            vec![
+                UiSignal::Quit,
+                UiSignal::Suspend,
+                UiSignal::Resume,
+                UiSignal::Resize,
+            ]
+        );
+        assert!(coordinator.take_pending().is_empty());
+
+        // end_handover when not in handover skips barrier and drains interactive SIGINT.
+        coordinator.last_quit_signo.store(SIGINT, Ordering::SeqCst);
+        coordinator.pending_flags.store(FLAG_QUIT, Ordering::SeqCst);
+        coordinator.end_handover();
+        assert_eq!(coordinator.exit_signal(), None);
+        assert!(coordinator.take_pending().is_empty());
+
+        // Non-handover SIGINT sets exit_signal to SIGINT and queues Quit without clobbering SIGTERM.
+        signal_hook::low_level::raise(SIGINT).expect("raise SIGINT");
+        coordinator
+            .receiver()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("SIGINT wakeup");
+        assert_eq!(coordinator.exit_signal(), Some(SIGINT));
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Quit]);
+        coordinator.drain();
+        assert_eq!(coordinator.exit_signal(), None);
+
+        // SIGHUP raised during handover is preserved and re-queued like SIGTERM.
+        coordinator.begin_handover();
+        signal_hook::low_level::raise(SIGHUP).expect("raise SIGHUP");
+        coordinator.end_handover();
+        assert_eq!(coordinator.exit_signal(), Some(SIGHUP));
+        assert!(coordinator.receiver().try_recv().is_ok());
+        assert_eq!(coordinator.take_pending(), vec![UiSignal::Quit]);
+
+        // Subsequent non-handover SIGINT must NOT overwrite SIGHUP in last_quit_signo.
+        signal_hook::low_level::raise(SIGINT).expect("raise SIGINT after SIGHUP");
+        coordinator
+            .receiver()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("SIGINT wakeup after SIGHUP");
+        assert_eq!(coordinator.exit_signal(), Some(SIGHUP));
+        let _ = coordinator.take_pending();
+
+        // CloseBarrierOnExit wakes end_handover immediately without waiting for timeout.
+        coordinator.handover_active.store(true, Ordering::SeqCst);
+        {
+            let _exit = CloseBarrierOnExit(Arc::clone(&coordinator.sync_done));
+        }
+        coordinator.end_handover();
+        assert!(!coordinator.handover_active.load(Ordering::SeqCst));
     }
 }

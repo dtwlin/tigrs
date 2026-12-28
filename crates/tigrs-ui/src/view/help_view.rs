@@ -1736,4 +1736,130 @@ mod tests {
         hv.set_cursor(10, 8);
         assert_eq!(hv.cursor(), 10);
     }
+
+    #[test]
+    fn test_help_view_compact_keys_labels_option_shortcut_and_selectability() {
+        use crate::canvas::{Canvas, GraphemeTable, RenderContext, ScreenGrid};
+        use crate::keymap::{Key, KeymapEngine};
+        use crate::options::OptionId;
+        use crate::view::View as _;
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        // `help_action_label`: `max_w == 1` truncates without ellipsis, short alias (`"nu"`) wins
+        // when it fits, and an option whose aliases are all longer than `max_w` truncates with `…`.
+        let desc = OptionId::LineNumber.descriptor();
+        assert_eq!(help_action_label(desc, 1), "l");
+        assert_eq!(help_action_label(desc, 3), "nu");
+        let ell = help_action_label(OptionId::DiffLayout.descriptor(), 3);
+        assert_eq!(ell, "di…");
+        assert!(display_width_graphemes(&ell) <= 3);
+
+        // `format_compact_key` modified special-key arms.
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::PageDown, KeyModifiers::CONTROL)),
+            "<C-PgDn>"
+        );
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::PageUp, KeyModifiers::CONTROL)),
+            "<C-PgUp>"
+        );
+        assert_eq!(
+            format_compact_key(Key::new(KeyCode::Backspace, KeyModifiers::CONTROL)),
+            "<C-Backspace>"
+        );
+
+        // `option_view_shortcut_for_keymap`: unbound -> non-primary scope -> generic fallback.
+        let mut km = KeymapEngine::new();
+        assert_eq!(
+            option_view_shortcut_for_keymap(OptionId::LineNumber, &km),
+            None
+        );
+        km.bind_str("help", "9", "toggle-lineno").unwrap();
+        assert_eq!(
+            option_view_shortcut_for_keymap(OptionId::LineNumber, &km).as_deref(),
+            Some("9")
+        );
+        km.bind_str("generic", "8", "toggle-lineno").unwrap();
+        assert_eq!(
+            option_view_shortcut_for_keymap(OptionId::LineNumber, &km).as_deref(),
+            Some("8")
+        );
+
+        // Empty keymap hits unbound `"-"` fallback; oversized chord exercises key truncation.
+        let mut long_km = KeymapEngine::new();
+        long_km
+            .bind_str(
+                "generic",
+                "<Ctrl-PageDown><Ctrl-PageUp><Ctrl-Backspace>",
+                "enter",
+            )
+            .unwrap();
+        long_km
+            .bind_str(
+                "generic",
+                "<Ctrl-PageDown><Ctrl-PageUp><Ctrl-Insert>",
+                "move-down",
+            )
+            .unwrap();
+        long_km
+            .bind_str(
+                "generic",
+                "<Alt-PageDown><Alt-PageUp><Alt-Delete>",
+                "move-up",
+            )
+            .unwrap();
+        long_km
+            .bind_str(
+                "generic",
+                "<Ctrl-Alt-PageDown><Ctrl-Alt-PageUp><Ctrl-Alt-Home>",
+                "scroll-page-down",
+            )
+            .unwrap();
+        let hv = HelpView::from_keymap(&long_km);
+        assert!(hv.rows.iter().any(|r| matches!(r, HelpRow::Blank)));
+        assert!(
+            hv.is_row_selectable(
+                hv.rows
+                    .iter()
+                    .position(|r| matches!(r, HelpRow::Section(_)))
+                    .unwrap()
+            )
+        );
+        assert!(
+            hv.is_row_selectable(
+                hv.rows
+                    .iter()
+                    .position(|r| matches!(r, HelpRow::Binding { .. }))
+                    .unwrap()
+            )
+        );
+        assert!(
+            !hv.is_row_selectable(
+                hv.rows
+                    .iter()
+                    .position(|r| matches!(r, HelpRow::Blank))
+                    .unwrap()
+            )
+        );
+        assert!(!hv.is_row_selectable(usize::MAX));
+
+        // Zero-size and tall (past-EOF blank fill) renders.
+        let opts = crate::options::ViewOptions::default();
+        let caps = crate::term_cap::TerminalCapabilities::default();
+        let pal = opts.ui_palette();
+        let dt = opts.diff_theme(&caps);
+        let ctx = RenderContext {
+            options: &opts,
+            palette: &pal,
+            diff_theme: &dt,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut gt = GraphemeTable::new();
+        let mut g0 = ScreenGrid::new(0, 0);
+        hv.render_to_canvas(&mut Canvas::new(&mut g0, &mut gt), &ctx);
+        let tall_h = hv.line_count() + 10;
+        let mut gtall = ScreenGrid::new(80, tall_h);
+        hv.render_to_canvas(&mut Canvas::new(&mut gtall, &mut gt), &ctx);
+    }
 }

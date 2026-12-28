@@ -336,8 +336,10 @@ pub fn format_real_file_header(file: &tigrs_git::FileDiff) -> String {
     lines.join("\n")
 }
 
+/// Returns the canonical Git unified-diff starting line number for a `(start, len)` range,
+/// converting 1-based zero-length anchor coordinates to `0` (or `N - 1` mid-file).
 #[inline]
-const fn canonical_hunk_range_start(start: u32, len: u32) -> u32 {
+pub(crate) const fn canonical_hunk_range_start(start: u32, len: u32) -> u32 {
     if len == 0 {
         start.saturating_sub(1)
     } else {

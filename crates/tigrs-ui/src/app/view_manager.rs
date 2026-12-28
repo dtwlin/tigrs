@@ -755,4 +755,56 @@ mod tests {
         assert_eq!(vm2.active_view(), Some(ViewKind::Main));
         assert_eq!(vm2.split_views(), Some((ViewKind::Main, ViewKind::Diff)));
     }
+
+    #[test]
+    fn test_hide_view_sole_noop_focus_only_missing_and_staging_diff_owner() {
+        let mut vm = ViewManager::default();
+        assert!(!vm.cycle_next());
+        vm.focus_only(ViewKind::Main); // uninstantiated -> no-op
+        assert!(vm.stack().is_empty());
+
+        vm.open_pager(PagerView::new("p".to_string(), vec!["a".to_string()]));
+        assert!(!vm.cycle_next());
+        // hide_view on sole view is a no-op.
+        vm.hide_view(ViewKind::Pager);
+        assert_eq!(vm.stack(), &[ViewKind::Pager]);
+
+        // hide_view when stacked retains slot while removing from stack.
+        vm.open_main(MainView::new("main".to_string()));
+        vm.push_view(ViewKind::Pager);
+        assert_eq!(vm.split_views(), Some((ViewKind::Main, ViewKind::Pager)));
+        vm.hide_view(ViewKind::Pager);
+        assert_eq!(vm.stack(), &[ViewKind::Main]);
+        assert!(vm.has_view(ViewKind::Pager));
+        assert_eq!(vm.split_views(), None);
+
+        // Replacing a Main-owned commit diff with a staging diff clears diff_owner.
+        let diff = tigrs_git::CommitDiff {
+            commit_id: tigrs_git::ObjectId::from_bytes_or_panic(&[9; 20]),
+            parent_ids: vec![],
+            author_name: std::sync::Arc::from("Alice Developer"),
+            author_email: std::sync::Arc::from("alice@example.com"),
+            author_date: String::new(),
+            committer_name: std::sync::Arc::from("Alice Developer"),
+            committer_email: std::sync::Arc::from("alice@example.com"),
+            committer_date: String::new(),
+            title: std::sync::Arc::from("t"),
+            body: None,
+            files: vec![],
+            stats: tigrs_git::DiffSummaryStats::default(),
+            is_shallow: false,
+            synthetic_kind: None,
+        };
+        vm.open_diff(crate::view::DiffView::new_with_options(
+            diff.clone(),
+            &crate::ViewOptions::default(),
+            None,
+        ));
+        assert_eq!(vm.diff_owner(), Some(ViewKind::Main));
+        let item =
+            tigrs_git::StatusItem::new('M', tigrs_git::StatusSection::Unstaged, "a.rs", None);
+        vm.set_diff(crate::view::DiffView::new_status(diff, item));
+        assert_eq!(vm.diff_owner(), None);
+        assert_eq!(vm.split_views(), None);
+    }
 }

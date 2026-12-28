@@ -551,10 +551,12 @@ pub(crate) fn render_active_direct_buffered<W: Write>(
 ) -> Result<bool> {
     if width == 0 || height == 0 {
         app.ui.renderer.borrow_mut().invalidate_hits();
-        if let Some(payload) = app.ui.pending_clipboard_yank.borrow_mut().take() {
+        let pending_yank = app.ui.pending_clipboard_yank.borrow().clone();
+        if let Some(ref payload) = pending_yank {
             let mut osc = Vec::new();
-            crate::canvas::write_osc52_clipboard_to_spool(&payload, &mut osc);
+            crate::canvas::write_osc52_clipboard_to_spool(payload, &mut osc);
             writer.write_all(&osc)?;
+            *app.ui.pending_clipboard_yank.borrow_mut() = None;
         }
         return Ok(true);
     }
@@ -1127,5 +1129,227 @@ mod tests {
             "retry after failed write must emit preserved OSC 52 clipboard yank"
         );
         assert!(app.ui.pending_clipboard_yank.borrow().is_none());
+    }
+
+    #[test]
+    fn test_zero_size_render_preserves_clipboard_yank_on_write_failure() {
+        struct FailWriter;
+        impl Write for FailWriter {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "simulated zero-size write failure",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let app = AppState::default();
+        *app.ui.pending_clipboard_yank.borrow_mut() = Some("keep-me".to_string());
+
+        let mut failing = FailWriter;
+        assert!(render_active_direct(&app, &mut failing, 0, 0).is_err());
+        assert_eq!(
+            app.ui.pending_clipboard_yank.borrow().as_deref(),
+            Some("keep-me"),
+            "zero-size write failure must preserve pending_clipboard_yank for retry"
+        );
+
+        let mut ok_buf = Vec::new();
+        assert!(render_active_direct_buffered(&app, &mut ok_buf, 0, 0).unwrap());
+        assert!(String::from_utf8_lossy(&ok_buf).contains("\x1b]52;c;"));
+        assert!(app.ui.pending_clipboard_yank.borrow().is_none());
+    }
+
+    #[test]
+    fn test_paint_divider_drag_guide_and_buffered_hit_commit_paths() {
+        use crate::app::ui_session::{DividerDragState, SplitDragAxis};
+        use crate::options::{LineGraphics, VerticalSplitMode};
+        use tigrs_core::SplitSize;
+
+        let mut app = AppState::default();
+        app.config.options.mouse = true;
+        app.config.options.vertical_split = VerticalSplitMode::Vertical;
+        app.views.open_help(crate::view::HelpView::new());
+        app.views.open_pager(crate::view::PagerView::new(
+            "p".to_string(),
+            vec!["x".to_string()],
+        ));
+
+        let v_layout = app.view_layout(40, 10);
+        assert!(matches!(
+            v_layout,
+            Some(ViewLayout::Split { vertical: true, .. })
+        ));
+
+        let mut drag = DividerDragState {
+            axis: SplitDragAxis::Vertical,
+            primary_kind: ViewKind::Help,
+            secondary_kind: ViewKind::Pager,
+            term_width: 40,
+            term_height: 10,
+            start_col: 20,
+            start_row: 5,
+            pressed_at: Instant::now(),
+            origin_divider_pos: 20,
+            initial_size: SplitSize::Cells(19),
+            candidate_size: SplitSize::Cells(19),
+            guide_pos: 20,
+            guide_secondary_cells: 19,
+            moved_axis: false,
+        };
+        let palette = app.config.options.ui_palette();
+
+        // Suppressed when !moved_axis, when modal is open, or on size/layout mismatch.
+        let mut grid = ScreenGrid::new(40, 10);
+        let mut graphemes = GraphemeTable::new();
+        app.ui.mouse.divider_drag = Some(drag);
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_divider_drag_guide(&app, v_layout, &mut canvas, &palette);
+        }
+        assert_eq!(grid.cell(20, 0).unwrap().ch, ' ');
+
+        drag.moved_axis = true;
+        app.ui.mouse.divider_drag = Some(drag);
+        app.modal = Some(crate::prompt::ModalState::prompt(
+            crate::prompt::PromptKind::Command,
+        ));
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_divider_drag_guide(&app, v_layout, &mut canvas, &palette);
+        }
+        assert_eq!(grid.cell(20, 0).unwrap().ch, ' ');
+        app.modal = None;
+
+        // Zero-size canvas and mismatched dimensions/layout are ignored cleanly.
+        let mut empty_grid = ScreenGrid::new(0, 0);
+        {
+            let mut canvas = Canvas::new(&mut empty_grid, &mut graphemes);
+            paint_divider_drag_guide(&app, v_layout, &mut canvas, &palette);
+        }
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_divider_drag_guide(&app, None, &mut canvas, &palette);
+        }
+        assert_eq!(grid.cell(20, 0).unwrap().ch, ' ');
+
+        // Vertical guide with Cells, Ascii, and no_color.
+        app.config.options.no_color = true;
+        app.config.options.line_graphics = LineGraphics::Ascii;
+        {
+            let mut canvas = Canvas::new(&mut grid, &mut graphemes);
+            paint_divider_drag_guide(&app, v_layout, &mut canvas, &palette);
+        }
+        assert_eq!(grid.cell(20, 0).unwrap().ch, '|');
+
+        // Horizontal guide with Cells (rows) and Utf8 on a narrow terminal where badge_w >= w.
+        app.config.options.no_color = false;
+        app.config.options.line_graphics = LineGraphics::Utf8;
+        app.config.options.vertical_split = VerticalSplitMode::Horizontal;
+        let h_layout = Some(ViewLayout::Split {
+            primary: PaneLayout {
+                kind: ViewKind::Help,
+                x: 0,
+                y: 0,
+                width: 4,
+                height: 4,
+            },
+            secondary: PaneLayout {
+                kind: ViewKind::Pager,
+                x: 0,
+                y: 4,
+                width: 4,
+                height: 4,
+            },
+            vertical: false,
+        });
+        drag.axis = SplitDragAxis::Horizontal;
+        drag.term_width = 4;
+        drag.term_height = 8;
+        drag.guide_pos = 4;
+        app.ui.mouse.divider_drag = Some(drag);
+        let mut narrow = ScreenGrid::new(4, 8);
+        {
+            let mut canvas = Canvas::new(&mut narrow, &mut graphemes);
+            paint_divider_drag_guide(&app, h_layout, &mut canvas, &palette);
+        }
+        assert_ne!(narrow.cell(0, 4).unwrap().ch, '\0');
+
+        // Horizontal guide with Percent and wide canvas + Vertical guide with badge_w >= w.
+        drag.term_width = 40;
+        drag.term_height = 10;
+        drag.guide_pos = 5;
+        drag.candidate_size = SplitSize::Percent(50);
+        app.ui.mouse.divider_drag = Some(drag);
+        let mut wide = ScreenGrid::new(40, 10);
+        {
+            let mut canvas = Canvas::new(&mut wide, &mut graphemes);
+            paint_divider_drag_guide(&app, app.view_layout(40, 10), &mut canvas, &palette);
+        }
+        assert_eq!(wide.cell(0, 5).unwrap().ch, '━');
+
+        app.ui.mouse.divider_drag = None;
+
+        // Buffered render: first frame changes mapping; identical frame keeps revision;
+        // disabling mouse clears presented_hits; commit_pending_hits returns 0 when invalid.
+        let mut buf = Vec::new();
+        assert!(render_active_buffered(&app, &mut buf, 40, 10).unwrap());
+        let rev1 = app.commit_presented_hits();
+        assert!(rev1 >= 1);
+        buf.clear();
+        assert!(!render_active_buffered(&app, &mut buf, 40, 10).unwrap());
+        assert_eq!(app.commit_presented_hits(), rev1);
+
+        app.config.options.mouse = false;
+        buf.clear();
+        assert!(render_active_buffered(&app, &mut buf, 40, 10).unwrap());
+        assert_eq!(app.commit_presented_hits(), 0);
+        assert!(!app.ui.renderer.borrow().presented_hits().valid);
+
+        // CountingWriter::flush forwards cleanly, and render_pane_to_canvas handles absent Diff slot.
+        let mut cw = CountingWriter {
+            inner: Vec::new(),
+            bytes_written: 0,
+        };
+        cw.flush().unwrap();
+        let diff_theme = app.config.options.diff_theme(&app.config.caps);
+        let ctx = RenderContext {
+            options: &app.config.options,
+            palette: &palette,
+            diff_theme: &diff_theme,
+            caps: &app.config.caps,
+            is_active_pane: true,
+        };
+        let mut scratch = vec![crate::diff::paint::PaintedDiffRow::Empty];
+        let mut pane_hit = PresentedPaneHit::default();
+        let missing_pane = PaneLayout {
+            kind: ViewKind::Diff,
+            x: 0,
+            y: 0,
+            width: 20,
+            height: 5,
+        };
+        {
+            let mut canvas = Canvas::new(&mut wide, &mut graphemes);
+            render_pane_to_canvas(
+                &app,
+                &mut canvas,
+                &missing_pane,
+                &ctx,
+                true,
+                &mut scratch,
+                &mut pane_hit,
+            );
+        }
+        assert!(scratch.is_empty());
+
+        // None layout (no active views) renders cleanly with mouse enabled.
+        let mut empty_app = AppState::default();
+        empty_app.config.options.mouse = true;
+        buf.clear();
+        assert!(render_active_buffered(&empty_app, &mut buf, 20, 5).is_ok());
     }
 }

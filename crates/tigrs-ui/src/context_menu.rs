@@ -1734,6 +1734,7 @@ fn verify_live_diff_matches_reviewed(
             }
             live_diff.files.iter().any(|live_file| {
                 live_file.path == file.path
+                    && live_file.raw_path == file.raw_path
                     && live_file.raw_old_path == file.raw_old_path
                     && live_file.old_mode == file.old_mode
                     && live_file.new_mode == file.new_mode
@@ -1759,6 +1760,7 @@ fn verify_live_diff_matches_reviewed(
             }
             live_diff.files.iter().any(|live_file| {
                 live_file.path == file.path
+                    && live_file.raw_path == file.raw_path
                     && live_file.raw_old_path == file.raw_old_path
                     && live_file.old_mode == file.old_mode
                     && live_file.new_mode == file.new_mode
@@ -1930,14 +1932,20 @@ pub(crate) fn prepare_confirm_discard_with_engine(
             None,
             cm.btn_discard.to_string(),
         ),
-        CheckedMutationOp::DiscardHunk { hunk, .. } => (
-            cm.confirm_discard_hunk.to_string(),
-            Some(format!(
-                "@@ -{},{} +{},{} @@",
-                hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len
-            )),
-            cm.btn_discard.to_string(),
-        ),
+        CheckedMutationOp::DiscardHunk { hunk, .. } => {
+            let old_start =
+                crate::diff::layout::canonical_hunk_range_start(hunk.old_start, hunk.old_len);
+            let new_start =
+                crate::diff::layout::canonical_hunk_range_start(hunk.new_start, hunk.new_len);
+            (
+                cm.confirm_discard_hunk.to_string(),
+                Some(format!(
+                    "@@ -{old_start},{} +{new_start},{} @@",
+                    hunk.old_len, hunk.new_len
+                )),
+                cm.btn_discard.to_string(),
+            )
+        }
         CheckedMutationOp::DeleteUntrackedFile { .. } => (
             cm.confirm_delete_untracked.to_string(),
             None,
@@ -3395,5 +3403,1247 @@ mod tests {
             Some(5),
             "scroll_by must move off-screen selection to first visible safe enabled item"
         );
+    }
+
+    fn init_ci_git_repo() -> tempfile::TempDir {
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let run = |args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "0")
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed with {status}");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.name", "Alice Developer"]);
+        run(&["config", "user.email", "alice@example.com"]);
+        std::fs::write(dir.path().join("a.txt"), "line1\n").unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "").unwrap();
+        std::fs::write(dir.path().join("del.txt"), "gone\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("a.txt", dir.path().join("sym")).unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "initial"]);
+
+        std::fs::write(dir.path().join("a.txt"), "line1\nline2\n").unwrap();
+        std::fs::write(dir.path().join("empty.txt"), "hello\nworld\n").unwrap();
+        std::fs::remove_file(dir.path().join("del.txt")).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(dir.path().join("sym")).unwrap();
+            std::os::unix::fs::symlink("del.txt", dir.path().join("sym")).unwrap();
+            std::os::unix::fs::symlink("a.txt", dir.path().join("u_sym")).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn test_context_menu_state_rendering_and_build_across_all_views() {
+        use crate::diff::paint::{DiffCodeSelection, DiffSelectionPoint, DiffSelectionSide};
+        use crate::ui_theme::UiPalette;
+        use crate::view::{
+            BlameView, BlobView, DiffView, GrepMatch, GrepView, HelpView, LogView, MainView,
+            PagerView, ReflogView, RefsView, StashView, StatusView, TreeView,
+        };
+        use std::sync::Arc;
+        use tigrs_core::config_enums::UiThemeId;
+        use tigrs_git::{
+            BlameLine, BlameResult, BlobContent, CommitSummary, DiffLineKind, DiffSummaryStats,
+            FileChangeStatus, HunkLine, RefEntry, RefKind, ReflogEntry, StashEntry, StatusReport,
+            TreeEntry, TreeEntryKind, TreeListing, WorktreeEntryFingerprint,
+        };
+
+        let oid = |b: u8| ObjectId::from_bytes_or_panic(&[b; 20]);
+        let null_oid = ObjectId::null(gix::hash::Kind::Sha1);
+        let mk_commit = |b: u8| CommitSummary {
+            id: oid(b),
+            parents: smallvec::SmallVec::new(),
+            author_name: Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("init"),
+        };
+
+        // `max_visible_items_for_height`, `format_menu_title`, `needs_open_time_baseline`, `exact_copyable_file_diff_path`.
+        assert_eq!(max_visible_items_for_height(2, 10), 1);
+        assert_eq!(max_visible_items_for_height(3, 10), 1);
+        assert_eq!(max_visible_items_for_height(10, 20), 7);
+        for vk in [
+            ViewKind::Main,
+            ViewKind::Status,
+            ViewKind::Diff,
+            ViewKind::Tree,
+            ViewKind::Blame,
+            ViewKind::Log,
+            ViewKind::Refs,
+            ViewKind::Stash,
+            ViewKind::Reflog,
+            ViewKind::Grep,
+            ViewKind::Blob,
+            ViewKind::Pager,
+            ViewKind::Help,
+        ] {
+            assert!(format_menu_title(vk, None).starts_with('['));
+        }
+
+        let untracked = StatusItem::new('?', StatusSection::Untracked, "u.txt", None);
+        let unstaged = StatusItem::new('M', StatusSection::Unstaged, "a.txt", None);
+        assert!(needs_open_time_baseline(ViewKind::Status, None, None));
+        assert!(!needs_open_time_baseline(ViewKind::Main, None, None));
+        assert!(needs_open_time_baseline(
+            ViewKind::Diff,
+            Some(&untracked),
+            None
+        ));
+        let rev_bin = ReviewedDiffFingerprint {
+            files: vec![FileDiff {
+                path: "b.bin".to_string(),
+                new_id: None,
+                is_binary: true,
+                ..Default::default()
+            }],
+            selected_hunk: None,
+            selected_line_indices: None,
+            worktree_fingerprint: None,
+        };
+        assert!(needs_open_time_baseline(
+            ViewKind::Diff,
+            Some(&unstaged),
+            Some(&rev_bin)
+        ));
+        let rev_hashed = ReviewedDiffFingerprint {
+            files: vec![FileDiff {
+                path: "a.txt".to_string(),
+                new_id: Some(oid(1)),
+                is_binary: false,
+                ..Default::default()
+            }],
+            selected_hunk: None,
+            selected_line_indices: None,
+            worktree_fingerprint: None,
+        };
+        assert!(!needs_open_time_baseline(
+            ViewKind::Diff,
+            Some(&unstaged),
+            Some(&rev_hashed)
+        ));
+
+        assert_eq!(
+            exact_copyable_file_diff_path(&FileDiff {
+                path: "ok.rs".to_string(),
+                raw_path: Some(Box::from(*b"ok.rs")),
+                ..Default::default()
+            })
+            .as_deref(),
+            Some("ok.rs")
+        );
+        assert!(
+            exact_copyable_file_diff_path(&FileDiff {
+                path: "bad.rs".to_string(),
+                raw_path: Some(Box::from([0xff])),
+                ..Default::default()
+            })
+            .is_none()
+        );
+        assert!(
+            exact_copyable_file_diff_path(&FileDiff {
+                path: "bad.rs".to_string(),
+                raw_path: Some(Box::from(*b"a\nb.rs")),
+                ..Default::default()
+            })
+            .is_none()
+        );
+
+        // Empty / all-disabled / baseline-gated `ContextMenuState` navigation, scroll, compact line.
+        let mut empty_m = make_visual_test_menu("", Vec::new());
+        empty_m.selected = None;
+        assert_eq!(empty_m.first_safe_enabled_index(), None);
+        assert!(!empty_m.select_next(5));
+        assert!(!empty_m.select_prev(5));
+        assert!(!empty_m.scroll_by(1, 5));
+        assert!(empty_m.render_compact_line(30).contains("(Esc)"));
+
+        let mut gated = make_visual_test_menu(
+            "[status]",
+            vec![
+                ContextMenuItem::Action {
+                    id: ContextMenuActionId::PrimaryMutation,
+                    label: "Stage".to_string(),
+                    shortcut: Some("s".to_string()),
+                    enabled: true,
+                    destructive: false,
+                    payload: Box::new(ContextMenuPayload::CheckedMutation(
+                        CheckedMutationOp::StageFile {
+                            status_item: unstaged.clone(),
+                            from_diff: false,
+                        },
+                    )),
+                },
+                ContextMenuItem::Action {
+                    id: ContextMenuActionId::DiscardMutation,
+                    label: "Discard…".to_string(),
+                    shortcut: Some("!".to_string()),
+                    enabled: true,
+                    destructive: true,
+                    payload: Box::new(ContextMenuPayload::CheckedDiscard(
+                        CheckedMutationOp::DiscardFile {
+                            status_item: unstaged.clone(),
+                            from_diff: false,
+                        },
+                    )),
+                },
+            ],
+        );
+        gated.selected = None;
+        assert_eq!(gated.first_safe_enabled_index(), Some(0));
+        gated.status_baseline = StatusBaselineState::Pending { request_id: 1 };
+        assert!(!gated.is_item_effectively_enabled(0));
+        assert!(!gated.is_item_effectively_enabled(1));
+        assert!(!gated.select_next(2));
+        assert!(!gated.select_prev(2));
+        gated.status_baseline = StatusBaselineState::NotNeeded;
+        assert!(gated.select_next(1));
+        assert_eq!(gated.selected, Some(0));
+        gated.selected = None;
+        assert!(gated.select_prev(1));
+        assert_eq!(gated.selected, Some(1));
+        assert_eq!(gated.effective_first_visible(1), 1);
+        gated.first_visible = 1;
+        gated.ensure_visible(0, 1);
+        assert_eq!(gated.first_visible, 0);
+        gated.ensure_visible(1, 1);
+        assert_eq!(gated.first_visible, 1);
+        assert!(!gated.scroll_by(0, 1));
+        assert!(!gated.scroll_by(5, 1)); // already at max_top
+        assert!(gated.scroll_by(-1, 1));
+        assert_eq!(gated.first_visible, 0);
+        // Scrolling down onto destructive-only item clears selection.
+        assert!(gated.scroll_by(1, 1));
+        assert_eq!(gated.selected, None);
+
+        // Compact line for Preparing / Validating / ConfirmDiscard.
+        assert!(gated.wants_hover_tracking());
+        gated.phase = ContextMenuPhase::Preparing {
+            request_id: 1,
+            action_id: ContextMenuActionId::PrimaryMutation,
+            is_destructive: false,
+            initiating_click_at: Instant::now(),
+            browse_item_row: None,
+        };
+        assert!(!gated.wants_hover_tracking());
+        assert_eq!(gated.phase_tag(), 1);
+        assert!(!gated.render_compact_line(30).is_empty());
+        gated.phase = ContextMenuPhase::Validating {
+            request_id: 2,
+            op: Box::new(CheckedMutationOp::StageFile {
+                status_item: unstaged.clone(),
+                from_diff: false,
+            }),
+        };
+        assert_eq!(gated.phase_tag(), 3);
+        assert!(!gated.render_compact_line(30).is_empty());
+        let fp = WorktreeTargetFingerprint {
+            primary: WorktreeEntryFingerprint {
+                worktree: WorktreeFileState::Missing,
+                index_entries: Vec::new(),
+            },
+            old: None,
+        };
+        gated.phase = ContextMenuPhase::ConfirmDiscard(Box::new(ConfirmDiscardState {
+            op: CheckedMutationOp::DiscardFile {
+                status_item: unstaged.clone(),
+                from_diff: false,
+            },
+            scope_title: "Discard file".to_string(),
+            display_path: "a.txt".to_string(),
+            hunk_range: None,
+            confirm_label: "Discard".to_string(),
+            cancel_label: "Cancel".to_string(),
+            focused_confirm: false,
+            snapshot: fp,
+            status_item: unstaged.clone(),
+            browse_discard_row: None,
+            presented_at_rev: None,
+            initiating_click_at: Instant::now(),
+            pressed_button: None,
+        }));
+        assert!(gated.render_compact_line(40).contains("a.txt"));
+
+        // Tiny canvas, empty title, `no_color`, `Adaptive`, `Ascii`, `draw_top_border_with_title` edge widths.
+        let opts_ascii_nc = ViewOptions {
+            no_color: true,
+            line_graphics: LineGraphics::Ascii,
+            ..Default::default()
+        };
+        let pal_adaptive = UiPalette::for_theme(UiThemeId::Default);
+        let (_, tiny_l) = render_menu_grid(&empty_m, 10, 3, &opts_ascii_nc, &pal_adaptive);
+        assert_eq!(tiny_l.rect, CellRect::default());
+        let (_, empty_title_l) =
+            render_menu_grid(&empty_m, 24, 8, &ViewOptions::default(), &pal_adaptive);
+        assert_eq!(empty_title_l.rect.height, 2);
+
+        let glyphs = BoxGlyphs::for_graphics(LineGraphics::Ascii);
+        let styles = ContextMenuStyles::resolve(&opts_ascii_nc, &pal_adaptive);
+        let mut g = crate::canvas::ScreenGrid::new(10, 3);
+        let mut gt = crate::canvas::GraphemeTable::new();
+        {
+            let mut c = Canvas::new(&mut g, &mut gt);
+            draw_top_border_with_title(&mut c, 0, 0, 1, "t", false, &glyphs, &styles);
+            draw_top_border_with_title(&mut c, 0, 1, 4, "title", true, &glyphs, &styles);
+            draw_top_border_with_title(&mut c, 0, 2, 6, "t", true, &glyphs, &styles);
+        }
+        assert!(
+            compute_confirm_discard_geometry(
+                40,
+                10,
+                (0, 20),
+                &ConfirmDiscardSpec {
+                    scope_title: "Discard",
+                    display_path: "a.txt",
+                    hunk_range: None,
+                    cancel_label: "Cancel",
+                    confirm_label: "Discard",
+                    browse_discard_row: None,
+                },
+            )
+            .is_some()
+        );
+
+        // `build_context_menu` across all 13 views + chrome + `<Space>` hint + close/maximize guards.
+        let dir = init_ci_git_repo();
+        let engine = GitEngine::open(Some(dir.path())).expect("open repo");
+        let mut app = AppState {
+            engine: Some(engine),
+            ..AppState::default()
+        };
+        app.ui.keymap.bind_str("main", "<Space>", "enter").unwrap();
+
+        let make_diff = |status: FileChangeStatus, path: &str, with_hunk: bool| CommitDiff {
+            is_shallow: false,
+            synthetic_kind: None,
+            commit_id: oid(1),
+            parent_ids: vec![oid(0)],
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("feat"),
+            body: None,
+            files: vec![FileDiff {
+                path: path.to_string(),
+                status,
+                old_mode: Some(0o100_644),
+                new_mode: Some(0o100_644),
+                hunks: if with_hunk {
+                    vec![DiffHunk {
+                        old_start: 1,
+                        old_len: 1,
+                        new_start: 1,
+                        new_len: 1,
+                        lines: vec![HunkLine {
+                            kind: DiffLineKind::Add,
+                            content: "hello".to_string(),
+                            no_newline_at_eof: false,
+                        }],
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![]
+                },
+                ..Default::default()
+            }],
+            stats: DiffSummaryStats::default(),
+        };
+
+        // Main + chrome
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![mk_commit(1)]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+        assert!(!can_safely_close_pane(&app, ViewKind::Main));
+        let m_main =
+            build_context_menu(&app, ViewKind::Main, (0, 0), None, false, false, 1, 1).unwrap();
+        assert!(m_main.items.iter().any(|it| matches!(
+            it,
+            ContextMenuItem::Action { shortcut: Some(s), .. } if s == "Space"
+        )));
+        let m_chrome =
+            build_context_menu(&app, ViewKind::Main, (0, 0), None, true, false, 1, 2).unwrap();
+        assert!(m_chrome.items.iter().any(|it| matches!(
+            it,
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::Refresh,
+                ..
+            }
+        )));
+
+        // Status headers for all 4 sections
+        let report = StatusReport {
+            branch: "main".to_string(),
+            head_commit: Some(oid(1)),
+            staged: vec![StatusItem::new('M', StatusSection::Staged, "s.rs", None)],
+            unstaged: vec![StatusItem::new('M', StatusSection::Unstaged, "a.txt", None)],
+            untracked: vec![StatusItem::new(
+                '?',
+                StatusSection::Untracked,
+                "u.txt",
+                None,
+            )],
+            unmerged: vec![StatusItem::new('U', StatusSection::Unmerged, "c.rs", None)],
+        };
+        let mut sv = StatusView::new(report);
+        for idx in 0..sv.line_count() {
+            if matches!(sv.row_at(idx), Some(StatusRow::Header { .. })) {
+                sv.set_cursor(idx, 20);
+                app.views.set_status(sv);
+                app.views.focus_only(ViewKind::Status);
+                let mh =
+                    build_context_menu(&app, ViewKind::Status, (0, 0), None, false, false, 1, 3)
+                        .unwrap();
+                assert!(mh.items.iter().any(|it| matches!(
+                    it,
+                    ContextMenuItem::Action {
+                        id: ContextMenuActionId::OpenPrimary,
+                        ..
+                    }
+                )));
+                sv = StatusView::new(StatusReport {
+                    branch: "main".to_string(),
+                    head_commit: Some(oid(1)),
+                    staged: vec![StatusItem::new('M', StatusSection::Staged, "s.rs", None)],
+                    unstaged: vec![StatusItem::new('M', StatusSection::Unstaged, "a.txt", None)],
+                    untracked: vec![StatusItem::new(
+                        '?',
+                        StatusSection::Untracked,
+                        "u.txt",
+                        None,
+                    )],
+                    unmerged: vec![StatusItem::new('U', StatusSection::Unmerged, "c.rs", None)],
+                });
+            }
+        }
+        let _ = sv;
+
+        // Diff with code selection, Deleted (no OpenBlame), Untracked/Unmerged/Staged status_item, maximized split.
+        let mut dv_del = DiffView::new_status(
+            make_diff(FileChangeStatus::Deleted, "del.txt", true),
+            StatusItem::new('D', StatusSection::Unstaged, "del.txt", None),
+        );
+        dv_del.move_down(dv_del.line_count(), 20);
+        let del_doc_id = dv_del.document_identity_hash();
+        dv_del.set_code_selection(Some(DiffCodeSelection {
+            doc_identity: del_doc_id,
+            is_fallback: false,
+            side: DiffSelectionSide::Unified,
+            code_only: false,
+            line_mode: true,
+            anchor: DiffSelectionPoint {
+                row: 0,
+                char_start: 0,
+                char_end: 1,
+                past_eol: false,
+            },
+            active: DiffSelectionPoint {
+                row: 0,
+                char_start: 0,
+                char_end: 1,
+                past_eol: false,
+            },
+        }));
+        app.views.focus_only(ViewKind::Main);
+        app.views.open_diff(dv_del);
+        app.views.set_maximized(true);
+        assert!(can_safely_close_pane(&app, ViewKind::Diff));
+        let m_diff =
+            build_context_menu(&app, ViewKind::Diff, (0, 0), None, false, false, 1, 4).unwrap();
+        assert!(!m_diff.items.iter().any(|it| matches!(
+            it,
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::OpenBlame,
+                ..
+            }
+        )));
+        for sec in [
+            StatusSection::Staged,
+            StatusSection::Untracked,
+            StatusSection::Unmerged,
+        ] {
+            app.views.set_diff(DiffView::new_status(
+                make_diff(FileChangeStatus::Modified, "a.txt", true),
+                StatusItem::new('M', sec, "a.txt", None),
+            ));
+            assert!(
+                build_context_menu(&app, ViewKind::Diff, (0, 0), None, false, false, 1, 5)
+                    .is_some()
+            );
+        }
+
+        // Tree: ParentDir, subdir dir, submodule Commit, blob; plus root dir & `can_safely_close_pane`.
+        let sub_tree = TreeListing {
+            commit_oid: oid(1),
+            path: "sub".to_string(),
+            parent_path: Some(String::new()),
+            entries: vec![
+                TreeEntry {
+                    name: "dir".to_string(),
+                    path: "sub/dir".to_string(),
+                    raw_path: None,
+                    kind: TreeEntryKind::Tree,
+                    mode: 0o040_000,
+                    oid: oid(2),
+                    size: None,
+                },
+                TreeEntry {
+                    name: "mod".to_string(),
+                    path: "sub/mod".to_string(),
+                    raw_path: None,
+                    kind: TreeEntryKind::Commit,
+                    mode: 0o160_000,
+                    oid: oid(3),
+                    size: None,
+                },
+                TreeEntry {
+                    name: "f.rs".to_string(),
+                    path: "sub/f.rs".to_string(),
+                    raw_path: None,
+                    kind: TreeEntryKind::Blob,
+                    mode: 0o100_644,
+                    oid: oid(4),
+                    size: Some(10),
+                },
+            ],
+        };
+        let mut tv = TreeView::new(sub_tree);
+        let t_len = tv.line_count();
+        for idx in 0..t_len {
+            tv.set_cursor(idx, 10);
+            let snapshot_tv = TreeView::new(TreeListing {
+                commit_oid: oid(1),
+                path: "sub".to_string(),
+                parent_path: Some(String::new()),
+                entries: vec![
+                    TreeEntry {
+                        name: "dir".to_string(),
+                        path: "sub/dir".to_string(),
+                        raw_path: None,
+                        kind: TreeEntryKind::Tree,
+                        mode: 0o040_000,
+                        oid: oid(2),
+                        size: None,
+                    },
+                    TreeEntry {
+                        name: "mod".to_string(),
+                        path: "sub/mod".to_string(),
+                        raw_path: None,
+                        kind: TreeEntryKind::Commit,
+                        mode: 0o160_000,
+                        oid: oid(3),
+                        size: None,
+                    },
+                    TreeEntry {
+                        name: "f.rs".to_string(),
+                        path: "sub/f.rs".to_string(),
+                        raw_path: None,
+                        kind: TreeEntryKind::Blob,
+                        mode: 0o100_644,
+                        oid: oid(4),
+                        size: Some(10),
+                    },
+                ],
+            });
+            app.views.focus_only(ViewKind::Main);
+            app.views.open_tree(tv);
+            assert!(!can_safely_close_pane(&app, ViewKind::Tree));
+            assert!(
+                build_context_menu(&app, ViewKind::Tree, (0, 0), None, false, false, 1, 6)
+                    .is_some()
+            );
+            tv = snapshot_tv;
+        }
+        let _ = tv;
+
+        // Blame (with commit + history)
+        let blame_res = BlameResult {
+            commit_id: oid(1),
+            path: "a.txt".to_string(),
+            is_binary: false,
+            lines: vec![
+                BlameLine {
+                    line_number: 1,
+                    commit_id: oid(1),
+                    short_commit_id: Arc::from("0101010"),
+                    author: Arc::from("Alice"),
+                    author_date: Arc::from("2026-01-01"),
+                    summary: Arc::from("init"),
+                    content: "line1".to_string(),
+                    is_hunk_start: true,
+                    parent_commit_id: Some(oid(2)),
+                    source_path: None,
+                    raw_source_path: None,
+                    source_line_number: 1,
+                },
+                BlameLine {
+                    line_number: 2,
+                    commit_id: null_oid,
+                    short_commit_id: Arc::from("0000000"),
+                    author: Arc::from("Alice"),
+                    author_date: Arc::from("2026-01-01"),
+                    summary: Arc::from("uncommitted"),
+                    content: "line2".to_string(),
+                    is_hunk_start: true,
+                    parent_commit_id: None,
+                    source_path: None,
+                    raw_source_path: None,
+                    source_line_number: 2,
+                },
+            ],
+        };
+        let mut blv = BlameView::from_result(blame_res);
+        blv.navigate_to(oid(2), "a.txt".to_string(), 0);
+        blv.set_cursor(0, 10);
+        app.views.set_blame(blv);
+        app.views.focus_only(ViewKind::Blame);
+        let m_blame =
+            build_context_menu(&app, ViewKind::Blame, (0, 0), None, false, false, 1, 7).unwrap();
+        assert!(m_blame.items.iter().any(|it| matches!(
+            it,
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::Back,
+                ..
+            }
+        )));
+
+        // Log, Refs, Reflog, Stash, Grep, Blob (clean + control-char), Pager, Help (+ Help chrome).
+        let mut lv = LogView::new("main");
+        lv.append_commit_diff(&make_diff(FileChangeStatus::Modified, "a.txt", false), None);
+        app.views.set_log(lv);
+        app.views.focus_only(ViewKind::Log);
+        assert!(
+            build_context_menu(&app, ViewKind::Log, (0, 0), None, false, false, 1, 8).is_some()
+        );
+
+        app.views.set_refs(RefsView::new(vec![RefEntry {
+            name: "main".to_string(),
+            full_name: "refs/heads/main".to_string(),
+            kind: RefKind::LocalBranch,
+            commit_id: oid(1),
+            author_time_secs: 1_700_000_000,
+            author_name: "Alice".to_string(),
+            summary: "init".to_string(),
+        }]));
+        app.views.focus_only(ViewKind::Refs);
+        assert!(
+            build_context_menu(&app, ViewKind::Refs, (0, 0), None, false, false, 1, 9).is_some()
+        );
+
+        app.views.set_reflog(ReflogView::new(
+            "HEAD".to_string(),
+            vec![ReflogEntry {
+                index: 0,
+                old_id: null_oid,
+                new_id: oid(1),
+                committer_name: "Alice".to_string(),
+                time_secs: 1_700_000_000,
+                message: "commit".to_string(),
+            }],
+        ));
+        app.views.focus_only(ViewKind::Reflog);
+        assert!(
+            build_context_menu(&app, ViewKind::Reflog, (0, 0), None, false, false, 1, 10).is_some()
+        );
+
+        app.views.set_stash(StashView::new(vec![StashEntry {
+            index: 0,
+            commit_id: oid(1),
+            time_secs: 1_700_000_000,
+            summary: "wip".to_string(),
+        }]));
+        app.views.focus_only(ViewKind::Stash);
+        assert!(
+            build_context_menu(&app, ViewKind::Stash, (0, 0), None, false, false, 1, 11).is_some()
+        );
+
+        app.views.set_grep(GrepView::new(
+            "line".to_string(),
+            vec![GrepMatch {
+                path: "a.txt".to_string(),
+                raw_path: None,
+                line_num: 1,
+                content: "line1".to_string(),
+            }],
+        ));
+        app.views.focus_only(ViewKind::Grep);
+        assert!(
+            build_context_menu(&app, ViewKind::Grep, (0, 0), None, false, false, 1, 12).is_some()
+        );
+
+        for bp in ["a.txt", "evil\nb.txt"] {
+            app.views.set_blob(BlobView::new(
+                oid(1),
+                BlobContent {
+                    oid: oid(2),
+                    path: bp.to_string(),
+                    size: 5,
+                    is_binary: false,
+                    lines: tigrs_core::LineBuffer::from(vec!["hello".to_string()]),
+                },
+            ));
+            app.views.focus_only(ViewKind::Blob);
+            let mb = build_context_menu(&app, ViewKind::Blob, (0, 0), None, false, false, 1, 13)
+                .unwrap();
+            let has_copy = mb.items.iter().any(|it| {
+                matches!(
+                    it,
+                    ContextMenuItem::Action {
+                        id: ContextMenuActionId::CopyPath,
+                        ..
+                    }
+                )
+            });
+            assert_eq!(has_copy, bp == "a.txt");
+        }
+
+        app.views
+            .set_pager(PagerView::new("stdin".to_string(), vec!["x".to_string()]));
+        app.views.focus_only(ViewKind::Pager);
+        assert!(
+            build_context_menu(&app, ViewKind::Pager, (0, 0), None, false, false, 1, 14).is_some()
+        );
+
+        app.views.set_help(HelpView::new());
+        app.views.focus_only(ViewKind::Help);
+        let help_chrome_menu =
+            build_context_menu(&app, ViewKind::Help, (0, 0), None, true, false, 1, 15).unwrap();
+        assert!(!help_chrome_menu.items.iter().any(|it| matches!(
+            it,
+            ContextMenuItem::Action {
+                id: ContextMenuActionId::Refresh,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn test_context_menu_revalidate_and_engine_mutation_guards_with_bug_regressions() {
+        use crate::view::{DiffView, HelpView, MainView, StatusView};
+        use std::sync::Arc;
+        use tigrs_core::Locale;
+        use tigrs_git::{
+            CommitSummary, DiffLineKind, DiffSummaryStats, FileChangeStatus, HunkLine,
+            StatusReport, WorktreeEntryFingerprint,
+        };
+
+        let dir = init_ci_git_repo();
+        let engine = GitEngine::open(Some(dir.path())).expect("open repo");
+        let (_src, tok) = CancellationToken::new();
+        let stale = crate::i18n::catalog(Locale::En)
+            .context_menu
+            .stale_selection
+            .to_string();
+
+        let report = engine.load_status(&tok).expect("load_status");
+        let a_item = report
+            .unstaged
+            .iter()
+            .find(|i| i.path == "a.txt")
+            .cloned()
+            .expect("a.txt modified");
+        let empty_item = report
+            .unstaged
+            .iter()
+            .find(|i| i.path == "empty.txt")
+            .cloned()
+            .expect("empty.txt modified");
+        let del_item = report
+            .unstaged
+            .iter()
+            .find(|i| i.path == "del.txt")
+            .cloned()
+            .expect("del.txt deleted");
+
+        // 1. `prepare_status_baseline_with_engine` missing vs valid.
+        let missing_item = StatusItem::new('M', StatusSection::Unstaged, "nope.txt", None);
+        assert_eq!(
+            prepare_status_baseline_with_engine(&engine, &missing_item, Locale::En, &tok),
+            Err(stale.clone())
+        );
+        let a_base = prepare_status_baseline_with_engine(&engine, &a_item, Locale::En, &tok)
+            .expect("a.txt baseline");
+        let del_base = prepare_status_baseline_with_engine(&engine, &del_item, Locale::En, &tok)
+            .expect("del.txt baseline");
+
+        let mut status_target = dummy_target_snapshot();
+        status_target.pane_kind = ViewKind::Status;
+        status_target.status_item = Some(a_item.clone());
+        let discard_a = CheckedMutationOp::DiscardFile {
+            status_item: a_item.clone(),
+            from_diff: false,
+        };
+        let stage_a = CheckedMutationOp::StageFile {
+            status_item: a_item.clone(),
+            from_diff: false,
+        };
+        let wrong_fp = WorktreeTargetFingerprint {
+            primary: WorktreeEntryFingerprint {
+                worktree: WorktreeFileState::Missing,
+                index_entries: Vec::new(),
+            },
+            old: None,
+        };
+
+        // 2. `prepare_confirm_discard_with_engine` guards.
+        engine.set_read_only(true);
+        assert!(
+            prepare_confirm_discard_with_engine(
+                &engine,
+                &status_target,
+                &discard_a,
+                &StatusBaselineState::Ready(Box::new(a_base.clone())),
+                Locale::En,
+                &tok,
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+        assert!(
+            validate_mutation_with_engine(
+                &engine,
+                &status_target,
+                &stage_a,
+                &StatusBaselineState::Ready(Box::new(a_base.clone())),
+                None,
+                Locale::En,
+                &tok,
+            )
+            .unwrap_err()
+            .contains("read-only")
+        );
+        engine.set_read_only(false);
+
+        // Non-destructive op rejected by `prepare_confirm_discard_with_engine`.
+        assert_eq!(
+            prepare_confirm_discard_with_engine(
+                &engine,
+                &status_target,
+                &stage_a,
+                &StatusBaselineState::Ready(Box::new(a_base.clone())),
+                Locale::En,
+                &tok,
+            ),
+            Err(stale.clone())
+        );
+
+        // Missing/Pending/Failed/mismatched baseline rejected.
+        for bad_base in [
+            StatusBaselineState::NotNeeded,
+            StatusBaselineState::Pending { request_id: 1 },
+            StatusBaselineState::Failed("err".to_string()),
+            StatusBaselineState::Ready(Box::new(StatusBaselineSnapshot {
+                status_item: a_item.clone(),
+                fingerprint: wrong_fp.clone(),
+            })),
+        ] {
+            assert_eq!(
+                prepare_confirm_discard_with_engine(
+                    &engine,
+                    &status_target,
+                    &discard_a,
+                    &bad_base,
+                    Locale::En,
+                    &tok,
+                ),
+                Err(stale.clone())
+            );
+        }
+
+        // Deleted tracked file (`'D'`, `WorktreeFileState::Missing`) is allowed for `DiscardFile`.
+        let mut del_target = dummy_target_snapshot();
+        del_target.pane_kind = ViewKind::Status;
+        del_target.status_item = Some(del_item.clone());
+        assert!(
+            prepare_confirm_discard_with_engine(
+                &engine,
+                &del_target,
+                &CheckedMutationOp::DiscardFile {
+                    status_item: del_item,
+                    from_diff: false,
+                },
+                &StatusBaselineState::Ready(Box::new(del_base)),
+                Locale::En,
+                &tok,
+            )
+            .is_ok()
+        );
+
+        // Tracked symlink (`0o120000`) and untracked symlink rejected.
+        #[cfg(unix)]
+        {
+            if let Some(sym_item) = report.unstaged.iter().find(|i| i.path == "sym").cloned() {
+                let mut t = dummy_target_snapshot();
+                t.status_item = Some(sym_item.clone());
+                assert_eq!(
+                    prepare_confirm_discard_with_engine(
+                        &engine,
+                        &t,
+                        &CheckedMutationOp::DiscardFile {
+                            status_item: sym_item,
+                            from_diff: false,
+                        },
+                        &StatusBaselineState::NotNeeded,
+                        Locale::En,
+                        &tok,
+                    ),
+                    Err(stale.clone())
+                );
+            }
+            if let Some(usym_item) = report.untracked.iter().find(|i| i.path == "u_sym").cloned() {
+                let mut t = dummy_target_snapshot();
+                t.status_item = Some(usym_item.clone());
+                assert_eq!(
+                    prepare_confirm_discard_with_engine(
+                        &engine,
+                        &t,
+                        &CheckedMutationOp::DeleteUntrackedFile {
+                            status_item: usym_item,
+                            from_diff: false,
+                        },
+                        &StatusBaselineState::NotNeeded,
+                        Locale::En,
+                        &tok,
+                    ),
+                    Err(stale.clone())
+                );
+            }
+        }
+
+        // DiffView `reviewed_diff == None` rejected by both prepare and validate.
+        let mut diff_target_none = dummy_target_snapshot();
+        diff_target_none.pane_kind = ViewKind::Diff;
+        diff_target_none.status_item = Some(a_item.clone());
+        assert_eq!(
+            prepare_confirm_discard_with_engine(
+                &engine,
+                &diff_target_none,
+                &discard_a,
+                &StatusBaselineState::NotNeeded,
+                Locale::En,
+                &tok,
+            ),
+            Err(stale.clone())
+        );
+        assert_eq!(
+            validate_mutation_with_engine(
+                &engine,
+                &diff_target_none,
+                &stage_a,
+                &StatusBaselineState::NotNeeded,
+                None,
+                Locale::En,
+                &tok,
+            ),
+            Err(stale.clone())
+        );
+
+        // Bug 1 regression: zero-length hunk (`old_len == 0`) formats canonical `@@ -0,0 +1,2 @@`.
+        let empty_diff = engine
+            .compute_status_item_diff_cancellable(&empty_item, &tok)
+            .expect("empty.txt diff");
+        let empty_file = empty_diff.files[0].clone();
+        let empty_hunk = empty_file.hunks[0].clone();
+        assert_eq!(empty_hunk.old_len, 0);
+        let mut empty_diff_target = dummy_target_snapshot();
+        empty_diff_target.pane_kind = ViewKind::Diff;
+        empty_diff_target.status_item = Some(empty_item.clone());
+        empty_diff_target.reviewed_diff = Some(ReviewedDiffFingerprint {
+            files: empty_diff.files.clone(),
+            selected_hunk: Some(empty_hunk.clone()),
+            selected_line_indices: None,
+            worktree_fingerprint: None,
+        });
+        let prepared_zero = prepare_confirm_discard_with_engine(
+            &engine,
+            &empty_diff_target,
+            &CheckedMutationOp::DiscardHunk {
+                status_item: empty_item.clone(),
+                file: empty_file.clone(),
+                hunk: empty_hunk.clone(),
+            },
+            &StatusBaselineState::NotNeeded,
+            Locale::En,
+            &tok,
+        )
+        .expect("zero-len hunk discard prepares");
+        assert_eq!(prepared_zero.hunk_range.as_deref(), Some("@@ -0,0 +1,2 @@"));
+
+        // 3. `validate_mutation_with_engine` mismatches & success.
+        assert_eq!(
+            validate_mutation_with_engine(
+                &engine,
+                &status_target,
+                &stage_a,
+                &StatusBaselineState::Ready(Box::new(a_base.clone())),
+                Some(&wrong_fp),
+                Locale::En,
+                &tok,
+            ),
+            Err(stale.clone())
+        );
+        assert_eq!(
+            validate_mutation_with_engine(
+                &engine,
+                &status_target,
+                &stage_a,
+                &StatusBaselineState::Pending { request_id: 9 },
+                None,
+                Locale::En,
+                &tok,
+            ),
+            Err(stale.clone())
+        );
+        let mut bad_rev_target = empty_diff_target.clone();
+        bad_rev_target.reviewed_diff = Some(ReviewedDiffFingerprint {
+            files: empty_diff.files.clone(),
+            selected_hunk: None,
+            selected_line_indices: None,
+            worktree_fingerprint: Some(wrong_fp.clone()),
+        });
+        assert_eq!(
+            validate_mutation_with_engine(
+                &engine,
+                &bad_rev_target,
+                &CheckedMutationOp::StageFile {
+                    status_item: empty_item.clone(),
+                    from_diff: true,
+                },
+                &StatusBaselineState::NotNeeded,
+                None,
+                Locale::En,
+                &tok,
+            ),
+            Err(stale.clone())
+        );
+        bad_rev_target.reviewed_diff = Some(ReviewedDiffFingerprint {
+            files: vec![],
+            selected_hunk: None,
+            selected_line_indices: None,
+            worktree_fingerprint: None,
+        });
+        assert_eq!(
+            validate_mutation_with_engine(
+                &engine,
+                &bad_rev_target,
+                &CheckedMutationOp::StageFile {
+                    status_item: empty_item.clone(),
+                    from_diff: true,
+                },
+                &StatusBaselineState::NotNeeded,
+                None,
+                Locale::En,
+                &tok,
+            ),
+            Err(stale)
+        );
+        assert!(
+            validate_mutation_with_engine(
+                &engine,
+                &status_target,
+                &stage_a,
+                &StatusBaselineState::Ready(Box::new(a_base)),
+                None,
+                Locale::En,
+                &tok,
+            )
+            .is_ok()
+        );
+
+        // 4. `verify_live_diff_matches_reviewed` incl. Bug 2 regression (`raw_path` mismatch).
+        let base_hunk = DiffHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 1,
+            lines: vec![HunkLine {
+                kind: DiffLineKind::Add,
+                content: "x".to_string(),
+                no_newline_at_eof: false,
+            }],
+            ..Default::default()
+        };
+        let mut f_reviewed = FileDiff {
+            path: "same.txt".to_string(),
+            raw_path: Some(Box::from(*b"same\x01.txt")),
+            status: FileChangeStatus::Modified,
+            hunks: vec![base_hunk.clone()],
+            ..Default::default()
+        };
+        let mut f_live = f_reviewed.clone();
+        f_live.raw_path = Some(Box::from(*b"same\x02.txt"));
+        let mk_cd = |f: FileDiff| CommitDiff {
+            is_shallow: false,
+            synthetic_kind: None,
+            commit_id: ObjectId::from_bytes_or_panic(&[0x77; 20]),
+            parent_ids: vec![],
+            author_name: Arc::from("Alice"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            committer_name: Arc::from("Alice"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: "Mon Sep 1 12:00:00 2026 +0000".to_string(),
+            title: Arc::from("t"),
+            body: None,
+            files: vec![f],
+            stats: DiffSummaryStats::default(),
+        };
+        let rev = ReviewedDiffFingerprint {
+            files: vec![f_reviewed.clone()],
+            selected_hunk: Some(base_hunk.clone()),
+            selected_line_indices: Some(vec![0]),
+            worktree_fingerprint: None,
+        };
+        let hunk_op = CheckedMutationOp::StageHunk {
+            status_item: a_item.clone(),
+            file: f_reviewed.clone(),
+            hunk: base_hunk.clone(),
+        };
+        let lines_op = CheckedMutationOp::StageLines {
+            status_item: a_item.clone(),
+            file: f_reviewed.clone(),
+            hunk: base_hunk,
+            line_indices: vec![0],
+        };
+        assert!(!verify_live_diff_matches_reviewed(
+            &mk_cd(f_live.clone()),
+            &rev,
+            &hunk_op
+        ));
+        assert!(!verify_live_diff_matches_reviewed(
+            &mk_cd(f_live.clone()),
+            &rev,
+            &lines_op
+        ));
+        assert!(!verify_live_diff_matches_reviewed(
+            &mk_cd(f_live),
+            &rev,
+            &stage_a
+        ));
+        assert!(verify_live_diff_matches_reviewed(
+            &mk_cd(f_reviewed.clone()),
+            &rev,
+            &hunk_op
+        ));
+        assert!(verify_live_diff_matches_reviewed(
+            &mk_cd(f_reviewed.clone()),
+            &rev,
+            &lines_op
+        ));
+        let mut rev_bad_lines = rev.clone();
+        rev_bad_lines.selected_line_indices = Some(vec![1]);
+        assert!(!verify_live_diff_matches_reviewed(
+            &mk_cd(f_reviewed.clone()),
+            &rev_bad_lines,
+            &lines_op
+        ));
+        let mut rev_bad_hunk = rev;
+        rev_bad_hunk.selected_hunk = None;
+        f_reviewed.path.clear();
+        assert!(!verify_live_diff_matches_reviewed(
+            &mk_cd(f_reviewed),
+            &rev_bad_hunk,
+            &hunk_op
+        ));
+
+        // 5. `revalidate_live_ui_target` mismatch & edge paths.
+        let mut app = AppState::default();
+        let mut main = MainView::new("main".to_string());
+        main.append_commits(vec![CommitSummary {
+            id: ObjectId::from_bytes_or_panic(&[0x11; 20]),
+            parents: smallvec::SmallVec::new(),
+            author_name: Arc::from("Alice"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("c1"),
+        }]);
+        app.views.set_main(main);
+        app.views.focus_only(ViewKind::Main);
+        let main_pane_id = crate::app::mouse::pane_identity_for_view(&app, ViewKind::Main);
+        let mut t = dummy_target_snapshot();
+        t.pane_kind = ViewKind::Help;
+        assert!(!revalidate_live_ui_target(&app, &t)); // active view mismatch
+        t.pane_kind = ViewKind::Main;
+        t.owner_pane = Some(ViewKind::Status);
+        assert!(!revalidate_live_ui_target(&app, &t)); // owner_pane mismatch
+        t.owner_pane = None;
+        t.pane_identity = main_pane_id.wrapping_add(1);
+        assert!(!revalidate_live_ui_target(&app, &t)); // pane_identity mismatch
+        t.pane_identity = main_pane_id;
+        t.is_chrome = true;
+        assert!(revalidate_live_ui_target(&app, &t)); // chrome match
+        t.is_chrome = false;
+        assert!(!revalidate_live_ui_target(&app, &t)); // Main commit_id mismatch
+
+        // Status header vs item cross-mismatch
+        let sr = StatusReport {
+            branch: "main".to_string(),
+            head_commit: None,
+            staged: vec![],
+            unstaged: vec![a_item.clone()],
+            untracked: vec![],
+            unmerged: vec![],
+        };
+        let mut sv_check = StatusView::new(sr);
+        sv_check.set_cursor(0, 10);
+        app.views.set_status(sv_check);
+        app.views.focus_only(ViewKind::Status);
+        let status_pane_id = crate::app::mouse::pane_identity_for_view(&app, ViewKind::Status);
+        let mut st = dummy_target_snapshot();
+        st.pane_kind = ViewKind::Status;
+        st.pane_identity = status_pane_id;
+        st.row_identity = Some(RowIdentity::StatusHeader(StatusSection::Unstaged));
+        assert!(revalidate_live_ui_target(&app, &st));
+        st.status_item = Some(a_item.clone());
+        assert!(!revalidate_live_ui_target(&app, &st)); // (Some, Header)
+
+        // Diff doc_identity / cursor / anchor / status_item mismatches
+        let dv = DiffView::new_status(empty_diff, empty_item);
+        let diff_doc_id = dv.document_identity_hash();
+        let d_anc = dv.row_anchor_hash(0, false);
+        app.views.set_diff(dv);
+        app.views.focus_only(ViewKind::Diff);
+        let diff_pane_id = crate::app::mouse::pane_identity_for_view(&app, ViewKind::Diff);
+        let mut dt = dummy_target_snapshot();
+        dt.pane_kind = ViewKind::Diff;
+        dt.pane_identity = diff_pane_id;
+        dt.diff_doc_identity = Some(diff_doc_id.wrapping_add(1));
+        assert!(!revalidate_live_ui_target(&app, &dt));
+        dt.diff_doc_identity = Some(diff_doc_id);
+        dt.diff_cursor = Some(99);
+        assert!(!revalidate_live_ui_target(&app, &dt));
+        dt.diff_cursor = Some(0);
+        dt.diff_row_anchor = Some(d_anc.unwrap_or(0).wrapping_add(1));
+        assert!(!revalidate_live_ui_target(&app, &dt));
+        dt.diff_row_anchor = d_anc;
+        dt.status_item = None;
+        assert!(!revalidate_live_ui_target(&app, &dt)); // (None, Some)
+        dt.status_item = Some(a_item);
+        assert!(!revalidate_live_ui_target(&app, &dt)); // (Some, Some) path diff
+
+        // Help view `row_identity` Some vs None
+        app.views.set_help(HelpView::new());
+        app.views.focus_only(ViewKind::Help);
+        let help_pane_id = crate::app::mouse::pane_identity_for_view(&app, ViewKind::Help);
+        let mut ht = dummy_target_snapshot();
+        ht.pane_kind = ViewKind::Help;
+        ht.pane_identity = help_pane_id;
+        ht.row_identity = None;
+        assert!(revalidate_live_ui_target(&app, &ht));
+        ht.row_identity = Some(RowIdentity::StatusHeader(StatusSection::Staged));
+        assert!(!revalidate_live_ui_target(&app, &ht));
     }
 }

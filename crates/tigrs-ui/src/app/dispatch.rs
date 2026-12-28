@@ -2012,4 +2012,488 @@ mod tests {
         assert!(app.views.main().is_none());
         assert!(!app.has_view(ViewKind::Main));
     }
+
+    fn dispatch_run_git(dir: &std::path::Path, args: &[&str]) -> bool {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+            .env("GIT_CONFIG_VALUE_0", "true")
+            .args([
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("spawn git")
+            .status
+            .success()
+    }
+
+    fn make_dispatch_repo() -> (tempfile::TempDir, tigrs_git::GitEngine) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        assert!(dispatch_run_git(root, &["init", "-b", "main"]));
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("b.rs"), "fn b() {}\nfn b2() {}\n").unwrap();
+        assert!(dispatch_run_git(root, &["add", "."]));
+        assert!(dispatch_run_git(root, &["commit", "-m", "initial"]));
+        let eng = tigrs_git::GitEngine::open(Some(root)).expect("open repo");
+        (tmp, eng)
+    }
+
+    #[test]
+    fn test_blob_preview_worker_and_on_blob_preview_result_lifecycle() {
+        use crate::app::tasks::{BlobPreviewIntent, BlobPreviewResponse};
+        use crate::view::{BlobView, GrepView, TreeView};
+        use std::time::Duration;
+        use tigrs_git::{BlobContent, GrepMatch, ObjectId, TreeEntry, TreeEntryKind, TreeListing};
+
+        let (tmp, eng) = make_dispatch_repo();
+        let root = tmp.path();
+        let head = eng.head_commit_id().unwrap();
+        let listing = eng.read_tree(head, "").unwrap();
+        let a_entry = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "a.rs")
+            .unwrap()
+            .clone();
+        let b_entry = listing
+            .entries
+            .iter()
+            .find(|e| e.name == "b.rs")
+            .unwrap()
+            .clone();
+
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        let (tx, rx) = crossbeam_channel::bounded::<BlobPreviewResponse>(1);
+        app.tasks.blob_preview.task.tx = Some(tx);
+
+        // Open Tree | Blob split showing b.rs, with Tree cursor on a.rs.
+        let mut tv = TreeView::new(listing.clone());
+        let a_idx = (0..tv.total_rows())
+            .find(|&i| matches!(tv.row_at(i), Some(crate::view::TreeRow::Entry(e)) if e.name == "a.rs"))
+            .unwrap();
+        let b_idx = (0..tv.total_rows())
+            .find(|&i| matches!(tv.row_at(i), Some(crate::view::TreeRow::Entry(e)) if e.name == "b.rs"))
+            .unwrap();
+        tv.set_cursor(a_idx, 20);
+        app.views.open_tree(tv);
+        let b_blob = eng.read_blob(b_entry.oid, "b.rs").unwrap();
+        app.views.open_blob(BlobView::new(head, b_blob));
+        assert_eq!(app.split_views(), Some((ViewKind::Tree, ViewKind::Blob)));
+
+        // Async Tree preview spawns worker and installs a.rs even after a worktree generation bump.
+        sync_split_tree_blob_if_open(&mut app);
+        let _ = app.engine.as_mut().unwrap().purge_worktree_caches();
+        let resp = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("tree blob resp");
+        assert!(on_blob_preview_result(&mut app, resp, 20));
+        assert_eq!(app.views.blob().unwrap().path(), "a.rs");
+
+        // Same-entry shortcut does not spawn a worker.
+        sync_split_tree_blob_if_open(&mut app);
+        assert!(app.tasks.blob_preview.running_request_id.is_none());
+
+        // Pre-cancelled worker emits payload: None via scopeguard so slot never wedges.
+        let (src, tok) = CancellationToken::new();
+        src.cancel();
+        let (req_id, _, tx_opt) = app.tasks.blob_preview.task.begin_request();
+        app.tasks.blob_preview.running_request_id = Some(req_id);
+        let cancel_intent = BlobPreviewIntent::Tree {
+            commit_id: head,
+            entry_kind: TreeEntryKind::Blob,
+            entry_oid: b_entry.oid,
+            path: "b.rs".to_string(),
+            owner_epoch: app.tasks.blob_preview.owner_epoch,
+        };
+        assert_eq!(cancel_intent.owner_kind(), ViewKind::Tree);
+        assert_eq!(
+            cancel_intent.owner_epoch(),
+            app.tasks.blob_preview.owner_epoch
+        );
+        spawn_blob_preview_worker(eng.clone(), req_id, tok, tx_opt.unwrap(), cancel_intent);
+        let cancel_resp = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("cancel sentinel");
+        assert!(cancel_resp.payload.is_none());
+        assert!(!on_blob_preview_result(&mut app, cancel_resp, 20));
+        assert!(app.tasks.blob_preview.running_request_id.is_none());
+
+        // Submodule (TreeEntryKind::Commit) preview synthesizes "Subproject commit <oid>".
+        let sub_oid = ObjectId::from_bytes_or_panic(&[7u8; 20]);
+        let sub_listing = TreeListing {
+            commit_oid: head,
+            path: String::new(),
+            parent_path: None,
+            entries: vec![TreeEntry {
+                name: "sub".to_string(),
+                path: "sub".to_string(),
+                raw_path: None,
+                kind: TreeEntryKind::Commit,
+                mode: 0o160_000,
+                oid: sub_oid,
+                size: None,
+            }],
+        };
+        app.views.tree_mut().unwrap().set_listing(sub_listing);
+        sync_split_tree_blob_if_open(&mut app);
+        let sub_resp = rx.recv_timeout(Duration::from_secs(10)).expect("sub resp");
+        assert!(on_blob_preview_result(&mut app, sub_resp, 20));
+        assert_eq!(app.views.blob().unwrap().path(), "sub");
+
+        // Stale owner_epoch discards reply while launching a queued valid pending_intent.
+        app.views.tree_mut().unwrap().set_listing(listing);
+        app.views.tree_mut().unwrap().set_cursor(b_idx, 20);
+        let cur_epoch = app.tasks.blob_preview.owner_epoch;
+        let stale_resp = BlobPreviewResponse {
+            request_id: app.tasks.blob_preview.task.active_request_id,
+            generation: eng.generation(),
+            intent: BlobPreviewIntent::Tree {
+                commit_id: head,
+                entry_kind: TreeEntryKind::Blob,
+                entry_oid: a_entry.oid,
+                path: "a.rs".to_string(),
+                owner_epoch: cur_epoch.wrapping_sub(1),
+            },
+            payload: Some(Err(tigrs_core::TigError::Git("stale".to_string()))),
+        };
+        app.tasks.blob_preview.pending_intent = Some(BlobPreviewIntent::Tree {
+            commit_id: head,
+            entry_kind: TreeEntryKind::Blob,
+            entry_oid: b_entry.oid,
+            path: "b.rs".to_string(),
+            owner_epoch: cur_epoch,
+        });
+        assert!(!on_blob_preview_result(&mut app, stale_resp, 20));
+        let queued_resp = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("queued b.rs");
+        assert!(on_blob_preview_result(&mut app, queued_resp, 20));
+        assert_eq!(app.views.blob().unwrap().path(), "b.rs");
+
+        // Grep | Blob async preview: worktree hit, generation-mismatch re-queue, HEAD fallback, and force:true error clear.
+        let gv = GrepView::new(
+            "fn",
+            vec![
+                GrepMatch {
+                    path: "b.rs".to_string(),
+                    raw_path: None,
+                    line_num: 2,
+                    content: "fn b2() {}".to_string(),
+                },
+                GrepMatch {
+                    path: "a.rs".to_string(),
+                    raw_path: None,
+                    line_num: 1,
+                    content: "fn a() {}".to_string(),
+                },
+            ],
+        );
+        app.views.open_grep(gv);
+        let dummy_blob = Arc::new(BlobContent {
+            oid: sub_oid,
+            path: "other.rs".to_string(),
+            size: 1,
+            is_binary: false,
+            lines: tigrs_core::LineBuffer::from(vec!["x".to_string()]),
+        });
+        app.views.open_blob(BlobView::new(head, dummy_blob));
+        sync_split_grep_blob_if_open(&mut app);
+        let grep_resp = rx.recv_timeout(Duration::from_secs(10)).expect("grep b.rs");
+        assert!(on_blob_preview_result(&mut app, grep_resp, 20));
+        assert_eq!(app.views.blob().unwrap().path(), "b.rs");
+        assert_eq!(app.views.blob().unwrap().cursor(), 1);
+        assert!(app.views.blob().unwrap().is_worktree_backed());
+
+        // Same-file worktree shortcut moves cursor without spawning worker.
+        sync_split_grep_blob_if_open(&mut app);
+        assert!(app.tasks.blob_preview.running_request_id.is_none());
+
+        // Delete a.rs from worktree so Grep preview falls back to HEAD commit blob.
+        std::fs::remove_file(root.join("a.rs")).unwrap();
+        app.views.grep_mut().unwrap().set_cursor(1, 20);
+        sync_split_grep_blob_if_open(&mut app);
+        let fallback_resp = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("grep head fallback");
+        assert!(on_blob_preview_result(&mut app, fallback_resp, 20));
+        assert_eq!(app.views.blob().unwrap().path(), "a.rs");
+        assert!(!app.views.blob().unwrap().is_worktree_backed());
+
+        // Generation mismatch for a current Grep response re-queues once automatically.
+        let (req_g, _, _) = app.tasks.blob_preview.task.begin_request();
+        let gen_resp = BlobPreviewResponse {
+            request_id: req_g,
+            generation: eng.generation().wrapping_sub(1),
+            intent: BlobPreviewIntent::Grep {
+                path: "a.rs".to_string(),
+                line_num: 1,
+                force: false,
+                owner_epoch: app.tasks.blob_preview.owner_epoch,
+            },
+            payload: Some(Err(tigrs_core::TigError::Git("old gen".to_string()))),
+        };
+        assert_eq!(gen_resp.intent.owner_kind(), ViewKind::Grep);
+        assert!(!on_blob_preview_result(&mut app, gen_resp, 20));
+        let retry_resp = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("re-queued grep");
+        assert!(on_blob_preview_result(&mut app, retry_resp, 20));
+
+        // force: false error keeps BlobView; force: true error clears BlobView.
+        let (req_e1, _, _) = app.tasks.blob_preview.task.begin_request();
+        let err_soft = BlobPreviewResponse {
+            request_id: req_e1,
+            generation: eng.generation(),
+            intent: BlobPreviewIntent::Grep {
+                path: "a.rs".to_string(),
+                line_num: 1,
+                force: false,
+                owner_epoch: app.tasks.blob_preview.owner_epoch,
+            },
+            payload: Some(Err(tigrs_core::TigError::Git("nope".to_string()))),
+        };
+        assert!(!on_blob_preview_result(&mut app, err_soft, 20));
+        assert!(app.views.blob().is_some());
+
+        let (req_e2, _, _) = app.tasks.blob_preview.task.begin_request();
+        let err_force = BlobPreviewResponse {
+            request_id: req_e2,
+            generation: eng.generation(),
+            intent: BlobPreviewIntent::Grep {
+                path: "a.rs".to_string(),
+                line_num: 1,
+                force: true,
+                owner_epoch: app.tasks.blob_preview.owner_epoch,
+            },
+            payload: Some(Err(tigrs_core::TigError::Git("missing".to_string()))),
+        };
+        assert!(on_blob_preview_result(&mut app, err_force, 20));
+        assert!(app.views.blob().is_none());
+
+        // Empty grep with force: true clears open BlobView.
+        app.views.open_grep(GrepView::new("none", Vec::new()));
+        let b_blob2 = eng.read_blob(b_entry.oid, "b.rs").unwrap();
+        app.views.open_blob(BlobView::new(head, b_blob2));
+        sync_split_grep_blob_if_open_force(&mut app, true);
+        assert!(app.views.blob().is_none());
+    }
+
+    #[test]
+    fn test_status_header_click_split_sync_unmerged_sections_and_prefetch() {
+        use crate::view::StatusView;
+        use tigrs_git::{StatusReport, StatusSection, SyntheticDiffKind};
+
+        let (tmp, eng) = make_dispatch_repo();
+        let root = tmp.path();
+
+        // Create a real merge conflict in a.rs plus an unstaged edit in b.rs.
+        assert!(dispatch_run_git(root, &["checkout", "-b", "side"]));
+        std::fs::write(root.join("a.rs"), "fn a_side() {}\n").unwrap();
+        assert!(dispatch_run_git(root, &["add", "a.rs"]));
+        assert!(dispatch_run_git(root, &["commit", "-m", "side"]));
+        assert!(dispatch_run_git(root, &["checkout", "main"]));
+        std::fs::write(root.join("a.rs"), "fn a_main() {}\n").unwrap();
+        assert!(dispatch_run_git(root, &["add", "a.rs"]));
+        assert!(dispatch_run_git(root, &["commit", "-m", "main"]));
+        let _ = dispatch_run_git(root, &["merge", "side"]); // expected conflict
+        std::fs::write(root.join("b.rs"), "fn b_mod() {}\nfn b2() {}\n").unwrap();
+        std::fs::write(root.join("u.rs"), "fn u() {}\n").unwrap();
+
+        let (_s, tok) = CancellationToken::new();
+        let full_report = eng.load_status(&tok).expect("load conflict status");
+        assert!(!full_report.unmerged.is_empty());
+        assert!(!full_report.unstaged.is_empty());
+
+        // section_has_items + compute_section_diff_for_report across unmerged-only, unstaged-only, and both.
+        let unmerged_only = StatusReport {
+            unmerged: full_report.unmerged.clone(),
+            ..StatusReport::default()
+        };
+        assert!(section_has_items(
+            &unmerged_only,
+            StatusSection::Unstaged,
+            true
+        ));
+        assert!(!section_has_items(
+            &unmerged_only,
+            StatusSection::Unstaged,
+            false
+        ));
+        assert!(section_has_items(
+            &unmerged_only,
+            StatusSection::Unmerged,
+            false
+        ));
+        assert!(!section_has_items(
+            &unmerged_only,
+            StatusSection::Staged,
+            false
+        ));
+        let d_unmerged_only = compute_section_diff_for_report(
+            &eng,
+            &unmerged_only,
+            StatusSection::Unstaged,
+            true,
+            &tok,
+        )
+        .expect("unmerged-only unstaged");
+        assert_eq!(
+            d_unmerged_only.synthetic_kind,
+            Some(SyntheticDiffKind::UnstagedSection)
+        );
+
+        let d_both = compute_section_diff_for_report(
+            &eng,
+            &full_report,
+            StatusSection::Unstaged,
+            true,
+            &tok,
+        )
+        .expect("combined unstaged+unmerged");
+        assert!(d_both.files.len() >= 2);
+        let d_raw_unmerged = compute_section_diff_for_report(
+            &eng,
+            &full_report,
+            StatusSection::Unmerged,
+            false,
+            &tok,
+        )
+        .expect("raw unmerged");
+        assert!(!d_raw_unmerged.files.is_empty());
+
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.set_changes_report(full_report.clone());
+        assert!(compute_changes_diff(&app, ChangesKind::Unstaged).is_some());
+        assert!(compute_changes_diff(&app, ChangesKind::Unstaged).is_some());
+        request_changes_diff(&mut app, ChangesKind::Untracked);
+
+        // sync_split_status_section_header_click: not in split -> no-op.
+        sync_split_status_section_header_click(&mut app);
+
+        let mut sv = StatusView::new(full_report.clone());
+        let unstaged_hdr = (0..sv.line_count())
+            .find(|&i| {
+                matches!(
+                    sv.row_at(i),
+                    Some(crate::view::StatusRow::Header {
+                        section: StatusSection::Unstaged,
+                        ..
+                    })
+                )
+            })
+            .expect("unstaged header");
+        sv.set_cursor(unstaged_hdr, 20);
+        app.views.open_status(sv);
+        let item_diff =
+            get_or_create_status_item_diff_view(&mut app, full_report.unstaged[0].clone())
+                .expect("status item diff");
+        app.views.open_diff(item_diff);
+        app.views.cycle_next(); // focus Status
+
+        // Sync header click installs UnstagedSection with excludes_unmerged == true (stale report gen too).
+        app.tasks.changes_report_generation = Some(0);
+        sync_split_status_section_header_click(&mut app);
+        assert!(app.views.diff().unwrap().excludes_unmerged());
+
+        // Async header click arms DiffRequestTarget::StatusSection.
+        let (dtx, _drx) = crossbeam_channel::bounded(4);
+        app.tasks.diff_task.tx = Some(dtx);
+        sync_split_status_section_header_click(&mut app);
+        assert!(matches!(
+            app.tasks.pending_diff_target,
+            Some((
+                DiffRequestTarget::StatusSection {
+                    section: StatusSection::Unstaged,
+                    excludes_unmerged: true,
+                    ..
+                },
+                _,
+                _
+            ))
+        ));
+        app.tasks.diff_task.tx = None;
+
+        // Cursor on header with open_item still present (sync & async) and missing open_item (section refresh).
+        let open_it = full_report.unstaged[0].clone();
+        let mut it_dv = DiffView::new_status(
+            eng.compute_status_item_diff(&open_it).unwrap(),
+            open_it.clone(),
+        );
+        it_dv.set_source_generation(Some(0));
+        app.views.set_diff(it_dv);
+        assert_eq!(sync_split_status_diff_if_open_force(&mut app, true), None);
+
+        let (dtx2, _drx2) = crossbeam_channel::bounded(4);
+        app.tasks.diff_task.tx = Some(dtx2);
+        app.views.diff_mut().unwrap().set_source_generation(Some(0));
+        assert_eq!(sync_split_status_diff_if_open_force(&mut app, false), None);
+        assert!(app.tasks.pending_diff_target.is_some());
+
+        // sync_active_status_diff_item: async, cached, and same-item no-op.
+        sync_active_status_diff_item(&mut app, open_it.clone(), 20);
+        app.views
+            .diff_mut()
+            .unwrap()
+            .set_source_generation(Some(eng.generation()));
+        sync_active_status_diff_item(&mut app, open_it, 20);
+        app.tasks.diff_task.tx = None;
+
+        // Maximized StagedSection empties -> closes diff; non-stale returns early.
+        let mut unmerged_dv = app.create_diff_view(d_raw_unmerged);
+        unmerged_dv.set_source_generation(Some(eng.generation()));
+        app.views.set_diff(unmerged_dv);
+        app.views.cycle_next(); // focus Diff
+        app.views.set_maximized(true);
+        assert_eq!(sync_split_status_diff_if_open_force(&mut app, false), None);
+        assert_eq!(sync_split_status_diff_if_open_force(&mut app, true), None);
+
+        // Visibly empty StatusView clears split diff.
+        app.views.set_maximized(false);
+        app.views
+            .open_status(StatusView::new(StatusReport::default()));
+        let u_dv = get_or_create_status_item_diff_view(&mut app, full_report.untracked[0].clone())
+            .expect("untracked item diff");
+        app.views.open_diff(u_dv);
+        app.views.cycle_next();
+        assert_eq!(app.active_view(), Some(ViewKind::Status));
+        sync_split_status_diff_if_open(&mut app);
+        assert!(app.views.diff().is_none());
+
+        // selected_commit_for_view on non-commit view returns None.
+        assert_eq!(selected_commit_for_view(&app, ViewKind::Help), None);
+
+        // Speculative prefetch under MemoryProfile::Lean uses prefetch_window_radius == 1:
+        // it schedules an uncached HEAD commit, and clears once HEAD is cached with no uncached neighbor.
+        let head = eng.head_commit_id().unwrap();
+        let mut mv = MainView::new("main".to_string());
+        mv.append_commits(vec![tigrs_git::CommitSummary {
+            id: head,
+            parents: smallvec::SmallVec::new(),
+            author_name: Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("main"),
+        }]);
+        app.views.open_main(mv);
+        app.config.options.memory_profile = tigrs_core::MemoryProfile::Lean;
+        schedule_speculative_diff_prefetch_if_idle(&mut app);
+        assert!(
+            app.tasks
+                .pending_speculative_prefetch
+                .is_some_and(|(oid, _)| oid == head)
+        );
+        let _ = eng.compute_commit_diff(head).unwrap();
+        schedule_speculative_diff_prefetch_if_idle(&mut app);
+        assert!(app.tasks.pending_speculative_prefetch.is_none());
+    }
 }

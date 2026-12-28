@@ -4556,4 +4556,361 @@ index 1111111,2222222..0000000
             "empty trailing combined hunk truncated right after @@@ must be dropped"
         );
     }
+
+    #[test]
+    fn test_status_empty_raw_path_folding_and_parser_edge_cases() {
+        let manual = StatusItem {
+            path: "fallback.txt".to_string(),
+            raw_path: Vec::new(),
+            status_code: 'M',
+            section: StatusSection::Unstaged,
+            old_path: None,
+            raw_old_path: None,
+        };
+        assert_eq!(manual.os_path(), std::ffi::OsStr::new("fallback.txt"));
+        assert_eq!(manual.raw_path_bytes(), b"fallback.txt");
+
+        assert!(parse_ordinary_staged_meta(b"1 M. N... short").is_none());
+        assert!(parse_ordinary_staged_meta(b"1 M N... 1 2 3 4 5 p").is_none());
+
+        let mut no_del = vec![StatusItem::new('A', StatusSection::Staged, "a.txt", None)];
+        fold_exact_oid_staged_renames(
+            b"1 A. N... 000000 100644 100644 0000000 1111111 a.txt\0",
+            &mut no_del,
+        );
+        assert_eq!(no_del.len(), 1);
+        assert_eq!(no_del[0].status_code, 'A');
+
+        let mut mismatch = vec![
+            StatusItem::new('D', StatusSection::Staged, "old.txt", None),
+            StatusItem::new('A', StatusSection::Staged, "new.txt", None),
+        ];
+        fold_exact_oid_staged_renames(
+            b"1 D. N... 100644 000000 000000 1111111 0000000 old.txt\0\
+              1 A. N... 000000 100644 100644 0000000 2222222 new.txt\0",
+            &mut mismatch,
+        );
+        assert_eq!(mismatch.len(), 2);
+
+        // `2 MR` record: staged `M` has `old_path = None`, unstaged `R` keeps `old.txt`.
+        let (staged, unstaged, _, _) = parse_porcelain_v2(
+            b"2 MR N... 100644 100644 100644 1111111 2222222 R100 new.txt\0old.txt\0",
+        );
+        assert_eq!(staged.len(), 1);
+        assert_eq!(staged[0].old_path, None);
+        assert_eq!(unstaged.len(), 1);
+        assert_eq!(unstaged[0].old_path.as_deref(), Some("old.txt"));
+
+        // `rename to` / `copy to` without preceding `rename from` / `copy from`.
+        let orphan_ren = parse_unified_diff_bytes_inner(
+            b"diff --git a/x b/dst.txt\nrename to dst.txt\n",
+            b"",
+            &FileChangeStatus::Modified,
+            false,
+        );
+        assert!(matches!(
+            &orphan_ren[0].status,
+            FileChangeStatus::Renamed { source_path, .. } if source_path.is_empty()
+        ));
+        let orphan_cp = parse_unified_diff_bytes_inner(
+            b"diff --git a/x b/dst.txt\ncopy to dst.txt\n",
+            b"",
+            &FileChangeStatus::Modified,
+            false,
+        );
+        assert!(matches!(
+            &orphan_cp[0].status,
+            FileChangeStatus::Copied { source_path, .. } if source_path.is_empty()
+        ));
+
+        // Combined hunk header with zero-length non-zero-anchored ranges.
+        let (cols, chunk) =
+            parse_combined_hunk_header_bytes(b"@@@ -5,0 -5,0 +8,0 @@@").expect("combined hdr");
+        assert_eq!(cols, 2);
+        assert_eq!((chunk.old_start, chunk.old_len), (6, 0));
+        assert_eq!((chunk.new_start, chunk.new_len), (9, 0));
+
+        // Combined hunk bare CR whitespace line preserves `\r`.
+        let cr_cc = parse_unified_diff_bytes_inner(
+            b"diff --cc c.txt\n--- a/c.txt\n+++ b/c.txt\n@@@ -1,1 -1,1 +1,1 @@@\n \r\n",
+            b"",
+            &FileChangeStatus::Modified,
+            true,
+        );
+        assert_eq!(cr_cc[0].hunks[0].lines[0].kind, DiffLineKind::Context);
+        assert_eq!(cr_cc[0].hunks[0].lines[0].content, "\r");
+    }
+
+    #[test]
+    fn test_status_gix_fallback_similarity_budget_and_untracked_bounds() {
+        use std::fmt::Write as _;
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::none();
+        let run_in = |cwd: &Path, args: &[&str], stdin_data: Option<&[u8]>| -> String {
+            let mut cmd = Command::new("git");
+            cmd.env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if stdin_data.is_some() {
+                cmd.stdin(std::process::Stdio::piped());
+            } else {
+                cmd.stdin(std::process::Stdio::null());
+            }
+            let mut child = cmd.spawn().expect("spawn git");
+            if let Some(bytes) = stdin_data {
+                child.stdin.take().unwrap().write_all(bytes).unwrap();
+            }
+            let out = child.wait_with_output().expect("wait git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        let root = dir.path().join("main");
+        std::fs::create_dir_all(root.join("sub_dir")).unwrap();
+        run_in(&root, &["init", "-b", "main"], None);
+        run_in(&root, &["config", "user.name", "Alice Developer"], None);
+        run_in(&root, &["config", "user.email", "alice@example.com"], None);
+        std::fs::write(root.join("base.txt"), b"base\n").unwrap();
+        run_in(&root, &["add", "base.txt"], None);
+        run_in(&root, &["commit", "-m", "init"], None);
+        let head_hex = run_in(&root, &["rev-parse", "HEAD"], None);
+
+        // 1. `untracked_file_diff_bytes_bounded` edge cases.
+        let mut rl = 10usize;
+        let mut rb = 1024usize;
+        assert!(
+            untracked_file_diff_bytes_bounded(&root, b"../escape", &mut rl, &mut rb)
+                .hunks
+                .is_empty()
+        );
+        assert!(untracked_file_diff_bytes_bounded(&root, b"sub_dir", &mut rl, &mut rb).is_binary);
+        std::fs::write(root.join("multi.txt"), b"12345\n12345\n12345\n").unwrap();
+        let mut tiny_rb = 2usize;
+        assert!(
+            untracked_file_diff_bytes_bounded(&root, b"multi.txt", &mut rl, &mut tiny_rb)
+                .hunks
+                .is_empty()
+        );
+        assert_eq!(tiny_rb, 0);
+        let mut exact_rb = 5usize;
+        let one_line =
+            untracked_file_diff_bytes_bounded(&root, b"multi.txt", &mut rl, &mut exact_rb);
+        assert_eq!(one_line.hunks[0].lines.len(), 1);
+        assert_eq!(exact_rb, 0);
+
+        // 2. `cli_candidates_within_similarity_budget` branches.
+        std::fs::write(root.join("small.txt"), b"hi\n").unwrap();
+        assert!(
+            cli_candidates_within_similarity_budget(&root, &[], &[b"small.txt".to_vec()], &cancel)
+                .unwrap()
+        );
+        let mut sparse_paths = Vec::new();
+        for i in 0..9 {
+            let name = format!("sp_{i}.bin");
+            let f = std::fs::File::create(root.join(&name)).unwrap();
+            f.set_len(crate::diff::MAX_SIMILARITY_SINGLE_BLOB_BYTES)
+                .unwrap();
+            sparse_paths.push(name.into_bytes());
+        }
+        assert!(
+            !cli_candidates_within_similarity_budget(&root, &[], &sparse_paths, &cancel).unwrap()
+        );
+        // Non-blob OID (commit) returns false.
+        assert!(
+            !cli_candidates_within_similarity_budget(&root, &[head_hex], &[], &cancel).unwrap()
+        );
+        // Single blob > 2 MiB returns false.
+        let over_single =
+            vec![b'x'; usize::try_from(crate::diff::MAX_SIMILARITY_SINGLE_BLOB_BYTES).unwrap() + 1];
+        let over_single_oid = run_in(&root, &["hash-object", "-w", "--stdin"], Some(&over_single));
+        assert!(
+            !cli_candidates_within_similarity_budget(&root, &[over_single_oid], &[], &cancel)
+                .unwrap()
+        );
+        // Duplicate-OID billing exceeding 16 MiB total returns false.
+        let one_mib = vec![b'y'; 1024 * 1024 + 1];
+        let one_mib_oid = run_in(&root, &["hash-object", "-w", "--stdin"], Some(&one_mib));
+        let repeated = vec![one_mib_oid; 17];
+        assert!(!cli_candidates_within_similarity_budget(&root, &repeated, &[], &cancel).unwrap());
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("esc_dir")).unwrap();
+            assert!(
+                !cli_candidates_within_similarity_budget(
+                    &root,
+                    &[],
+                    &[b"esc_dir/file".to_vec()],
+                    &cancel
+                )
+                .unwrap()
+            );
+        }
+
+        // 3. `compute_status_item_diff_cancellable`: Unstaged with `old_path`, plus bare repo errors.
+        let unstaged_with_old = StatusItem::new(
+            'M',
+            StatusSection::Unstaged,
+            "base.txt",
+            Some("base.txt".to_string()),
+        );
+        assert!(compute_status_item_diff_cancellable(&root, &unstaged_with_old, &cancel).is_ok());
+
+        let not_git = dir.path().join("not_git");
+        std::fs::create_dir_all(&not_git).unwrap();
+        let staged_item = StatusItem::new('M', StatusSection::Staged, "base.txt", None);
+        let staged_err = compute_status_item_diff_cancellable(&not_git, &staged_item, &cancel);
+        assert!(
+            matches!(staged_err, Err(TigError::Git(ref msg)) if msg.contains("git diff --cached failed:")),
+            "{staged_err:?}"
+        );
+
+        let bare = dir.path().join("bare.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_in(&bare, &["init", "--bare", "-b", "main"], None);
+        let unstaged_err = compute_status_item_diff_cancellable(&bare, &unstaged_with_old, &cancel);
+        assert!(
+            matches!(unstaged_err, Err(TigError::Git(ref msg)) if msg.contains("git diff failed:")),
+            "{unstaged_err:?}"
+        );
+
+        // A corrupt `index` fails closed with `TigError::Security` inside `safe_git_command`'s
+        // locked index probe instead of spawning `git diff --cached` without scanning staged entries.
+        let bare_corrupt = dir.path().join("bare_corrupt.git");
+        std::fs::create_dir_all(&bare_corrupt).unwrap();
+        run_in(&bare_corrupt, &["init", "--bare", "-b", "main"], None);
+        std::fs::write(bare_corrupt.join("index"), b"NOT_DIRC").unwrap();
+        let corrupt_err =
+            compute_status_item_diff_cancellable(&bare_corrupt, &staged_item, &cancel);
+        assert!(
+            matches!(corrupt_err, Err(TigError::Security(_))),
+            "{corrupt_err:?}"
+        );
+
+        // 4. `scan_status` Tier-1 -> Tier-2 CLI fallback via unmerged icase gitlink/file conflict
+        //    with `head_commit = None`, `Some(head)`, and `is_reftable = true`.
+        let fb = dir.path().join("fb");
+        std::fs::create_dir_all(&fb).unwrap();
+        run_in(&fb, &["init", "-b", "main"], None);
+        run_in(&fb, &["config", "user.name", "Alice Developer"], None);
+        run_in(&fb, &["config", "user.email", "alice@example.com"], None);
+        run_in(&fb, &["config", "core.ignoreCase", "true"], None);
+        std::fs::write(fb.join("a.txt"), b"a\n").unwrap();
+        run_in(&fb, &["add", "a.txt"], None);
+        run_in(&fb, &["commit", "-m", "init"], None);
+        let fb_head_hex = run_in(&fb, &["rev-parse", "HEAD"], None);
+        let fb_head = ObjectId::from_hex(fb_head_hex.as_bytes()).unwrap();
+        let fb_blob = run_in(&fb, &["rev-parse", "HEAD:a.txt"], None);
+        let conflict_spec =
+            format!("160000 {fb_head_hex} 2\tconflict_sub\n100644 {fb_blob} 3\tconflict_sub\n");
+        run_in(
+            &fb,
+            &["update-index", "--index-info"],
+            Some(conflict_spec.as_bytes()),
+        );
+        let (fb_repo, fb_info) = crate::discovery::discover_repository(Some(&fb)).unwrap();
+        assert!(matches!(
+            scan_status_gix(&fb_repo, &cancel),
+            Err(TigError::Git(_))
+        ));
+        let rep_none = scan_status(&fb_repo, &fb_info, "main".to_string(), None, &cancel).unwrap();
+        assert!(rep_none.unmerged.iter().any(|it| it.path == "conflict_sub"));
+        let rep_some = scan_status(
+            &fb_repo,
+            &fb_info,
+            "main".to_string(),
+            Some(fb_head),
+            &cancel,
+        )
+        .unwrap();
+        assert!(rep_some.unmerged.iter().any(|it| it.path == "conflict_sub"));
+
+        let rt_info = RepoInfo {
+            is_reftable: true,
+            ..fb_info
+        };
+        let rep_rt = scan_status(
+            &fb_repo,
+            &rt_info,
+            "main".to_string(),
+            Some(fb_head),
+            &cancel,
+        )
+        .unwrap();
+        assert!(rep_rt.unmerged.iter().any(|it| it.path == "conflict_sub"));
+
+        // 5. `scan_status_gix` Pass 1 `over_similarity_budget` (> 256 staged adds+deletes).
+        let many = dir.path().join("many");
+        std::fs::create_dir_all(&many).unwrap();
+        run_in(&many, &["init", "-b", "main"], None);
+        let b_old = run_in(&many, &["hash-object", "-w", "--stdin"], Some(b"old\n"));
+        let b_new = run_in(&many, &["hash-object", "-w", "--stdin"], Some(b"new\n"));
+        let mut t_old_spec = String::new();
+        let mut t_new_spec = String::new();
+        for i in 0..=(crate::diff::MAX_SIMILARITY_RENAME_ITEMS / 2) {
+            let _ = writeln!(t_old_spec, "100644 blob {b_old}\td_{i:03}.txt");
+            let _ = writeln!(t_new_spec, "100644 blob {b_new}\ta_{i:03}.txt");
+        }
+        let t_old = run_in(&many, &["mktree"], Some(t_old_spec.as_bytes()));
+        let t_new = run_in(&many, &["mktree"], Some(t_new_spec.as_bytes()));
+        run_in(&many, &["config", "user.name", "Alice Developer"], None);
+        run_in(&many, &["config", "user.email", "alice@example.com"], None);
+        let c_old = run_in(&many, &["commit-tree", &t_old, "-m", "many"], None);
+        run_in(&many, &["update-ref", "refs/heads/main", &c_old], None);
+        run_in(&many, &["read-tree", &t_new], None);
+        let (many_repo, _) = crate::discovery::discover_repository(Some(&many)).unwrap();
+        let (many_staged, _, _, _) = scan_status_gix(&many_repo, &cancel).unwrap();
+        assert!(!many_staged.is_empty());
+
+        // 6. Unix-only: FIFO staged loose blob propagates `TigError::Security` (no CLI fallback).
+        #[cfg(unix)]
+        {
+            let sec_dir = dir.path().join("sec");
+            std::fs::create_dir_all(&sec_dir).unwrap();
+            run_in(&sec_dir, &["init", "-b", "main"], None);
+            run_in(&sec_dir, &["config", "user.name", "Alice Developer"], None);
+            run_in(
+                &sec_dir,
+                &["config", "user.email", "alice@example.com"],
+                None,
+            );
+            std::fs::write(sec_dir.join("k.txt"), b"keep\n").unwrap();
+            run_in(&sec_dir, &["add", "k.txt"], None);
+            run_in(&sec_dir, &["commit", "-m", "init"], None);
+            std::fs::write(sec_dir.join("n.txt"), b"new_fifo_blob\n").unwrap();
+            run_in(&sec_dir, &["add", "n.txt"], None);
+            let n_blob = run_in(&sec_dir, &["rev-parse", ":n.txt"], None);
+            let n_obj = sec_dir
+                .join(".git/objects")
+                .join(&n_blob[..2])
+                .join(&n_blob[2..]);
+            let (sec_repo, sec_info) =
+                crate::discovery::discover_repository(Some(&sec_dir)).unwrap();
+            std::fs::remove_file(&n_obj).unwrap();
+            assert!(
+                Command::new("mkfifo")
+                    .arg(&n_obj)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            let scan_sec_err = scan_status(&sec_repo, &sec_info, "main".to_string(), None, &cancel);
+            assert!(
+                matches!(scan_sec_err, Err(TigError::Security(_))),
+                "{scan_sec_err:?}"
+            );
+            let _ = std::fs::remove_file(&n_obj);
+        }
+    }
 }

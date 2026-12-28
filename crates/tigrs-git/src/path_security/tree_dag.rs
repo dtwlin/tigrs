@@ -1998,7 +1998,7 @@ pub(super) fn resolve_head_commit_and_tree_header_first(
     }
 }
 
-fn run_locked_git_with_stdin_cancellable(
+pub(super) fn run_locked_git_with_stdin_cancellable(
     mut cmd: std::process::Command,
     stdin_bytes: Option<&[u8]>,
     max_bytes: u64,

@@ -6082,4 +6082,571 @@ mod tests {
             dv_sbs.line_text(dv_sbs.cursor_index())
         );
     }
+
+    #[test]
+    fn test_diff_view_selection_fallback_strict_and_replace_remap() {
+        use crate::canvas::{Canvas, GraphemeTable, RenderContext, ScreenGrid};
+        use crate::diff::document::{DiffDocument, HunkLocation, LineMarker, RowCell, RowPair};
+        use crate::diff::paint::{
+            DiffCodeSelection, DiffSelectionPoint, DiffSelectionSide, PaintedDiffRow,
+            PaintedTextSpan,
+        };
+        use crate::options::DiffLayout;
+        use crate::view::View as _;
+
+        let oid1 = ObjectId::from_bytes_or_panic(&[0x51; 20]);
+        let oid2 = ObjectId::from_bytes_or_panic(&[0x52; 20]);
+        let base_diff = make_test_diff();
+        let caps = TerminalCapabilities::default();
+        let mut opts = ViewOptions::default();
+
+        // 1. `needs_reviewed_worktree_fingerprint` matrix.
+        let untracked = StatusItem::new('?', StatusSection::Untracked, "u.txt", None);
+        let unstaged = StatusItem::new('M', StatusSection::Unstaged, "a.bin", None);
+        assert!(needs_reviewed_worktree_fingerprint(&base_diff, &untracked));
+        let mut bin_diff = base_diff.clone();
+        bin_diff.files = vec![FileDiff {
+            path: "a.bin".to_string(),
+            status: FileChangeStatus::Modified,
+            new_id: None,
+            is_binary: true,
+            ..Default::default()
+        }];
+        assert!(needs_reviewed_worktree_fingerprint(&bin_diff, &unstaged));
+        bin_diff.files[0].is_binary = false;
+        assert!(needs_reviewed_worktree_fingerprint(&bin_diff, &unstaged)); // empty hunks
+        bin_diff.files[0].new_id = Some(oid2);
+        assert!(!needs_reviewed_worktree_fingerprint(&bin_diff, &unstaged));
+
+        // 2. `find_matching_hunk_idx` tie-breakers and `None`.
+        let mk_hunk = |os, ol, ns, nl, txt: &str| DiffHunk {
+            old_start: os,
+            old_len: ol,
+            new_start: ns,
+            new_len: nl,
+            lines: vec![HunkLine {
+                kind: DiffLineKind::Add,
+                content: txt.to_string(),
+                no_newline_at_eof: false,
+            }],
+            ..Default::default()
+        };
+        let old_h = mk_hunk(10, 0, 20, 1, "target");
+        let cands = vec![
+            mk_hunk(10, 1, 21, 1, "other"),
+            mk_hunk(10, 0, 25, 1, "target"),
+        ];
+        assert_eq!(
+            find_matching_hunk_idx(&cands, &old_h, Some((Some(10), None))),
+            Some(1)
+        );
+        assert_eq!(
+            find_matching_hunk_idx(&[mk_hunk(99, 1, 99, 1, "x")], &old_h, None),
+            None
+        );
+
+        // 3. `selected_file_source_path` and `selected_submodule_summary_line`.
+        let mut meta_diff = base_diff.clone();
+        meta_diff.files = vec![
+            FileDiff {
+                path: "new.rs".to_string(),
+                status: FileChangeStatus::Renamed {
+                    source_path: "disp_old.rs".to_string(),
+                    similarity_pct: 100,
+                },
+                raw_old_path: Some(Box::from(*b"raw_old.rs")),
+                ..Default::default()
+            },
+            FileDiff {
+                path: "bad.rs".to_string(),
+                status: FileChangeStatus::Copied {
+                    source_path: "disp.rs".to_string(),
+                    similarity_pct: 100,
+                },
+                raw_old_path: Some(Box::from([0xff])),
+                ..Default::default()
+            },
+            FileDiff {
+                path: "sub".to_string(),
+                status: FileChangeStatus::Modified,
+                old_mode: Some(0o160_000),
+                new_mode: Some(0o160_000),
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 1,
+                    new_start: 0,
+                    new_len: 0,
+                    lines: vec![HunkLine {
+                        kind: DiffLineKind::Remove,
+                        content: "Subproject commit 1111111".to_string(),
+                        no_newline_at_eof: false,
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        let mut dv_meta = DiffView::new(meta_diff);
+        let f0 = dv_meta.document.file_indices[0];
+        let f1 = dv_meta.document.file_indices[1];
+        let f2 = dv_meta.document.file_indices[2];
+        dv_meta.set_cursor(f0, 10);
+        assert_eq!(dv_meta.selected_file_source_path(), Some("raw_old.rs"));
+        dv_meta.set_cursor(f1, 10);
+        assert_eq!(dv_meta.selected_file_source_path(), None);
+        dv_meta.set_cursor(f2, 10);
+        assert_eq!(dv_meta.selected_file_source_path(), None);
+        assert_eq!(
+            dv_meta.selected_submodule_summary_line(true).as_deref(),
+            Some("Subproject commit 1111111")
+        );
+        assert_eq!(
+            dv_meta.selected_submodule_summary_line(false).as_deref(),
+            Some("Subproject commit 1111111")
+        );
+
+        // 4. Empty deferred `DiffView` guards, `View::nav`, and zero-size render.
+        let mut empty_dv = DiffView::new_deferred(base_diff.clone());
+        empty_dv.move_down(2, 10);
+        empty_dv.move_up(2, 10);
+        empty_dv.end(10);
+        empty_dv.scroll_line_down(1, 10);
+        empty_dv.scroll_line_down(1, 0);
+        empty_dv.scroll_line_up(1, 10);
+        empty_dv.page_down(10);
+        empty_dv.page_up(10);
+        assert_eq!(empty_dv.nav().cursor(), 0);
+        empty_dv.nav_mut().reset();
+        empty_dv.set_cursor_wrap(0, 10);
+        assert!(empty_dv.folded_files().is_empty());
+        assert!(empty_dv.extract_selected_code(&opts).is_none());
+        let pal = opts.ui_palette();
+        let dt = opts.diff_theme(&caps);
+        let ctx = RenderContext {
+            options: &opts,
+            palette: &pal,
+            diff_theme: &dt,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut gt = GraphemeTable::new();
+        assert!(!empty_dv.render_to_canvas_recording(
+            &mut Canvas::new(&mut ScreenGrid::new(0, 0), &mut gt),
+            &ctx,
+            None,
+        ));
+
+        // 5. `new_cancellable_with_caps_and_source` cancellation & blob cache hit paths.
+        let (src, tok) = tigrs_core::cancel::CancellationToken::new();
+        src.cancel();
+        assert!(
+            DiffView::new_cancellable_with_caps_and_source(
+                base_diff.clone(),
+                None,
+                &opts,
+                Some(&caps),
+                DiffBlobSource::default(),
+                &tok,
+            )
+            .is_none()
+        );
+        let (_src2, live_tok) = tigrs_core::cancel::CancellationToken::new();
+        let blob_lines: Arc<[Arc<str>]> = Arc::from(vec![Arc::from("fn main() {}")]);
+        let oid_fn = |_id: ObjectId| Some(Arc::clone(&blob_lines));
+        let wt_fn = |_p: &str| Some(Arc::clone(&blob_lines));
+        let src_with_blobs = DiffBlobSource {
+            oid_provider: Some(&oid_fn),
+            worktree_provider: Some(&wt_fn),
+            fingerprint_provider: None,
+        };
+        let _dv_cached = DiffView::new_cancellable_with_caps_and_source(
+            base_diff.clone(),
+            None,
+            &opts,
+            Some(&caps),
+            src_with_blobs,
+            &live_tok,
+        )
+        .expect("builds with live token and blob providers");
+        let cache = std::sync::Mutex::new(CachedBlobMap::new());
+        let first_oid = DiffView::lookup_or_cache_blob(&cache, &oid_fn, oid1);
+        let second_oid = DiffView::lookup_or_cache_blob(&cache, &oid_fn, oid1);
+        assert!(first_oid.is_some() && second_oid.is_some());
+        let first_wt = DiffView::lookup_or_cache_worktree_blob(&cache, &wt_fn, "src/main.rs");
+        let second_wt = DiffView::lookup_or_cache_worktree_blob(&cache, &wt_fn, "src/main.rs");
+        assert!(first_wt.is_some() && second_wt.is_some());
+
+        // 6. `resolve_selection_point_from_painted`, `extract_selected_code`, `yank_selection_or_cursor`,
+        //    `document_identity_hash`, `shrink_current_hunk_context_with_source`, `handle_enter_with_source`.
+        let mut dv = DiffView::new(base_diff.clone());
+        let dummy_span = PaintedTextSpan {
+            text_start_x: 0,
+            text_cols: 5,
+            char_start: 0,
+            char_end: 5,
+            reaches_eol: true,
+            is_continuation: false,
+        };
+        assert!(
+            dv.resolve_selection_point_from_painted(PaintedDiffRow::Empty, 0, None, &opts)
+                .is_none()
+        );
+        assert!(
+            dv.resolve_selection_point_from_painted(
+                PaintedDiffRow::Sticky {
+                    file_idx: 0,
+                    is_fallback: false,
+                },
+                0,
+                None,
+                &opts,
+            )
+            .is_none()
+        );
+        let sbs_painted = PaintedDiffRow::Document {
+            row: 0,
+            is_fallback: false,
+            is_sbs: true,
+            sbs_sep_x: 10,
+            left_span: Some(dummy_span),
+            right_span: Some(dummy_span),
+        };
+        assert!(
+            dv.resolve_selection_point_from_painted(sbs_painted, 10, None, &opts)
+                .is_none()
+        );
+        let uni_painted = PaintedDiffRow::Document {
+            row: 0,
+            is_fallback: false,
+            is_sbs: false,
+            sbs_sep_x: 0,
+            left_span: Some(dummy_span),
+            right_span: None,
+        };
+        for side in [DiffSelectionSide::Left, DiffSelectionSide::Right] {
+            let (_, _, _, pt) = dv
+                .resolve_selection_point_from_painted(uni_painted, 2, Some(side), &opts)
+                .unwrap();
+            assert!(pt.past_eol);
+        }
+
+        let doc_id = dv.document_identity_hash();
+        dv.set_code_selection(Some(DiffCodeSelection {
+            doc_identity: doc_id,
+            is_fallback: false,
+            side: DiffSelectionSide::Unified,
+            code_only: false,
+            line_mode: false,
+            anchor: DiffSelectionPoint {
+                row: 9999,
+                char_start: 0,
+                char_end: 1,
+                past_eol: false,
+            },
+            active: DiffSelectionPoint {
+                row: 9999,
+                char_start: 0,
+                char_end: 1,
+                past_eol: false,
+            },
+        }));
+        assert!(dv.extract_selected_code(&opts).is_none());
+        // Yank on FileHeader falls back to `format_real_file_header`.
+        dv.set_cursor(dv.document.file_indices[0], 10);
+        let (yanked, lines) = dv.yank_selection_or_cursor(&opts).unwrap();
+        assert!(lines.is_none() && yanked.contains("diff --git"));
+
+        // `document_identity_hash` changes when `hunk_extra_context` changes; shrink at 0 and >0.
+        let hunk_row = dv.document.hunk_indices[0];
+        dv.set_cursor(hunk_row, 10);
+        assert!(
+            dv.shrink_current_hunk_context_with_source(3, &opts, DiffBlobSource::default(), 10)
+                .is_some()
+        );
+        dv.hunk_extra_context.insert((0, 0), 10);
+        assert_ne!(dv.document_identity_hash(), doc_id);
+        assert!(
+            dv.shrink_current_hunk_context_with_source(3, &opts, DiffBlobSource::default(), 10)
+                .is_some()
+        );
+        assert_eq!(dv.hunk_extra_context.get(&(0, 0)), Some(&7));
+
+        // 7. Narrow SBS fallback clone, `cursor_in_selection_doc`, `resolve_fallback_row_strict`.
+        opts.diff_layout = DiffLayout::SideBySide;
+        opts.side_by_side_min_width = 120;
+        let mut sbs_dv = DiffView::new_with_options(base_diff.clone(), &opts, None);
+        let dt_s = opts.diff_theme(&caps);
+        let ctx_s = RenderContext {
+            options: &opts,
+            palette: &pal,
+            diff_theme: &dt_s,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut g_nb = ScreenGrid::new(60, 12);
+        sbs_dv.render_to_canvas_recording(&mut Canvas::new(&mut g_nb, &mut gt), &ctx_s, None);
+        assert!(sbs_dv.is_in_fallback_mode());
+        let cloned = sbs_dv.clone();
+        assert!(cloned.is_in_fallback_mode());
+        let _ = sbs_dv.cursor_in_selection_doc(true);
+        sbs_dv.fallback_nav.set(None);
+        let _ = sbs_dv.cursor_in_selection_doc(true);
+        sbs_dv.move_down(1, 10);
+
+        let fb_doc = DiffDocument::new(
+            vec![
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "", None),
+                    None,
+                    DiffLineType::Empty,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "hdr", None),
+                    None,
+                    DiffLineType::FileHeader,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::Context, "ctx", None),
+                    None,
+                    DiffLineType::DiffContext,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::Add, "x", Some(1)),
+                    Some(HunkLocation {
+                        file_idx: 9,
+                        hunk_idx: 0,
+                        line_idx: Some(9),
+                    }),
+                    DiffLineType::DiffAdd,
+                ),
+            ],
+            vec![1],
+            vec![],
+            vec![None, Some(0), Some(0), Some(9)],
+            vec![None; 4],
+        );
+        sbs_dv.unified_fallback_document = std::sync::OnceLock::new();
+        let _ = sbs_dv.unified_fallback_document.set(fb_doc);
+        assert_eq!(sbs_dv.resolve_fallback_row_strict(0), None);
+        assert_eq!(sbs_dv.resolve_fallback_row_strict(2), None);
+        assert_eq!(sbs_dv.resolve_fallback_row_strict(3), None);
+
+        // 8. `replace_diff_preserving_state_with_source` (StatFile remap, vanished file, auto-fold).
+        opts.diff_layout = DiffLayout::Unified;
+        opts.diff_collapse_generated = true;
+        let mut r_dv = DiffView::new_with_options(base_diff.clone(), &opts, None);
+        if let Some(stat_idx) = r_dv
+            .document
+            .rows
+            .iter()
+            .position(|r| r.row_type == DiffLineType::StatFile)
+        {
+            r_dv.set_cursor(stat_idx, 10);
+        }
+        let mut shifted = base_diff.clone();
+        shifted.files.insert(
+            0,
+            FileDiff {
+                path: "gen.pb.rs".to_string(),
+                status: FileChangeStatus::Added,
+                is_generated: true,
+                additions: 1,
+                ..Default::default()
+            },
+        );
+        r_dv.replace_diff_preserving_state_with_source(
+            shifted.clone(),
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            10,
+        );
+        assert!(r_dv.folded_files().contains(&0));
+        // Vanished file falls back cleanly; empty diff resets.
+        r_dv.set_cursor(r_dv.document.file_indices[0], 10);
+        let mut empty_diff = base_diff.clone();
+        empty_diff.files.clear();
+        r_dv.replace_diff_preserving_state_with_source(
+            base_diff,
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            10,
+        );
+        r_dv.replace_diff_preserving_state_with_source(
+            empty_diff,
+            &opts,
+            &caps,
+            DiffBlobSource::default(),
+            10,
+        );
+
+        // 9. Deleted file hunk `selected_file_target`, sticky header statuses/ASCII, short popover,
+        //    and external-formatter macro text stripping.
+        let mut ext_dv = DiffView::new(shifted);
+        ext_dv.document = Arc::new(DiffDocument::new(
+            vec![
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "---", None),
+                    None,
+                    DiffLineType::Delimiter,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "---", None),
+                    None,
+                    DiffLineType::Delimiter,
+                ),
+                RowPair::unified(
+                    RowCell::new(LineMarker::None, "\x1b[31mhi\x1b[0m", None),
+                    None,
+                    DiffLineType::DiffContext,
+                ),
+            ],
+            vec![],
+            vec![],
+            vec![Some(0), None, None],
+            vec![None; 3],
+        ));
+        ext_dv.is_external_formatter = true;
+        ext_dv.set_cursor(2, 10);
+        let mut macro_ctx = tigrs_core::macro_ctx::MacroContext::default();
+        ext_dv.populate_macro_context(&mut macro_ctx);
+        assert_eq!(macro_ctx.text.as_deref(), Some("hi"));
+        ext_dv.set_cursor(1, 10);
+        assert!(
+            ext_dv
+                .handle_enter_with_source(&opts, DiffBlobSource::default(), 10)
+                .is_none()
+        );
+        ext_dv.set_cursor(0, 10);
+        let _ = ext_dv.handle_enter_with_source(&opts, DiffBlobSource::default(), 10);
+
+        // Popover & sticky header status variants (Deleted/Copied/TypeChanged/Added, ASCII, short height).
+        let mut st_diff = make_test_diff();
+        st_diff.files = vec![
+            FileDiff {
+                path: "gone.rs".to_string(),
+                status: FileChangeStatus::Deleted,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 12,
+                    new_start: 0,
+                    new_len: 0,
+                    func_context: Some("fn gone()".to_string()),
+                    lines: (0..12)
+                        .map(|i| HunkLine {
+                            kind: DiffLineKind::Remove,
+                            content: format!("rm {i}"),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                deletions: 12,
+                ..Default::default()
+            },
+            FileDiff {
+                path: "cp_noext".to_string(),
+                status: FileChangeStatus::Copied {
+                    source_path: "orig".to_string(),
+                    similarity_pct: 100,
+                },
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 12,
+                    new_start: 1,
+                    new_len: 12,
+                    func_context: Some("sec".to_string()),
+                    lines: (0..12)
+                        .map(|i| HunkLine {
+                            kind: DiffLineKind::Context,
+                            content: format!("c {i}"),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "tc_noext".to_string(),
+                status: FileChangeStatus::TypeChanged,
+                hunks: vec![DiffHunk {
+                    old_start: 1,
+                    old_len: 12,
+                    new_start: 1,
+                    new_len: 12,
+                    func_context: None,
+                    lines: (0..12)
+                        .map(|i| HunkLine {
+                            kind: DiffLineKind::Context,
+                            content: format!("t {i}"),
+                            no_newline_at_eof: false,
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            FileDiff {
+                path: "added_nomode.txt".to_string(),
+                status: FileChangeStatus::Added,
+                old_mode: None,
+                new_mode: None,
+                ..Default::default()
+            },
+        ];
+        let mut st_dv = DiffView::new(st_diff);
+        let h0 = st_dv.document.hunk_indices[0];
+        st_dv.set_cursor(h0, 10);
+        assert!(matches!(
+            st_dv.selected_file_target(),
+            Some(crate::view::SelectedFileTarget::File {
+                is_deleted: true,
+                line: Some(1),
+                ..
+            })
+        ));
+        for lg in [
+            tigrs_core::LineGraphics::Ascii,
+            tigrs_core::LineGraphics::Utf8,
+        ] {
+            let o = ViewOptions {
+                line_graphics: lg,
+                diff_sticky_header: true,
+                ..Default::default()
+            };
+            let d = o.diff_theme(&caps);
+            let c = RenderContext {
+                options: &o,
+                palette: &pal,
+                diff_theme: &d,
+                caps: &caps,
+                is_active_pane: true,
+            };
+            let fhs = st_dv.document.file_indices[..3].to_vec();
+            for fh in fhs {
+                st_dv.nav.scroll_offset = fh + 2;
+                st_dv.nav.cursor = fh + 4;
+                st_dv.render_to_canvas_recording(
+                    &mut Canvas::new(&mut ScreenGrid::new(80, 14), &mut gt),
+                    &c,
+                    None,
+                );
+            }
+        }
+        st_dv.set_cursor(st_dv.document.file_indices[3], 8);
+        st_dv.show_file_details = true;
+        assert!(st_dv.render_to_canvas_recording(
+            &mut Canvas::new(&mut ScreenGrid::new(80, 8), &mut gt),
+            &RenderContext {
+                options: &opts,
+                palette: &pal,
+                diff_theme: &dt,
+                caps: &caps,
+                is_active_pane: true,
+            },
+            None,
+        ));
+    }
 }

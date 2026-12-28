@@ -36,6 +36,16 @@ pub fn run_external_formatter(
     columns: u16,
     caps: &TerminalCapabilities,
 ) -> Result<DiffDocument> {
+    run_external_formatter_with_timeout(diff, cmd_str, columns, caps, FORMATTER_TIMEOUT)
+}
+
+fn run_external_formatter_with_timeout(
+    diff: &CommitDiff,
+    cmd_str: &str,
+    columns: u16,
+    caps: &TerminalCapabilities,
+    timeout: Duration,
+) -> Result<DiffDocument> {
     if cmd_str.trim().is_empty() {
         return Err(TigError::Command("Empty formatter command".to_string()));
     }
@@ -130,14 +140,14 @@ pub fn run_external_formatter(
 
         loop {
             let elapsed = start.elapsed();
-            if elapsed >= FORMATTER_TIMEOUT {
+            if elapsed >= timeout {
                 kill_child(&mut child);
                 return Err(TigError::Command(
                     "Formatter timed out after 5 seconds".to_string(),
                 ));
             }
 
-            let remaining = FORMATTER_TIMEOUT.saturating_sub(elapsed);
+            let remaining = timeout.saturating_sub(elapsed);
             match rx.recv_timeout(remaining) {
                 Ok(Ok(chunk)) => {
                     if collected.len() + chunk.len() > MAX_FORMATTER_BYTES {
@@ -170,7 +180,7 @@ pub fn run_external_formatter(
             match child.try_wait() {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
-                    if start.elapsed() >= FORMATTER_TIMEOUT {
+                    if start.elapsed() >= timeout {
                         kill_child(&mut child);
                         return Err(TigError::Command(
                             "Formatter timed out after 5 seconds".to_string(),
@@ -339,5 +349,59 @@ mod tests {
             err.to_string().contains("32 MiB cap"),
             "expected 32 MiB cap error, got: {err}"
         );
+    }
+
+    #[test]
+    fn test_formatter_timeout_paths_and_delayed_exit_after_stdout_close() {
+        let diff = sample_diff();
+        let caps = TerminalCapabilities::default();
+
+        // Immediate deadline check (`elapsed >= timeout`) kills child before waiting on stdout.
+        let err_zero =
+            run_external_formatter_with_timeout(&diff, "sleep 10", 80, &caps, Duration::ZERO)
+                .unwrap_err();
+        assert!(
+            err_zero.to_string().contains("timed out"),
+            "expected timeout on zero deadline, got: {err_zero}"
+        );
+
+        // `RecvTimeoutError::Timeout` while child keeps stdout open without emitting bytes.
+        let err_recv = run_external_formatter_with_timeout(
+            &diff,
+            "sleep 10",
+            80,
+            &caps,
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(
+            err_recv.to_string().contains("timed out"),
+            "expected recv timeout, got: {err_recv}"
+        );
+
+        // `try_wait` timeout when child closes stdout/stderr early then stays alive.
+        let err_wait = run_external_formatter_with_timeout(
+            &diff,
+            "exec >/dev/null 2>&1; sleep 10",
+            80,
+            &caps,
+            Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(
+            err_wait.to_string().contains("timed out"),
+            "expected try_wait timeout after stdout close, got: {err_wait}"
+        );
+
+        // Child closes stdout/stderr early and exits shortly after within generous deadline.
+        let doc = run_external_formatter_with_timeout(
+            &diff,
+            "printf 'ok\\n'; exec >/dev/null 2>&1; sleep 0.03",
+            80,
+            &caps,
+            Duration::from_secs(5),
+        )
+        .expect("delayed exit after stdout close should succeed");
+        assert_eq!(doc.rows.len(), 1);
     }
 }

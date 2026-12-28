@@ -384,6 +384,33 @@ impl ConfigSanitizationScanner {
                 || p.join("objects").symlink_metadata().is_ok()
                 || p.join("info").join("attributes").symlink_metadata().is_ok()
         };
+        // Git LFS stores blobs under `lfs/objects/<xx>/<yy>/<oid>`, so a plain `objects/` directory
+        // (without Git ODB `pack/` or `info/` entries) must not disqualify `lfs/` from the dedicated
+        // `MAX_LFS_PROBE_DIRS` probe; a symlinked/non-dir `objects` or any other Git repository
+        // marker still routes `lfs/` through full nested git-directory scanning.
+        let is_lfs_git_dir_candidate = |p: &Path| -> bool {
+            [
+                "HEAD",
+                "config",
+                "config.worktree",
+                "commondir",
+                "gitdir",
+                "refs",
+                "reftable",
+                "packed-refs",
+                "index",
+            ]
+            .iter()
+            .any(|m| p.join(m).symlink_metadata().is_ok())
+                || p.join("info").join("attributes").symlink_metadata().is_ok()
+                || p.join("objects").symlink_metadata().is_ok_and(|meta| {
+                    let obj = p.join("objects");
+                    meta.file_type().is_symlink()
+                        || !meta.file_type().is_dir()
+                        || obj.join("pack").symlink_metadata().is_ok()
+                        || obj.join("info").symlink_metadata().is_ok()
+                })
+        };
         let dir_has_subdir_or_symlink = |p: &Path| -> bool {
             let Ok(entries) = std::fs::read_dir(p) else {
                 return true;
@@ -718,7 +745,7 @@ impl ConfigSanitizationScanner {
                         _ => {}
                     }
                     if name.to_str().is_some_and(|s| s.eq_ignore_ascii_case("lfs"))
-                        && !is_non_head_git_metadata_dir(&path)
+                        && !is_lfs_git_dir_candidate(&path)
                     {
                         let mut lfs_visited: std::collections::HashSet<DirVisitKey> =
                             std::collections::HashSet::new();

@@ -62,6 +62,7 @@ pub fn handle_view_close(app: &mut AppState) -> Flow {
                 && let Some(tree) = app.views.tree_mut()
             {
                 tree.set_listing(listing);
+                crate::app::dispatch::sync_split_tree_blob_if_open(app);
             }
             return Flow::Continue;
         }

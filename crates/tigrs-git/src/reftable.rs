@@ -299,4 +299,61 @@ mod tests {
             .expect_err("missing rev must fail");
         assert!(matches!(missing, TigError::Git(_)), "got: {missing:?}");
     }
+
+    #[test]
+    fn test_resolve_rev_and_head_state_peel_fast_path_and_non_commit_head() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let run = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(root)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        init_repo(root, &[]);
+        let c1_hex = run(&["rev-parse", "HEAD"]);
+        let c1 = ObjectId::from_hex(c1_hex.as_bytes()).unwrap();
+        std::fs::write(root.join("second.txt"), "hello\n").unwrap();
+        run(&["add", "second.txt"]);
+        run(&["commit", "-m", "second commit"]);
+        let c2_hex = run(&["rev-parse", "HEAD"]);
+        let c2 = ObjectId::from_hex(c2_hex.as_bytes()).unwrap();
+        let blob_hex = run(&["rev-parse", "HEAD:second.txt"]);
+        run(&["tag", "-a", "v1", "-m", "annotated tag", &c2_hex]);
+
+        // `<base>^{commit}` header-first fast path for HEAD, annotated tag, and non-commit blob.
+        assert_eq!(resolve_rev_via_cli(root, "HEAD^{commit}").unwrap(), c2);
+        assert_eq!(resolve_rev_via_cli(root, "v1^{commit}").unwrap(), c2);
+        let blob_err = resolve_rev_via_cli(root, &format!("{blob_hex}^{{commit}}"))
+            .expect_err("blob^{commit} must fail");
+        assert!(matches!(blob_err, TigError::Git(_)), "{blob_err:?}");
+
+        // Compound peel bypasses the `<base>^{commit}` fast path and validates base header.
+        assert_eq!(resolve_rev_via_cli(root, "HEAD~1^{commit}").unwrap(), c1);
+        assert_eq!(resolve_rev_via_cli(root, ":/second commit").unwrap(), c2);
+
+        // Non-`refs/heads/` symbolic ref keeps full ref name after sanitization.
+        run(&["update-ref", "refs/custom/live", &c2_hex]);
+        run(&["symbolic-ref", "HEAD", "refs/custom/live"]);
+        let custom_state = resolve_head_state_via_cli(root).unwrap();
+        assert_eq!(custom_state.commit, Some(c2));
+        assert_eq!(custom_state.branch, "refs/custom/live");
+        assert!(!custom_state.is_detached);
+
+        // Detached HEAD pointing to a blob returns a descriptive Git error.
+        std::fs::write(root.join(".git/HEAD"), format!("{blob_hex}\n")).unwrap();
+        let bad_head = resolve_head_state_via_cli(root).expect_err("blob HEAD must fail");
+        assert!(matches!(bad_head, TigError::Git(_)), "{bad_head:?}");
+    }
 }

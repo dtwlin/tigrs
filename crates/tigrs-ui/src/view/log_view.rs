@@ -1663,4 +1663,117 @@ mod tests {
             .join("\n");
         assert!(all.contains("Committer:"));
     }
+
+    #[test]
+    fn test_log_view_jump_to_commit_file_placeholder_scroll_and_no_color_render() {
+        use crate::canvas::{Canvas, GraphemeTable, RenderContext, ScreenGrid};
+        use crate::view::View as _;
+
+        let oid1 = ObjectId::from_hex(b"1111111111111111111111111111111111111111").unwrap();
+        let oid2 = ObjectId::from_hex(b"2222222222222222222222222222222222222222").unwrap();
+        let oid3 = ObjectId::from_hex(b"3333333333333333333333333333333333333333").unwrap();
+        let missing = ObjectId::from_hex(b"9999999999999999999999999999999999999999").unwrap();
+
+        let mut d1 = sample_commit_diff();
+        d1.commit_id = oid1;
+        d1.files = vec![FileDiff {
+            path: "src/one.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: 3,
+            deletions: 1,
+            ..Default::default()
+        }];
+        let mut d2 = sample_commit_diff();
+        d2.commit_id = oid2;
+        d2.files = vec![FileDiff {
+            path: "src/two.rs".to_string(),
+            status: FileChangeStatus::Modified,
+            additions: 1,
+            deletions: 4,
+            ..Default::default()
+        }];
+
+        let mut lv = LogView::new("main");
+        assert!(!lv.jump_to_commit(&missing, 10));
+        assert!(!lv.jump_to_commit_file(&missing, "src/one.rs", 10));
+        assert!(!lv.is_row_selectable(0));
+        assert!(!lv.matches_search(
+            999,
+            &crate::search::SearchPattern::new("x", None),
+            tigrs_core::Locale::En,
+        ));
+
+        // Render empty & zero-size view cleanly with `no_color`.
+        let opts_nc = crate::options::ViewOptions {
+            no_color: true,
+            ..Default::default()
+        };
+        let caps = crate::term_cap::TerminalCapabilities::default();
+        let pal = opts_nc.ui_palette();
+        let dt = opts_nc.diff_theme(&caps);
+        let ctx_nc = RenderContext {
+            options: &opts_nc,
+            palette: &pal,
+            diff_theme: &dt,
+            caps: &caps,
+            is_active_pane: true,
+        };
+        let mut gt = GraphemeTable::new();
+        let mut g0 = ScreenGrid::new(0, 0);
+        lv.render_to_canvas(&mut Canvas::new(&mut g0, &mut gt), &ctx_nc);
+        let mut ge = ScreenGrid::new(40, 6);
+        lv.render_to_canvas(&mut Canvas::new(&mut ge, &mut gt), &ctx_nc);
+
+        lv.append_commit_placeholder(oid1, None);
+        lv.append_commit_diff(&d2, None);
+        lv.append_commit_placeholder(oid3, None);
+
+        // Placeholder commit does not match diffstat files yet.
+        assert!(!lv.jump_to_commit_file(&oid1, "src/one.rs", 10));
+
+        // Jump scrolled past placeholder, then expand placeholder above `scroll_offset`.
+        assert!(lv.jump_to_commit(&oid2, 0));
+        let scroll_before = lv.scroll_offset();
+        assert!(lv.fill_commit_diff(&d1, None));
+        assert!(lv.scroll_offset() > scroll_before);
+
+        // Missing file in `oid1` must not jump into `oid2`'s `src/two.rs`.
+        assert!(!lv.jump_to_commit_file(&oid1, "src/two.rs", 10));
+        assert!(lv.jump_to_commit_file(&oid1, "src/one.rs", 10));
+        assert_eq!(
+            lv.line_at(lv.cursor()).and_then(|l| l.file_path.as_deref()),
+            Some("src/one.rs")
+        );
+        assert!(lv.jump_to_commit_file(&oid1, "src/one.rs", 0));
+
+        // Shrink commit block beneath the cursor & scroll offset.
+        lv.nav.cursor = lv.total_lines - 1;
+        lv.nav.scroll_offset = lv.total_lines - 1;
+        let mut d2_small = d2.clone();
+        d2_small.files.clear();
+        d2_small.body = None;
+        assert!(lv.fill_commit_diff(&d2_small, None));
+        assert!(lv.cursor() < lv.total_lines);
+        assert!(lv.scroll_offset() <= lv.cursor());
+
+        // `is_row_selectable` rejects `Empty` spacer lines.
+        let empty_idx = (0..lv.total_lines)
+            .find(|&i| {
+                lv.line_at(i)
+                    .is_some_and(|l| matches!(l.kind, LogLineKind::Empty))
+            })
+            .expect("expected empty spacer in LogView");
+        assert!(lv.is_row_selectable(0));
+        assert!(!lv.is_row_selectable(empty_idx));
+
+        // Render populated `LogView` with `no_color` and narrow truncation width.
+        let mut gn = ScreenGrid::new(6, 10);
+        lv.render_to_canvas(&mut Canvas::new(&mut gn, &mut gt), &ctx_nc);
+        let mut gw = ScreenGrid::new(80, 12);
+        lv.render_to_canvas(&mut Canvas::new(&mut gw, &mut gt), &ctx_nc);
+
+        // `scale_diffstat_bars` rounding clamp when `plus + minus > max_bar_width`.
+        assert_eq!(scale_diffstat_bars(10, 5, 1), (0, 1));
+        assert_eq!(scale_diffstat_bars(5, 10, 1), (0, 1));
+    }
 }

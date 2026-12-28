@@ -225,8 +225,11 @@ impl ModalState {
             Self::OptionMenu(menu) => handle_option_menu_key(menu, key),
             Self::Confirm(confirm) => confirm.handle_key(key),
             Self::ContextMenu(menu) => {
+                let no_ctrl_alt = !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
                 if key.code == KeyCode::Esc
-                    || key.code == KeyCode::Char('q')
+                    || (key.code == KeyCode::Char('q') && no_ctrl_alt)
                     || (key.code == KeyCode::Char('c')
                         && key.modifiers.contains(KeyModifiers::CONTROL))
                 {
@@ -234,10 +237,14 @@ impl ModalState {
                 }
                 match menu.phase {
                     crate::context_menu::ContextMenuPhase::Browse => match key.code {
-                        KeyCode::Down | KeyCode::Char('j') => {
+                        KeyCode::Down | KeyCode::Char('j')
+                            if key.code == KeyCode::Down || no_ctrl_alt =>
+                        {
                             menu.select_next(usize::MAX);
                         }
-                        KeyCode::Up | KeyCode::Char('k') => {
+                        KeyCode::Up | KeyCode::Char('k')
+                            if key.code == KeyCode::Up || no_ctrl_alt =>
+                        {
                             menu.select_prev(usize::MAX);
                         }
                         _ => {}
@@ -248,7 +255,9 @@ impl ModalState {
                             | KeyCode::Right
                             | KeyCode::Tab
                             | KeyCode::BackTab
-                            | KeyCode::Char('h' | 'l') => {
+                            | KeyCode::Char('h' | 'l')
+                                if !matches!(key.code, KeyCode::Char(_)) || no_ctrl_alt =>
+                            {
                                 cfg.focused_confirm = !cfg.focused_confirm;
                             }
                             _ => {}
@@ -2188,5 +2197,304 @@ mod tests {
                 ParsedCommand::parse(bare)
             );
         }
+    }
+
+    #[test]
+    fn test_modal_context_menu_keys_render_and_prompt_edge_paths() {
+        use crate::app::actions::staging::CheckedMutationOp;
+        use crate::context_menu::{
+            ConfirmDiscardState, ContextMenuActionId, ContextMenuItem, ContextMenuPayload,
+            ContextMenuPhase, ContextMenuState, ContextMenuTargetSnapshot, StatusBaselineState,
+        };
+        use tigrs_git::{
+            StatusItem, StatusSection, WorktreeEntryFingerprint, WorktreeFileState,
+            WorktreeTargetFingerprint,
+        };
+
+        let make_menu = || ContextMenuState {
+            menu_id: 7,
+            locale: tigrs_core::Locale::En,
+            anchor: (0, 0),
+            pane_kind: ViewKind::Main,
+            target: ContextMenuTargetSnapshot {
+                pane_kind: ViewKind::Main,
+                owner_pane: None,
+                pane_identity: 1,
+                source_generation: None,
+                row_identity: None,
+                is_chrome: false,
+                commit_id: None,
+                changes_kind: None,
+                status_item: None,
+                diff_doc_identity: None,
+                diff_cursor: None,
+                diff_row_anchor: None,
+                reviewed_diff: None,
+            },
+            title: "[main] - abcdef12".to_string(),
+            items: vec![
+                ContextMenuItem::Action {
+                    id: ContextMenuActionId::OpenPrimary,
+                    label: "Open diff".to_string(),
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    payload: Box::new(ContextMenuPayload::AppAction(Action::Enter)),
+                },
+                ContextMenuItem::Action {
+                    id: ContextMenuActionId::Refresh,
+                    label: "Refresh".to_string(),
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    payload: Box::new(ContextMenuPayload::AppAction(Action::Refresh)),
+                },
+            ],
+            selected: Some(0),
+            hovered: None,
+            first_visible: 0,
+            phase: ContextMenuPhase::Browse,
+            pressed_item_id: None,
+            status_baseline: StatusBaselineState::NotNeeded,
+        };
+
+        let mut hist = HistoryManager::new(8);
+        let mut non_cm = ModalState::Prompt(PromptState::new(PromptKind::Command));
+        assert!(non_cm.as_context_menu().is_none());
+        assert!(non_cm.as_context_menu_mut().is_none());
+
+        let mut modal = ModalState::ContextMenu(Box::new(make_menu()));
+        assert!(modal.as_context_menu().is_some());
+
+        // Ctrl/Alt-modified char shortcuts must not navigate or cancel `ContextMenu`.
+        let alt_key = |c: char| KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT);
+        for ignored in [
+            ctrl_key('q'),
+            alt_key('q'),
+            ctrl_key('j'),
+            alt_key('j'),
+            ctrl_key('k'),
+            alt_key('k'),
+            key(KeyCode::Char('x')),
+        ] {
+            assert_eq!(modal.handle_key(&ignored, &mut hist), PromptResult::None);
+            assert_eq!(modal.as_context_menu().unwrap().selected, Some(0));
+        }
+
+        // Plain Browse navigation and cancel keys.
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::Char('j')), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(modal.as_context_menu().unwrap().selected, Some(1));
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::Char('k')), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(modal.as_context_menu().unwrap().selected, Some(0));
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::Down), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(modal.as_context_menu().unwrap().selected, Some(1));
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::Up), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(modal.as_context_menu().unwrap().selected, Some(0));
+
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::Esc), &mut hist),
+            PromptResult::Cancel
+        );
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::Char('q')), &mut hist),
+            PromptResult::Cancel
+        );
+        assert_eq!(
+            modal.handle_key(&ctrl_key('c'), &mut hist),
+            PromptResult::Cancel
+        );
+
+        // Compact line rendering at normal and zero width.
+        let (line, cur) = modal.render_line(40);
+        assert!(line.contains("[main]"));
+        assert!(cur < 40);
+        let (empty_line, empty_cur) = modal.render_line(0);
+        assert!(empty_line.is_empty());
+        assert_eq!(empty_cur, 0);
+
+        // ConfirmDiscard phase toggles `focused_confirm` on plain h/l and arrows/Tab, not Ctrl/Alt.
+        let item = StatusItem::new('M', StatusSection::Unstaged, "a.rs", None);
+        let fp = WorktreeTargetFingerprint {
+            primary: WorktreeEntryFingerprint {
+                worktree: WorktreeFileState::Missing,
+                index_entries: Vec::new(),
+            },
+            old: None,
+        };
+        modal.as_context_menu_mut().unwrap().phase =
+            ContextMenuPhase::ConfirmDiscard(Box::new(ConfirmDiscardState {
+                op: CheckedMutationOp::DiscardFile {
+                    status_item: item.clone(),
+                    from_diff: false,
+                },
+                scope_title: "Discard file".to_string(),
+                display_path: "a.rs".to_string(),
+                hunk_range: None,
+                confirm_label: "Discard".to_string(),
+                cancel_label: "Cancel".to_string(),
+                focused_confirm: false,
+                snapshot: fp,
+                status_item: item,
+                browse_discard_row: None,
+                presented_at_rev: None,
+                initiating_click_at: std::time::Instant::now(),
+                pressed_button: None,
+            }));
+        for ignored in [ctrl_key('l'), alt_key('h'), key(KeyCode::Char('z'))] {
+            assert_eq!(modal.handle_key(&ignored, &mut hist), PromptResult::None);
+            assert!(matches!(
+                modal.as_context_menu().unwrap().phase,
+                ContextMenuPhase::ConfirmDiscard(ref c) if !c.focused_confirm
+            ));
+        }
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::Char('l')), &mut hist),
+            PromptResult::None
+        );
+        assert!(matches!(
+            modal.as_context_menu().unwrap().phase,
+            ContextMenuPhase::ConfirmDiscard(ref c) if c.focused_confirm
+        ));
+        assert_eq!(
+            modal.handle_key(&key(KeyCode::BackTab), &mut hist),
+            PromptResult::None
+        );
+        assert!(matches!(
+            modal.as_context_menu().unwrap().phase,
+            ContextMenuPhase::ConfirmDiscard(ref c) if !c.focused_confirm
+        ));
+
+        // Preparing / Validating phases ignore nav keys.
+        for phase in [
+            ContextMenuPhase::Preparing {
+                request_id: 1,
+                action_id: ContextMenuActionId::PrimaryMutation,
+                is_destructive: false,
+                initiating_click_at: std::time::Instant::now(),
+                browse_item_row: None,
+            },
+            ContextMenuPhase::Validating {
+                request_id: 2,
+                op: Box::new(CheckedMutationOp::StageFile {
+                    status_item: StatusItem::new('M', StatusSection::Unstaged, "a.rs", None),
+                    from_diff: false,
+                }),
+            },
+        ] {
+            modal.as_context_menu_mut().unwrap().phase = phase;
+            assert_eq!(
+                modal.handle_key(&key(KeyCode::Down), &mut hist),
+                PromptResult::None
+            );
+        }
+
+        // Command parsing variants.
+        assert_eq!(
+            ParsedCommand::parse("options"),
+            ParsedCommand::Builtin(Action::Options)
+        );
+        assert_eq!(
+            ParsedCommand::parse("config"),
+            ParsedCommand::Builtin(Action::Options)
+        );
+        assert_eq!(
+            ParsedCommand::parse("save-config"),
+            ParsedCommand::SaveConfig {
+                path: None,
+                minimal: true,
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("save-config!"),
+            ParsedCommand::SaveConfig {
+                path: None,
+                minimal: false,
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("save-config \"\""),
+            ParsedCommand::SaveConfig {
+                path: None,
+                minimal: true,
+            }
+        );
+        assert_eq!(
+            ParsedCommand::parse("source /tmp/tigrs-test.toml"),
+            ParsedCommand::SourceConfig("/tmp/tigrs-test.toml".to_string())
+        );
+
+        // PromptState cursor, control-char, tab, word-kill, and >256-byte fingerprint edges.
+        let mut p = PromptState::new(PromptKind::Command);
+        assert_eq!(p.prev_grapheme_char_idx(), 0);
+        p.insert_char('\x07');
+        assert!(p.buffer.is_empty());
+        p.delete_char_before_cursor();
+        p.delete_char_at_cursor();
+        let _ = p.handle_key(&ctrl_key('w'), &mut hist);
+        p.insert_char('a');
+        p.insert_char('\t');
+        p.insert_char(' ');
+        let (rendered_tab, _) = p.render_line(10);
+        assert!(rendered_tab.starts_with(":a  "));
+        let _ = p.handle_key(&ctrl_key('w'), &mut hist);
+        assert_eq!(p.buffer, "");
+
+        let long_a = format!("a{}z", "x".repeat(300));
+        let long_b = format!("b{}z", "x".repeat(300));
+        let mut pl = PromptState::with_initial_text(PromptKind::Command, &long_a);
+        let fp_a = pl.hit_fingerprint(40);
+        pl.buffer = long_b;
+        assert_ne!(pl.hit_fingerprint(40), fp_a);
+        assert!(!pl.set_cursor_from_column(0, 0));
+        pl.cursor = 0;
+        let _ = pl.render_line(5);
+        assert!(!pl.set_cursor_from_column(0, 10));
+        assert!(pl.set_cursor_from_column(3, 10));
+
+        let ctrl_p = PromptState::with_initial_text(PromptKind::Command, "ab\x1b[31mcd");
+        assert_eq!(
+            ctrl_p.cursor_index_for_col(20, 40),
+            Some(ctrl_p.char_count())
+        );
+
+        // OptionMenu with empty filter: Esc clears in Search mode; Left/Right ignored in Browse.
+        let mut om = crate::options::OptionMenuState::new();
+        om.filter_query = "zzzz-no-matching-option".to_string();
+        om.mode = crate::options::OptionMenuMode::Search;
+        let mut om_modal = ModalState::OptionMenu(om);
+        assert_eq!(
+            om_modal.handle_key(&key(KeyCode::Insert), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            om_modal.handle_key(&key(KeyCode::Esc), &mut hist),
+            PromptResult::None
+        );
+        assert!(om_modal.as_option_menu().unwrap().filter_query.is_empty());
+        assert_eq!(
+            om_modal.as_option_menu().unwrap().mode,
+            crate::options::OptionMenuMode::Browse
+        );
+        om_modal.as_option_menu_mut().unwrap().filter_query = "zzzz-no-matching-option".to_string();
+        assert_eq!(
+            om_modal.handle_key(&key(KeyCode::Right), &mut hist),
+            PromptResult::None
+        );
+        assert_eq!(
+            om_modal.handle_key(&key(KeyCode::Left), &mut hist),
+            PromptResult::None
+        );
     }
 }

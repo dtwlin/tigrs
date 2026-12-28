@@ -781,4 +781,356 @@ mod tests {
             Flow::Quit
         );
     }
+
+    #[test]
+    fn test_execute_run_command_inner_recursion_echo_silent_exit_and_disallow_shell() {
+        let mut app = AppState::default();
+        app.config.options.read_only = false;
+
+        let echo_internal = RunCommand {
+            flags: RunFlags::INTERNAL,
+            command: "echo hi".to_string(),
+        };
+        assert_eq!(
+            execute_run_command_inner(
+                &mut app,
+                "echo hi",
+                &echo_internal,
+                false,
+                MAX_RUN_COMMAND_DEPTH
+            ),
+            Flow::Continue
+        );
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("recursion depth exceeded"))
+        );
+
+        // Non-internal command with disallow_shell == true is blocked.
+        let raw_cmd = RunCommand {
+            flags: RunFlags::empty(),
+            command: "true".to_string(),
+        };
+        assert_eq!(
+            execute_run_command_inner(&mut app, "true", &raw_cmd, true, 0),
+            Flow::Continue
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(UNQUOTED_INTERNAL_SHELL_BLOCKED_MSG)
+        );
+
+        // INTERNAL wrapping `Action::Run` blocked in read-only mode.
+        app.config.options.read_only = true;
+        let wrap_at = RunCommand {
+            flags: RunFlags::INTERNAL,
+            command: "@true".to_string(),
+        };
+        assert_eq!(
+            execute_run_command(&mut app, "@true", &wrap_at),
+            Flow::Continue
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(crate::app::READ_ONLY_WARNING_MSG)
+        );
+
+        // INTERNAL wrapping `Action::Run` with inner CONFIRM (`@?true` / `?` prefix) or `<true`.
+        app.config.options.read_only = false;
+        let wrap_exit = RunCommand {
+            flags: RunFlags::INTERNAL | RunFlags::EXIT,
+            command: "!true".to_string(),
+        };
+        assert_eq!(
+            execute_run_command(&mut app, "!true", &wrap_exit),
+            Flow::Continue
+        );
+        assert!(
+            app.ui
+                .pending_handover
+                .as_ref()
+                .is_some_and(|(_, c)| c.flags.contains(RunFlags::EXIT))
+        );
+        app.ui.pending_handover = None;
+
+        // RunFlags::ECHO: non-zero stderr line, empty stderr fallback, empty stdout fallback, and EXIT.
+        let echo_flags = RunCommand {
+            flags: RunFlags::ECHO,
+            command: String::new(),
+        };
+        assert_eq!(
+            execute_run_command(&mut app, "printf 'boom\\007\\n' >&2; exit 2", &echo_flags),
+            Flow::Continue
+        );
+        assert_eq!(app.ui.status_message.as_deref(), Some("boom"));
+
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        assert_eq!(
+            execute_run_command(&mut app, "exit 3", &echo_flags),
+            Flow::Continue
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.command_failed)
+        );
+
+        assert_eq!(
+            execute_run_command(&mut app, "true", &echo_flags),
+            Flow::Continue
+        );
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.command_done)
+        );
+
+        let echo_exit = RunCommand {
+            flags: RunFlags::ECHO | RunFlags::EXIT,
+            command: "true".to_string(),
+        };
+        assert_eq!(
+            execute_run_command(&mut app, "true", &echo_exit),
+            Flow::Quit
+        );
+
+        // RunFlags::SILENT with EXIT returns Flow::Quit without queueing handover.
+        let silent_exit = RunCommand {
+            flags: RunFlags::SILENT | RunFlags::EXIT,
+            command: "true".to_string(),
+        };
+        assert_eq!(
+            execute_run_command(&mut app, "true", &silent_exit),
+            Flow::Quit
+        );
+        assert!(app.ui.pending_handover.is_none());
+
+        // Interactive macro submit: empty label formats `": "`, `run_cmd == None` defaults, bad expand sets error.
+        assert_eq!(
+            handle_interactive_macro_submit(
+                &mut app,
+                "echo %(prompt) %(prompt)",
+                Vec::new(),
+                "a",
+                None,
+                None,
+            ),
+            Flow::Continue
+        );
+        assert!(matches!(app.modal, Some(ModalState::Prompt(_))));
+        app.modal = None;
+
+        assert_eq!(
+            handle_interactive_macro_submit(
+                &mut app,
+                "echo %(prompt)",
+                Vec::new(),
+                "val",
+                None,
+                None,
+            ),
+            Flow::Continue
+        );
+        assert!(app.ui.pending_handover.is_some());
+        app.ui.pending_handover = None;
+
+        // Invalid/ambiguous shell construct fails expansion and records status_message.
+        app.ui.status_message = None;
+        assert_eq!(
+            handle_interactive_macro_submit(
+                &mut app,
+                "echo $((1+%(prompt)))",
+                Vec::new(),
+                "2",
+                None,
+                None,
+            ),
+            Flow::Continue
+        );
+        assert!(app.ui.status_message.is_some());
+        assert!(app.ui.pending_handover.is_none());
+    }
+
+    #[test]
+    fn test_parsed_command_set_split_grep_goto_and_search_boundaries() {
+        let mut app = AppState::default();
+        // Empty search query is a no-op; search with no active view reports not found.
+        execute_search(&mut app, "", SearchDirection::Forward, 10);
+        assert!(app.ui.active_search.is_none());
+        execute_search(&mut app, "needle", SearchDirection::Forward, 10);
+        assert!(app.ui.status_message.is_some());
+
+        // Pager with 2 lines: wrap_search == false forward/backward hit bottom/top; wrap == true wraps.
+        app.views.open_pager(crate::view::PagerView::new(
+            "p".to_string(),
+            vec!["alpha".to_string(), "beta".to_string()],
+        ));
+        app.config.options.wrap_search = false;
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        execute_search(&mut app, "missing", SearchDirection::Forward, 10);
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("missing"))
+        );
+        execute_search(&mut app, "missing", SearchDirection::Backward, 10);
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("missing"))
+        );
+
+        app.config.options.wrap_search = true;
+        if let Some(p) = app.views.pager_mut() {
+            crate::view::View::set_cursor(p, 1, 10);
+        }
+        execute_search(&mut app, "alpha", SearchDirection::Forward, 10);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.search_wrapped_top)
+        );
+        if let Some(p) = app.views.pager_mut() {
+            crate::view::View::set_cursor(p, 0, 10);
+        }
+        execute_search(&mut app, "beta", SearchDirection::Backward, 10);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.search_wrapped_bottom)
+        );
+
+        // Set split-view-width / split-view-height clears session_split_*; editor-line-number resets flag; invalid Set errors.
+        app.ui.mouse.session_split_width = Some(tigrs_core::SplitSize::Cells(30));
+        app.ui.mouse.session_split_height = Some(tigrs_core::SplitSize::Cells(12));
+        app.config.editor_line_number_disabled = true;
+        app.config.options.editor_line_number = false;
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "split-view-width".to_string(),
+                value: "50%".to_string(),
+            },
+            20,
+        );
+        assert!(app.ui.mouse.session_split_width.is_none());
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "split-view-height".to_string(),
+                value: "50%".to_string(),
+            },
+            20,
+        );
+        assert!(app.ui.mouse.session_split_height.is_none());
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "editor-line-number".to_string(),
+                value: "true".to_string(),
+            },
+            20,
+        );
+        assert!(!app.config.editor_line_number_disabled);
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::Set {
+                variable: "no-such-option".to_string(),
+                value: "1".to_string(),
+            },
+            20,
+        );
+        assert!(app.ui.status_message.is_some());
+
+        // Unknown command and missing SourceConfig set status messages.
+        execute_parsed_command(&mut app, ParsedCommand::Unknown("bogus".to_string()), 20);
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("bogus"))
+        );
+        execute_parsed_command(
+            &mut app,
+            ParsedCommand::SourceConfig("/nonexistent-tigrs-cfg-0000.toml".to_string()),
+            20,
+        );
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.contains("Failed to source config"))
+        );
+
+        // Set read-only with non-empty diff_formatter + Sync grep error on non-repo dir + INTERNAL|EXIT -> edit.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(root)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+                .env("GIT_CONFIG_VALUE_0", "true")
+                .args([
+                    "-c",
+                    "user.name=Alice Developer",
+                    "-c",
+                    "user.email=alice@example.com",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+        };
+        run_git(&["init", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "hello\n").unwrap();
+        run_git(&["add", "a.txt"]);
+        run_git(&["commit", "-m", "init"]);
+        std::fs::write(root.join("a.txt"), "hello world\n").unwrap();
+        let eng = tigrs_git::GitEngine::open(Some(root)).expect("open repo");
+        let head = eng.head_commit_id().unwrap();
+        let (_s, tok) = tigrs_core::cancel::CancellationToken::new();
+        let report = eng.load_status(&tok).unwrap();
+        app.engine = Some(eng.clone());
+        app.views.open_status(crate::view::StatusView::new(report));
+        app.views.status_mut().unwrap().set_cursor(1, 20);
+        let edit_exit = RunCommand {
+            flags: RunFlags::INTERNAL | RunFlags::EXIT,
+            command: "edit".to_string(),
+        };
+        assert_eq!(
+            execute_run_command(&mut app, "edit", &edit_exit),
+            Flow::Continue
+        );
+        assert!(app.ui.pending_exit_after_editor);
+        app.ui.pending_editor = None;
+        app.ui.pending_exit_after_editor = false;
+
+        // Goto with LogView preferred (when Main is absent) and buried Main pushed.
+        let diff = eng.compute_commit_diff(head).unwrap();
+        let mut log = crate::view::LogView::new("main");
+        log.append_commit_diff(&diff, None);
+        app.views.open_log(log);
+        let hex = head.to_string();
+        execute_parsed_command(&mut app, ParsedCommand::Goto(hex.clone()), 20);
+        assert_eq!(app.active_view(), Some(crate::app::layout::ViewKind::Log));
+
+        let mut main = crate::view::MainView::new("main".to_string());
+        main.append_commits(vec![tigrs_git::CommitSummary {
+            id: head,
+            parents: smallvec::SmallVec::new(),
+            author_name: Arc::from("Alice Developer"),
+            author_time_secs: 1_700_000_000,
+            summary: Box::from("init"),
+        }]);
+        app.views.set_main(main);
+        app.views.open_help(crate::view::HelpView::new());
+        execute_parsed_command(&mut app, ParsedCommand::Goto(hex[..7].to_string()), 20);
+        assert_eq!(app.active_view(), Some(crate::app::layout::ViewKind::Main));
+    }
 }

@@ -1049,4 +1049,87 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_watcher_curdir_components_refs_bounds_reftable_and_head_switch() {
+        // Non-normal components (`./`) are ignored by both helpers.
+        assert!(RepoChangeEvent::should_ignore_git_path(Path::new(
+            "./COMMIT_EDITMSG"
+        )));
+        assert_eq!(
+            RepoChangeEvent::from_path(Path::new("./HEAD")),
+            RepoChangeEvent::Head
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join("wt_git");
+        let common_dir = dir.path().join("common_git");
+        std::fs::create_dir_all(git_dir.join("reftable")).unwrap();
+        std::fs::create_dir_all(common_dir.join("reftable")).unwrap();
+        std::fs::create_dir_all(common_dir.join("refs/heads")).unwrap();
+
+        // `watch_refs_bounded` skips non-directory `refs_dir` and respects `MAX_WATCHED_REF_DIRS`.
+        if let Ok(mut raw_watcher) = RecommendedWatcher::new(
+            |_: std::result::Result<Event, notify::Error>| {},
+            Config::default(),
+        ) {
+            let not_a_dir = dir.path().join("refs_file");
+            std::fs::write(&not_a_dir, b"x").unwrap();
+            let mut watched = HashSet::new();
+            watch_refs_bounded(&mut raw_watcher, &not_a_dir, &mut watched, false);
+            assert!(watched.is_empty());
+
+            for i in 0..MAX_WATCHED_REF_DIRS {
+                watched.insert(dir.path().join(format!("synthetic_{i}")));
+            }
+            let extra_dir = dir.path().join("extra_refs");
+            std::fs::create_dir(&extra_dir).unwrap();
+            watch_refs_bounded(&mut raw_watcher, &extra_dir, &mut watched, false);
+            assert_eq!(watched.len(), MAX_WATCHED_REF_DIRS);
+            assert!(!watched.contains(&extra_dir));
+        }
+
+        // Starting and immediately dropping `RepoWatcher` with distinct `git_dir != common_dir`
+        // and both `reftable/` dirs exercises background watch registration before join.
+        let watcher = RepoWatcher::start(&git_dir, &common_dir).expect("start watcher");
+        drop(watcher);
+
+        // `active_branch_loose_ref_path` rejects non-`refs/`, traversal, and detached HEAD.
+        std::fs::write(git_dir.join("HEAD"), "ref: main\n").unwrap();
+        assert_eq!(active_branch_loose_ref_path(&git_dir, &common_dir), None);
+
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/../../etc/passwd\n").unwrap();
+        assert_eq!(active_branch_loose_ref_path(&git_dir, &common_dir), None);
+
+        std::fs::write(
+            git_dir.join("HEAD"),
+            "1111111111111111111111111111111111111111\n",
+        )
+        .unwrap();
+        assert_eq!(active_branch_loose_ref_path(&git_dir, &common_dir), None);
+
+        // Switching HEAD to an unborn branch emits Head (not Refs) and prunes the old branch;
+        // switching to an existing branch emits both Head and Refs.
+        let main_ref = common_dir.join("refs/heads/main");
+        let feat_ref = common_dir.join("refs/heads/feat");
+        std::fs::write(&main_ref, "1111111111111111111111111111111111111111\n").unwrap();
+        std::fs::write(&feat_ref, "2222222222222222222222222222222222222222\n").unwrap();
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+
+        let mut hb = HeartbeatState::default();
+        assert!(poll_heartbeat_targets(&git_dir, &common_dir, &mut hb).is_empty());
+        assert!(hb.stamps.contains_key(&main_ref));
+
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/unborn_branch\n").unwrap();
+        let ev_unborn = poll_heartbeat_targets(&git_dir, &common_dir, &mut hb);
+        assert!(ev_unborn.contains(&RepoChangeEvent::Head));
+        assert!(!ev_unborn.contains(&RepoChangeEvent::Refs));
+        assert!(!hb.stamps.contains_key(&main_ref));
+
+        std::fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat\n").unwrap();
+        let ev_feat = poll_heartbeat_targets(&git_dir, &common_dir, &mut hb);
+        assert!(ev_feat.contains(&RepoChangeEvent::Head));
+        assert!(ev_feat.contains(&RepoChangeEvent::Refs));
+        assert!(hb.stamps.contains_key(&feat_ref));
+    }
 }

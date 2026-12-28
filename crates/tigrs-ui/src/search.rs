@@ -608,4 +608,73 @@ mod tests {
             SearchResult::NotFound
         );
     }
+
+    #[test]
+    fn test_search_literal_fallback_without_regex_oid_and_wrap_cancellation() {
+        // Explicit `regex: None` literal fallback (reachable when escaped pattern exceeds regex size limit).
+        let cs = SearchPattern {
+            raw: "Ab".to_string(),
+            case_sensitive: true,
+            regex: None,
+        };
+        assert!(cs.is_match("xxAb yyAb"));
+        assert!(!cs.is_match("xxab"));
+        assert_eq!(cs.find_matches("xxAb yyAb"), vec![(2, 4), (7, 9)]);
+        assert!(cs.find_matches("none").is_empty());
+
+        let ci = SearchPattern {
+            raw: "Ab".to_string(),
+            case_sensitive: false,
+            regex: None,
+        };
+        assert!(ci.is_match("xxab"));
+        assert!(!ci.is_match("zzzz"));
+        assert_eq!(ci.find_matches("ab AB aB"), vec![(0, 2), (3, 5), (6, 8)]);
+
+        let empty = SearchPattern {
+            raw: String::new(),
+            case_sensitive: false,
+            regex: None,
+        };
+        assert!(empty.find_matches("abc").is_empty());
+
+        // `is_match_oid` covers both SHA-1 (40 hex) and SHA-256 (64 hex).
+        let sha1 =
+            tigrs_git::ObjectId::from_hex(b"deadbeef0123456789abcdef0123456789abcdef").unwrap();
+        let sha256 = tigrs_git::ObjectId::from_hex(
+            b"0123456789abcdef0123456789abcdef0123456789abcdefcafebabe00001111",
+        )
+        .unwrap();
+        assert!(SearchPattern::new("deadbeef", None).is_match_oid(&sha1));
+        assert!(!SearchPattern::new("cafebabe", None).is_match_oid(&sha1));
+        assert!(SearchPattern::new("cafebabe", None).is_match_oid(&sha256));
+        assert!(!SearchPattern::new("deadbeef", None).is_match_oid(&sha256));
+
+        // Cancellation triggered during phase 2 (wrapped slice) in both directions.
+        let pat = SearchPattern::new("needle", None);
+        let (src, tok) = CancellationToken::new();
+        src.cancel();
+        assert_eq!(
+            search_items(
+                300,
+                250,
+                SearchDirection::Forward,
+                &pat,
+                Some(&tok),
+                |_, _| false
+            ),
+            SearchResult::Cancelled
+        );
+        assert_eq!(
+            search_items(
+                300,
+                50,
+                SearchDirection::Backward,
+                &pat,
+                Some(&tok),
+                |_, _| false
+            ),
+            SearchResult::Cancelled
+        );
+    }
 }

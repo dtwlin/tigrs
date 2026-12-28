@@ -3102,4 +3102,162 @@ only/path/and/line.rs:99
         assert_eq!(loaded_cli_off.config.persisted_mouse, Some(true));
         assert_eq!(loaded_cli_off.config.cli_mouse_override, Some(false));
     }
+
+    #[test]
+    fn test_cli_mouse_conflict_piped_skip_error_identity_and_launch_edges() {
+        struct SkipErrReader {
+            step: usize,
+        }
+
+        impl std::io::Read for SkipErrReader {
+            fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+                let buf = self.fill_buf()?;
+                let n = buf.len().min(out.len());
+                out[..n].copy_from_slice(&buf[..n]);
+                self.consume(n);
+                Ok(n)
+            }
+        }
+
+        impl BufRead for SkipErrReader {
+            fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+                match self.step {
+                    0 => Ok(b"0123456789"),
+                    1 => {
+                        self.step = 2;
+                        Err(std::io::Error::other("skip boom"))
+                    }
+                    _ => Ok(&[]),
+                }
+            }
+
+            fn consume(&mut self, amt: usize) {
+                if self.step == 0 && amt > 0 {
+                    self.step = 1;
+                }
+            }
+        }
+
+        // 1. Programmatic `--mouse` + `--no-mouse` conflict guard in `load_cli_config_with_env`.
+        let mut mouse_conflict = CliArgs::try_parse_cli_from(["tigrs"]).unwrap();
+        mouse_conflict.mouse = true;
+        mouse_conflict.no_mouse = true;
+        assert!(matches!(
+            load_cli_config_with_env(&mouse_conflict, |_| None),
+            Err(TigError::Argument(_))
+        ));
+
+        // 2. `run_piped_mode` returns 1 upfront on invalid `--lang` or missing `-c`.
+        let bad_lang = CliArgs::try_parse_cli_from(["tigrs", "--lang", "xx-INVALID"]).unwrap();
+        assert_eq!(run_piped_mode(&bad_lang), 1);
+        let dir = tempfile::tempdir().unwrap();
+        let missing_cfg = dir.path().join("does_not_exist.toml");
+        let bad_cfg =
+            CliArgs::try_parse_cli_from(["tigrs", "-c", missing_cfg.to_str().unwrap()]).unwrap();
+        assert_eq!(run_piped_mode(&bad_cfg), 1);
+
+        // 3. `read_piped_lines` handles non-EINTR/non-WouldBlock `fill_buf` error while skipping
+        //    the remainder of an oversized line.
+        let mut reader = SkipErrReader { step: 0 };
+        assert_eq!(read_piped_lines(&mut reader, 4, 4), vec!["0123"]);
+
+        // 4. Packed repo (`fast_commit_count_estimate`), partial identity, `log +40`, `grep` subdir.
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let run_in = |cwd: &std::path::Path, args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_SYSTEM", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_in(&root, &["init", "-b", "main"]);
+        run_in(&root, &["config", "user.name", "Alice Developer"]);
+        run_in(&root, &["config", "user.email", "alice@example.com"]);
+        std::fs::write(root.join("sub/hit.txt"), "needle\n").unwrap();
+        run_in(&root, &["add", "sub/hit.txt"]);
+        for i in 1..=7 {
+            std::fs::write(root.join("seq.txt"), format!("line {i}\n")).unwrap();
+            run_in(&root, &["add", "seq.txt"]);
+            run_in(&root, &["commit", "-m", &format!("commit {i}")]);
+        }
+        run_in(&root, &["repack", "-ad"]);
+
+        let cfg = tigrs_core::Config::default();
+        let drain_main = |eng: &GitEngine| {
+            let args = CliArgs::try_parse_cli_from(["tigrs"]).unwrap();
+            let prep = prepare_repository_launch(&args, &cfg, eng).unwrap();
+            if let InitialView::Main { commit_rx, .. } = prep.initial_view {
+                while commit_rx.recv_timeout(Duration::from_secs(5)).is_ok() {}
+            }
+            if let Some(handle) = prep.walk_handle {
+                let _ = handle.worker.join();
+                let (lock, cvar) = &*handle.count_done;
+                let done = lock.lock().unwrap();
+                let _ =
+                    cvar.wait_timeout_while(done, Duration::from_secs(5), |finished| !*finished);
+                assert!(handle.walk_error.lock().unwrap().is_none());
+            }
+        };
+
+        let eng_packed = GitEngine::open(Some(&root)).unwrap();
+        drain_main(&eng_packed);
+
+        // `user.name` only (unset `user.email`).
+        run_in(&root, &["config", "--unset", "user.email"]);
+        let eng_name_only = GitEngine::open(Some(&root)).unwrap();
+        drain_main(&eng_name_only);
+
+        // `user.email` only (unset `user.name`).
+        run_in(&root, &["config", "--unset", "user.name"]);
+        run_in(&root, &["config", "user.email", "alice@example.com"]);
+        let eng_email_only = GitEngine::open(Some(&root)).unwrap();
+        drain_main(&eng_email_only);
+
+        // `log +40` forces synchronous diffstat hydration past `INITIAL_SYNC_COMMITS` (5).
+        let log_args = CliArgs::try_parse_cli_from(["tigrs", "log", "+40"]).unwrap();
+        let prep_log = prepare_repository_launch(&log_args, &cfg, &eng_packed).unwrap();
+        match prep_log.initial_view {
+            InitialView::Log(log_view) => assert!(log_view.line_count() >= 7),
+            _ => panic!("expected LogView"),
+        }
+
+        // `grep` launched from a subdirectory scopes to prefix.
+        let sub_eng = GitEngine::open(Some(&root.join("sub"))).unwrap();
+        let grep_args = CliArgs::try_parse_cli_from(["tigrs", "grep", "needle"]).unwrap();
+        let prep_grep = prepare_repository_launch(&grep_args, &cfg, &sub_eng).unwrap();
+        assert!(matches!(prep_grep.initial_view, InitialView::Grep(_)));
+
+        // 5. `prepare_log_launch` falls back to a placeholder when `compute_commit_diff` fails.
+        let corrupt = dir.path().join("corrupt_log");
+        std::fs::create_dir_all(&corrupt).unwrap();
+        run_in(&corrupt, &["init", "-b", "main"]);
+        run_in(&corrupt, &["config", "user.name", "Alice Developer"]);
+        run_in(&corrupt, &["config", "user.email", "alice@example.com"]);
+        std::fs::write(corrupt.join("x.txt"), "payload\n").unwrap();
+        run_in(&corrupt, &["add", "x.txt"]);
+        run_in(&corrupt, &["commit", "-m", "only commit"]);
+        let tree_hex = run_in(&corrupt, &["rev-parse", "HEAD^{tree}"]);
+        let corrupt_eng = GitEngine::open(Some(&corrupt)).unwrap();
+        let tree_obj = corrupt
+            .join(".git/objects")
+            .join(&tree_hex[..2])
+            .join(&tree_hex[2..]);
+        std::fs::remove_file(&tree_obj).unwrap();
+        let plain_log = CliArgs::try_parse_cli_from(["tigrs", "log"]).unwrap();
+        let prep_corrupt = prepare_repository_launch(&plain_log, &cfg, &corrupt_eng).unwrap();
+        match prep_corrupt.initial_view {
+            InitialView::Log(log_view) => assert!(log_view.line_count() >= 1),
+            _ => panic!("expected LogView"),
+        }
+    }
 }

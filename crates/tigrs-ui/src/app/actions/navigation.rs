@@ -390,22 +390,33 @@ pub fn handle_back(app: &mut AppState, visible_height: usize) -> Flow {
                             });
                         }
                     }
-                } else if let Some(engine) = &app.engine
-                    && let Ok(res) = engine.blame_file(prev.commit_oid, &prev.path)
-                    && let Some(blame) = app.views.blame_mut()
-                {
-                    let _ = blame.pop_history();
-                    blame.navigate_back_to_with_options(
-                        prev,
-                        res,
-                        &app.config.options,
-                        visible_height,
-                    );
-                    crate::app::dispatch::sync_split_commit_diff_if_open(app, ViewKind::Blame);
-                    crate::app::actions::view_switch::sync_split_file_blob_if_open(
-                        app,
-                        ViewKind::Blame,
-                    );
+                } else if let Some(engine) = &app.engine {
+                    match engine.blame_file(prev.commit_oid, &prev.path) {
+                        Ok(res) => {
+                            if let Some(blame) = app.views.blame_mut() {
+                                let _ = blame.pop_history();
+                                blame.navigate_back_to_with_options(
+                                    prev,
+                                    res,
+                                    &app.config.options,
+                                    visible_height,
+                                );
+                                crate::app::dispatch::sync_split_commit_diff_if_open(
+                                    app,
+                                    ViewKind::Blame,
+                                );
+                                crate::app::actions::view_switch::sync_split_file_blob_if_open(
+                                    app,
+                                    ViewKind::Blame,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(blame) = app.views.blame_mut() {
+                                blame.set_status_message(format!("Cannot restore blame: {err}"));
+                            }
+                        }
+                    }
                 }
             } else {
                 let msg = crate::i18n::catalog(app.config.options.locale())

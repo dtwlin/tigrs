@@ -12,6 +12,7 @@ mod side_by_side;
 mod tests;
 mod unified;
 
+pub(crate) use headers::canonical_hunk_range_start;
 pub use headers::{
     SHALLOW_BOUNDARY_NOTICE, classify_commit_body_lines, detect_file_language_badge,
     detect_invisible_change_badges, elide_middle_path, format_enclosing_symbol,

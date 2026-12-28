@@ -2969,4 +2969,234 @@ mod tests {
         }
         assert_eq!(menu.panel_height(20, 3), 1);
     }
+
+    #[test]
+    fn test_option_menu_scroll_helpers_drawer_layout_and_confirm_recording() {
+        use crate::canvas::{Canvas, GraphemeTable, ScreenGrid};
+        use crate::options::OptionCategory;
+        use tigrs_core::Locale;
+
+        assert_eq!(OptionMenuState::drawer_list_rows(10, 4), 1);
+        assert_eq!(
+            OptionMenuState::category_count(None),
+            TOGGLE_MENU_ITEMS.len()
+        );
+        assert_eq!(
+            OptionMenuState::category_count(Some(OptionCategory::Appearance)),
+            9
+        );
+        assert_eq!(OptionMenuState::item_category(999), OptionCategory::Files);
+        assert!(
+            !OptionMenuState::item_human_title_localized(MenuAction::ResetAll, Locale::En)
+                .is_empty()
+        );
+        assert!(
+            !OptionMenuState::item_description_localized(MenuAction::ResetAll, Locale::En)
+                .is_empty()
+        );
+
+        let mut menu = OptionMenuState::new();
+        assert!(!menu.select_visible_item(999));
+        let cur_sel = menu.selected;
+        assert!(!menu.select_visible_item(cur_sel));
+        assert!(menu.select_visible_item(1));
+        assert!(!menu.scroll_clamped(0, 5));
+
+        // `effective_scroll_top` & `set_scroll_top` clamping when selection is above/below window.
+        menu.cursor.scroll_offset = 10;
+        menu.selected = 0;
+        assert_eq!(menu.effective_scroll_top(4, Locale::En), 0);
+        menu.cursor.scroll_offset = 0;
+        menu.selected = 10;
+        assert_eq!(menu.effective_scroll_top(4, Locale::En), 7);
+        assert!(menu.set_scroll_top(0, 4));
+        assert_eq!(menu.cursor.scroll_offset(), 0);
+        assert!(menu.cursor.cursor() < 4);
+
+        // Out-of-range `selected` resets cleanly in `prev` and `next`.
+        menu.selected = 999;
+        menu.prev();
+        assert_eq!(menu.selected, 0);
+        menu.selected = 999;
+        menu.next();
+        assert_eq!(menu.selected, 0);
+
+        // Empty filter list paths.
+        menu.filter_query = "zzzz-no-such-option".to_string();
+        assert!(!menu.scroll_clamped(1, 5));
+        assert_eq!(menu.effective_scroll_top(5, Locale::En), 0);
+        assert!(!menu.set_scroll_top(0, 5));
+        menu.filter_query.clear();
+
+        let saved = ViewOptions::default();
+        let opts_nc = ViewOptions {
+            no_color: true,
+            ..Default::default()
+        };
+        let cat = catalog(Locale::En);
+        let glyphs = PanelGlyphs::for_graphics(LineGraphics::Utf8);
+        let pal = opts_nc.ui_palette();
+        let styles = PanelStyles::resolve(true, &pal);
+
+        // Compact line truncation when `left_w + 1 + right_w > width`.
+        assert!(!menu.render_line_with_options(8, &saved).is_empty());
+
+        // `render_panel_to_canvas_with_disk_recording` compact fallback modes (`ConfirmResetAll`,
+        // `notice`, `no_color`, clipped vs unclipped `compact_value_span`).
+        let mut gt = GraphemeTable::new();
+        let mut g_cmp = ScreenGrid::new(24, 3);
+        menu.mode = OptionMenuMode::ConfirmResetAll;
+        let l_conf = menu.render_panel_to_canvas_with_disk_recording(
+            &mut Canvas::new(&mut g_cmp, &mut gt),
+            0,
+            &opts_nc,
+            &opts_nc,
+            &saved,
+            3,
+        );
+        assert!(l_conf.is_compact_fallback);
+
+        menu.mode = OptionMenuMode::Browse;
+        menu.notice = Some("Saved minimal config".to_string());
+        let l_notice = menu.render_panel_to_canvas_with_disk_recording(
+            &mut Canvas::new(&mut g_cmp, &mut gt),
+            0,
+            &opts_nc,
+            &opts_nc,
+            &saved,
+            3,
+        );
+        assert!(l_notice.has_notice);
+        menu.notice = None;
+
+        // `sel_pos < scroll_top` clamp in `render_panel_rows` + narrow full drawer.
+        menu.cursor.scroll_offset = 12;
+        menu.selected = 0;
+        let mut g_narrow = ScreenGrid::new(30, 8);
+        let l_narrow = menu.render_panel_to_canvas_with_disk_recording(
+            &mut Canvas::new(&mut g_narrow, &mut gt),
+            0,
+            &saved,
+            &saved,
+            &saved,
+            8,
+        );
+        assert!(!l_narrow.is_compact_fallback);
+        assert_eq!(l_narrow.scroll_top, 0);
+
+        // Direct narrow `render_panel_rows`, `render_panel_tabs_or_search`, and `render_panel_footer`
+        // to cover `val_avail` in `1..=2`, tab clipping, and footer overflow hit-span filtering.
+        let visible = menu.visible_indices();
+        let mut layout = DrawerLayout {
+            start_y: 0,
+            height: 6,
+            width: 18,
+            is_compact_fallback: false,
+            mode: OptionMenuMode::Browse,
+            has_notice: false,
+            has_filter: false,
+            category: None,
+            scroll_top: 0,
+            tab_row_y: Some(0),
+            tabs: Vec::new(),
+            search_bar_span: None,
+            list_start_y: 1,
+            list_rows: 3,
+            rows: Vec::new(),
+            scrollbar: None,
+            footer_y: 4,
+            footer_controls: Vec::new(),
+            compact_item_idx: None,
+            compact_value_span: None,
+        };
+        let mut g_rows = ScreenGrid::new(18, 5);
+        {
+            let mut c = Canvas::new(&mut g_rows, &mut gt);
+            menu.render_panel_tabs_or_search(&mut c, 0, cat, &styles, &glyphs, &mut layout);
+            menu.render_panel_rows(
+                &mut c,
+                1,
+                3,
+                cat,
+                &styles,
+                &glyphs,
+                &visible,
+                0,
+                Some(visible[0]),
+                &opts_nc,
+                &opts_nc,
+                &saved,
+                &mut layout,
+            );
+            assert!(layout.rows[0].left_arrow.is_none());
+            assert!(layout.rows[0].value_span.is_some());
+            assert!(layout.rows[1].value_span.is_some());
+        }
+
+        // Ultra-narrow footer overflow (only controls ending <= unclipped_end are recorded).
+        let mut g_foot = ScreenGrid::new(10, 2);
+        {
+            let mut c = Canvas::new(&mut g_foot, &mut gt);
+            menu.render_panel_footer(&mut c, 0, cat, &styles, &glyphs, &mut layout);
+            menu.mode = OptionMenuMode::Search;
+            layout.footer_controls.clear();
+            menu.render_panel_footer(&mut c, 1, cat, &styles, &glyphs, &mut layout);
+        }
+        let mut g_tabs = ScreenGrid::new(6, 1);
+        menu.mode = OptionMenuMode::Browse;
+        menu.render_panel_tabs_or_search(
+            &mut Canvas::new(&mut g_tabs, &mut gt),
+            0,
+            cat,
+            &styles,
+            &glyphs,
+            &mut layout,
+        );
+
+        // `paint_confirm_line_recording`, `format_confirm_line`, `format_search_line`,
+        // `format_browse_key_line`, `format_search_key_line`.
+        let mut controls = Vec::new();
+        let mut g_cf = ScreenGrid::new(20, 3);
+        {
+            let mut c = Canvas::new(&mut g_cf, &mut gt);
+            paint_confirm_line_recording(
+                &mut c,
+                0,
+                0,
+                4,
+                "Reset all options? (y/n)",
+                glyphs.ellipsis,
+                styles.footer,
+                &mut controls,
+            );
+            assert!(controls.is_empty());
+            paint_confirm_line_recording(
+                &mut c,
+                0,
+                1,
+                14,
+                "Reset all options? (y/n)",
+                glyphs.ellipsis,
+                styles.footer,
+                &mut controls,
+            );
+            assert_eq!(controls.len(), 2);
+            controls.clear();
+            paint_confirm_line_recording(
+                &mut c,
+                0,
+                2,
+                14,
+                "Reset without suffix?",
+                glyphs.ellipsis,
+                styles.footer,
+                &mut controls,
+            );
+            assert!(controls.is_empty());
+        }
+        assert!(!format_confirm_line("Reset without suffix?", 8, "…").is_empty());
+        assert!(!format_search_line(" /", "abcdef", "█", 3, "…").is_empty());
+        assert!(!OptionMenuState::format_browse_key_line(cat, &glyphs, 5).is_empty());
+        assert!(!OptionMenuState::format_search_key_line(cat, &glyphs, 5).is_empty());
+    }
 }

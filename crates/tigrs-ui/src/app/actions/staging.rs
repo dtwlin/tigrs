@@ -1095,3 +1095,751 @@ pub fn handle_status_revert(app: &mut AppState, visible_height: usize) -> Flow {
     }
     Flow::Continue
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::{DiffView, MainView, StatusRow, StatusView};
+    use tigrs_git::{
+        DiffSummaryStats, FileChangeStatus, GitEngine, HunkLine, ObjectId, StatusReport,
+    };
+
+    fn stage_run_git(dir: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.useConfigOnly")
+            .env("GIT_CONFIG_VALUE_0", "true")
+            .args([
+                "-c",
+                "user.name=Alice Developer",
+                "-c",
+                "user.email=alice@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn make_staging_repo() -> (tempfile::TempDir, GitEngine) {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+        stage_run_git(root, &["init", "-b", "main"]);
+        std::fs::write(root.join("file.txt"), "l1\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        std::fs::write(root.join("other.txt"), "o1\n").unwrap();
+        stage_run_git(root, &["add", "."]);
+        stage_run_git(root, &["commit", "-m", "init"]);
+        let eng = GitEngine::open(Some(root)).expect("open repo");
+        (tmp, eng)
+    }
+
+    fn synth_diff(files: Vec<FileDiff>) -> CommitDiff {
+        CommitDiff {
+            commit_id: ObjectId::from_bytes_or_panic(&[3u8; 20]),
+            parent_ids: Vec::new(),
+            author_name: Arc::from("Alice Developer"),
+            author_email: Arc::from("alice@example.com"),
+            author_date: String::new(),
+            committer_name: Arc::from("Alice Developer"),
+            committer_email: Arc::from("alice@example.com"),
+            committer_date: String::new(),
+            title: Arc::from("synth"),
+            body: None,
+            files,
+            stats: DiffSummaryStats::default(),
+            is_shallow: false,
+            synthetic_kind: None,
+        }
+    }
+
+    #[test]
+    fn test_checked_mutation_op_metadata_and_staging_capabilities_matrix() {
+        let item_u = StatusItem::new('M', StatusSection::Unstaged, "file.txt", None);
+        let item_s = StatusItem::new('M', StatusSection::Staged, "file.txt", None);
+        let item_q = StatusItem::new('?', StatusSection::Untracked, "new.txt", None);
+        let dummy_file = FileDiff {
+            path: "file.txt".to_string(),
+            status: FileChangeStatus::Modified,
+            ..FileDiff::default()
+        };
+        let dummy_hunk = DiffHunk {
+            old_start: 1,
+            old_len: 1,
+            new_start: 1,
+            new_len: 2,
+            func_context: None,
+            lines: vec![HunkLine {
+                kind: DiffLineKind::Add,
+                content: "x".to_string(),
+                no_newline_at_eof: false,
+            }],
+            raw_lines: Vec::new(),
+        };
+        let ops = [
+            CheckedMutationOp::StageFile {
+                status_item: item_u.clone(),
+                from_diff: false,
+            },
+            CheckedMutationOp::UnstageFile {
+                status_item: item_s.clone(),
+                from_diff: false,
+            },
+            CheckedMutationOp::StageHunk {
+                status_item: item_u.clone(),
+                file: dummy_file.clone(),
+                hunk: dummy_hunk.clone(),
+            },
+            CheckedMutationOp::UnstageHunk {
+                status_item: item_s.clone(),
+                file: dummy_file.clone(),
+                hunk: dummy_hunk.clone(),
+            },
+            CheckedMutationOp::StageLines {
+                status_item: item_u.clone(),
+                file: dummy_file.clone(),
+                hunk: dummy_hunk.clone(),
+                line_indices: vec![0],
+            },
+            CheckedMutationOp::StageLines {
+                status_item: item_u.clone(),
+                file: dummy_file.clone(),
+                hunk: dummy_hunk.clone(),
+                line_indices: vec![0, 1],
+            },
+            CheckedMutationOp::UnstageLines {
+                status_item: item_s.clone(),
+                file: dummy_file.clone(),
+                hunk: dummy_hunk.clone(),
+                line_indices: vec![0],
+            },
+            CheckedMutationOp::UnstageLines {
+                status_item: item_s.clone(),
+                file: dummy_file.clone(),
+                hunk: dummy_hunk.clone(),
+                line_indices: vec![0, 1],
+            },
+            CheckedMutationOp::DiscardFile {
+                status_item: item_u.clone(),
+                from_diff: false,
+            },
+            CheckedMutationOp::DiscardHunk {
+                status_item: item_u.clone(),
+                file: dummy_file,
+                hunk: dummy_hunk,
+            },
+            CheckedMutationOp::DeleteUntrackedFile {
+                status_item: item_q.clone(),
+                from_diff: false,
+            },
+        ];
+        for op in &ops {
+            assert!(!op.status_item().path.is_empty());
+            assert!(!op.menu_label_localized(tigrs_core::Locale::En).is_empty());
+            let _ = op.keymap_action();
+        }
+        let cm = &crate::i18n::catalog(tigrs_core::Locale::En).context_menu;
+        assert_eq!(
+            ops[4].menu_label_localized(tigrs_core::Locale::En),
+            cm.stage_line
+        );
+        assert_eq!(
+            ops[5].menu_label_localized(tigrs_core::Locale::En),
+            cm.stage_both_lines
+        );
+        assert_eq!(
+            ops[6].menu_label_localized(tigrs_core::Locale::En),
+            cm.unstage_line
+        );
+        assert_eq!(
+            ops[7].menu_label_localized(tigrs_core::Locale::En),
+            cm.unstage_both_lines
+        );
+
+        // No engine -> empty capabilities; bare repo -> not verified regular file.
+        let bare_tmp = tempfile::tempdir().expect("bare tmp");
+        stage_run_git(bare_tmp.path(), &["init", "--bare"]);
+        let bare_eng = GitEngine::open(Some(bare_tmp.path())).expect("open bare");
+        assert!(!status_item_is_verified_regular_file(None, &item_u));
+        assert!(!status_item_is_verified_regular_file(
+            Some(&bare_eng),
+            &item_u
+        ));
+        assert!(!status_item_is_verified_regular_file(
+            Some(&bare_eng),
+            &StatusItem::new('T', StatusSection::Unstaged, "file.txt", None)
+        ));
+
+        let no_eng_app = AppState::default();
+        assert!(
+            resolve_context_menu_staging_capabilities(&no_eng_app, ViewKind::Status, false)
+                .primary_toggle
+                .is_none()
+        );
+
+        let (tmp, eng) = make_staging_repo();
+        let root = tmp.path();
+        std::fs::write(root.join("file.txt"), "l1_new\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        std::fs::write(root.join("empty_new.txt"), "").unwrap();
+        std::fs::remove_file(root.join("other.txt")).unwrap();
+        let (_s, tok) = CancellationToken::new();
+        let report = eng.load_status(&tok).unwrap();
+
+        let mut app = AppState::with_engine_and_config(Some(eng.clone()), None);
+        app.views.open_main(MainView::new("main".to_string()));
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Main, false)
+                .primary_toggle
+                .is_none()
+        );
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Status, false)
+                .primary_toggle
+                .is_none()
+        );
+
+        // Deleted unstaged file is eligible for discard; staged item is not.
+        assert!(status_item_is_verified_regular_file(
+            Some(&eng),
+            &StatusItem::new('D', StatusSection::Unstaged, "other.txt", None)
+        ));
+        assert!(!status_item_is_verified_regular_file(Some(&eng), &item_s));
+
+        // StatusView: unmerged row yields no capabilities; header row yields no capabilities.
+        let unmerged_item = StatusItem::new('U', StatusSection::Unmerged, "file.txt", None);
+        app.views.open_status(StatusView::new(StatusReport {
+            unmerged: vec![unmerged_item.clone()],
+            ..report.clone()
+        }));
+        let unmerged_row = {
+            let sv = app.views.status().unwrap();
+            (0..sv.line_count())
+                .find(|&i| {
+                    matches!(
+                        sv.row_at(i),
+                        Some(StatusRow::Item(it)) if it.section == StatusSection::Unmerged
+                    )
+                })
+                .expect("unmerged row")
+        };
+        app.views.status_mut().unwrap().set_cursor(0, 20);
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Status, false)
+                .primary_toggle
+                .is_none()
+        );
+        app.views.status_mut().unwrap().set_cursor(unmerged_row, 20);
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Status, false)
+                .primary_toggle
+                .is_none()
+        );
+
+        // DiffView: absent, fallback, external formatter, empty, commit diff, unmerged -> all empty.
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false)
+                .primary_toggle
+                .is_none()
+        );
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, true)
+                .primary_toggle
+                .is_none()
+        );
+        let file_item = report
+            .unstaged
+            .iter()
+            .find(|i| i.path == "file.txt")
+            .unwrap()
+            .clone();
+        let file_diff = Arc::new(eng.compute_status_item_diff(&file_item).unwrap());
+        let ext_dv = DiffView::from_arc_and_document(
+            Arc::clone(&file_diff),
+            Arc::new(crate::diff::DiffDocument::default()),
+            Some(file_item.clone()),
+            true,
+            &app.config.options,
+        );
+        app.views.open_diff(ext_dv);
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false)
+                .primary_toggle
+                .is_none()
+        );
+        app.views.open_diff(DiffView::new_status(
+            synth_diff(Vec::new()),
+            file_item.clone(),
+        ));
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false)
+                .primary_toggle
+                .is_none()
+        );
+        app.views.open_diff(DiffView::new((*file_diff).clone()));
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false)
+                .primary_toggle
+                .is_none()
+        );
+        app.views
+            .open_diff(DiffView::new_status((*file_diff).clone(), unmerged_item));
+        assert!(
+            resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false)
+                .primary_toggle
+                .is_none()
+        );
+
+        // Symlink, submodule, and atomic typechange -> file-level toggle only (no line_toggle or discard).
+        for (mode, section, code) in [
+            (0o120_000, StatusSection::Unstaged, 'M'),
+            (0o160_000, StatusSection::Staged, 'M'),
+            (0o100_644, StatusSection::Untracked, 'T'),
+        ] {
+            let it = StatusItem::new(code, section, "file.txt", None);
+            let mut f = FileDiff {
+                path: "file.txt".to_string(),
+                status: FileChangeStatus::Modified,
+                old_mode: Some(mode),
+                new_mode: Some(mode),
+                ..FileDiff::default()
+            };
+            if code == 'T' {
+                f.status = FileChangeStatus::TypeChanged;
+            }
+            app.views
+                .open_diff(DiffView::new_status(synth_diff(vec![f]), it));
+            let caps = resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false);
+            assert!(caps.primary_toggle.is_some());
+            assert!(caps.line_toggle.is_none());
+            assert!(caps.discard.is_none());
+        }
+
+        // Zero-hunk staged & unstaged & untracked diffs -> file-level primary_toggle (+ discard for unstaged/untracked).
+        let zero_file = FileDiff {
+            path: "file.txt".to_string(),
+            status: FileChangeStatus::Modified,
+            old_mode: Some(0o100_644),
+            new_mode: Some(0o100_755),
+            ..FileDiff::default()
+        };
+        app.views.open_diff(DiffView::new_status(
+            synth_diff(vec![zero_file.clone()]),
+            item_s,
+        ));
+        let sc = resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false);
+        assert!(matches!(
+            sc.primary_toggle,
+            Some(CheckedMutationOp::UnstageFile {
+                from_diff: true,
+                ..
+            })
+        ));
+        assert!(sc.discard.is_none());
+
+        app.views
+            .open_diff(DiffView::new_status(synth_diff(vec![zero_file]), file_item));
+        let uc = resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false);
+        assert!(matches!(
+            uc.primary_toggle,
+            Some(CheckedMutationOp::StageFile {
+                from_diff: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            uc.discard,
+            Some(CheckedMutationOp::DiscardFile {
+                from_diff: true,
+                ..
+            })
+        ));
+
+        let empty_item = StatusItem::new('?', StatusSection::Untracked, "empty_new.txt", None);
+        let empty_diff = eng.compute_status_item_diff(&empty_item).unwrap();
+        app.views
+            .open_diff(DiffView::new_status(empty_diff, empty_item));
+        let qc = resolve_context_menu_staging_capabilities(&app, ViewKind::Diff, false);
+        assert!(matches!(
+            qc.primary_toggle,
+            Some(CheckedMutationOp::StageFile {
+                from_diff: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            qc.discard,
+            Some(CheckedMutationOp::DeleteUntrackedFile {
+                from_diff: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn test_execute_checked_mutation_all_variants_and_error_guards() {
+        let (tmp, eng) = make_staging_repo();
+        let root = tmp.path();
+        std::fs::write(root.join("file.txt"), "l1_edit\nl2\nl3\nl4\nl5\nl6\n").unwrap();
+        std::fs::write(root.join("u1.txt"), "alpha\nbeta\n").unwrap();
+        std::fs::write(root.join("u2.txt"), "del\n").unwrap();
+
+        let item_f = StatusItem::new('M', StatusSection::Unstaged, "file.txt", None);
+        let item_f_staged = StatusItem::new('M', StatusSection::Staged, "file.txt", None);
+        let item_u1 = StatusItem::new('?', StatusSection::Untracked, "u1.txt", None);
+        let item_u2 = StatusItem::new('?', StatusSection::Untracked, "u2.txt", None);
+        let bad_item = StatusItem::new('M', StatusSection::Unstaged, ".git/evil", None);
+        let bad_untracked = StatusItem::new('?', StatusSection::Untracked, ".git/evil_u", None);
+
+        // Read-only UI gate, engine == None, and engine.ensure_writable gate.
+        let mut app = AppState::default();
+        app.config.options.read_only = true;
+        let sf = CheckedMutationOp::StageFile {
+            status_item: item_f.clone(),
+            from_diff: false,
+        };
+        execute_checked_mutation(&mut app, &sf, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(crate::app::READ_ONLY_WARNING_MSG)
+        );
+        app.config.options.read_only = false;
+        execute_checked_mutation(&mut app, &sf, 20); // engine == None
+
+        eng.set_read_only(true);
+        app.engine = Some(eng.clone());
+        execute_checked_mutation(&mut app, &sf, 20);
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Action blocked:"))
+        );
+        eng.set_read_only(false);
+
+        let (_s, tok) = CancellationToken::new();
+        app.views
+            .open_status(StatusView::new(eng.load_status(&tok).unwrap()));
+
+        // StageFile from_diff: true (untracked u1.txt -> becomes unstaged on refresh), then UnstageFile from_diff: true.
+        app.views.open_diff(DiffView::new_status(
+            eng.compute_status_item_diff(&item_u1).unwrap(),
+            item_u1.clone(),
+        ));
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::StageFile {
+                status_item: item_u1.clone(),
+                from_diff: true,
+            },
+            20,
+        );
+        let item_u1_staged = StatusItem::new('A', StatusSection::Staged, "u1.txt", None);
+        app.views.open_diff(DiffView::new_status(
+            eng.compute_status_item_diff(&item_u1_staged).unwrap(),
+            item_u1_staged.clone(),
+        ));
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::UnstageFile {
+                status_item: item_u1_staged,
+                from_diff: true,
+            },
+            20,
+        );
+
+        // StageLines on untracked u1.txt (line 0), then UnstageLines, then StageFile error.
+        let u1_diff = eng.compute_status_item_diff(&item_u1).unwrap();
+        let u1_file = u1_diff.files[0].clone();
+        let u1_hunk = u1_file.hunks[0].clone();
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::StageLines {
+                status_item: item_u1,
+                file: u1_file,
+                hunk: u1_hunk,
+                line_indices: vec![0],
+            },
+            20,
+        );
+
+        // StageHunk + UnstageHunk + UnstageLines on file.txt.
+        let f_diff = eng.compute_status_item_diff(&item_f).unwrap();
+        let f_file = f_diff.files[0].clone();
+        let f_hunk = f_file.hunks[0].clone();
+        app.views
+            .open_diff(DiffView::new_status(f_diff, item_f.clone()));
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::StageHunk {
+                status_item: item_f.clone(),
+                file: f_file.clone(),
+                hunk: f_hunk.clone(),
+            },
+            20,
+        );
+        let staged_diff = eng.compute_status_item_diff(&item_f_staged).unwrap();
+        let staged_file = staged_diff.files[0].clone();
+        let staged_hunk = staged_file.hunks[0].clone();
+        let add_idx = staged_hunk
+            .lines
+            .iter()
+            .position(|l| l.kind == DiffLineKind::Add)
+            .unwrap();
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::UnstageLines {
+                status_item: item_f_staged.clone(),
+                file: staged_file,
+                hunk: staged_hunk,
+                line_indices: vec![add_idx],
+            },
+            20,
+        );
+        // Re-stage file and UnstageHunk.
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::StageFile {
+                status_item: item_f.clone(),
+                from_diff: false,
+            },
+            20,
+        );
+        let staged_diff2 = eng.compute_status_item_diff(&item_f_staged).unwrap();
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::UnstageHunk {
+                status_item: item_f_staged,
+                file: staged_diff2.files[0].clone(),
+                hunk: staged_diff2.files[0].hunks[0].clone(),
+            },
+            20,
+        );
+
+        // DiscardFile from_diff: true restores file.txt; DeleteUntrackedFile from_diff: true removes u2.txt.
+        app.views.open_diff(DiffView::new_status(
+            eng.compute_status_item_diff(&item_f).unwrap(),
+            item_f.clone(),
+        ));
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::DiscardFile {
+                status_item: item_f.clone(),
+                from_diff: true,
+            },
+            20,
+        );
+        assert!(
+            std::fs::read_to_string(root.join("file.txt"))
+                .unwrap()
+                .starts_with("l1\n")
+        );
+
+        app.views.open_diff(DiffView::new_status(
+            eng.compute_status_item_diff(&item_u2).unwrap(),
+            item_u2.clone(),
+        ));
+        execute_checked_mutation(
+            &mut app,
+            &CheckedMutationOp::DeleteUntrackedFile {
+                status_item: item_u2,
+                from_diff: true,
+            },
+            20,
+        );
+        assert!(!root.join("u2.txt").exists());
+
+        // Write-error branches for StageFile/UnstageFile/StageHunk/UnstageHunk/StageLines/UnstageLines/DiscardFile/DiscardHunk/DeleteUntrackedFile.
+        let bad_file = FileDiff {
+            path: ".git/evil".to_string(),
+            status: FileChangeStatus::Modified,
+            ..FileDiff::default()
+        };
+        let bad_hunk = f_hunk;
+        for op in [
+            CheckedMutationOp::StageFile {
+                status_item: bad_item.clone(),
+                from_diff: false,
+            },
+            CheckedMutationOp::UnstageFile {
+                status_item: bad_item.clone(),
+                from_diff: false,
+            },
+            CheckedMutationOp::StageHunk {
+                status_item: bad_item.clone(),
+                file: bad_file.clone(),
+                hunk: bad_hunk.clone(),
+            },
+            CheckedMutationOp::UnstageHunk {
+                status_item: bad_item.clone(),
+                file: bad_file.clone(),
+                hunk: bad_hunk.clone(),
+            },
+            CheckedMutationOp::StageLines {
+                status_item: bad_item.clone(),
+                file: bad_file.clone(),
+                hunk: bad_hunk.clone(),
+                line_indices: vec![0],
+            },
+            CheckedMutationOp::UnstageLines {
+                status_item: bad_item.clone(),
+                file: bad_file.clone(),
+                hunk: bad_hunk.clone(),
+                line_indices: vec![0],
+            },
+            CheckedMutationOp::DiscardFile {
+                status_item: bad_item.clone(),
+                from_diff: false,
+            },
+            CheckedMutationOp::DiscardHunk {
+                status_item: bad_item,
+                file: bad_file,
+                hunk: bad_hunk,
+            },
+            CheckedMutationOp::DeleteUntrackedFile {
+                status_item: bad_untracked,
+                from_diff: false,
+            },
+        ] {
+            app.ui.status_message = None;
+            execute_checked_mutation(&mut app, &op, 20);
+        }
+        assert!(app.ui.status_message.is_some());
+
+        // DiffView guard notices for handle_stage_update_line and handle_status_revert.
+        let mut sec_diff = synth_diff(vec![f_file]);
+        sec_diff.synthetic_kind = Some(tigrs_git::SyntheticDiffKind::UnstagedSection);
+        app.views.open_diff(DiffView::new(sec_diff));
+        let cat = crate::i18n::catalog(app.config.options.locale());
+        handle_status_revert(&mut app, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.revert_section_diff_blocked)
+        );
+
+        // Partial failure mid-loop on collapsed untracked directory (1 valid + 1 forbidden `.git` path).
+        std::fs::create_dir_all(root.join("pdir")).unwrap();
+        std::fs::write(root.join("pdir/ok.txt"), "ok\n").unwrap();
+        let partial_report = StatusReport {
+            untracked: vec![
+                StatusItem::new('?', StatusSection::Untracked, "pdir/ok.txt", None),
+                StatusItem::new('?', StatusSection::Untracked, "pdir/z/.git", None),
+            ],
+            ..StatusReport::default()
+        };
+        app.views
+            .open_status(StatusView::new_with_options(partial_report, true, false));
+        let pdir_row = {
+            let sv = app.views.status().unwrap();
+            (0..sv.line_count())
+                .find(|&i| matches!(sv.row_at(i), Some(StatusRow::Item(_))))
+                .expect("collapsed dir row")
+        };
+        app.views.status_mut().unwrap().set_cursor(pdir_row, 20);
+        handle_status_update(&mut app, 20);
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Staging failed:"))
+        );
+
+        std::fs::write(root.join("pdir/ok2.txt"), "ok2\n").unwrap();
+        let partial_report2 = StatusReport {
+            untracked: vec![
+                StatusItem::new('?', StatusSection::Untracked, "pdir/ok2.txt", None),
+                StatusItem::new('?', StatusSection::Untracked, "pdir/z/.git", None),
+            ],
+            ..StatusReport::default()
+        };
+        app.views
+            .open_status(StatusView::new_with_options(partial_report2, true, false));
+        app.views.status_mut().unwrap().set_cursor(pdir_row, 20);
+        handle_status_revert(&mut app, 20);
+        assert!(!root.join("pdir/ok2.txt").exists());
+        assert!(
+            app.ui
+                .status_message
+                .as_deref()
+                .is_some_and(|m| m.starts_with("Revert failed:"))
+        );
+
+        // handle_stage_update_line when active != Diff is a no-op; DiffView handle_status_update on header with hunks.
+        handle_stage_update_line(&mut app, 20);
+        assert_eq!(app.active_view(), Some(ViewKind::Status));
+
+        // StatusView revert blocked on Unmerged & Staged; DiffView StageUpdateLine blocked on Unmerged/TypeChanged/symlink/submodule.
+        app.views.open_status(StatusView::new(StatusReport {
+            unmerged: vec![StatusItem::new(
+                'U',
+                StatusSection::Unmerged,
+                "file.txt",
+                None,
+            )],
+            ..StatusReport::default()
+        }));
+        app.views.status_mut().unwrap().set_cursor(1, 20);
+        handle_status_revert(&mut app, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.revert_unmerged_blocked)
+        );
+
+        let non_empty_file = FileDiff {
+            path: "file.txt".to_string(),
+            status: FileChangeStatus::Modified,
+            old_mode: Some(0o100_644),
+            new_mode: Some(0o100_644),
+            ..FileDiff::default()
+        };
+        app.views.open_diff(DiffView::new_status(
+            synth_diff(vec![non_empty_file.clone()]),
+            StatusItem::new('U', StatusSection::Unmerged, "file.txt", None),
+        ));
+        handle_stage_update_line(&mut app, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.stage_line_unmerged_blocked)
+        );
+        handle_status_revert(&mut app, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.revert_unmerged_blocked)
+        );
+
+        let mut sym_file = non_empty_file.clone();
+        sym_file.new_mode = Some(0o120_000);
+        app.views.open_diff(DiffView::new_status(
+            synth_diff(vec![sym_file]),
+            item_f.clone(),
+        ));
+        handle_stage_update_line(&mut app, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.stage_line_symlink_blocked)
+        );
+
+        let mut sub_file = non_empty_file;
+        sub_file.new_mode = Some(0o160_000);
+        app.views
+            .open_diff(DiffView::new_status(synth_diff(vec![sub_file]), item_f));
+        handle_stage_update_line(&mut app, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.stage_line_submodule_blocked)
+        );
+        handle_status_revert(&mut app, 20);
+        assert_eq!(
+            app.ui.status_message.as_deref(),
+            Some(cat.notices.revert_submodule_blocked)
+        );
+    }
+}

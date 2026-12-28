@@ -931,4 +931,67 @@ mod tests {
         );
         assert!(w <= 3);
     }
+
+    #[test]
+    fn test_graph_merge_slot_reuse_duplicate_parents_and_empty_glyph_render() {
+        let oid = |n: u8| ObjectId::from_bytes_or_panic(&[n; 20]);
+        let mut builder = GraphRowBuilder::new();
+
+        // 1. New commit reuses an existing `None` slot at lane 0 instead of pushing a new lane.
+        let c_new = oid(1);
+        builder.active_lanes = vec![None, Some(oid(2))];
+        let row_reuse = builder.process_commit(c_new, &[oid(3)]);
+        assert_eq!(row_reuse.lane_idx, 0);
+        assert_eq!(builder.active_lanes[0], Some(oid(3)));
+
+        // 2. Merge whose `parents[0]` matches `lane_idx` and duplicate secondary parent is skipped.
+        let self_id = oid(10);
+        builder.active_lanes = vec![Some(self_id)];
+        let row_dup = builder.process_commit(self_id, &[self_id, self_id]);
+        assert_eq!(row_dup.lane_idx, 0);
+        assert_eq!(builder.active_lanes[0], Some(self_id));
+
+        // 3. Merge in lane 2 spawning two new secondary parents into lanes 0 and 1 -> lane 1 is `MultiMerge`.
+        let m_id = oid(20);
+        builder.active_lanes = vec![None, None, Some(m_id)];
+        let row_mm = builder.process_commit(m_id, &[oid(21), oid(22), oid(23)]);
+        assert_eq!(row_mm.glyph_at(0), GraphGlyph::TurnDown);
+        assert_eq!(row_mm.glyph_at(1), GraphGlyph::MultiMerge);
+        assert_eq!(row_mm.glyph_at(2), GraphGlyph::Merge);
+
+        // 4. Merge in lane 3 connecting to pre-existing lane 0 across empty lane 1 -> `Horizontal`.
+        let m2 = oid(30);
+        builder.active_lanes = vec![Some(oid(31)), None, Some(oid(32)), Some(m2)];
+        let row_h = builder.process_commit(m2, &[oid(33), oid(31)]);
+        assert_eq!(row_h.glyph_at(1), GraphGlyph::Horizontal);
+
+        // 5. Merge whose all parents already live in other lanes clears its own lane and trims
+        // trailing `None` entries (`process_commit` pops trailing `None` slots).
+        let m3 = oid(40);
+        builder.active_lanes = vec![Some(oid(41)), Some(oid(42)), Some(m3)];
+        let _ = builder.process_commit(m3, &[oid(41), oid(42)]);
+        assert_eq!(builder.active_lanes, vec![Some(oid(41)), Some(oid(42))]);
+
+        // 6. Rendering a row containing `GraphGlyph::Empty` (lane 0 retired, lane 1 active).
+        builder.active_lanes = vec![None, Some(oid(50))];
+        let row_empty_lane = builder.process_commit(oid(50), &[oid(51)]);
+        assert_eq!(row_empty_lane.glyph_at(0), GraphGlyph::Empty);
+        let mut grid = crate::canvas::ScreenGrid::new(8, 1);
+        let mut table = crate::canvas::GraphemeTable::new();
+        let mut canvas = crate::canvas::Canvas::new(&mut grid, &mut table);
+        let palette = crate::ui_theme::UiPalette::for_theme(tigrs_core::UiThemeId::Default);
+        let written = row_empty_lane.render_to_canvas(
+            &mut canvas,
+            0,
+            0,
+            LineGraphics::Utf8,
+            &palette,
+            crate::canvas::Style::default(),
+            true,
+            false,
+            8,
+        );
+        assert!(written >= 2);
+        assert_eq!(grid.cell(0, 0).unwrap().ch, ' ');
+    }
 }

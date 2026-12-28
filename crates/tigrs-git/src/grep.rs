@@ -254,8 +254,8 @@ fn parse_git_grep_output_bytes(raw_stdout: &[u8]) -> (Vec<GrepMatch>, Vec<&[u8]>
             let display_path = sanitize_grep_field(&path_lossy, None);
             let raw_path_opt =
                 (display_path.as_bytes() != raw_path).then(|| Box::<[u8]>::from(raw_path));
-            let content_bounded = if raw_content.len() > MAX_GREP_LINE_BYTES {
-                &raw_content[..MAX_GREP_LINE_BYTES]
+            let content_bounded = if raw_content.len() > MAX_GREP_LINE_BYTES + 4 {
+                &raw_content[..MAX_GREP_LINE_BYTES + 4]
             } else {
                 raw_content
             };
@@ -562,5 +562,50 @@ mod tests {
         assert_eq!(colon[0].path, "src/app.rs");
         assert_eq!(colon[0].exact_utf8_path(), Some("src/\x1b[31mapp.rs"));
         assert!(!colon[0].has_exact_display_path());
+    }
+
+    #[test]
+    fn test_colon_utf8_4byte_boundary_no_spurious_fffd_and_parser_caps() {
+        // 4-byte UTF-8 character straddling `MAX_GREP_LINE_BYTES` (starting at 8189 -> 8189..8193)
+        // must be dropped cleanly at `floor_char_boundary(8192)` without emitting `\u{FFFD}`.
+        let mut line_8189 = Vec::with_capacity(MAX_GREP_LINE_BYTES + 32);
+        line_8189.extend_from_slice(b"src/a.rs:1:");
+        line_8189.resize(line_8189.len() + (MAX_GREP_LINE_BYTES - 3), b'a');
+        line_8189.extend_from_slice("\u{1F600}tail\n".as_bytes());
+        let (parsed_drop, _) = parse_git_grep_output_bytes(&line_8189);
+        assert_eq!(parsed_drop.len(), 1);
+        assert_eq!(parsed_drop[0].content.len(), MAX_GREP_LINE_BYTES - 3);
+        assert!(!parsed_drop[0].content.contains('\u{FFFD}'));
+
+        // 4-byte UTF-8 character ending exactly at `MAX_GREP_LINE_BYTES` (8188..8192) is retained.
+        let mut line_8188 = Vec::with_capacity(MAX_GREP_LINE_BYTES + 32);
+        line_8188.extend_from_slice(b"src/a.rs:2:");
+        line_8188.resize(line_8188.len() + (MAX_GREP_LINE_BYTES - 4), b'b');
+        line_8188.extend_from_slice("\u{1F600}tail\n".as_bytes());
+        let (parsed_keep, _) = parse_git_grep_output_bytes(&line_8188);
+        assert_eq!(parsed_keep.len(), 1);
+        assert_eq!(parsed_keep[0].content.len(), MAX_GREP_LINE_BYTES);
+        assert!(parsed_keep[0].content.ends_with('\u{1F600}'));
+        assert!(!parsed_keep[0].content.contains('\u{FFFD}'));
+
+        // Truncated NUL record (missing second NUL) and trailing NUL record without newline.
+        let (truncated_nul, _) = parse_git_grep_output_bytes(b"src/a.rs\x0012");
+        assert!(truncated_nul.is_empty());
+
+        let (no_nl_nul, unique) = parse_git_grep_output_bytes(b"src/a.rs\x0012\x00hello");
+        assert_eq!(no_nl_nul.len(), 1);
+        assert_eq!(no_nl_nul[0].content, "hello");
+        assert_eq!(unique, vec![&b"src/a.rs"[..]]);
+
+        // String NUL parser stops cleanly on trailing fragment without a NUL separator.
+        let str_trailing = parse_git_grep_output("src/a.rs\x001\x00hi\ntrailing_without_nul");
+        assert_eq!(str_trailing.len(), 1);
+        assert_eq!(str_trailing[0].content, "hi");
+
+        // Colon-delimited byte parser enforces `MAX_GREP_MATCHES`.
+        let many_lines = b"a:1:x\n".repeat(MAX_GREP_MATCHES + 5);
+        let (capped, unique_capped) = parse_git_grep_output_bytes(&many_lines);
+        assert_eq!(capped.len(), MAX_GREP_MATCHES);
+        assert_eq!(unique_capped, vec![&b"a"[..]]);
     }
 }

@@ -1496,6 +1496,12 @@ fn verify_shell_safety_depth(cmd: &str, depth: usize) -> Result<()> {
                 .to_string(),
         ));
     }
+    if lexer.flags.contains(LexerFlags::AMBIGUOUS_DQ_DOUBLE_DOLLAR) {
+        return Err(TigError::Command(
+            "Double-quoted '$$(...)', '$${...}', or '$$[...]' is ambiguous across POSIX shells"
+                .to_string(),
+        ));
+    }
     if lexer.flags.contains(LexerFlags::UNSAFE_ARITH_EXPANSION) {
         return Err(TigError::Command(
             "Arithmetic expansion ($((...))) contains unsafe quotes or ambiguous closing syntax"
@@ -2236,5 +2242,73 @@ mod tests {
             paren_lexer.macro_context().unwrap(),
             MacroQuoteContext::Unquoted
         );
+    }
+
+    #[test]
+    fn test_ambiguous_dq_double_dollar_and_remaining_lexer_boundaries() {
+        // `verify_shell_safety` must enforce `AMBIGUOUS_DQ_DOUBLE_DOLLAR` matching
+        // `macro_context()` (Bash and Dash disagree on inner `"` inside `"$$(...)"`).
+        for bad in [
+            "printf '%s' \"$$(\"'x'\")\"",
+            "printf '%s' \"$$(foo)\"",
+            "printf '%s' \"$${foo}\"",
+            "printf '%s' \"$$[1]\"",
+            "printf '%s' \"$$\\\n(foo)\"",
+            "echo \"'$`echo hi`\"",
+            "echo $(time -- case x in x) ;; esac)",
+            "echo $(coproc { case x in x) ;; esac; })",
+            "echo $(coproc VERY_LONG_COPROC_NAME { case x in x) ;; esac; })",
+            "echo $(select item in a; do case $item in a) ;; esac; done)",
+            "echo $(case a in a) ;; esac case b in b) ;; esac)",
+            &format!(
+                "echo {}hi{}",
+                "$(".repeat(MAX_LEXER_DEPTH),
+                ")".repeat(MAX_LEXER_DEPTH)
+            ),
+            &format!(
+                "echo {}hi{}",
+                "${X:-".repeat(MAX_LEXER_DEPTH),
+                "}".repeat(MAX_LEXER_DEPTH)
+            ),
+        ] {
+            assert!(
+                matches!(verify_shell_safety(bad), Err(TigError::Command(_))),
+                "expected verify_shell_safety Err for `{bad}`"
+            );
+        }
+
+        // Benign compound-closer word in argument position and `$$` followed by quote stay valid.
+        assert!(verify_shell_safety("echo \"$$\"").is_ok());
+        assert!(verify_shell_safety("printf '%s' \"$$\"'ok'").is_ok());
+
+        // `verify_shell_safety_depth` rejects explicit recursion depth above `MAX_LEXER_DEPTH`.
+        assert!(matches!(
+            verify_shell_safety_depth("echo hi", MAX_LEXER_DEPTH + 1),
+            Err(TigError::Command(_))
+        ));
+
+        // `after_macro_value` clears `closing_first_paren` on `ArithExpansion` and records
+        // `HEREDOC` when invoked directly after `<<`.
+        let mut arith_lexer = ShellLexer::new();
+        arith_lexer.advance("$((1)");
+        assert!(arith_lexer.macro_context().is_err());
+        arith_lexer.after_macro_value();
+        assert!(arith_lexer.macro_context().is_err());
+
+        let mut heredoc_lexer = ShellLexer::new();
+        heredoc_lexer.advance("cat <<");
+        heredoc_lexer.after_macro_value();
+        let hd_err = heredoc_lexer.macro_context().unwrap_err();
+        assert!(hd_err.to_string().contains("here-documents"), "{hd_err}");
+
+        // `append_quoted_in_context` with `UnquotedAfterDollar` neutralizes a trailing odd
+        // backslash (`$\`) and strips stacked `\<newline>` continuations before escaping `$`.
+        let mut buf_bs = String::from("echo $\\");
+        append_quoted_in_context(&mut buf_bs, "val", MacroQuoteContext::UnquotedAfterDollar);
+        assert_eq!(buf_bs, "echo $\\\\'val'");
+
+        let mut buf_cont = String::from("echo $\\\n\\\n");
+        append_quoted_in_context(&mut buf_cont, "val", MacroQuoteContext::UnquotedAfterDollar);
+        assert_eq!(buf_cont, "echo \\$'val'");
     }
 }

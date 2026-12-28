@@ -865,6 +865,27 @@ impl PacketInputReader {
         }
     }
 
+    /// Creates a dormant reader (`thread: None`) for deterministic unit tests without touching `/dev/tty`.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_dormant_for_test(initial_mode: MouseCaptureMode) -> Self {
+        let (_tx, rx) = bounded::<InputPacket>(INPUT_CHANNEL_CAPACITY);
+        let state = Arc::new((
+            Mutex::new(ReaderSyncState {
+                paused: false,
+                is_parked: true,
+                shutdown: true,
+            }),
+            Condvar::new(),
+        ));
+        Self {
+            rx,
+            state,
+            gate: Arc::new(InputGate::new(initial_mode)),
+            thread: None,
+        }
+    }
+
     /// Returns the shared atomic [`InputGate`] controlling mode, epoch, and hit revision.
     #[inline]
     pub(crate) fn gate(&self) -> &InputGate {
@@ -1029,6 +1050,29 @@ mod tests {
         }
     }
 
+    struct FailOnlyFirstWrite {
+        calls: usize,
+        buf: Vec<u8>,
+    }
+
+    impl Write for FailOnlyFirstWrite {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "first write fail",
+                ));
+            }
+            self.buf.extend_from_slice(data);
+            Ok(data.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
     fn mouse(kind: MouseEventKind, col: u16, row: u16, mods: KeyModifiers) -> Event {
         Event::Mouse(MouseEvent {
             kind,
@@ -1137,11 +1181,28 @@ mod tests {
         assert_eq!(proto.applied(), AppliedMouseCapture::Unknown);
         assert!(!proto.is_enabled(true));
 
-        // Write failure on enable must not commit; if recovery reset succeeds, applied becomes Known(Off)
+        // Write failure on enable must not commit; when the recovery disable write also fails,
+        // applied remains Unknown.
         let mut w_write_fail = FailingWriter::new(Some(1), false);
         let err = proto.transition_to(&mut w_write_fail, true, MouseCaptureMode::ButtonsAndDrag);
         assert!(err.is_err());
         assert_eq!(proto.applied(), AppliedMouseCapture::Unknown);
+
+        // When the enable write fails once and the recovery disable reset succeeds, applied becomes Known(Off).
+        let mut w_recover = FailOnlyFirstWrite {
+            calls: 0,
+            buf: Vec::new(),
+        };
+        let err = proto.transition_to(&mut w_recover, true, MouseCaptureMode::ButtonsAndDrag);
+        assert!(err.is_err());
+        assert_eq!(
+            proto.applied(),
+            AppliedMouseCapture::Known(MouseCaptureMode::Off)
+        );
+        assert_eq!(
+            w_recover.buf,
+            b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l"
+        );
 
         // Valid transition commits, suspend drops WithHover back to base mode and marks Unknown
         let mut ok_writer = Vec::new();
@@ -1486,5 +1547,365 @@ mod tests {
             proto.applied,
             AppliedMouseCapture::Known(MouseCaptureMode::Off)
         );
+    }
+
+    #[test]
+    fn test_protocol_state_inactive_resume_errors_and_helpers() {
+        assert_eq!(MouseCaptureMode::from_bits(0b11), MouseCaptureMode::Off);
+        assert_eq!(
+            MouseCaptureMode::from_bits(0b01),
+            MouseCaptureMode::ButtonsAndDrag
+        );
+        assert_eq!(
+            MouseCaptureMode::from_bits(0b10),
+            MouseCaptureMode::WithHover
+        );
+
+        let mut buf = Vec::new();
+        write_mouse_disable_all(&mut buf, false).unwrap();
+        assert_eq!(buf, b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l");
+        buf.clear();
+        write_mouse_disable_all(&mut buf, true).unwrap();
+        assert_eq!(
+            buf,
+            b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1015l\x1b[?1006l"
+        );
+
+        // Inactive transition updates requested, marks Unknown, writes nothing.
+        let mut proto = MouseProtocolState::new(
+            MouseCaptureMode::Off,
+            AppliedMouseCapture::Known(MouseCaptureMode::Off),
+        );
+        assert!(!proto.needs_teardown_disable());
+        assert!(!proto.is_enabled(false));
+        buf.clear();
+        assert!(
+            !proto
+                .transition_to(&mut buf, false, MouseCaptureMode::ButtonsAndDrag)
+                .unwrap()
+        );
+        assert!(buf.is_empty());
+        assert_eq!(proto.applied(), AppliedMouseCapture::Unknown);
+        assert!(proto.is_enabled(false));
+        assert!(!proto.is_enabled(true));
+        assert!(proto.needs_teardown_disable());
+
+        // Active transition then idempotent repeat.
+        assert!(
+            proto
+                .transition_to(&mut buf, true, MouseCaptureMode::ButtonsAndDrag)
+                .unwrap()
+        );
+        assert!(proto.is_enabled(true));
+        buf.clear();
+        assert!(
+            !proto
+                .transition_to(&mut buf, true, MouseCaptureMode::ButtonsAndDrag)
+                .unwrap()
+        );
+        assert!(buf.is_empty());
+
+        // apply_after_resume with Off from Unknown failing flush -> Unknown.
+        let mut off_proto =
+            MouseProtocolState::new(MouseCaptureMode::Off, AppliedMouseCapture::Unknown);
+        let mut fail_flush = FailingWriter::new(None, true);
+        assert!(off_proto.apply_after_resume(&mut fail_flush).is_err());
+        assert_eq!(off_proto.applied(), AppliedMouseCapture::Unknown);
+
+        // apply_after_resume with ButtonsAndDrag failing all writes -> Unknown.
+        let mut on_proto =
+            MouseProtocolState::new(MouseCaptureMode::WithHover, AppliedMouseCapture::Unknown);
+        let mut fail_all = FailingWriter::new(Some(1), false);
+        assert!(on_proto.apply_after_resume(&mut fail_all).is_err());
+        assert_eq!(on_proto.requested(), MouseCaptureMode::ButtonsAndDrag);
+        assert_eq!(on_proto.applied(), AppliedMouseCapture::Unknown);
+
+        // apply_after_resume with ButtonsAndDrag failing only first write -> recovery yields Known(Off).
+        let mut ff = FailOnlyFirstWrite {
+            calls: 0,
+            buf: Vec::new(),
+        };
+        assert!(on_proto.apply_after_resume(&mut ff).is_err());
+        assert_eq!(
+            on_proto.applied(),
+            AppliedMouseCapture::Known(MouseCaptureMode::Off)
+        );
+        assert_eq!(ff.calls, 2);
+
+        // DragRunBounds vertical/cell helpers.
+        let mut bounds = DragRunBounds::point(5, 5);
+        assert!(!bounds.moved_y_from(5));
+        assert!(!bounds.left_cell(5, 5));
+        bounds.extend(5, 8);
+        assert!(bounds.moved_y_from(5));
+        assert!(bounds.left_cell(5, 5));
+
+        // Non-TTY fd reports hung up (ENOTTY).
+        let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        assert!(tty_fd_hung_up(&dev_null));
+    }
+
+    #[test]
+    fn test_batcher_lookahead_stop_checkpoints_splits_noise_and_errors() {
+        enum Step {
+            Ev(Event, u64),
+            PollErr,
+            ReadErr,
+            FlipGate(MouseCaptureMode),
+            BumpRev(u64),
+        }
+        struct HookSource<'a> {
+            base: Instant,
+            steps: VecDeque<Step>,
+            last_time: Instant,
+            gate: &'a InputGate,
+        }
+        impl HookSource<'_> {
+            fn drain_hooks(&mut self) {
+                while let Some(front) = self.steps.front() {
+                    match front {
+                        Step::FlipGate(m) => {
+                            let mode = *m;
+                            self.steps.pop_front();
+                            self.gate.set_mode(mode);
+                        }
+                        Step::BumpRev(r) => {
+                            let rev = *r;
+                            self.steps.pop_front();
+                            self.gate.set_hit_revision(rev);
+                        }
+                        _ => break,
+                    }
+                }
+            }
+        }
+        impl EventSource for HookSource<'_> {
+            fn poll(&mut self, _timeout: Duration) -> io::Result<bool> {
+                self.drain_hooks();
+                match self.steps.front() {
+                    None => Ok(false),
+                    Some(Step::PollErr) => {
+                        self.steps.pop_front();
+                        Err(io::Error::other("poll err"))
+                    }
+                    Some(_) => Ok(true),
+                }
+            }
+            fn read(&mut self) -> io::Result<Event> {
+                self.drain_hooks();
+                match self.steps.pop_front() {
+                    Some(Step::Ev(ev, ms)) => {
+                        self.last_time = self.base + Duration::from_millis(ms);
+                        Ok(ev)
+                    }
+                    Some(Step::ReadErr) => Err(io::Error::other("read err")),
+                    _ => Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty")),
+                }
+            }
+            fn now(&self) -> Instant {
+                self.last_time
+            }
+        }
+
+        let base = Instant::now();
+        let gate = InputGate::new(MouseCaptureMode::WithHover);
+        gate.set_hit_revision(1);
+        let mut batcher = PacketBatcher::new();
+
+        // 1. Hover coalesces to latest coordinate; lookahead is re-filtered when gate drops to ButtonsAndDrag.
+        let mut src = HookSource {
+            base,
+            last_time: base,
+            gate: &gate,
+            steps: VecDeque::from(vec![
+                Step::Ev(mouse(MouseEventKind::Moved, 1, 1, KeyModifiers::NONE), 1),
+                Step::Ev(mouse(MouseEventKind::Moved, 3, 4, KeyModifiers::NONE), 5),
+                Step::FlipGate(MouseCaptureMode::WithHover), // epoch bump splits burst into lookahead
+                Step::Ev(mouse(MouseEventKind::Moved, 9, 9, KeyModifiers::NONE), 9),
+            ]),
+        };
+        let p = batcher
+            .next_packet(&mut src, &gate, Duration::ZERO, || false)
+            .unwrap()
+            .expect("coalesced hover");
+        assert_eq!(
+            p.event,
+            mouse(MouseEventKind::Moved, 3, 4, KeyModifiers::NONE)
+        );
+        assert_eq!(p.observed_at, base + Duration::from_millis(5));
+        assert!(batcher.lookahead.is_some());
+        // Drop gate to ButtonsAndDrag: queued Moved lookahead is dropped on next call.
+        gate.set_mode(MouseCaptureMode::ButtonsAndDrag);
+        assert!(
+            batcher
+                .next_packet(&mut src, &gate, Duration::ZERO, || false)
+                .unwrap()
+                .is_none()
+        );
+        assert!(batcher.lookahead.is_none());
+
+        // 2. Interleaved dropped Moved noise inside a Wheel burst counts toward MAX_BURST_RAW_EVENTS.
+        let mut steps = VecDeque::new();
+        steps.push_back(Step::Ev(
+            mouse(MouseEventKind::ScrollDown, 2, 2, KeyModifiers::NONE),
+            1,
+        ));
+        for i in 0..70u64 {
+            steps.push_back(Step::Ev(
+                mouse(MouseEventKind::Moved, 2, 2, KeyModifiers::NONE),
+                i + 2,
+            ));
+        }
+        steps.push_back(Step::Ev(
+            mouse(MouseEventKind::ScrollDown, 2, 2, KeyModifiers::NONE),
+            80,
+        ));
+        let mut src = HookSource {
+            base,
+            last_time: base,
+            gate: &gate,
+            steps,
+        };
+        let p1 = batcher
+            .next_packet(&mut src, &gate, Duration::ZERO, || false)
+            .unwrap()
+            .expect("first wheel stops at raw budget");
+        assert_eq!(p1.count, 1);
+
+        // 3. hit_revision change mid-burst splits drag, and differing button splits drag;
+        //    mid-burst PollErr and ReadErr preserve the already-accumulated packet.
+        let mut src = HookSource {
+            base,
+            last_time: base,
+            gate: &gate,
+            steps: VecDeque::from(vec![
+                Step::Ev(
+                    mouse(
+                        MouseEventKind::Drag(MouseButton::Left),
+                        1,
+                        1,
+                        KeyModifiers::NONE,
+                    ),
+                    1,
+                ),
+                Step::BumpRev(2),
+                Step::Ev(
+                    mouse(
+                        MouseEventKind::Drag(MouseButton::Left),
+                        2,
+                        1,
+                        KeyModifiers::NONE,
+                    ),
+                    2,
+                ),
+                Step::Ev(
+                    mouse(
+                        MouseEventKind::Drag(MouseButton::Right),
+                        2,
+                        1,
+                        KeyModifiers::NONE,
+                    ),
+                    3,
+                ),
+                Step::PollErr,
+                Step::Ev(mouse(MouseEventKind::ScrollUp, 4, 4, KeyModifiers::NONE), 4),
+                Step::ReadErr,
+            ]),
+        };
+        let d1 = batcher
+            .next_packet(&mut src, &gate, Duration::ZERO, || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(d1.hit_revision, 1);
+        let d2 = batcher
+            .next_packet(&mut src, &gate, Duration::ZERO, || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(d2.hit_revision, 2);
+        let d3 = batcher
+            .next_packet(&mut src, &gate, Duration::ZERO, || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            d3.event,
+            mouse(
+                MouseEventKind::Drag(MouseButton::Right),
+                2,
+                1,
+                KeyModifiers::NONE
+            )
+        );
+        let w1 = batcher
+            .next_packet(&mut src, &gate, Duration::ZERO, || false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(w1.count, 1);
+
+        // 4. should_stop checkpoints 1..=4 return Ok(None) and clear lookahead.
+        for stop_on in 1..=4usize {
+            let mut src = ScriptedSource::new(
+                base,
+                vec![
+                    (
+                        mouse(MouseEventKind::ScrollDown, 1, 1, KeyModifiers::NONE),
+                        1,
+                    ),
+                    (
+                        mouse(MouseEventKind::ScrollDown, 1, 1, KeyModifiers::NONE),
+                        2,
+                    ),
+                ],
+            );
+            let mut calls = 0usize;
+            let res = batcher
+                .next_packet(&mut src, &gate, Duration::ZERO, || {
+                    calls += 1;
+                    calls == stop_on
+                })
+                .unwrap();
+            assert!(
+                res.is_none(),
+                "checkpoint {stop_on} must abort with Ok(None)"
+            );
+            assert!(batcher.lookahead.is_none());
+        }
+
+        // 5. send_interruptible: Disconnected returns false; paused returns true; shutdown returns false.
+        let (tx, rx) = bounded::<u8>(1);
+        let state = (Mutex::new(ReaderSyncState::default()), Condvar::new());
+        drop(rx);
+        assert!(!send_interruptible(&tx, 1, &state, false));
+
+        let (tx2, _rx2) = bounded::<u8>(1);
+        tx2.send(1).unwrap();
+        let paused_state = (
+            Mutex::new(ReaderSyncState {
+                paused: true,
+                is_parked: false,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        );
+        assert!(send_interruptible(&tx2, 2, &paused_state, false));
+        let shutdown_state = (
+            Mutex::new(ReaderSyncState {
+                paused: false,
+                is_parked: false,
+                shutdown: true,
+            }),
+            Condvar::new(),
+        );
+        assert!(!send_interruptible(&tx2, 3, &shutdown_state, false));
+
+        // 6. Dormant PacketInputReader pause/resume/drain/ReaderControl/Drop.
+        let reader = PacketInputReader::new_dormant_for_test(MouseCaptureMode::ButtonsAndDrag);
+        assert!(reader.receiver().is_empty());
+        assert_eq!(
+            reader.gate().snapshot_mode_epoch().0,
+            MouseCaptureMode::ButtonsAndDrag
+        );
+        reader.pause_reader();
+        reader.resume_reader();
+        drop(reader);
     }
 }
