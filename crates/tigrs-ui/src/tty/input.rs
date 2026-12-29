@@ -718,9 +718,18 @@ pub(crate) fn send_interruptible<T>(
     }
 }
 
-/// Checks whether an already-opened controlling TTY fd has hung up (`EIO`/`ENXIO`/`ENOTTY`).
+/// Returns `true` for `tcgetattr` errnos indicating a hung-up, revoked, or non-TTY descriptor.
+///
+/// On macOS/BSD (XNU), `TIOCGETA` on `/dev/null` and certain revoked character devices returns
+/// `ENODEV` ("Operation not supported by device") rather than `ENOTTY`.
+#[inline]
+const fn is_tty_hangup_errno(err: Errno) -> bool {
+    matches!(err, Errno::IO | Errno::NXIO | Errno::NOTTY | Errno::NODEV)
+}
+
+/// Checks whether an already-opened controlling TTY fd has hung up (`EIO`/`ENXIO`/`ENOTTY`/`ENODEV`).
 pub(crate) fn tty_fd_hung_up<Fd: rustix::fd::AsFd>(fd: Fd) -> bool {
-    tcgetattr(&fd).is_err_and(|e| matches!(e, Errno::IO | Errno::NXIO | Errno::NOTTY))
+    tcgetattr(&fd).is_err_and(is_tty_hangup_errno)
 }
 
 /// Internal pause/resume interface shared by [`super::InputReader`] and [`PacketInputReader`].
@@ -1640,9 +1649,20 @@ mod tests {
         assert!(bounds.moved_y_from(5));
         assert!(bounds.left_cell(5, 5));
 
-        // Non-TTY fd reports hung up (ENOTTY).
+        // Hangup errno classification (including macOS/XNU `ENODEV` on `/dev/null` and revoked cdevs).
+        assert!(is_tty_hangup_errno(Errno::IO));
+        assert!(is_tty_hangup_errno(Errno::NXIO));
+        assert!(is_tty_hangup_errno(Errno::NOTTY));
+        assert!(is_tty_hangup_errno(Errno::NODEV));
+        assert!(!is_tty_hangup_errno(Errno::INTR));
+        assert!(!is_tty_hangup_errno(Errno::AGAIN));
+
+        // Non-TTY fds report hung up across Linux (`ENOTTY`) and macOS (`ENODEV` on `/dev/null`,
+        // `ENOTTY` on regular files).
         let dev_null = std::fs::File::open("/dev/null").expect("open /dev/null");
         assert!(tty_fd_hung_up(&dev_null));
+        let reg_file = tempfile::tempfile().expect("create tempfile");
+        assert!(tty_fd_hung_up(&reg_file));
     }
 
     #[test]
